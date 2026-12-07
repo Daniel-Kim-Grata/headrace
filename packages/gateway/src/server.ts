@@ -685,10 +685,17 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         let skippedAfterWake = false;
 
         try {
+          let pacingFailure: string | null = null;
           try {
             await pacer.waitForSlot(account, abortController.signal);
-          } catch {
-            return;
+          } catch (pacerErr) {
+            if (abortController.signal.aborted) {
+              // Client disconnected; there is no one left to respond to.
+              return;
+            }
+            // Pacer was reset (or failed) while the client is still connected: retry the
+            // route within maxAttempts so the request always ends in a response.
+            pacingFailure = pacerErr instanceof Error ? pacerErr.message : String(pacerErr);
           }
 
           if (abortController.signal.aborted) {
@@ -696,7 +703,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           }
 
           const wakeNow = nowFn();
-          if (UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, wakeNow))) {
+          if (pacingFailure !== null) {
+            skippedAfterWake = true;
+            lastErrorMessage = `Pacing slot unavailable for account '${account.id}': ${pacingFailure}`;
+          } else if (UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, wakeNow))) {
             skippedAfterWake = true;
             attemptedAccounts.push(account.id);
           } else {

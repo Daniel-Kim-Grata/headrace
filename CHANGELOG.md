@@ -26,6 +26,11 @@ All notable changes to Headrace are documented in this file.
 - **New CLI Commands (`@headrace/cli`)**:
   - `headrace pool add`, `headrace pool probe`, `headrace radar`, `headrace verify`.
 
+### Fixed
+- `VaultLock.release()` no longer leaks a live lock for the full `staleMs` window when the reclaim guard is orphaned or contended; it falls back to an owner-verified unlink while the lock is safely inside `staleMs`.
+- The gateway now answers (retry, then `503`) when `RequestPacer.reset()` interrupts a pacing wait, instead of leaving the HTTP client hanging.
+- `CodexCliAdapter.probeQuota()` keeps its `SIGKILL` escalation armed after the app-server exits, so SIGTERM-ignoring process-group descendants cannot leak.
+
 ### Changed
 - Relicensed project to **Apache License 2.0** (with `NOTICE`) for explicit patent grant, patent retaliation protection, and trademark protection suitable for enterprise and open-source adoption.
 

@@ -24,6 +24,8 @@ interface LockFileRecord {
 }
 
 const RECLAIM_GUARD_STALE_MS = 5_000;
+/** Safety margin below `staleMs` within which release may bypass a contended guard. */
+const RELEASE_FALLBACK_MARGIN_MS = 5_000;
 const SYNC_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
 
 function sleepSyncMs(ms: number): void {
@@ -253,10 +255,11 @@ export async function acquireVaultLock(
 
   while (true) {
     assertNotSymlink(lockPath);
+    const acquiredAtMs = Date.now();
     const created = tryCreateAtomicLockFile(lockPath, {
       pid: process.pid,
       ownerToken,
-      acquiredAtMs: Date.now(),
+      acquiredAtMs,
     });
 
     if (created) {
@@ -300,6 +303,16 @@ export async function acquireVaultLock(
               return;
             }
             sleepSyncMs(5);
+          }
+          // The guard stayed contended (orphaned by a crashed process, or held across an
+          // I/O stall). Reclaimers only target locks that are older than `staleMs` or whose
+          // holder PID is dead; we are alive, so while our lock is still comfortably inside
+          // `staleMs` no reclaimer can be replacing it and an owner-verified unlink cannot
+          // remove a successor's lock. Past that window, leave it for stale reclamation
+          // rather than risk racing a reclaimer.
+          const fallbackWindowMs = staleMs - Math.min(RELEASE_FALLBACK_MARGIN_MS, staleMs / 2);
+          if (Date.now() - acquiredAtMs < fallbackWindowMs) {
+            tryReleaseOnce();
           }
         },
       };

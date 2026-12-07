@@ -330,12 +330,9 @@ export class CodexCliAdapter implements ProviderAdapter {
         finish({ ok: false, error: `Codex quota probe timed out after ${timeoutMs}ms.` });
       }, timeoutMs);
 
-      child.once("exit", () => {
-        if (hardKill) {
-          clearTimeout(hardKill);
-          hardKill = null;
-        }
-      });
+      // Do NOT clear `hardKill` when the primary child exits: grandchildren in the detached
+      // process group may ignore SIGTERM and outlive it. The unref'd timer still delivers
+      // SIGKILL to the whole group (ESRCH is swallowed if the group is already gone).
 
       child.once("error", (err) => {
         finish({ ok: false, error: `Codex probe spawn failed: ${err.message}` });
