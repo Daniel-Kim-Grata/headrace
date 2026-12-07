@@ -1,0 +1,277 @@
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import { spawnCliProcess } from "@headrace/adapters";
+import { buildSandboxLaunchSpec } from "@headrace/core";
+import {
+  type SandboxExecutionResult,
+  assertSafeContainerImage,
+  assertSafeMountPath,
+} from "./container.js";
+import { type VerificationVerdict, writeEvidencePack } from "./evidencePack.js";
+
+export type MicroVmRuntime = "gvisor" | "tart" | "firecracker";
+
+export interface MicroVmRunOptions {
+  /** MicroVM backend driver: "gvisor" (docker --runtime=runsc), "tart" (macOS Apple VZ), or "firecracker". */
+  runtime: MicroVmRuntime;
+  /** Override executable binary path (default "docker", "tart", or "firecracker"). */
+  runtimeBinary?: string;
+  /** Image or VM name (e.g. "node:22-alpine" for gvisor, "ubuntu-dev-base" for tart). */
+  imageOrVm: string;
+  /** Host checkout directory mounted read-only into the VM. */
+  checkoutDir: string;
+  /** Optional held-out assertions directory mounted read-only. */
+  heldOutDir?: string;
+  /** Optional 0600 Unix-socket broker proxy path mounted into the sandbox for zero-credential LLM calls. */
+  brokerSocketPath?: string;
+  /** Command argv executed inside the MicroVM (never shell-interpolated). */
+  command: string[];
+  commitSha?: string;
+  headraceHome?: string;
+  timeoutSec?: number;
+  memoryLimitMb?: number;
+  cpuLimitCores?: number;
+  signal?: AbortSignal;
+}
+
+function assertSafeVmName(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    trimmed.startsWith("-") ||
+    !/^[a-zA-Z0-9][a-zA-Z0-9._:/@-]{0,127}$/.test(trimmed)
+  ) {
+    throw new Error(`Invalid MicroVM image/VM identifier: '${raw}'`);
+  }
+  return trimmed;
+}
+
+function assertSafeBrokerSocket(socketPath: string): string {
+  if (!socketPath || socketPath.includes("\0") || socketPath.includes(":")) {
+    throw new Error(`Invalid broker socket path: '${socketPath}'`);
+  }
+  const st = fs.lstatSync(socketPath);
+  if (st.isSymbolicLink() || !st.isSocket()) {
+    throw new Error(`Broker socket must be a non-symlink Unix domain socket: ${socketPath}`);
+  }
+  return fs.realpathSync.native(socketPath);
+}
+
+/**
+ * Compiles hardened Tier 2 MicroVM launch arguments for gVisor (`docker --runtime=runsc`),
+ * macOS Apple Virtualization (`tart`), or Linux `firecracker` wrappers. Enforces
+ * zero-credential mount validation, network isolation, and positive CPU/RAM limits.
+ */
+export function buildMicroVmArgs(
+  options: MicroVmRunOptions,
+  instanceName?: string,
+): { binary: string; args: string[]; stopCommand?: { binary: string; args: string[] } } {
+  if (!Array.isArray(options.command) || options.command.length === 0) {
+    throw new Error("MicroVM verification requires a non-empty command array.");
+  }
+
+  const spec = buildSandboxLaunchSpec("tier2_microvm", {
+    headraceHome: options.headraceHome,
+    timeoutSec: options.timeoutSec,
+  });
+  const memMb = options.memoryLimitMb ?? spec.memoryLimitMb;
+  const cpus = options.cpuLimitCores ?? spec.cpuLimitCores;
+
+  if (!Number.isFinite(memMb) || memMb < 256) {
+    throw new Error(`Invalid MicroVM memoryLimitMb: ${memMb} (must be >= 256).`);
+  }
+  if (!Number.isFinite(cpus) || cpus <= 0) {
+    throw new Error(`Invalid MicroVM cpuLimitCores: ${cpus} (must be > 0).`);
+  }
+
+  const checkoutReal = assertSafeMountPath(options.checkoutDir, options.headraceHome);
+  const heldOutReal = options.heldOutDir
+    ? assertSafeMountPath(options.heldOutDir, options.headraceHome)
+    : undefined;
+  const brokerSocketReal = options.brokerSocketPath
+    ? assertSafeBrokerSocket(options.brokerSocketPath)
+    : undefined;
+
+  if (instanceName !== undefined && !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(instanceName)) {
+    throw new Error(`Invalid MicroVM instance name: '${instanceName}'`);
+  }
+
+  if (options.runtime === "gvisor") {
+    const binary = options.runtimeBinary ?? "docker";
+    const image = assertSafeContainerImage(options.imageOrVm);
+    const args = [
+      "run",
+      "--rm",
+      "--init",
+      "--runtime=runsc",
+      ...(instanceName ? ["--name", instanceName] : []),
+      "--network=none",
+      "--read-only",
+      "--cap-drop=ALL",
+      "--security-opt=no-new-privileges",
+      "--user",
+      "65534:65534",
+      "--pids-limit=256",
+      `--memory=${Math.floor(memMb)}m`,
+      `--cpus=${cpus}`,
+      "--tmpfs",
+      "/tmp:rw,noexec,nosuid,size=512m",
+      "-v",
+      `${checkoutReal}:/workspace:ro`,
+      "-w",
+      "/workspace",
+    ];
+    if (heldOutReal) {
+      args.push("-v", `${heldOutReal}:/heldout:ro`);
+    }
+    if (brokerSocketReal) {
+      args.push("-v", `${brokerSocketReal}:/run/headrace/broker.sock`);
+    }
+    args.push(image, ...options.command);
+    return {
+      binary,
+      args,
+      stopCommand: instanceName ? { binary, args: ["stop", "-t", "2", instanceName] } : undefined,
+    };
+  }
+
+  if (options.runtime === "tart") {
+    const binary = options.runtimeBinary ?? "tart";
+    const vmName = assertSafeVmName(options.imageOrVm);
+    const args = [
+      "run",
+      "--no-graphics",
+      "--no-clipboard",
+      "--net-softnet-allow=none",
+      `--dir=workspace:${checkoutReal}:ro`,
+    ];
+    if (heldOutReal) {
+      args.push(`--dir=heldout:${heldOutReal}:ro`);
+    }
+    args.push(vmName, "--", ...options.command);
+    return {
+      binary,
+      args,
+      stopCommand: { binary, args: ["stop", vmName] },
+    };
+  }
+
+  // firecracker runner wrapper invocation (passes validated non-shell args)
+  const binary = options.runtimeBinary ?? "firecracker";
+  const image = assertSafeVmName(options.imageOrVm);
+  const args = [
+    "--image",
+    image,
+    "--memory-mb",
+    String(Math.floor(memMb)),
+    "--vcpus",
+    String(Math.max(1, Math.floor(cpus))),
+    "--network",
+    "none",
+    "--mount-ro",
+    `${checkoutReal}:/workspace`,
+  ];
+  if (heldOutReal) {
+    args.push("--mount-ro", `${heldOutReal}:/heldout`);
+  }
+  if (brokerSocketReal) {
+    args.push("--broker-socket", brokerSocketReal);
+  }
+  args.push("--", ...options.command);
+  return { binary, args };
+}
+
+/**
+ * Executes a candidate verification command inside a Tier 2 MicroVM sandbox
+ * (gVisor / Apple Virtualization `tart` / Firecracker) and emits a SHA-256
+ * verified QA Evidence Pack (`sandboxTier: "tier2_microvm"`).
+ */
+export async function runMicroVmVerification(
+  options: MicroVmRunOptions,
+): Promise<SandboxExecutionResult> {
+  const timeoutSec = options.timeoutSec ?? 900;
+  const instanceName = `headrace-vm-${randomUUID().slice(0, 12)}`;
+  const compiled = buildMicroVmArgs(options, instanceName);
+  const startedAt = Date.now();
+  const env: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+    HOME: process.env.HOME ?? os.homedir(),
+    TMPDIR: process.env.TMPDIR ?? os.tmpdir(),
+    ...(process.env.DOCKER_HOST ? { DOCKER_HOST: process.env.DOCKER_HOST } : {}),
+  };
+
+  let exitCode: number | null = null;
+  let stdout = "";
+  let stderr = "";
+  let verdict: VerificationVerdict = "infra_error";
+
+  try {
+    const proc = await spawnCliProcess({
+      binary: compiled.binary,
+      args: compiled.args,
+      env,
+      timeoutMs: timeoutSec * 1000,
+      signal: options.signal,
+    });
+
+    if ((proc.timedOut || proc.aborted) && compiled.stopCommand) {
+      await spawnCliProcess({
+        binary: compiled.stopCommand.binary,
+        args: compiled.stopCommand.args,
+        env,
+        timeoutMs: 10_000,
+      }).catch(() => {});
+    }
+
+    exitCode = proc.exitCode;
+    stdout = proc.stdout;
+    stderr = proc.stderr;
+    const lowerErr = stderr.toLowerCase();
+
+    if (proc.timedOut) {
+      verdict = "timed_out";
+    } else if (proc.aborted) {
+      verdict = "infra_error";
+    } else if (proc.exitCode === 0) {
+      verdict = "passed";
+    } else if (
+      proc.exitCode === 125 ||
+      lowerErr.includes("unknown runtime") ||
+      lowerErr.includes("cannot connect to the docker daemon") ||
+      lowerErr.includes("kvm") ||
+      lowerErr.includes("no such vm") ||
+      lowerErr.includes("enoent")
+    ) {
+      verdict = "infra_error";
+    } else {
+      verdict = "failed";
+    }
+  } catch (err) {
+    stderr = err instanceof Error ? err.message : String(err);
+    verdict = "infra_error";
+  }
+
+  const durationMs = Date.now() - startedAt;
+  const pack = writeEvidencePack({
+    headraceHome: options.headraceHome,
+    commitSha: options.commitSha,
+    sandboxTier: "tier2_microvm",
+    driver: "microvm_snapshot",
+    verdict,
+    exitCode,
+    durationMs,
+    command: [compiled.binary, ...compiled.args],
+    stdout,
+    stderr,
+  });
+
+  return {
+    verdict,
+    exitCode,
+    durationMs,
+    stdout,
+    stderr,
+    ...pack,
+  };
+}

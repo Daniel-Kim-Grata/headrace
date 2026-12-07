@@ -2,11 +2,98 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { AccountRecord, AuditEntry, EmpiricalObservation } from "./types.js";
+import type {
+  AccountRecord,
+  AuditEntry,
+  EmpiricalObservation,
+  PersistedDagRun,
+  SpilloverLedgerEntry,
+} from "./types.js";
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 const MAX_AUDIT_TAIL_BYTES = 512 * 1024; // 512 KiB bounded tail read
+const MAX_LEDGER_TAIL_BYTES = 1024 * 1024; // 1 MiB bounded tail read
+const SAFE_RUN_ID_REGEX = /^[a-zA-Z0-9._-]{1,96}$/;
+
+function assertSafeRunId(runId: string): string {
+  const trimmed = runId.trim();
+  if (!trimmed || trimmed === "." || trimmed === ".." || !SAFE_RUN_ID_REGEX.test(trimmed)) {
+    throw new Error(`Invalid DAG run identifier: '${runId}'`);
+  }
+  return trimmed;
+}
+
+function appendNdjsonPrivate(filePath: string, data: unknown): void {
+  assertNotSymlink(filePath);
+  const line = `${JSON.stringify(data)}\n`;
+  const flags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_CREAT |
+    fs.constants.O_APPEND |
+    (fs.constants.O_NOFOLLOW ?? 0);
+  const fd = fs.openSync(filePath, flags, 0o600);
+  try {
+    try {
+      fs.fchmodSync(fd, 0o600);
+    } catch {
+      // Ignore on filesystems without POSIX fchmod.
+    }
+    fs.writeSync(fd, line, undefined, "utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function readBoundedNdjsonTail<T>(
+  filePath: string,
+  maxBytes: number,
+  limit: number,
+  isValid: (item: unknown) => item is T,
+): T[] {
+  const safeLimit = Math.max(1, Math.min(limit, 5000));
+  assertNotSymlink(filePath);
+  let fd: number;
+  try {
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return [];
+    }
+    throw err;
+  }
+
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size === 0) return [];
+    const bytesToRead = Math.min(stat.size, maxBytes);
+    const offset = stat.size - bytesToRead;
+    const buf = Buffer.alloc(bytesToRead);
+    const bytesRead = fs.readSync(fd, buf, 0, bytesToRead, offset);
+    let text = buf.subarray(0, bytesRead).toString("utf8");
+    if (offset > 0) {
+      const firstNewline = text.indexOf("\n");
+      text = firstNewline >= 0 ? text.slice(firstNewline + 1) : "";
+    }
+    const lines = text.trim().split("\n");
+    const parsed: T[] = [];
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const item = JSON.parse(trimmed) as unknown;
+        if (isValid(item)) {
+          parsed.push(item);
+        }
+      } catch {
+        // Ignore corrupted/partial lines gracefully.
+      }
+    }
+    return parsed.slice(-safeLimit);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
 
 export function resolveHeadraceHome(override?: string): string {
   return override ?? process.env.HEADRACE_HOME ?? path.join(os.homedir(), ".headrace");
@@ -100,6 +187,8 @@ export class HeadraceStore {
   readonly poolPath: string;
   readonly observationsPath: string;
   readonly auditPath: string;
+  readonly ledgerPath: string;
+  readonly runsDir: string;
   readonly vaultDir: string;
   readonly locksDir: string;
 
@@ -108,6 +197,8 @@ export class HeadraceStore {
     this.poolPath = path.join(this.homeDir, "pool.json");
     this.observationsPath = path.join(this.homeDir, "eval-overrides.json");
     this.auditPath = path.join(this.homeDir, "state", "audit.ndjson");
+    this.ledgerPath = path.join(this.homeDir, "state", "spillover-ledger.ndjson");
+    this.runsDir = path.join(this.homeDir, "state", "runs");
     this.vaultDir = path.join(this.homeDir, "vault", "accounts");
     this.locksDir = path.join(this.homeDir, "vault", "locks");
   }
@@ -115,6 +206,7 @@ export class HeadraceStore {
   initDirs(): void {
     ensurePrivateDir(this.homeDir);
     ensurePrivateDir(path.join(this.homeDir, "state"));
+    ensurePrivateDir(this.runsDir);
     ensurePrivateDir(path.join(this.homeDir, "run"));
     ensurePrivateDir(path.join(this.homeDir, "vault"));
     ensurePrivateDir(this.vaultDir);
@@ -142,24 +234,7 @@ export class HeadraceStore {
 
   appendAudit(entry: AuditEntry): void {
     this.initDirs();
-    assertNotSymlink(this.auditPath);
-    const line = `${JSON.stringify(entry)}\n`;
-    const flags =
-      fs.constants.O_WRONLY |
-      fs.constants.O_CREAT |
-      fs.constants.O_APPEND |
-      (fs.constants.O_NOFOLLOW ?? 0);
-    const fd = fs.openSync(this.auditPath, flags, 0o600);
-    try {
-      try {
-        fs.fchmodSync(fd, 0o600);
-      } catch {
-        // Ignore on filesystems without POSIX fchmod.
-      }
-      fs.writeSync(fd, line, undefined, "utf8");
-    } finally {
-      fs.closeSync(fd);
-    }
+    appendNdjsonPrivate(this.auditPath, entry);
   }
 
   /**
@@ -167,49 +242,79 @@ export class HeadraceStore {
    * skips any truncated or malformed JSON lines rather than throwing.
    */
   readRecentAudit(limit = 50): AuditEntry[] {
-    const safeLimit = Math.max(1, Math.min(limit, 500));
-    assertNotSymlink(this.auditPath);
-    let fd: number;
+    return readBoundedNdjsonTail<AuditEntry>(
+      this.auditPath,
+      MAX_AUDIT_TAIL_BYTES,
+      Math.min(limit, 500),
+      (item): item is AuditEntry =>
+        Boolean(item && typeof item === "object" && typeof (item as AuditEntry).kind === "string"),
+    );
+  }
+
+  appendLedgerEntry(entry: SpilloverLedgerEntry): void {
+    this.initDirs();
+    appendNdjsonPrivate(this.ledgerPath, entry);
+  }
+
+  readLedgerEntries(limit = 500): SpilloverLedgerEntry[] {
+    return readBoundedNdjsonTail<SpilloverLedgerEntry>(
+      this.ledgerPath,
+      MAX_LEDGER_TAIL_BYTES,
+      limit,
+      (item): item is SpilloverLedgerEntry =>
+        Boolean(
+          item &&
+            typeof item === "object" &&
+            typeof (item as SpilloverLedgerEntry).accountId === "string" &&
+            typeof (item as SpilloverLedgerEntry).totalTokens === "number",
+        ),
+    );
+  }
+
+  saveDagRun(run: PersistedDagRun): void {
+    this.initDirs();
+    const safeId = assertSafeRunId(run.runId);
+    const runPath = path.join(this.runsDir, `${safeId}.json`);
+    writeJsonAtomic(runPath, { ...run, runId: safeId });
+  }
+
+  loadDagRun(runId: string): PersistedDagRun | null {
+    const safeId = assertSafeRunId(runId);
+    const runPath = path.join(this.runsDir, `${safeId}.json`);
+    const loaded = readJsonIfExists<PersistedDagRun | null>(runPath, null);
+    if (!loaded || loaded.schemaVersion !== 1 || typeof loaded.runId !== "string") {
+      return null;
+    }
+    return loaded;
+  }
+
+  listDagRuns(limit = 50): PersistedDagRun[] {
+    const safeLimit = Math.max(1, Math.min(limit, 200));
+    assertNotSymlink(this.runsDir);
+    let entries: fs.Dirent[];
     try {
-      fd = fs.openSync(this.auditPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+      entries = fs.readdirSync(this.runsDir, { withFileTypes: true });
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-        return [];
-      }
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
       throw err;
     }
 
-    try {
-      const stat = fs.fstatSync(fd);
-      if (stat.size === 0) return [];
-      const bytesToRead = Math.min(stat.size, MAX_AUDIT_TAIL_BYTES);
-      const offset = stat.size - bytesToRead;
-      const buf = Buffer.alloc(bytesToRead);
-      fs.readSync(fd, buf, 0, bytesToRead, offset);
-      let text = buf.toString("utf8");
-      // If we started mid-line due to tail slicing, discard the partial leading line.
-      if (offset > 0) {
-        const firstNewline = text.indexOf("\n");
-        text = firstNewline >= 0 ? text.slice(firstNewline + 1) : "";
+    const runs: PersistedDagRun[] = [];
+    for (const entry of entries) {
+      if (entry.isSymbolicLink() || !entry.isFile() || !entry.name.endsWith(".json")) {
+        continue;
       }
-      const lines = text.trim().split("\n");
-      const parsed: AuditEntry[] = [];
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        try {
-          const item = JSON.parse(trimmed) as AuditEntry;
-          if (item && typeof item === "object" && typeof item.kind === "string") {
-            parsed.push(item);
-          }
-        } catch {
-          // Ignore corrupted/partial audit lines gracefully.
-        }
+      const runId = entry.name.slice(0, -".json".length);
+      try {
+        const run = this.loadDagRun(runId);
+        if (run) runs.push(run);
+      } catch {
+        // Skip invalid or symlinked run files cleanly.
       }
-      return parsed.slice(-safeLimit);
-    } finally {
-      fs.closeSync(fd);
     }
+
+    runs.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+    return runs.slice(0, safeLimit);
   }
 }
 

@@ -313,7 +313,7 @@ describe("Headrace local HTTP gateway & automatic failover", () => {
     });
     expect(bareAuth.status).toBe(401);
 
-    // stream: true explicitly rejected with 400 Anthropic error envelope
+    // Invalid non-boolean stream field rejected with 400 Anthropic error envelope
     const streamReq = await fetch(`${gw.url}/v1/messages`, {
       method: "POST",
       headers: {
@@ -323,7 +323,7 @@ describe("Headrace local HTTP gateway & automatic failover", () => {
       body: JSON.stringify({
         model: "auto",
         max_tokens: 256,
-        stream: true,
+        stream: "yes",
         messages: [{ role: "user", content: "hello" }],
       }),
     });

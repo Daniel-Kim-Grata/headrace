@@ -1,0 +1,437 @@
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import fs from "node:fs";
+import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import path from "node:path";
+import type { AdapterRegistry, CompletionMessage } from "@headrace/adapters";
+import {
+  type AccountRecord,
+  AuthBroker,
+  type HeadraceStore,
+  RequestPacer,
+  type RoutingPreset,
+  type TaskClass,
+  type TrustTier,
+  UNAVAILABLE_HEALTH_STATES,
+  buildSpilloverLedgerEntry,
+  effectiveHealthState,
+  resolveHeadraceHome,
+  routeTask,
+} from "@headrace/core";
+
+const MAX_PROXY_BODY_BYTES = 512 * 1024; // 512 KiB
+const MAX_UNIX_SOCKET_PATH_BYTES = 100; // macOS sun_path safety margin (< 104)
+
+export interface SandboxBrokerProxyOptions {
+  /** Path to the private 0600 Unix domain socket. Defaults to $HEADRACE_HOME/run/broker-<id>.sock. */
+  socketPath?: string;
+  headraceHome?: string;
+  accounts: AccountRecord[];
+  adapters: AdapterRegistry;
+  authBroker?: AuthBroker;
+  pacer?: RequestPacer;
+  store?: HeadraceStore;
+  /** Maximum completion requests this sandbox session may execute (default 50). */
+  maxRequests?: number;
+  /** Fixed trust tier floor enforced for all requests from this sandbox (default "private"). */
+  trustTier?: TrustTier;
+  /** Enforce zero-data-retention for all requests from this sandbox. */
+  requireZeroDataRetention?: boolean;
+  /** Optional allowlist of task classes this sandbox may invoke. */
+  allowedTaskClasses?: TaskClass[];
+  /** Routing preset enforced by the broker (default "balanced"). */
+  preset?: RoutingPreset;
+  nowMs?: () => number;
+}
+
+export interface RunningSandboxBrokerProxy {
+  socketPath: string;
+  sandboxToken: string;
+  maxRequests: number;
+  getRequestsUsed(): number;
+  close(): Promise<void>;
+}
+
+function constantTimeEquals(a: string, b: string): boolean {
+  const ha = createHash("sha256").update(a, "utf8").digest();
+  const hb = createHash("sha256").update(b, "utf8").digest();
+  return timingSafeEqual(ha, hb);
+}
+
+function isAuthorized(req: IncomingMessage, expectedToken: string): boolean {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === "string") {
+    const match = /^Bearer\s+(\S+)$/i.exec(authHeader.trim());
+    if (match?.[1] && constantTimeEquals(match[1], expectedToken)) {
+      return true;
+    }
+  }
+  const apiKey = req.headers["x-api-key"];
+  if (typeof apiKey === "string" && apiKey.trim().length > 0) {
+    if (constantTimeEquals(apiKey.trim(), expectedToken)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function assertNotSymlink(targetPath: string): void {
+  try {
+    const stat = fs.lstatSync(targetPath);
+    if (stat.isSymbolicLink()) {
+      throw new Error(`Refusing to bind broker socket on symlinked path: ${targetPath}`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw err;
+  }
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.byteLength;
+    if (total > MAX_PROXY_BODY_BYTES) {
+      throw Object.assign(new Error("Request body exceeds 512 KiB sandbox proxy limit."), {
+        statusCode: 413,
+      });
+    }
+    chunks.push(buf);
+  }
+  const text = Buffer.concat(chunks).toString("utf8").trim();
+  if (!text) return {};
+  try {
+    const parsed = JSON.parse(text);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw Object.assign(new Error("Request body must be a JSON object."), { statusCode: 400 });
+    }
+    return parsed as Record<string, unknown>;
+  } catch (err) {
+    if ((err as { statusCode?: number }).statusCode) throw err;
+    throw Object.assign(new Error("Invalid JSON request body."), { statusCode: 400 });
+  }
+}
+
+function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
+  const serialized = `${JSON.stringify(body)}\n`;
+  res.writeHead(statusCode, {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
+  });
+  res.end(serialized);
+}
+
+/**
+ * Starts a scoped, zero-credential Unix-domain-socket Auth Broker proxy for a
+ * single sandbox session. The sandbox receives ONLY the socket mount and a
+ * short-lived random `sandboxToken`; raw provider OAuth tokens and API keys
+ * never cross into the container or VM.
+ */
+export async function startSandboxBrokerProxy(
+  options: SandboxBrokerProxyOptions,
+): Promise<RunningSandboxBrokerProxy> {
+  const headraceHome = resolveHeadraceHome(options.headraceHome);
+  const runDir = path.join(headraceHome, "run");
+  const socketPath =
+    options.socketPath ?? path.join(runDir, `broker-${randomUUID().slice(0, 8)}.sock`);
+
+  if (Buffer.byteLength(socketPath, "utf8") >= MAX_UNIX_SOCKET_PATH_BYTES) {
+    throw new Error(
+      `Unix socket path '${socketPath}' exceeds ${MAX_UNIX_SOCKET_PATH_BYTES - 1} bytes (macOS sun_path limit).`,
+    );
+  }
+
+  const socketParent = path.dirname(socketPath);
+  assertNotSymlink(socketParent);
+  fs.mkdirSync(socketParent, { recursive: true, mode: 0o700 });
+  assertNotSymlink(socketParent);
+  try {
+    fs.chmodSync(socketParent, 0o700);
+  } catch {
+    // Ignore on filesystems without POSIX chmod.
+  }
+
+  try {
+    const existing = fs.lstatSync(socketPath);
+    if (existing.isSymbolicLink() || !existing.isSocket()) {
+      throw new Error(`Refusing to overwrite non-socket file at '${socketPath}'.`);
+    }
+    fs.unlinkSync(socketPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw err;
+    }
+  }
+
+  const sandboxToken = randomBytes(24).toString("hex");
+  const maxRequests = Math.max(1, Math.floor(options.maxRequests ?? 50));
+  const authBroker = options.authBroker ?? new AuthBroker();
+  const pacer = options.pacer ?? new RequestPacer();
+  const nowFn = options.nowMs ?? (() => Date.now());
+  const trustTier = options.trustTier ?? "private";
+  const requireZeroDataRetention = options.requireZeroDataRetention === true;
+  const allowedTaskSet = options.allowedTaskClasses ? new Set(options.allowedTaskClasses) : null;
+  const preset = options.preset ?? "balanced";
+  let requestsUsed = 0;
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      if (!isAuthorized(req, sandboxToken)) {
+        sendJson(res, 401, { error: "Unauthorized sandbox broker request." });
+        return;
+      }
+
+      const method = (req.method ?? "GET").toUpperCase();
+      const pathname = (req.url ?? "/").split("?")[0] ?? "/";
+
+      if (method === "GET" && pathname === "/health") {
+        sendJson(res, 200, {
+          ok: true,
+          requestsUsed,
+          maxRequests,
+          remainingRequests: Math.max(0, maxRequests - requestsUsed),
+          trustTier,
+          requireZeroDataRetention,
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/v1/chat/completions") {
+        if (requestsUsed >= maxRequests) {
+          sendJson(res, 429, {
+            error: {
+              type: "sandbox_budget_exceeded",
+              message: `Sandbox broker request budget exhausted (${maxRequests}/${maxRequests}).`,
+            },
+          });
+          return;
+        }
+
+        const body = await readJsonBody(req);
+        if (!Array.isArray(body.messages) || body.messages.length === 0) {
+          sendJson(res, 400, {
+            error: {
+              type: "invalid_request_error",
+              message: "messages must be a non-empty array.",
+            },
+          });
+          return;
+        }
+
+        const messages: CompletionMessage[] = [];
+        for (const rawMsg of body.messages) {
+          if (!rawMsg || typeof rawMsg !== "object") continue;
+          const m = rawMsg as { role?: unknown; content?: unknown };
+          if (
+            (m.role === "system" ||
+              m.role === "user" ||
+              m.role === "assistant" ||
+              m.role === "tool") &&
+            typeof m.content === "string"
+          ) {
+            messages.push({ role: m.role, content: m.content });
+          }
+        }
+        if (messages.length === 0) {
+          sendJson(res, 400, {
+            error: { type: "invalid_request_error", message: "No valid messages provided." },
+          });
+          return;
+        }
+
+        const taskClass = (
+          typeof body.task_class === "string" ? body.task_class : "backend_implementation"
+        ) as TaskClass;
+        if (allowedTaskSet && !allowedTaskSet.has(taskClass)) {
+          sendJson(res, 403, {
+            error: {
+              type: "forbidden_task_class",
+              message: `Sandbox is not permitted to invoke task class '${taskClass}'.`,
+            },
+          });
+          return;
+        }
+
+        // Reserve budget slot upfront so concurrent burst cannot bypass maxRequests
+        requestsUsed += 1;
+
+        const abortController = new AbortController();
+        res.on("close", () => {
+          if (!res.writableEnded) abortController.abort();
+        });
+
+        const attemptedAccounts: string[] = [];
+        const requestedModel =
+          typeof body.model === "string" && body.model.trim() && body.model !== "auto"
+            ? body.model.trim()
+            : undefined;
+        let lastError = "No eligible account available.";
+
+        for (let attempt = 1; attempt <= Math.min(options.accounts.length + 2, 6); attempt += 1) {
+          const tickNow = nowFn();
+          authBroker.reconcileClock(options.accounts, tickNow);
+
+          const decision = routeTask(
+            options.accounts,
+            {
+              promptSummary: messages[messages.length - 1]?.content.slice(0, 120) ?? "",
+              taskClass,
+              weight: "medium",
+              preset,
+              preferredModel: requestedModel,
+              trustTier,
+              requireZeroDataRetention,
+              excludeAccountIds: attemptedAccounts,
+            },
+            {
+              nowMs: tickNow,
+              providerHealthMultipliers: authBroker.getProviderHealthMultipliers(tickNow),
+            },
+          );
+
+          if (!decision.selected) {
+            lastError = decision.explanation;
+            break;
+          }
+
+          const selected = decision.selected;
+          const account = options.accounts.find((a) => a.id === selected.accountId);
+          if (!account) break;
+
+          account.activeTasks += 1;
+          let result: Awaited<ReturnType<AdapterRegistry["complete"]>> | null = null;
+          let skipped = false;
+          try {
+            try {
+              await pacer.waitForSlot(account, abortController.signal);
+            } catch (err) {
+              if (abortController.signal.aborted) return;
+              lastError = err instanceof Error ? err.message : String(err);
+              skipped = true;
+            }
+            if (!skipped && UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, nowFn()))) {
+              attemptedAccounts.push(account.id);
+              skipped = true;
+            }
+            if (!skipped) {
+              result = await options.adapters.complete(
+                account,
+                { model: selected.modelId, messages },
+                abortController.signal,
+              );
+            }
+          } finally {
+            account.activeTasks = Math.max(0, account.activeTasks - 1);
+          }
+
+          if (skipped || !result) continue;
+
+          const doneNow = nowFn();
+          if (result.ok) {
+            authBroker.recordSuccess(account, doneNow);
+            if (options.store) {
+              options.store.appendLedgerEntry(
+                buildSpilloverLedgerEntry({
+                  account,
+                  modelId: selected.modelId,
+                  taskClass,
+                  promptTokens: result.response.usage.promptTokens,
+                  completionTokens: result.response.usage.completionTokens,
+                  nowMs: doneNow,
+                }),
+              );
+            }
+            sendJson(res, 200, {
+              id: result.response.id,
+              object: "chat.completion",
+              created: Math.floor(doneNow / 1000),
+              model: result.response.model,
+              choices: [
+                {
+                  index: 0,
+                  message: { role: "assistant", content: result.response.content },
+                  finish_reason: result.response.finishReason,
+                },
+              ],
+              usage: {
+                prompt_tokens: result.response.usage.promptTokens,
+                completion_tokens: result.response.usage.completionTokens,
+                total_tokens: result.response.usage.totalTokens,
+              },
+            });
+            return;
+          }
+
+          if (result.error.aborted || abortController.signal.aborted) return;
+          const failover = authBroker.recordError(
+            account,
+            { ...result.error, modelId: result.error.modelId ?? selected.modelId },
+            doneNow,
+          );
+          lastError = failover.summary;
+          if (failover.action === "compact_or_fail_fast") {
+            sendJson(res, 400, { error: { type: "invalid_request_error", message: lastError } });
+            return;
+          }
+          if (failover.action !== "reroute_capable_model") {
+            attemptedAccounts.push(account.id);
+          }
+        }
+
+        sendJson(res, 503, { error: { type: "pool_exhausted", message: lastError } });
+        return;
+      }
+
+      sendJson(res, 404, { error: `Unsupported sandbox broker route: ${method} ${pathname}` });
+    } catch (err) {
+      const code =
+        typeof (err as { statusCode?: unknown }).statusCode === "number"
+          ? (err as { statusCode: number }).statusCode
+          : 500;
+      const msg =
+        code < 500 && err instanceof Error ? err.message : "Sandbox broker internal error.";
+      sendJson(res, code, { error: msg });
+    }
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    const onError = (err: Error) => reject(err);
+    server.once("error", onError);
+    server.listen(socketPath, () => {
+      server.off("error", onError);
+      resolve();
+    });
+  });
+
+  try {
+    fs.chmodSync(socketPath, 0o600);
+  } catch {
+    // Ignore on filesystems without POSIX chmod.
+  }
+
+  let closePromise: Promise<void> | null = null;
+  return {
+    socketPath,
+    sandboxToken,
+    maxRequests,
+    getRequestsUsed: () => requestsUsed,
+    async close() {
+      if (closePromise) return closePromise;
+      closePromise = (async () => {
+        server.closeIdleConnections();
+        await new Promise<void>((resolve, reject) => {
+          server.close((err) => (err ? reject(err) : resolve()));
+          server.closeAllConnections();
+        });
+        try {
+          const st = fs.lstatSync(socketPath);
+          if (st.isSocket()) fs.unlinkSync(socketPath);
+        } catch {
+          // Already removed.
+        }
+      })();
+      return closePromise;
+    },
+  };
+}

@@ -23,6 +23,7 @@ import {
   UNAVAILABLE_HEALTH_STATES,
   WORKFLOW_PACKS,
   type WorkflowPackId,
+  buildSpilloverLedgerEntry,
   composeGoal,
   computeAccountSpilloverUrgency,
   createDemoPool,
@@ -32,8 +33,10 @@ import {
   routeTask,
   scanStalledSessions,
   summarizePoolSpillover,
+  summarizeSpilloverLedger,
 } from "@headrace/core";
 import { renderDashboardHtml } from "./dashboard.js";
+import { handleMcpJsonRpcRequest } from "./mcp.js";
 
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
 const MAX_STICKY_SESSIONS = 1000;
@@ -433,7 +436,7 @@ function extractAnthropicTextContent(raw: unknown): string {
     } else {
       throw httpError(
         400,
-        `Unsupported Anthropic content block type '${String(type)}' in v0.2.0 (supported: text, tool_use, tool_result).`,
+        `Unsupported Anthropic content block type '${String(type)}' in v0.3.0 (supported: text, tool_use, tool_result).`,
       );
     }
   }
@@ -445,10 +448,12 @@ function parseAnthropicMessagesBody(body: Record<string, unknown>): {
   requestedModel?: string;
   temperature?: number;
   maxTokens?: number;
+  stream: boolean;
 } {
-  if (body.stream === true) {
-    throw httpError(400, "Streaming SSE is not yet supported in v0.2.0; set stream: false.");
+  if (body.stream !== undefined && typeof body.stream !== "boolean") {
+    throw httpError(400, "Field 'stream' must be a boolean.");
   }
+  const stream = body.stream === true;
 
   const messages: CompletionMessage[] = [];
   if (body.system !== undefined) {
@@ -502,7 +507,7 @@ function parseAnthropicMessagesBody(body: Record<string, unknown>): {
   const requestedModel =
     typeof body.model === "string" && body.model !== "auto" ? body.model : undefined;
 
-  return { messages, requestedModel, temperature, maxTokens };
+  return { messages, requestedModel, temperature, maxTokens, stream };
 }
 
 /**
@@ -585,8 +590,20 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     requestedModel?: string;
     temperature?: number;
     maxTokens?: number;
+    stream?: boolean;
+    includeUsageInStream?: boolean;
   }): Promise<void> {
-    const { req, res, protocol, messages, requestedModel, temperature, maxTokens } = params;
+    const {
+      req,
+      res,
+      protocol,
+      messages,
+      requestedModel,
+      temperature,
+      maxTokens,
+      stream = false,
+      includeUsageInStream = false,
+    } = params;
 
     const taskClass = parseStrictHeaderEnum(
       req.headers["x-headrace-task-class"],
@@ -683,6 +700,66 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         account.activeTasks += 1;
         let result: AdapterExecutionResult | null = null;
         let skippedAfterWake = false;
+        let sseCommitted = false;
+        let streamMetaId = `chatcmpl_${attempt}`;
+        let streamMetaModel = selected.modelId;
+        const streamCreatedSec = Math.floor(tickNow / 1000);
+        const attemptHeadraceHeaders = {
+          "x-headrace-account": sanitizeHeaderValue(account.id),
+          "x-headrace-model": sanitizeHeaderValue(selected.modelId),
+          "x-headrace-attempts": String(attempt),
+          "x-headrace-score": selected.breakdown.totalScore.toFixed(3),
+          "x-headrace-reason": sanitizeHeaderValue(decision.explanation),
+        };
+
+        const commitSseHeaders = (meta: { id: string; model: string }) => {
+          if (sseCommitted || res.writableEnded) return;
+          sseCommitted = true;
+          streamMetaId = meta.id;
+          streamMetaModel = meta.model;
+          res.writeHead(200, {
+            "content-type": "text/event-stream; charset=utf-8",
+            "cache-control": "no-cache, no-transform",
+            connection: "keep-alive",
+            "x-content-type-options": "nosniff",
+            ...attemptHeadraceHeaders,
+          });
+          if (protocol === "anthropic") {
+            const msgId = meta.id.replace(/^chatcmpl_/, "msg_");
+            res.write(
+              `event: message_start\ndata: ${JSON.stringify({
+                type: "message_start",
+                message: {
+                  id: msgId,
+                  type: "message",
+                  role: "assistant",
+                  model: meta.model,
+                  content: [],
+                  stop_reason: null,
+                  stop_sequence: null,
+                  usage: { input_tokens: 0, output_tokens: 0 },
+                },
+              })}\n\n`,
+            );
+            res.write(
+              `event: content_block_start\ndata: ${JSON.stringify({
+                type: "content_block_start",
+                index: 0,
+                content_block: { type: "text", text: "" },
+              })}\n\n`,
+            );
+          } else {
+            res.write(
+              `data: ${JSON.stringify({
+                id: meta.id,
+                object: "chat.completion.chunk",
+                created: streamCreatedSec,
+                model: meta.model,
+                choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }],
+              })}\n\n`,
+            );
+          }
+        };
 
         try {
           let pacingFailure: string | null = null;
@@ -711,16 +788,47 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             attemptedAccounts.push(account.id);
           } else {
             try {
-              result = await adapters.complete(
-                account,
-                {
-                  model: selected.modelId,
-                  messages,
-                  temperature,
-                  maxTokens,
-                },
-                abortController.signal,
-              );
+              const reqPayload = {
+                model: selected.modelId,
+                messages,
+                temperature,
+                maxTokens,
+              };
+              if (stream) {
+                result = await adapters.completeStream(
+                  account,
+                  reqPayload,
+                  {
+                    onStart: (meta) => commitSseHeaders(meta),
+                    onDelta: (delta) => {
+                      if (res.writableEnded || abortController.signal.aborted) return;
+                      commitSseHeaders({ id: streamMetaId, model: streamMetaModel });
+                      if (protocol === "anthropic") {
+                        res.write(
+                          `event: content_block_delta\ndata: ${JSON.stringify({
+                            type: "content_block_delta",
+                            index: 0,
+                            delta: { type: "text_delta", text: delta },
+                          })}\n\n`,
+                        );
+                      } else {
+                        res.write(
+                          `data: ${JSON.stringify({
+                            id: streamMetaId,
+                            object: "chat.completion.chunk",
+                            created: streamCreatedSec,
+                            model: streamMetaModel,
+                            choices: [{ index: 0, delta: { content: delta }, finish_reason: null }],
+                          })}\n\n`,
+                        );
+                      }
+                    },
+                  },
+                  abortController.signal,
+                );
+              } else {
+                result = await adapters.complete(account, reqPayload, abortController.signal);
+              }
             } catch (adapterErr) {
               result = {
                 ok: false,
@@ -757,6 +865,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             summary: decision.explanation,
             payload: {
               protocol,
+              stream,
               accountId: account.id,
               modelId: selected.modelId,
               attempt,
@@ -764,14 +873,75 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
               score: selected.breakdown.totalScore,
             },
           });
+          store.appendLedgerEntry(
+            buildSpilloverLedgerEntry({
+              account,
+              modelId: selected.modelId,
+              taskClass,
+              promptTokens: result.response.usage.promptTokens,
+              completionTokens: result.response.usage.completionTokens,
+              nowMs: completedNow,
+            }),
+          );
 
-          const headraceHeaders = {
-            "x-headrace-account": sanitizeHeaderValue(account.id),
-            "x-headrace-model": sanitizeHeaderValue(selected.modelId),
-            "x-headrace-attempts": String(attempt),
-            "x-headrace-score": selected.breakdown.totalScore.toFixed(3),
-            "x-headrace-reason": sanitizeHeaderValue(decision.explanation),
-          };
+          if (stream) {
+            commitSseHeaders({ id: result.response.id, model: result.response.model });
+            if (!res.writableEnded) {
+              if (protocol === "anthropic") {
+                const stopReason =
+                  result.response.finishReason === "length"
+                    ? "max_tokens"
+                    : result.response.finishReason === "tool_calls"
+                      ? "tool_use"
+                      : "end_turn";
+                res.write(
+                  `event: content_block_stop\ndata: ${JSON.stringify({
+                    type: "content_block_stop",
+                    index: 0,
+                  })}\n\n`,
+                );
+                res.write(
+                  `event: message_delta\ndata: ${JSON.stringify({
+                    type: "message_delta",
+                    delta: { stop_reason: stopReason, stop_sequence: null },
+                    usage: { output_tokens: result.response.usage.completionTokens },
+                  })}\n\n`,
+                );
+                res.write(`event: message_stop\ndata: {"type":"message_stop"}\n\n`);
+              } else {
+                res.write(
+                  `data: ${JSON.stringify({
+                    id: result.response.id,
+                    object: "chat.completion.chunk",
+                    created: streamCreatedSec,
+                    model: result.response.model,
+                    choices: [{ index: 0, delta: {}, finish_reason: result.response.finishReason }],
+                  })}\n\n`,
+                );
+                if (includeUsageInStream) {
+                  res.write(
+                    `data: ${JSON.stringify({
+                      id: result.response.id,
+                      object: "chat.completion.chunk",
+                      created: streamCreatedSec,
+                      model: result.response.model,
+                      choices: [],
+                      usage: {
+                        prompt_tokens: result.response.usage.promptTokens,
+                        completion_tokens: result.response.usage.completionTokens,
+                        total_tokens: result.response.usage.totalTokens,
+                      },
+                    })}\n\n`,
+                  );
+                }
+                res.write("data: [DONE]\n\n");
+              }
+              res.end();
+            }
+            return;
+          }
+
+          const headraceHeaders = attemptHeadraceHeaders;
 
           if (protocol === "anthropic") {
             const stopReason =
@@ -853,6 +1023,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         }
 
         if (result.error.aborted || abortController.signal.aborted) {
+          if (sseCommitted && !res.writableEnded) res.end();
           return;
         }
 
@@ -868,12 +1039,28 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           summary: failover.summary,
           payload: {
             protocol,
+            stream,
+            midStream: sseCommitted,
             accountId: account.id,
             errorClass: failover.errorClass,
             action: failover.action,
             attempt,
           },
         });
+
+        // Once SSE headers/deltas are committed to the client, never failover or rewrite headers.
+        if (sseCommitted) {
+          if (!res.writableEnded) {
+            res.write(
+              `event: error\ndata: ${JSON.stringify({
+                type: "error",
+                error: { type: "stream_interrupted", message: failover.summary },
+              })}\n\n`,
+            );
+            res.end();
+          }
+          return;
+        }
 
         if (failover.action === "compact_or_fail_fast") {
           sendJson(res, 400, {
@@ -937,7 +1124,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         sendJson(res, 200, {
           status: "ok",
           service: "headrace-gateway",
-          version: "0.2.0",
+          version: "0.3.0",
           accounts: accounts.length,
           summary: summarizePoolSpillover(accounts, nowMs),
         });
@@ -1012,6 +1199,65 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         sendJson(res, 200, {
           entries: store.readRecentAudit(Number.isFinite(limit) ? Math.min(limit, 200) : 50),
         });
+        return;
+      }
+
+      if (method === "GET" && url.pathname === "/api/savings") {
+        const entries = store.readLedgerEntries(2000);
+        sendJson(res, 200, summarizeSpilloverLedger(entries, nowMs));
+        return;
+      }
+
+      if (method === "GET" && url.pathname === "/api/runs") {
+        const runs = store.listDagRuns(50).map((r) => ({
+          runId: r.runId,
+          planId: r.planId,
+          goal: r.plan.goal,
+          packId: r.plan.packId,
+          status: r.status,
+          createdAt: r.createdAt,
+          updatedAt: r.updatedAt,
+          completedStages: r.outcomes.filter((o) => o.status === "completed").length,
+          totalStages: r.plan.nodes.length,
+          pendingApprovalDigest: r.outcomes.find((o) => o.status === "awaiting_approval")
+            ?.approvalDigest,
+        }));
+        sendJson(res, 200, { runs });
+        return;
+      }
+
+      if (method === "GET" && url.pathname.startsWith("/api/runs/")) {
+        const rawId = decodeURIComponent(url.pathname.slice("/api/runs/".length));
+        try {
+          const run = store.loadDagRun(rawId);
+          if (!run) {
+            sendJson(res, 404, { error: `DAG run '${rawId}' not found.` });
+            return;
+          }
+          sendJson(res, 200, run);
+          return;
+        } catch (err) {
+          throw httpError(400, err instanceof Error ? err.message : "Invalid DAG run ID.");
+        }
+      }
+
+      if (method === "POST" && url.pathname === "/mcp") {
+        const body = await readJsonBody(req);
+        const mcpRes = handleMcpJsonRpcRequest(body, {
+          accounts,
+          authBroker,
+          store,
+          headraceHome: options.headraceHome,
+          nowMs,
+          getCachedRadar,
+          projectSafeAccount,
+        });
+        if (mcpRes.response === null) {
+          res.writeHead(mcpRes.statusCode);
+          res.end();
+        } else {
+          sendJson(res, mcpRes.statusCode, mcpRes.response);
+        }
         return;
       }
 
@@ -1107,9 +1353,15 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
 
       if (method === "POST" && url.pathname === "/v1/chat/completions") {
         const body = await readJsonBody(req);
-        if (body.stream === true) {
-          throw httpError(400, "Streaming SSE is not yet supported in v0.2.0; set stream: false.");
+        if (body.stream !== undefined && typeof body.stream !== "boolean") {
+          throw httpError(400, "Field 'stream' must be a boolean.");
         }
+        const stream = body.stream === true;
+        const includeUsageInStream = Boolean(
+          body.stream_options &&
+            typeof body.stream_options === "object" &&
+            (body.stream_options as { include_usage?: unknown }).include_usage === true,
+        );
         if (!Array.isArray(body.messages) || body.messages.length === 0) {
           sendJson(res, 400, {
             error: {
@@ -1176,6 +1428,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           requestedModel,
           temperature,
           maxTokens,
+          stream,
+          includeUsageInStream,
         });
         return;
       }
@@ -1191,6 +1445,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           requestedModel: parsed.requestedModel,
           temperature: parsed.temperature,
           maxTokens: parsed.maxTokens,
+          stream: parsed.stream,
         });
         return;
       }

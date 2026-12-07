@@ -21,18 +21,16 @@ describe.skipIf(process.platform === "win32")("Tier 1 container timeout teardown
     fs.mkdirSync(checkout, { recursive: true });
     const runLog = path.join(tmpDir, "run.json");
     const killLog = path.join(tmpDir, "kill.json");
-    const fakeDocker = path.join(tmpDir, "fake-docker.mjs");
+    const fakeDocker = path.join(tmpDir, "fake-docker.sh");
     fs.writeFileSync(
       fakeDocker,
-      `#!/usr/bin/env node
-import fs from "node:fs";
-const args = process.argv.slice(2);
-if (args[0] === "kill") {
-  fs.writeFileSync(${JSON.stringify(killLog)}, JSON.stringify(args));
-  process.exit(0);
-}
-fs.writeFileSync(${JSON.stringify(runLog)}, JSON.stringify(args));
-setInterval(() => {}, 1000);
+      `#!/bin/sh
+if [ "$1" = "kill" ]; then
+  printf '%s\\n' "$@" > ${JSON.stringify(killLog)}
+  exit 0
+fi
+printf '%s\\n' "$@" > ${JSON.stringify(runLog)}
+sleep 30
 `,
       { mode: 0o755 },
     );
@@ -47,10 +45,10 @@ setInterval(() => {}, 1000);
     });
     expect(res.verdict).toBe("timed_out");
 
-    const runArgs = JSON.parse(fs.readFileSync(runLog, "utf8")) as string[];
+    const runArgs = fs.readFileSync(runLog, "utf8").trim().split("\n");
     const name = runArgs[runArgs.indexOf("--name") + 1];
     expect(name).toMatch(/^headrace-t1-[0-9a-f-]{36}$/);
-    expect(JSON.parse(fs.readFileSync(killLog, "utf8"))).toEqual(["kill", name]);
+    expect(fs.readFileSync(killLog, "utf8").trim().split("\n")).toEqual(["kill", name]);
   }, 20_000);
 
   it("rejects container names that could be parsed as flags", () => {

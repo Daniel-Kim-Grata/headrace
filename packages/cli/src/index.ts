@@ -1,4 +1,10 @@
-import { AdapterRegistry, assertSafeModelId, validateUpstreamBaseUrl } from "@headrace/adapters";
+import {
+  AdapterRegistry,
+  assertSafeModelId,
+  buildVaultLoginPlan,
+  runInteractiveVaultLogin,
+  validateUpstreamBaseUrl,
+} from "@headrace/adapters";
 import {
   type AccountBillingKind,
   type AccountRecord,
@@ -19,10 +25,18 @@ import {
   routeTask,
   scanStalledSessions,
   summarizePoolSpillover,
+  summarizeSpilloverLedger,
 } from "@headrace/core";
 import { startGateway } from "@headrace/gateway";
 import {
+  type MicroVmRuntime,
+  approveAndResumeDagRun,
+  executeComposedPlan,
   runContainerVerification,
+  runCreativeSensoryCheck,
+  runMicroVmVerification,
+  runMobileQa,
+  runPlaywrightQa,
   runWorktreeCheck,
   verifyEvidencePack,
 } from "@headrace/sandboxes";
@@ -37,7 +51,7 @@ const DEFAULT_IO: CliIo = {
   stderr: (line) => console.error(line),
 };
 
-const BOOLEAN_FLAGS = new Set(["json", "help", "zero-retention"]);
+const BOOLEAN_FLAGS = new Set(["json", "help", "zero-retention", "run", "dry-run"]);
 const VALUE_FLAGS = new Set([
   "home",
   "class",
@@ -58,9 +72,19 @@ const VALUE_FLAGS = new Set([
   "api-key-env",
   "tier",
   "image",
+  "runtime",
   "cwd",
   "heldout",
   "commit",
+  "digest",
+  "device",
+  "flow",
+  "platform",
+  "video",
+  "fps",
+  "persona",
+  "project",
+  "test-file",
 ]);
 
 const VALID_TASK_CLASSES = new Set<TaskClass>([
@@ -239,18 +263,30 @@ Usage:
   headrace pool probe [--home <dir>] [--json]
       Run zero-burn CLI quota probes across configured accounts and refresh pool.json.
 
+  headrace auth login <accountId> [--dry-run] [--home <dir>] [--json]
+      Launch official CLI OAuth sign-in inside an isolated 0700 vault home for <accountId>.
+
+  headrace auth status [accountId] [--home <dir>] [--json]
+      Run zero-burn auth/quota status checks across CLI accounts.
+
   headrace route "<task>" [--class <taskClass>] [--preset <preset>] [--weight light|medium|heavy]
                           [--trust public|private|regulated] [--zero-retention] [--json]
       Explain the optimal (account, model) routing choice and score breakdown.
 
   headrace compose "<goal>" [--pack <packId>] [--preset <preset>] [--trust <tier>]
-                            [--zero-retention] [--json]
-      Run Auto-Composer to generate a multi-model execution DAG + Tier 0-5 sandboxes.
+                            [--zero-retention] [--run] [--json]
+      Run Auto-Composer to generate (or with --run, execute & persist) a multi-model DAG.
 
-  headrace verify [--tier 0|1] [--cwd <dir>] [--image <oci-image>] [--heldout <dir>]
-                  [--commit <sha>] [--home <dir>] [--json] -- <command...>
-      Run a verification check in a Tier 0 scrubbed worktree or Tier 1 rootless OCI
-      container and emit a cryptographically verified SHA-256 QA Evidence Pack.
+  headrace runs <list|show <runId>|approve <runId> --digest <sha256>> [--home <dir>] [--json]
+      Inspect persisted DAG runs and resume runs paused at SHA-256 human approval gates.
+
+  headrace verify [--tier 0|1|2|3|4|5] [--cwd <dir>] [--image <oci-image>] [--runtime gvisor|tart|firecracker]
+                  [--heldout <dir>] [--base-url <url>] [--platform ios|android] [--device <id>]
+                  [--flow <path>] [--video <path>] [--fps <n>] [--commit <sha>] [--home <dir>] [--json] -- <command...>
+      Run a Tier 0-5 verification check and emit a SHA-256 verified QA Evidence Pack.
+
+  headrace savings [--home <dir>] [--json]
+      Show the Spillover-Rescue Savings Ledger (tokens drained from expiring windows & est. avoided PAYG).
 
   headrace radar [--home <dir>] [--json]
       Scan local Claude Code & Codex sessions for rate-limit/auth stalls and generate
@@ -263,7 +299,7 @@ Usage:
       Probe local container, MicroVM, mobile simulator, browser, media, and AI CLI runtimes.
 
   headrace serve [--port 7842] [--host 127.0.0.1] [--auth-token <token>] [--home <dir>]
-      Start the local OpenAI (/v1/chat/completions) + Anthropic (/v1/messages) gateway & Dashboard.
+      Start the local OpenAI + Anthropic SSE gateway, MCP endpoint (/mcp), & Reservoir Dashboard.
 `);
 }
 
@@ -639,6 +675,33 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       observations: store.loadObservations(),
     });
 
+    if (flags.run === true) {
+      const adapters = new AdapterRegistry(undefined, { headraceHome: homeOverride });
+      const report = await executeComposedPlan(plan, {
+        store,
+        accounts: pool,
+        adapters,
+      });
+      if (asJson) {
+        io.stdout(JSON.stringify(report, null, 2));
+        return report.status === "failed" ? 1 : 0;
+      }
+      io.stdout(`DAG RUN ${report.runId} — status: ${report.status.toUpperCase()}`);
+      for (const o of report.outcomes) {
+        const meta = o.accountId ? ` via ${o.accountId}/${o.modelId}` : "";
+        io.stdout(`  • ${o.nodeId}: ${o.status}${meta}`);
+        if (o.approvalDigest) {
+          io.stdout(
+            `    Approve & resume: headrace runs approve ${report.runId} --digest ${o.approvalDigest}`,
+          );
+        }
+        if (o.error) {
+          io.stdout(`    Error: ${o.error}`);
+        }
+      }
+      return report.status === "failed" ? 1 : 0;
+    }
+
     if (asJson) {
       io.stdout(JSON.stringify(plan, null, 2));
       return 0;
@@ -675,37 +738,329 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
     return 0;
   }
 
+  if (cmd === "auth") {
+    const sub = positionals[1] ?? "status";
+    const pool = loadOrCreatePool(store, nowMs);
+
+    if (sub === "login") {
+      const targetId = positionals[2] ?? (typeof flags.id === "string" ? flags.id : "");
+      if (!targetId) {
+        io.stderr("Usage: headrace auth login <accountId> [--dry-run]");
+        return 1;
+      }
+      const account = pool.find((a) => a.id === targetId);
+      if (!account) {
+        io.stderr(`Account '${targetId}' not found in pool.`);
+        return 1;
+      }
+      try {
+        const plan = buildVaultLoginPlan(account, { headraceHome: homeOverride });
+        if (flags["dry-run"] === true) {
+          if (asJson) {
+            io.stdout(
+              JSON.stringify(
+                {
+                  dryRun: true,
+                  accountId: plan.accountId,
+                  adapterKind: plan.adapterKind,
+                  binary: plan.binary,
+                  args: plan.args,
+                  vaultHome: plan.vaultHome,
+                  notes: plan.notes,
+                },
+                null,
+                2,
+              ),
+            );
+          } else {
+            io.stdout(`Isolated Vault Login Plan for '${plan.accountId}' (${plan.adapterKind})`);
+            io.stdout(`  Vault Home: ${plan.vaultHome}`);
+            io.stdout(`  Command:    ${[plan.binary, ...plan.args].join(" ")}`);
+            io.stdout(`  Notes:      ${plan.notes}`);
+          }
+          return 0;
+        }
+        io.stdout(`Launching ${plan.binary} in isolated 0700 vault ${plan.vaultHome}...`);
+        const loginRes = await runInteractiveVaultLogin(plan);
+        if (loginRes.exitCode !== 0) {
+          io.stderr(`Login exited with code ${String(loginRes.exitCode)}.`);
+          return 1;
+        }
+        const adapters = new AdapterRegistry(undefined, { headraceHome: homeOverride });
+        const probe = await adapters.probeQuota(account);
+        if (probe.ok) {
+          account.quota = probe.quota;
+          account.health = "healthy";
+          store.savePool(pool);
+          io.stdout(
+            `Authenticated '${account.id}' and refreshed quota (${probe.quota.windows.length} windows).`,
+          );
+        } else {
+          io.stdout(`Login completed for '${account.id}'. (${probe.error})`);
+        }
+        return 0;
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+    }
+
+    if (sub === "status") {
+      const filterId = positionals[2];
+      const targets = filterId ? pool.filter((a) => a.id === filterId) : pool;
+      if (filterId && targets.length === 0) {
+        io.stderr(`Account '${filterId}' not found in pool.`);
+        return 1;
+      }
+      const adapters = new AdapterRegistry(undefined, { headraceHome: homeOverride });
+      const results: Array<{ accountId: string; adapter: string; ok: boolean; detail: string }> =
+        [];
+      for (const acc of targets) {
+        let adapterName: string = acc.adapterKind ?? "openai_compat";
+        try {
+          adapterName = adapters.resolve(acc).name;
+        } catch {
+          // Keep default name
+        }
+        const probe = await adapters.probeQuota(acc);
+        results.push({
+          accountId: acc.id,
+          adapter: adapterName,
+          ok: probe.ok,
+          detail: probe.ok ? `${probe.quota.windows.length} quota windows` : probe.error,
+        });
+      }
+      if (asJson) {
+        io.stdout(JSON.stringify(results, null, 2));
+        return 0;
+      }
+      for (const r of results) {
+        io.stdout(`${r.ok ? "✓" : "·"} ${r.accountId.padEnd(20)} (${r.adapter}) — ${r.detail}`);
+      }
+      return 0;
+    }
+
+    io.stderr(
+      `Unknown auth subcommand '${sub}'. Use 'headrace auth login <id>' or 'headrace auth status'.`,
+    );
+    return 1;
+  }
+
+  if (cmd === "runs") {
+    const sub = positionals[1] ?? "list";
+    if (sub === "list") {
+      const runs = store.listDagRuns(50);
+      if (asJson) {
+        io.stdout(JSON.stringify(runs, null, 2));
+        return 0;
+      }
+      if (runs.length === 0) {
+        io.stdout(
+          "No persisted DAG runs found. Execute one with 'headrace compose \"<goal>\" --run'.",
+        );
+        return 0;
+      }
+      for (const r of runs) {
+        const doneCount = r.outcomes.filter((o) => o.status === "completed").length;
+        io.stdout(
+          `• ${r.runId} [${r.status}] (${doneCount}/${r.plan.nodes.length} stages) — ${r.plan.goal}`,
+        );
+      }
+      return 0;
+    }
+
+    if (sub === "show") {
+      const runId = positionals[2] ?? "";
+      if (!runId) {
+        io.stderr("Usage: headrace runs show <runId>");
+        return 1;
+      }
+      try {
+        const run = store.loadDagRun(runId);
+        if (!run) {
+          io.stderr(`DAG run '${runId}' not found.`);
+          return 1;
+        }
+        if (asJson) {
+          io.stdout(JSON.stringify(run, null, 2));
+          return 0;
+        }
+        io.stdout(`DAG RUN ${run.runId} [${run.status}]`);
+        io.stdout(`Goal: ${run.plan.goal}`);
+        for (const o of run.outcomes) {
+          io.stdout(
+            `  • ${o.nodeId}: ${o.status}${o.accountId ? ` (${o.accountId}/${o.modelId})` : ""}`,
+          );
+          if (o.approvalDigest) io.stdout(`    Pending digest: ${o.approvalDigest}`);
+          if (o.error) io.stdout(`    Error: ${o.error}`);
+        }
+        return 0;
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+    }
+
+    if (sub === "approve") {
+      const runId = positionals[2] ?? "";
+      const digest = typeof flags.digest === "string" ? flags.digest.trim() : "";
+      if (!runId || !digest) {
+        io.stderr("Usage: headrace runs approve <runId> --digest <sha256>");
+        return 1;
+      }
+      const pool = loadOrCreatePool(store, nowMs);
+      const adapters = new AdapterRegistry(undefined, { headraceHome: homeOverride });
+      try {
+        const report = await approveAndResumeDagRun(store, runId, digest, {
+          accounts: pool,
+          adapters,
+        });
+        if (asJson) {
+          io.stdout(JSON.stringify(report, null, 2));
+        } else {
+          io.stdout(`Resumed DAG RUN ${report.runId} — status: ${report.status.toUpperCase()}`);
+          for (const o of report.outcomes) {
+            io.stdout(
+              `  • ${o.nodeId}: ${o.status}${o.accountId ? ` (${o.accountId}/${o.modelId})` : ""}`,
+            );
+          }
+        }
+        return report.status === "failed" ? 1 : 0;
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+    }
+
+    io.stderr(`Unknown runs subcommand '${sub}'. Use list, show, or approve.`);
+    return 1;
+  }
+
+  if (cmd === "savings") {
+    const summary = summarizeSpilloverLedger(store.readLedgerEntries(2000), nowMs);
+    if (asJson) {
+      io.stdout(JSON.stringify(summary, null, 2));
+      return 0;
+    }
+    io.stdout(`HEADRACE SPILLOVER-RESCUE SAVINGS LEDGER (${summary.entryCount} routed requests)`);
+    io.stdout("─".repeat(88));
+    io.stdout(
+      `  Rescued Expiring Requests:  ${summary.rescuedRequestCount} (${summary.rescuedTokens.toLocaleString()} tokens)`,
+    );
+    io.stdout(`  Total Pooled Tokens:        ${summary.totalTokens.toLocaleString()}`);
+    io.stdout(`  Est. Rescued Spillover:     $${summary.estimatedRescuedSpilloverUsd.toFixed(4)}`);
+    io.stdout(`  Est. Avoided PAYG Value:    $${summary.estimatedAvoidedPaygUsd.toFixed(4)}`);
+    if (summary.byAccount.length > 0) {
+      io.stdout("");
+      for (const acc of summary.byAccount) {
+        io.stdout(
+          `  • ${acc.accountId.padEnd(20)} ${String(acc.requests).padStart(4)} reqs · ${acc.totalTokens.toLocaleString().padStart(9)} tok · rescued $${acc.estimatedRescuedSpilloverUsd.toFixed(4)}`,
+        );
+      }
+    }
+    return 0;
+  }
+
   if (cmd === "verify") {
     const tier = typeof flags.tier === "string" ? flags.tier : "0";
-    if (tier !== "0" && tier !== "1") {
-      io.stderr("Flag '--tier' for verify must be '0' (worktree) or '1' (rootless OCI container).");
+    if (!["0", "1", "2", "3", "4", "5"].includes(tier)) {
+      io.stderr("Flag '--tier' for verify must be 0, 1, 2, 3, 4, or 5.");
       return 1;
     }
     const checkCmd = afterDoubleDash.length > 0 ? afterDoubleDash : positionals.slice(1);
-    if (checkCmd.length === 0) {
-      io.stderr("Provide a command after '--': headrace verify --tier 0 -- npm test");
-      return 1;
-    }
     const cwd = typeof flags.cwd === "string" ? flags.cwd : process.cwd();
     const commitSha = typeof flags.commit === "string" ? flags.commit : undefined;
 
+    if ((tier === "0" || tier === "1" || tier === "2") && checkCmd.length === 0) {
+      io.stderr(`Provide a command after '--': headrace verify --tier ${tier} -- npm test`);
+      return 1;
+    }
+
     try {
-      const result =
-        tier === "1"
-          ? await runContainerVerification({
-              image: typeof flags.image === "string" ? flags.image : "node:22-alpine",
-              checkoutDir: cwd,
-              heldOutDir: typeof flags.heldout === "string" ? flags.heldout : undefined,
-              command: checkCmd,
-              commitSha,
-              headraceHome: homeOverride,
-            })
-          : await runWorktreeCheck({
-              cwd,
-              command: checkCmd,
-              commitSha,
-              headraceHome: homeOverride,
-            });
+      let result: Awaited<ReturnType<typeof runWorktreeCheck>>;
+      if (tier === "0") {
+        result = await runWorktreeCheck({
+          cwd,
+          command: checkCmd,
+          commitSha,
+          headraceHome: homeOverride,
+        });
+      } else if (tier === "1") {
+        result = await runContainerVerification({
+          image: typeof flags.image === "string" ? flags.image : "node:22-alpine",
+          checkoutDir: cwd,
+          heldOutDir: typeof flags.heldout === "string" ? flags.heldout : undefined,
+          command: checkCmd,
+          commitSha,
+          headraceHome: homeOverride,
+        });
+      } else if (tier === "2") {
+        const rawRuntime = typeof flags.runtime === "string" ? flags.runtime : "gvisor";
+        if (rawRuntime !== "gvisor" && rawRuntime !== "tart" && rawRuntime !== "firecracker") {
+          io.stderr("Flag '--runtime' for Tier 2 must be 'gvisor', 'tart', or 'firecracker'.");
+          return 1;
+        }
+        result = await runMicroVmVerification({
+          runtime: rawRuntime as MicroVmRuntime,
+          imageOrVm: typeof flags.image === "string" ? flags.image : "node:22-alpine",
+          checkoutDir: cwd,
+          heldOutDir: typeof flags.heldout === "string" ? flags.heldout : undefined,
+          command: checkCmd,
+          commitSha,
+          headraceHome: homeOverride,
+        });
+      } else if (tier === "3") {
+        const baseUrl = typeof flags["base-url"] === "string" ? flags["base-url"] : "";
+        if (!baseUrl) {
+          io.stderr("Tier 3 browser QA requires '--base-url <http(s)://...>'.");
+          return 1;
+        }
+        const project =
+          typeof flags.project === "string"
+            ? (flags.project as "chromium" | "firefox" | "webkit")
+            : undefined;
+        result = await runPlaywrightQa({
+          baseUrl,
+          cwd,
+          testFile: typeof flags["test-file"] === "string" ? flags["test-file"] : undefined,
+          persona: typeof flags.persona === "string" ? flags.persona : undefined,
+          project,
+          commitSha,
+          headraceHome: homeOverride,
+        });
+      } else if (tier === "4") {
+        const platform = typeof flags.platform === "string" ? flags.platform : "ios";
+        if (platform !== "ios" && platform !== "android") {
+          io.stderr("Tier 4 mobile QA requires '--platform ios|android'.");
+          return 1;
+        }
+        const deviceId = typeof flags.device === "string" ? flags.device : "";
+        const flowPath = typeof flags.flow === "string" ? flags.flow : "";
+        if (!deviceId || !flowPath) {
+          io.stderr("Tier 4 mobile QA requires '--device <udid-or-serial>' and '--flow <path>'.");
+          return 1;
+        }
+        result = await runMobileQa({
+          platform,
+          deviceId,
+          flowPath,
+          commitSha,
+          headraceHome: homeOverride,
+        });
+      } else {
+        const inputVideoPath = typeof flags.video === "string" ? flags.video : "";
+        if (!inputVideoPath) {
+          io.stderr("Tier 5 creative sensory QA requires '--video <local-file-path>'.");
+          return 1;
+        }
+        const fps = typeof flags.fps === "string" ? Number(flags.fps) : undefined;
+        result = await runCreativeSensoryCheck({
+          inputVideoPath,
+          fps,
+          commitSha,
+          headraceHome: homeOverride,
+        });
+      }
 
       const verified = verifyEvidencePack(result.packDir);
       if (asJson) {
@@ -820,11 +1175,14 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         authToken,
         headraceHome: homeOverride,
       });
-      io.stdout(`Headrace gateway v0.2.0 listening on ${gw.url}`);
+      io.stdout(`Headrace gateway v0.3.0 listening on ${gw.url}`);
       io.stdout(`  Dashboard:         ${gw.url}/`);
-      io.stdout(`  OpenAI Gateway:    ${gw.url}/v1/chat/completions`);
-      io.stdout(`  Anthropic Gateway: ${gw.url}/v1/messages`);
+      io.stdout(`  OpenAI Gateway:    ${gw.url}/v1/chat/completions (SSE enabled)`);
+      io.stdout(`  Anthropic Gateway: ${gw.url}/v1/messages (SSE enabled)`);
+      io.stdout(`  MCP JSON-RPC:      ${gw.url}/mcp`);
       io.stdout(`  Pool Status API:   ${gw.url}/api/pool/status`);
+      io.stdout(`  Savings Ledger:    ${gw.url}/api/savings`);
+      io.stdout(`  DAG Runs API:      ${gw.url}/api/runs`);
       io.stdout(`  Session Radar API: ${gw.url}/api/radar`);
       io.stdout("Press Ctrl+C to stop.");
 

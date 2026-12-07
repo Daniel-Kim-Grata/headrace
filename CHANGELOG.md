@@ -2,6 +2,35 @@
 
 All notable changes to Headrace are documented in this file.
 
+## [0.3.0] - 2026-12-07
+
+### Added
+- **Streaming SSE Gateway & Adapter Support (`@headrace/adapters`, `@headrace/gateway`)**:
+  - `OpenAICompatibleAdapter.completeStream()` with bounded upstream SSE parsing (`data:` chunks, `[DONE]`, `stream_options.include_usage`), `MockProviderAdapter.completeStream()`, and `AdapterRegistry.completeStream()` fallback so CLI adapters also interoperate with streaming clients.
+  - Full SSE streaming on both `POST /v1/chat/completions` (`chat.completion.chunk` + optional `usage` + `[DONE]`) and `POST /v1/messages` (`message_start`, `content_block_start`, `content_block_delta`, `content_block_stop`, `message_delta`, `message_stop`).
+  - Pre-commit failover guarantees: HTTP `429`/`401`/`529` or connection errors before the first byte commits seamlessly fail over to another pooled account; mid-stream failures emit a clean terminal `event: error` frame without double-writing HTTP headers.
+- **Spillover-Rescue Savings Ledger (`@headrace/core`, `@headrace/gateway`, `@headrace/cli`)**:
+  - `buildSpilloverLedgerEntry()` and `summarizeSpilloverLedger()` persisted to `$HEADRACE_HOME/state/spillover-ledger.ndjson` (`0600`, `O_NOFOLLOW`, bounded tail reads).
+  - Tracks tokens drained from high-urgency expiring subscription/prepaid windows and estimates equivalent avoided PAYG USD cost.
+  - Exposed via `GET /api/savings`, live Reservoir Dashboard savings KPIs, and `headrace savings [--json]`.
+- **Crash-Safe Persisted Resumable DAG Runs (`@headrace/core`, `@headrace/sandboxes`, `@headrace/gateway`, `@headrace/cli`)**:
+  - `HeadraceStore.saveDagRun()` / `loadDagRun()` / `listDagRuns()` under `$HEADRACE_HOME/state/runs/<runId>.json` (`0700`/`0600`, strict safe `runId` validation, atomic writes).
+  - `executeComposedPlan()` persists stage-by-stage state, empirical observations, and ledger entries when given a `store`; `approveAndResumeDagRun()` verifies the exact SHA-256 human approval digest and resumes without re-running completed upstream stages.
+  - Exposed via `headrace compose ... --run`, `headrace runs list|show|approve`, and `GET /api/runs` / `GET /api/runs/:id`.
+- **Isolated-Vault Interactive Auth Login (`@headrace/adapters`, `@headrace/cli`)**:
+  - `buildVaultLoginPlan()` and `runInteractiveVaultLogin()` for `codex_cli`, `claude_cli`, and `gemini_cli`, launching official CLI login inside isolated `0700` vaults with scrubbed host API keys.
+  - Exposed via `headrace auth login <accountId> [--dry-run]` and `headrace auth status [accountId]`.
+- **Scoped Unix-Socket Auth Broker Proxy & Tier 2–5 Execution Drivers (`@headrace/sandboxes`, `@headrace/cli`)**:
+  - `startSandboxBrokerProxy()`: binds a `0600` Unix domain socket with a random per-sandbox Bearer token (`timingSafeEqual`), strict `maxRequests` budget, fixed `trustTier`/`ZDR` floor, and optional `allowedTaskClasses`, letting sandboxes call models without ever holding provider credentials.
+  - Tier 2 MicroVM driver (`buildMicroVmArgs` / `runMicroVmVerification` for `gvisor`, `tart`, `firecracker` with timeout stop and optional broker socket mount).
+  - Live Tier 3 Browser QA (`runPlaywrightQa`), Tier 4 Mobile QA (`runMobileQa` for iOS/Android Maestro), and Tier 5 Creative Sensory QA (`runCreativeSensoryCheck` with FFmpeg `-protocol_whitelist file`), all collecting non-symlink artifacts into SHA-256 verified QA Evidence Packs (`headrace verify --tier 0..5`).
+- **MCP JSON-RPC Proxy Endpoint (`@headrace/gateway`)**:
+  - `POST /mcp` implementing Streamable-HTTP JSON-RPC 2.0 (`initialize`, `ping`, `tools/list`, `tools/call`) protected by the gateway's loopback DNS-rebinding/CSRF and Bearer/`x-api-key` auth guards, exposing `headrace_pool_status`, `headrace_route_task`, `headrace_compose_goal`, `headrace_session_radar`, and `headrace_spillover_savings`.
+
+### Fixed
+- Stabilized the load-sensitive post-exit timer test in `packages/adapters/test/cliFinal.test.ts` by using a fast POSIX `/bin/sh` child rather than nested Node VMs racing a `400ms` timeout under parallel test load.
+- Tightened `HeadraceStore.readRecentAudit` to slice `buf.subarray(0, bytesRead)` on partial tail reads.
+
 ## [0.2.0] - 2026-12-07
 
 ### Added

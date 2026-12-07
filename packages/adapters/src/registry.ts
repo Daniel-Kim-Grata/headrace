@@ -7,6 +7,7 @@ import { OpenAICompatibleAdapter } from "./openaiCompat.js";
 import type {
   AdapterExecutionResult,
   CompletionRequest,
+  CompletionStreamCallbacks,
   ProviderAdapter,
   QuotaProbeResult,
 } from "./types.js";
@@ -44,6 +45,26 @@ export class AdapterRegistry {
   ): Promise<AdapterExecutionResult> {
     const adapter = this.resolve(account);
     return adapter.complete(account, request, signal);
+  }
+
+  async completeStream(
+    account: AccountRecord,
+    request: CompletionRequest,
+    callbacks: CompletionStreamCallbacks,
+    signal?: AbortSignal,
+  ): Promise<AdapterExecutionResult> {
+    const adapter = this.resolve(account);
+    if (adapter.completeStream) {
+      return adapter.completeStream(account, request, callbacks, signal);
+    }
+    const result = await adapter.complete(account, request, signal);
+    if (result.ok) {
+      callbacks.onStart?.({ id: result.response.id, model: result.response.model });
+      if (result.response.content) {
+        callbacks.onDelta(result.response.content);
+      }
+    }
+    return result;
   }
 
   async probeQuota(account: AccountRecord, timeoutMs?: number): Promise<QuotaProbeResult> {

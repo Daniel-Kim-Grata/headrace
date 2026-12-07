@@ -1,7 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { AccountRecord } from "@headrace/core";
 import { parseHttpRateLimitHeaders } from "./parsers.js";
-import type { AdapterExecutionResult, CompletionRequest, ProviderAdapter } from "./types.js";
+import type {
+  AdapterExecutionResult,
+  CompletionRequest,
+  CompletionStreamCallbacks,
+  ProviderAdapter,
+} from "./types.js";
 
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024; // 8 MiB
 const MAX_ERROR_BODY_BYTES = 16 * 1024; // 16 KiB
@@ -286,6 +291,314 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
           provider: account.provider,
           modelId: request.model,
           message: `Network error contacting ${safeLogUrl}: ${message}`,
+        },
+      };
+    } finally {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener("abort", onExternalAbort);
+    }
+  }
+
+  /**
+   * Streams SSE deltas from an OpenAI-compatible `POST /chat/completions` endpoint
+   * (`stream: true`). Enforces HTTPS/loopback-only URLs, disables redirects, caps
+   * total read bytes at 8 MiB, and emits `onStart`/`onDelta` only after HTTP 200.
+   */
+  async completeStream(
+    account: AccountRecord,
+    request: CompletionRequest,
+    callbacks: CompletionStreamCallbacks,
+    externalSignal?: AbortSignal,
+  ): Promise<AdapterExecutionResult> {
+    if (externalSignal?.aborted) {
+      return {
+        ok: false,
+        error: {
+          accountId: account.id,
+          provider: account.provider,
+          modelId: request.model,
+          aborted: true,
+          message: "Request aborted by caller before dispatch.",
+        },
+      };
+    }
+
+    if (!account.baseUrl) {
+      return {
+        ok: false,
+        error: {
+          accountId: account.id,
+          provider: account.provider,
+          httpStatus: 401,
+          code: "account_misconfigured",
+          message: "Missing baseUrl for OpenAI-compatible account.",
+        },
+      };
+    }
+
+    let parsedBase: URL;
+    try {
+      parsedBase = validateUpstreamBaseUrl(account.baseUrl);
+    } catch (err) {
+      return {
+        ok: false,
+        error: {
+          accountId: account.id,
+          provider: account.provider,
+          httpStatus: 401,
+          code: "account_misconfigured",
+          message: err instanceof Error ? err.message : "Invalid baseUrl.",
+        },
+      };
+    }
+
+    const apiKey = account.apiKeyEnvVar ? process.env[account.apiKeyEnvVar] : undefined;
+    if (account.billingKind !== "local_free" && !apiKey) {
+      return {
+        ok: false,
+        error: {
+          accountId: account.id,
+          provider: account.provider,
+          httpStatus: 401,
+          message: `Missing environment variable '${account.apiKeyEnvVar ?? "API_KEY"}'.`,
+        },
+      };
+    }
+
+    const cleanPath = parsedBase.pathname.replace(/\/+$/, "");
+    const targetUrl = `${parsedBase.origin}${cleanPath}/chat/completions`;
+    const safeLogUrl = targetUrl;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    const onExternalAbort = () => controller.abort();
+    externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
+
+    try {
+      const headers: Record<string, string> = {
+        "content-type": "application/json",
+        accept: "text/event-stream",
+      };
+      if (apiKey) {
+        headers.authorization = `Bearer ${apiKey}`;
+      }
+
+      const res = await this.fetchImpl(targetUrl, {
+        method: "POST",
+        headers,
+        redirect: "error",
+        body: JSON.stringify({
+          model: request.model,
+          messages: request.messages,
+          temperature: request.temperature,
+          max_tokens: request.maxTokens,
+          stream: true,
+          stream_options: { include_usage: true },
+        }),
+        signal: controller.signal,
+      });
+
+      const rateMeta = parseHttpRateLimitHeaders(res.headers);
+
+      if (!res.ok) {
+        const rawError = await readBoundedText(res, MAX_ERROR_BODY_BYTES).catch(() => "");
+        const details = extractUpstreamErrorDetails(rawError);
+        return {
+          ok: false,
+          error: {
+            accountId: account.id,
+            provider: account.provider,
+            httpStatus: res.status,
+            code: details.code,
+            modelId: request.model,
+            retryAfterMs: rateMeta.retryAfterMs,
+            resetsAt: rateMeta.resetsAt,
+            message: details.message || `Upstream returned HTTP ${res.status}`,
+          },
+        };
+      }
+
+      const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+      if (contentType.includes("application/json") || !res.body) {
+        const rawJson = await readBoundedText(res, MAX_RESPONSE_BYTES);
+        const data = JSON.parse(rawJson) as {
+          id?: string;
+          model?: string;
+          choices?: Array<{ message?: { content?: string }; finish_reason?: string }>;
+          usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+        };
+        const id = data.id ?? `chatcmpl_${randomUUID().slice(0, 12)}`;
+        const model = data.model ?? request.model;
+        const content = data.choices?.[0]?.message?.content ?? "";
+        callbacks.onStart?.({ id, model });
+        if (content) callbacks.onDelta(content);
+        const promptTokens = data.usage?.prompt_tokens ?? 0;
+        const completionTokens = data.usage?.completion_tokens ?? 0;
+        return {
+          ok: true,
+          response: {
+            id,
+            model,
+            content,
+            finishReason: data.choices?.[0]?.finish_reason === "length" ? "length" : "stop",
+            usage: {
+              promptTokens,
+              completionTokens,
+              totalTokens: data.usage?.total_tokens ?? promptTokens + completionTokens,
+            },
+            updatedQuota: rateMeta.snapshot,
+          },
+        };
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder("utf8");
+      let totalBytes = 0;
+      let lineBuf = "";
+      let responseId = `chatcmpl_${randomUUID().slice(0, 12)}`;
+      let responseModel = request.model;
+      let started = false;
+      let finishReason: "stop" | "length" | "tool_calls" = "stop";
+      let promptTokens = 0;
+      let completionTokens = 0;
+      let totalTokens = 0;
+      const contentParts: string[] = [];
+
+      const ensureStarted = () => {
+        if (!started) {
+          started = true;
+          callbacks.onStart?.({ id: responseId, model: responseModel });
+        }
+      };
+
+      const processLine = (rawLine: string): boolean => {
+        const line = rawLine.replace(/\r$/, "");
+        if (!line.startsWith("data:")) return false;
+        const payload = line.slice(5).trim();
+        if (!payload) return false;
+        if (payload === "[DONE]") return true;
+
+        let parsed: {
+          id?: unknown;
+          model?: unknown;
+          choices?: Array<{
+            delta?: { content?: unknown };
+            finish_reason?: unknown;
+          }>;
+          usage?: {
+            prompt_tokens?: unknown;
+            completion_tokens?: unknown;
+            total_tokens?: unknown;
+          };
+        };
+        try {
+          parsed = JSON.parse(payload);
+        } catch {
+          return false;
+        }
+
+        if (typeof parsed.id === "string" && parsed.id) responseId = parsed.id;
+        if (typeof parsed.model === "string" && parsed.model) responseModel = parsed.model;
+
+        const choice = parsed.choices?.[0];
+        if (choice?.delta && typeof choice.delta.content === "string" && choice.delta.content) {
+          ensureStarted();
+          contentParts.push(choice.delta.content);
+          callbacks.onDelta(choice.delta.content);
+        }
+        if (choice?.finish_reason === "length") {
+          finishReason = "length";
+        } else if (choice?.finish_reason === "tool_calls") {
+          finishReason = "tool_calls";
+        }
+        if (parsed.usage) {
+          if (typeof parsed.usage.prompt_tokens === "number") {
+            promptTokens = parsed.usage.prompt_tokens;
+          }
+          if (typeof parsed.usage.completion_tokens === "number") {
+            completionTokens = parsed.usage.completion_tokens;
+          }
+          if (typeof parsed.usage.total_tokens === "number") {
+            totalTokens = parsed.usage.total_tokens;
+          }
+        }
+        return false;
+      };
+
+      try {
+        let doneSignal = false;
+        while (!doneSignal) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            totalBytes += value.byteLength;
+            if (totalBytes > MAX_RESPONSE_BYTES) {
+              await reader.cancel();
+              throw new Error(`Upstream SSE stream exceeded ${MAX_RESPONSE_BYTES} byte limit.`);
+            }
+            lineBuf += decoder.decode(value, { stream: true });
+            const lines = lineBuf.split("\n");
+            lineBuf = lines.pop() ?? "";
+            for (const line of lines) {
+              if (processLine(line)) {
+                doneSignal = true;
+                await reader.cancel().catch(() => {});
+                break;
+              }
+            }
+          }
+        }
+        lineBuf += decoder.decode();
+        if (!doneSignal && lineBuf.trim()) {
+          processLine(lineBuf);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+
+      const content = contentParts.join("");
+      ensureStarted();
+      const finalPrompt =
+        promptTokens ||
+        Math.max(1, Math.ceil(request.messages.reduce((s, m) => s + m.content.length, 0) / 4));
+      const finalCompletion = completionTokens || Math.max(1, Math.ceil(content.length / 4));
+
+      return {
+        ok: true,
+        response: {
+          id: responseId,
+          model: responseModel,
+          content,
+          finishReason,
+          usage: {
+            promptTokens: finalPrompt,
+            completionTokens: finalCompletion,
+            totalTokens: totalTokens || finalPrompt + finalCompletion,
+          },
+          updatedQuota: rateMeta.snapshot,
+        },
+      };
+    } catch (err) {
+      if (externalSignal?.aborted) {
+        return {
+          ok: false,
+          error: {
+            accountId: account.id,
+            provider: account.provider,
+            modelId: request.model,
+            aborted: true,
+            message: "Request aborted by caller.",
+          },
+        };
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        error: {
+          accountId: account.id,
+          provider: account.provider,
+          modelId: request.model,
+          message: `Network error streaming from ${safeLogUrl}: ${message}`,
         },
       };
     } finally {

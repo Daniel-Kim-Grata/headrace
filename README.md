@@ -102,37 +102,46 @@ npm run headrace -- doctor
 
 Detects Docker/Colima, KVM/Firecracker, Xcode `simctl` (iOS Simulators), Android `adb`/emulator, Playwright, FFmpeg, Blender, Codex CLI, Claude CLI, and Gemini CLI on your machine.
 
-### 5. Launch the local OpenAI + Anthropic Gateway & Reservoir Dashboard
+### 5. Launch the local OpenAI + Anthropic SSE Gateway, MCP Endpoint & Reservoir Dashboard
 
 ```bash
 npm run headrace -- serve --port 7842
 ```
 
-- Open **`http://127.0.0.1:7842`** for the interactive Reservoir Dashboard, Routing Simulator, and Auto-Composer DAG Visualizer.
-- Point any **OpenAI-compatible** non-streaming client/SDK at **`http://127.0.0.1:7842/v1`** (`POST /v1/chat/completions`, `GET /v1/models`).
-- Point **Anthropic Messages API** non-streaming clients (`stream: false`) at **`http://127.0.0.1:7842`** (`POST /v1/messages`) — both protocols share the same spillover router, automatic `429`/`401`/`529` failover, pacing, ZDR gates, and `X-Headrace-*` provenance headers (SSE streaming is planned for v0.3).
+- Open **`http://127.0.0.1:7842`** for the interactive Reservoir Dashboard (with Spillover-Rescue Savings KPIs), Routing Simulator, and Auto-Composer DAG Visualizer.
+- Point any **OpenAI-compatible** client/SDK at **`http://127.0.0.1:7842/v1`** (`POST /v1/chat/completions` with `stream: true|false`, `GET /v1/models`).
+- Point **Anthropic Messages API** clients at **`http://127.0.0.1:7842`** (`POST /v1/messages` with `stream: true|false`) — both protocols share spillover routing, pre-commit `429`/`401`/`529` failover, pacing, ZDR gates, Spillover Savings Ledger recording, and `X-Headrace-*` provenance headers.
+- Connect any **MCP** client to **`http://127.0.0.1:7842/mcp`** (JSON-RPC 2.0) to query `headrace_pool_status`, `headrace_route_task`, `headrace_compose_goal`, `headrace_session_radar`, and `headrace_spillover_savings`.
 
-### 6. Run Tier 0/1 verification & Session Radar
+### 6. Run Tier 0–5 Verification, Isolated Vault Login, Resumable DAGs & Session Radar
 
 ```bash
-# Run a scrubbed check and emit a SHA-256 verified QA Evidence Pack
+# Authenticate a pooled CLI account inside an isolated 0700 vault without touching ~/.codex or ~/.claude
+npm run headrace -- auth login codex-pro-2 --dry-run
+
+# Execute and persist a composed DAG; resume any human approval gate with its SHA-256 digest
+npm run headrace -- compose "Ship mobile release" --pack mobile-app-qa --run
+npm run headrace -- runs list
+
+# Run a Tier 0-5 verification check and emit a SHA-256 verified QA Evidence Pack
 npm run headrace -- verify --tier 0 -- node -e "console.log('verified')"
 
-# Scan local Claude Code / Codex sessions for 429 or auth stalls + surplus handoff recommendations
+# Inspect the Spillover-Rescue Savings Ledger and Session Radar
+npm run headrace -- savings
 npm run headrace -- radar
 ```
 
 ---
 
-## Current Status (v0.2.0 Shipped vs Roadmap)
+## Current Status (v0.3.0 Shipped vs Roadmap)
 
-| Layer | v0.2.0 (Shipped Today) | Roadmap (v0.3–v0.4) |
+| Layer | v0.3.0 (Shipped Today) | Roadmap (v0.4+) |
 |---|---|---|
-| **Spillover & Reset-Urgency Router** | Multi-horizon math, 4 presets, sticky cache affinity, ZDR/regulated gates, online Bayesian recalibration | Automated historical spillover-rescue savings ledger |
-| **Auth Reliability & Live CLI Adapters** | 7-state FSM, single-flight + cross-process vault locks, active `RequestPacer`, typed error classifier, outage dampening, Handoff Checkpoints, isolated-vault `CodexCliAdapter` (with zero-burn `app-server` probe), `ClaudeCliAdapter`, `GeminiCliAdapter`, `OpenAICompatibleAdapter` | OS Keychain / SecretService vault envelope encryption, interactive `headrace auth login` terminal wizard |
-| **Auto-Composer & Live DAG Runner** | Pool inventory, 6 Workflow Packs, topological DAG planning, cross-family adversarial review, `executeComposedPlan` live runner with mid-DAG replanning & SHA-256 human approval gates | Persistent resumable DAG state across daemon restarts |
-| **Sandboxes & Human-Grade QA** | `@headrace/sandboxes`: SHA-256 QA Evidence Packs (`writeEvidencePack`/`verifyEvidencePack`), Tier 0 scrubbed worktree runner, Tier 1 rootless OCI container runner, Tier 3/4/5 QA command compilers, `headrace doctor` | Live Firecracker/VZ MicroVM (Tier 2), Browser QA VM (Tier 3), warm iOS `simctl`/Android AVD (Tier 4), and GPU render (Tier 5) daemon drivers |
-| **Gateway, Radar, Dashboard & CLI** | Hardened loopback OpenAI (`/v1/chat/completions`) + Anthropic (`/v1/messages`) failover gateway, Cross-Tool Session Radar (`headrace radar` & `/api/radar`), dark-mode Reservoir Dashboard, full `headrace` CLI | Streaming SSE passthrough, MCP proxy endpoint, live WebRTC takeover console, Tailscale home-lab worker mesh |
+| **Spillover & Reset-Urgency Router** | Multi-horizon math, 4 presets, sticky cache affinity, ZDR/regulated gates, online Bayesian recalibration, **Spillover-Rescue Savings Ledger** (`headrace savings` & `GET /api/savings`) | Multi-week trend charts & exportable CSV/Parquet billing reports |
+| **Auth Reliability & Live CLI Adapters** | 7-state FSM, single-flight + cross-process vault locks, active `RequestPacer`, typed error classifier, outage dampening, Handoff Checkpoints, isolated-vault `CodexCliAdapter` (tool-less + zero-burn `app-server` probe), `ClaudeCliAdapter`, `GeminiCliAdapter`, `OpenAICompatibleAdapter` (with live SSE streaming), **interactive `headrace auth login`** | OS Keychain / SecretService vault envelope encryption |
+| **Auto-Composer & Resumable DAG Runner** | Pool inventory, 6 Workflow Packs, topological DAG planning, cross-family adversarial review, `executeComposedPlan` + **`approveAndResumeDagRun`** crash-safe persisted runs (`headrace compose --run`, `headrace runs list/show/approve`, `GET /api/runs`) | Parallel multi-worker stage fan-out across remote nodes |
+| **Sandboxes & Human-Grade QA** | `@headrace/sandboxes`: SHA-256 QA Evidence Packs, **scoped `0600` Unix-socket Auth Broker Proxy** (`startSandboxBrokerProxy`), Tier 0 worktree, Tier 1 rootless OCI container, **Tier 2 MicroVM (`gvisor`/`tart`/`firecracker`)**, **Tier 3 Playwright QA**, **Tier 4 Mobile Maestro QA**, **Tier 5 FFmpeg Creative Sensory QA** (`headrace verify --tier 0..5`) | Warm pre-booted Firecracker snapshot pool daemon & live WebRTC browser takeover console |
+| **Gateway, MCP, Radar & CLI** | Hardened loopback OpenAI + Anthropic **SSE streaming** failover gateway, **MCP JSON-RPC endpoint (`POST /mcp`)**, Cross-Tool Session Radar (`headrace radar` & `/api/radar`), dark-mode Reservoir Dashboard with savings KPIs, full `headrace` CLI | Tailscale home-lab worker mesh & signed remote evidence attestation |
 
 ---
 

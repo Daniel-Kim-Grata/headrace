@@ -1,7 +1,7 @@
 {
   "name": "@headrace/sandboxes",
-  "version": "0.2.0",
-  "description": "Tier 0/1 sandbox execution drivers, Tier 3-5 QA command compilers, SHA-256 QA Evidence Packs, and live Auto-Composer DAG execution.",
+  "version": "0.3.0",
+  "description": "Tier 0-5 sandbox execution drivers, scoped Unix-socket broker proxy, SHA-256 QA Evidence Packs, and persistent resumable Auto-Composer DAG execution.",
   "license": "Apache-2.0",
   "type": "module",
   "main": "./dist/index.js",
@@ -13,8 +13,8 @@
     }
   },
   "dependencies": {
-    "@headrace/core": "0.2.0",
-    "@headrace/adapters": "0.2.0"
+    "@headrace/core": "0.3.0",
+    "@headrace/adapters": "0.3.0"
   },
   "files": ["dist"]
 }

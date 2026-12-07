@@ -207,4 +207,86 @@ describe("headrace CLI", () => {
     expect(verified.verdict).toBe("passed");
     expect(verified.evidenceValid).toBe(true);
   });
+
+  it("supports v0.3.0 auth login --dry-run, compose --run, runs approve, and savings commands", async () => {
+    tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-cli-v03-"));
+    const run = async (args: string[]) => {
+      const out: string[] = [];
+      const err: string[] = [];
+      const code = await runCli([...args, "--home", tmpHome], {
+        stdout: (line) => out.push(line),
+        stderr: (line) => err.push(line),
+      });
+      return { code, stdout: out.join("\n"), stderr: err.join("\n") };
+    };
+
+    // Add a codex_cli account and check dry-run vault login plan
+    expect(
+      (
+        await run([
+          "pool",
+          "add",
+          "--id",
+          "my-codex",
+          "--provider",
+          "openai",
+          "--adapter",
+          "codex_cli",
+          "--models",
+          "gpt-5.3-codex",
+        ])
+      ).code,
+    ).toBe(0);
+    const loginDry = await run(["auth", "login", "my-codex", "--dry-run", "--json"]);
+    expect(loginDry.code).toBe(0);
+    const plan = JSON.parse(loginDry.stdout) as { dryRun: boolean; vaultHome: string };
+    expect(plan.dryRun).toBe(true);
+    expect(plan.vaultHome).toContain("my-codex");
+
+    // Seed demo pool (zero pacing delay in test home) and execute a composed DAG with approval gate
+    expect((await run(["pool", "demo"])).code).toBe(0);
+    const poolPath = path.join(tmpHome, "pool.json");
+    const seeded = JSON.parse(fs.readFileSync(poolPath, "utf8")) as Array<{ minPacingMs?: number }>;
+    for (const acc of seeded) acc.minPacingMs = 0;
+    fs.writeFileSync(poolPath, JSON.stringify(seeded, null, 2));
+
+    const composedRun = await run([
+      "compose",
+      "Ship mobile StoreKit release",
+      "--pack",
+      "mobile-app-qa",
+      "--run",
+      "--json",
+    ]);
+    expect(composedRun.code).toBe(0);
+    const paused = JSON.parse(composedRun.stdout) as {
+      runId: string;
+      status: string;
+      outcomes: Array<{ status: string; approvalDigest?: string }>;
+    };
+    expect(paused.status).toBe("paused_for_approval");
+    const digest = paused.outcomes.find((o) => o.status === "awaiting_approval")?.approvalDigest;
+    expect(digest).toMatch(/^[a-f0-9]{64}$/);
+
+    const listed = await run(["runs", "list", "--json"]);
+    expect(listed.code).toBe(0);
+    expect(JSON.parse(listed.stdout)).toHaveLength(1);
+
+    const resumed = await run([
+      "runs",
+      "approve",
+      paused.runId,
+      "--digest",
+      digest ?? "",
+      "--json",
+    ]);
+    expect(resumed.code).toBe(0);
+    expect(JSON.parse(resumed.stdout).status).toBe("completed");
+
+    const savings = await run(["savings", "--json"]);
+    expect(savings.code).toBe(0);
+    const savingsJson = JSON.parse(savings.stdout) as { entryCount: number; totalTokens: number };
+    expect(savingsJson.entryCount).toBeGreaterThan(0);
+    expect(savingsJson.totalTokens).toBeGreaterThan(0);
+  });
 });

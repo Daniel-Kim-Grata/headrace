@@ -470,3 +470,69 @@ export interface AuditEntry {
   summary: string;
   payload: Record<string, unknown>;
 }
+
+export interface SpilloverLedgerEntry {
+  timestamp: string;
+  accountId: string;
+  accountLabel: string;
+  provider: ProviderKind;
+  billingKind: AccountBillingKind;
+  modelId: string;
+  taskClass: TaskClass;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  spilloverUrgency: number;
+  paceRatio: number;
+  /** True when routed onto an expiring subscription/credit window above expected burn pace. */
+  rescuedSpillover: boolean;
+  /** Estimated equivalent PAYG USD cost avoided (0 when billed directly on api_payg). */
+  estimatedAvoidedPaygUsd: number;
+}
+
+export interface SpilloverAccountSavings {
+  accountId: string;
+  accountLabel: string;
+  provider: ProviderKind;
+  billingKind: AccountBillingKind;
+  requests: number;
+  rescuedRequests: number;
+  totalTokens: number;
+  rescuedTokens: number;
+  estimatedAvoidedPaygUsd: number;
+  estimatedRescuedSpilloverUsd: number;
+}
+
+export interface SpilloverLedgerSummary {
+  capturedAt: string;
+  entryCount: number;
+  rescuedRequestCount: number;
+  totalTokens: number;
+  rescuedTokens: number;
+  estimatedAvoidedPaygUsd: number;
+  estimatedRescuedSpilloverUsd: number;
+  byAccount: SpilloverAccountSavings[];
+}
+
+export interface PersistedStageOutcome {
+  nodeId: string;
+  status: "completed" | "failed" | "awaiting_approval" | "unassigned";
+  accountId?: string;
+  modelId?: string;
+  attempts: number;
+  output?: string;
+  error?: string;
+  approvalDigest?: string;
+}
+
+export interface PersistedDagRun {
+  schemaVersion: 1;
+  runId: string;
+  planId: string;
+  createdAt: string;
+  updatedAt: string;
+  status: "running" | "paused_for_approval" | "completed" | "failed";
+  plan: ComposedPlan;
+  outcomes: PersistedStageOutcome[];
+  approvedDigests: string[];
+}

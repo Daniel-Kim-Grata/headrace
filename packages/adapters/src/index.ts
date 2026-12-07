@@ -5,5 +5,6 @@ export * from "./openaiCompat.js";
 export * from "./codexCli.js";
 export * from "./claudeCli.js";
 export * from "./geminiCli.js";
+export * from "./vaultAuth.js";
 export * from "./mock.js";
 export * from "./registry.js";

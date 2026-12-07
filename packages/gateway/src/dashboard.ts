@@ -164,7 +164,7 @@ export function renderDashboardHtml(): string {
       <h1>Headrace</h1>
       <span>Zero-Spillover AI Subscription Router &amp; Auto-Composer</span>
     </div>
-    <div class="pill" id="endpoint-pill">OpenAI /v1/chat/completions · Anthropic /v1/messages</div>
+    <div class="pill" id="endpoint-pill">OpenAI + Anthropic SSE · MCP /mcp</div>
   </header>
 
   <main>
@@ -242,8 +242,9 @@ export function renderDashboardHtml(): string {
     }
 
     async function loadPool() {
-      const res = await fetch("/api/pool/status");
+      const [res, savingsRes] = await Promise.all([fetch("/api/pool/status"), fetch("/api/savings")]);
       const data = await res.json();
+      const savings = savingsRes.ok ? await savingsRes.json() : null;
       const kpis = document.getElementById("kpis");
       kpis.replaceChildren();
       const items = [
@@ -251,6 +252,8 @@ export function renderDashboardHtml(): string {
         ["Healthy", String(data.summary.healthyAccounts)],
         ["Urgent Drain Risk", String(data.summary.urgentDrainAccounts.length)],
         ["Throttled / Auth Alert", String(data.summary.throttledAccounts + data.summary.authExpiredAccounts)],
+        ["Rescued Spillover", savings ? "$" + Number(savings.estimatedRescuedSpilloverUsd || 0).toFixed(2) : "$0.00"],
+        ["Est. Avoided PAYG", savings ? "$" + Number(savings.estimatedAvoidedPaygUsd || 0).toFixed(2) : "$0.00"],
       ];
       for (const [label, val] of items) {
         const box = el("div", "kpi");

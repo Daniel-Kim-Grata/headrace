@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { AdapterExecutionResult, AdapterRegistry } from "@headrace/adapters";
 import {
   type AccountRecord,
@@ -6,8 +6,11 @@ import {
   type ComposedNode,
   type ComposedPlan,
   type EmpiricalObservation,
+  type HeadraceStore,
+  type PersistedDagRun,
   RequestPacer,
   UNAVAILABLE_HEALTH_STATES,
+  buildSpilloverLedgerEntry,
   computeTopologicalDepths,
   effectiveHealthState,
   recordEmpiricalOutcome,
@@ -26,6 +29,7 @@ export interface StageExecutionOutcome {
 }
 
 export interface DagExecutionReport {
+  runId: string;
   planId: string;
   status: "completed" | "paused_for_approval" | "failed";
   plan: ComposedPlan;
@@ -34,6 +38,10 @@ export interface DagExecutionReport {
 }
 
 export interface ExecuteDagOptions {
+  /** Optional persistent run ID (defaults to `dag-<random>`). */
+  runId?: string;
+  /** Optional HeadraceStore for crash-safe stage-by-stage persistence and ledger recording. */
+  store?: HeadraceStore;
   accounts: AccountRecord[];
   adapters: AdapterRegistry;
   authBroker?: AuthBroker;
@@ -87,12 +95,31 @@ export async function executeComposedPlan(
   const authBroker = options.authBroker ?? new AuthBroker();
   const pacer = options.pacer ?? new RequestPacer();
   const nowFn = options.nowMs ?? (() => Date.now());
+  const runId = options.runId ?? `dag-${randomUUID().slice(0, 10)}`;
+  const createdAt = new Date(nowFn()).toISOString();
 
   let currentPlan = initialPlan;
-  let observations = [...(options.observations ?? [])];
+  let observations = [...(options.observations ?? options.store?.loadObservations() ?? [])];
   const outcomes: StageExecutionOutcome[] = [];
   const completedIds = new Set<string>();
   const outputsByNode: Record<string, string> = {};
+  const approvedList = [...(options.approvedDigests ?? [])];
+
+  const persistRun = (status: PersistedDagRun["status"]) => {
+    if (!options.store) return;
+    options.store.saveDagRun({
+      schemaVersion: 1,
+      runId,
+      planId: currentPlan.planId,
+      createdAt,
+      updatedAt: new Date(nowFn()).toISOString(),
+      status,
+      plan: currentPlan,
+      outcomes: outcomes.map((o) => ({ ...o })),
+      approvedDigests: approvedList,
+    });
+    options.store.saveObservations(observations);
+  };
 
   for (const prev of options.resumeFrom?.outcomes ?? []) {
     if (prev.status === "completed") {
@@ -101,6 +128,8 @@ export async function executeComposedPlan(
       outcomes.push({ ...prev });
     }
   }
+
+  persistRun("running");
 
   const depths = computeTopologicalDepths(currentPlan.nodes);
   const maxDepth = Math.max(0, ...depths.values());
@@ -125,7 +154,9 @@ export async function executeComposedPlan(
             attempts: 0,
             approvalDigest: digest,
           });
+          persistRun("paused_for_approval");
           return {
+            runId,
             planId: currentPlan.planId,
             status: "paused_for_approval",
             plan: currentPlan,
@@ -249,7 +280,9 @@ export async function executeComposedPlan(
             attempts: dispatchAttempts,
             error: lastError,
           });
+          persistRun("failed");
           return {
+            runId,
             planId: currentPlan.planId,
             status: "failed",
             plan: currentPlan,
@@ -266,6 +299,18 @@ export async function executeComposedPlan(
 
         if (result.ok) {
           authBroker.recordSuccess(account, completedNow);
+          if (options.store) {
+            options.store.appendLedgerEntry(
+              buildSpilloverLedgerEntry({
+                account,
+                modelId: selected.modelId,
+                taskClass: liveNode.taskClass,
+                promptTokens: result.response.usage.promptTokens,
+                completionTokens: result.response.usage.completionTokens,
+                nowMs: completedNow,
+              }),
+            );
+          }
           const verified = options.verifyStage
             ? await options.verifyStage(liveNode, result.response.content)
             : true;
@@ -288,7 +333,9 @@ export async function executeComposedPlan(
               output: result.response.content,
               error: lastError,
             });
+            persistRun("failed");
             return {
+              runId,
               planId: currentPlan.planId,
               status: "failed",
               plan: currentPlan,
@@ -307,6 +354,7 @@ export async function executeComposedPlan(
             attempts: dispatchAttempts,
             output: result.response.content,
           });
+          persistRun("running");
           succeeded = true;
           break;
         }
@@ -318,7 +366,9 @@ export async function executeComposedPlan(
             attempts: dispatchAttempts,
             error: result.error.message,
           });
+          persistRun("failed");
           return {
+            runId,
             planId: currentPlan.planId,
             status: "failed",
             plan: currentPlan,
@@ -357,7 +407,9 @@ export async function executeComposedPlan(
           attempts: dispatchAttempts,
           error: lastError,
         });
+        persistRun("failed");
         return {
+          runId,
           planId: currentPlan.planId,
           status: "failed",
           plan: currentPlan,
@@ -368,11 +420,53 @@ export async function executeComposedPlan(
     }
   }
 
+  persistRun("completed");
   return {
+    runId,
     planId: currentPlan.planId,
     status: "completed",
     plan: currentPlan,
     outcomes,
     updatedObservations: observations,
   };
+}
+
+/**
+ * Loads a persisted DAG run from HeadraceStore, verifies the exact SHA-256
+ * approval digest for its pending human approval gate, and resumes execution
+ * without re-running already-completed upstream stages.
+ */
+export async function approveAndResumeDagRun(
+  store: HeadraceStore,
+  runId: string,
+  approvalDigest: string,
+  options: Omit<ExecuteDagOptions, "runId" | "store" | "resumeFrom" | "approvedDigests">,
+): Promise<DagExecutionReport> {
+  const existing = store.loadDagRun(runId);
+  if (!existing) {
+    throw new Error(`Persisted DAG run '${runId}' not found.`);
+  }
+  if (existing.status !== "paused_for_approval") {
+    throw new Error(
+      `DAG run '${runId}' is in status '${existing.status}' and is not awaiting human approval.`,
+    );
+  }
+  const pending = existing.outcomes.find((o) => o.status === "awaiting_approval");
+  if (!pending?.approvalDigest) {
+    throw new Error(`DAG run '${runId}' has no pending approval digest.`);
+  }
+  if (pending.approvalDigest !== approvalDigest.trim()) {
+    throw new Error(
+      `Approval digest mismatch for run '${runId}' stage '${pending.nodeId}': expected '${pending.approvalDigest}'.`,
+    );
+  }
+
+  const approvedSet = new Set<string>([...existing.approvedDigests, pending.approvalDigest]);
+  return executeComposedPlan(existing.plan, {
+    ...options,
+    runId: existing.runId,
+    store,
+    resumeFrom: { outcomes: existing.outcomes },
+    approvedDigests: approvedSet,
+  });
 }

@@ -72,7 +72,7 @@ function pathContainsOrEquals(ancestor: string, target: string): boolean {
   return normTarget.startsWith(prefix);
 }
 
-function assertSafeMountPath(rawPath: string, headraceHome?: string): string {
+export function assertSafeMountPath(rawPath: string, headraceHome?: string): string {
   if (!rawPath || rawPath.includes("\0")) {
     throw new Error("Mount path cannot be empty or contain NUL bytes.");
   }

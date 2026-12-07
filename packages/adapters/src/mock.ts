@@ -1,6 +1,11 @@
 import { randomUUID } from "node:crypto";
 import type { AccountRecord, AuthErrorSignal } from "@headrace/core";
-import type { AdapterExecutionResult, CompletionRequest, ProviderAdapter } from "./types.js";
+import type {
+  AdapterExecutionResult,
+  CompletionRequest,
+  CompletionStreamCallbacks,
+  ProviderAdapter,
+} from "./types.js";
 
 export interface MockAdapterOptions {
   /** When false (default), only handles explicit mock accounts without a live baseUrl. */
@@ -67,5 +72,46 @@ export class MockProviderAdapter implements ProviderAdapter {
         },
       },
     };
+  }
+
+  async completeStream(
+    account: AccountRecord,
+    request: CompletionRequest,
+    callbacks: CompletionStreamCallbacks,
+    signal?: AbortSignal,
+  ): Promise<AdapterExecutionResult> {
+    if (signal?.aborted) {
+      return {
+        ok: false,
+        error: {
+          accountId: account.id,
+          provider: account.provider,
+          modelId: request.model,
+          aborted: true,
+          message: "Request aborted by caller.",
+        },
+      };
+    }
+    const res = await this.complete(account, request);
+    if (!res.ok) return res;
+
+    callbacks.onStart?.({ id: res.response.id, model: res.response.model });
+    const parts = res.response.content.match(/.{1,24}/g) ?? [];
+    for (const part of parts) {
+      if (signal?.aborted) {
+        return {
+          ok: false,
+          error: {
+            accountId: account.id,
+            provider: account.provider,
+            modelId: request.model,
+            aborted: true,
+            message: "Stream aborted by caller.",
+          },
+        };
+      }
+      callbacks.onDelta(part);
+    }
+    return res;
   }
 }

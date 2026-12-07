@@ -239,8 +239,15 @@ export async function spawnCliProcess(options: {
   cwd?: string;
   stdinText?: string;
   timeoutMs: number;
+  postExitQuietMs?: number;
+  postExitMaxWaitMs?: number;
   signal?: AbortSignal;
 }): Promise<SpawnCliResult> {
+  const postExitQuietMs = options.postExitQuietMs ?? POST_EXIT_QUIET_MS;
+  const postExitMaxWaitMs = Math.max(
+    postExitQuietMs,
+    options.postExitMaxWaitMs ?? POST_EXIT_MAX_WAIT_MS,
+  );
   if (options.signal?.aborted) {
     return {
       exitCode: null,
@@ -424,8 +431,8 @@ export async function spawnCliProcess(options: {
         if (settled) return;
         const now = Date.now();
         const quietFor = now - lastStdoutAt;
-        if (quietFor >= POST_EXIT_QUIET_MS || now - exitAt >= POST_EXIT_MAX_WAIT_MS) {
-          if (quietFor < POST_EXIT_QUIET_MS) {
+        if (quietFor >= postExitQuietMs || now - exitAt >= postExitMaxWaitMs) {
+          if (quietFor < postExitQuietMs) {
             // Hit the post-exit cap while stdout was still streaming: the payload is incomplete.
             truncated = true;
             stdoutTruncated = true;
@@ -434,11 +441,11 @@ export async function spawnCliProcess(options: {
           settleOk(code);
           return;
         }
-        const untilQuiet = POST_EXIT_QUIET_MS - quietFor;
-        const untilCap = POST_EXIT_MAX_WAIT_MS - (now - exitAt);
+        const untilQuiet = postExitQuietMs - quietFor;
+        const untilCap = postExitMaxWaitMs - (now - exitAt);
         closeGraceTimer = setTimeout(waitForQuiet, Math.max(1, Math.min(untilQuiet, untilCap)));
       };
-      closeGraceTimer = setTimeout(waitForQuiet, POST_EXIT_QUIET_MS);
+      closeGraceTimer = setTimeout(waitForQuiet, postExitQuietMs);
     });
 
     child.once("close", (code) => {

@@ -1,6 +1,7 @@
 export * from "./types.js";
 export * from "./benchmarks.js";
 export * from "./router.js";
+export * from "./ledger.js";
 export * from "./authBroker.js";
 export * from "./vaultLock.js";
 export * from "./pacing.js";

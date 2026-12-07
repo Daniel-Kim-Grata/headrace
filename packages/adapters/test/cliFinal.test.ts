@@ -64,9 +64,16 @@ describe.skipIf(process.platform === "win32")(
         tmpDir,
         "fake-streaming-gemini.mjs",
         `import { spawn } from "node:child_process";
+import fs from "node:fs";
 process.stdout.write('{"response":"');
 spawn(process.execPath, ["-e", ${JSON.stringify(streamer)}], { stdio: ["ignore", "inherit", "inherit"] });
-setTimeout(() => process.exit(0), 50);`,
+// Wait until the grandchild has booted and started streaming before exiting parent.
+const poll = setInterval(() => {
+  if (fs.existsSync(${JSON.stringify(pidFile)})) {
+    clearInterval(poll);
+    setTimeout(() => process.exit(0), 50);
+  }
+}, 20);`,
       );
 
       const raw = await spawnCliProcess({
@@ -97,21 +104,24 @@ setTimeout(() => process.exit(0), 50);`,
       tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-final-timer-"));
       const pidFile = path.join(tmpDir, "quiet-holder.pid");
       pidFiles.push(pidFile);
-      const holder = `require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000);`;
-      const bin = writeBin(
-        tmpDir,
-        "fake-quick-exit.mjs",
-        `import { spawn } from "node:child_process";
-spawn(process.execPath, ["-e", ${JSON.stringify(holder)}], { stdio: ["ignore", "inherit", "inherit"] });
-process.stdout.write("answer\\n", () => process.exit(3));`,
+      // Use /bin/sh rather than nested Node VMs so the primary process exits in <10ms
+      // even under heavy parallel test load, guaranteeing timeoutMs (400ms) fires
+      // strictly AFTER exit and strictly BEFORE the 500ms post-exit quiet window.
+      const bin = path.join(tmpDir, "fake-quick-exit.sh");
+      fs.writeFileSync(
+        bin,
+        `#!/bin/sh\nsleep 30 &\necho $! > ${JSON.stringify(pidFile)}\necho answer\nexit 3\n`,
+        { mode: 0o755 },
       );
-      // Timeout shorter than the 500ms post-exit quiet window, so the timer fires after exit.
-      // (400ms leaves headroom for Node start-up on a loaded machine.)
+      // Give 1.5s headroom for process spawn while still firing strictly inside
+      // the 2.5s post-exit quiet window so this test is immune to parallel CPU load.
       const res = await spawnCliProcess({
         binary: bin,
         args: [],
         env: buildScrubbedCliEnv({}),
-        timeoutMs: 400,
+        timeoutMs: 1_500,
+        postExitQuietMs: 2_500,
+        postExitMaxWaitMs: 4_000,
       });
       expect(res.timedOut).toBe(false);
       // The full answer arrived before exit, so it must not be flagged as cut off.
