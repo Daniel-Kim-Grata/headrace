@@ -210,7 +210,7 @@ console.log(JSON.stringify({ response: "ok" }));`,
         messages: [{ role: "user", content: "hi" }],
       });
       expect(res.ok).toBe(false);
-      if (!res.ok) expect(res.error.code).toBe("account_misconfigured");
+      if (!res.ok) expect(res.error.localCode).toBe("account_misconfigured");
       expect(fs.existsSync(invoked)).toBe(false);
     });
 
@@ -233,7 +233,7 @@ console.log(JSON.stringify({ response: "tool-enabled answer" }));`,
         messages: [{ role: "user", content: "hi" }],
       });
       expect(res.ok).toBe(false);
-      if (!res.ok) expect(res.error.code).toBe("account_misconfigured");
+      if (!res.ok) expect(res.error.localCode).toBe("account_misconfigured");
     });
 
     it("replaces a stale policy by rename (new inode) and passes it via --admin-policy and --policy", () => {

@@ -15,6 +15,7 @@ const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 const MAX_AUDIT_TAIL_BYTES = 512 * 1024; // 512 KiB bounded tail read
 const MAX_LEDGER_TAIL_BYTES = 1024 * 1024; // 1 MiB bounded tail read
+const MAX_LEDGER_LINE_CHARS = 256 * 1024; // a ledger entry is ~400 bytes
 const SAFE_RUN_ID_REGEX = /^[a-zA-Z0-9._-]{1,96}$/;
 
 function assertSafeRunId(runId: string): string {
@@ -295,6 +296,7 @@ export class HeadraceStore {
       // StringDecoder keeps multi-byte UTF-8 sequences split across chunk boundaries intact.
       const decoder = new StringDecoder("utf8");
       let carry = "";
+      let skippingOversizedLine = false;
       let position = 0;
       while (true) {
         const bytesRead = fs.readSync(fd, chunk, 0, chunk.length, position);
@@ -304,13 +306,89 @@ export class HeadraceStore {
         const lines = carry.split("\n");
         carry = lines.pop() ?? "";
         for (const line of lines) {
+          if (skippingOversizedLine) {
+            // This newline ends a previously dropped oversized line; resume after it.
+            skippingOversizedLine = false;
+            continue;
+          }
           const entry = parseLedgerLine(line);
           if (entry) yield entry;
         }
+        if (carry.length > MAX_LEDGER_LINE_CHARS) {
+          // A runaway line with no newline is corrupt; drop it rather than buffer it all.
+          carry = "";
+          skippingOversizedLine = true;
+        }
       }
       carry += decoder.end();
-      const tail = parseLedgerLine(carry);
-      if (tail) yield tail;
+      if (!skippingOversizedLine) {
+        const tail = parseLedgerLine(carry);
+        if (tail) yield tail;
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  /** Current ledger size in bytes (0 if it does not exist). */
+  ledgerSizeBytes(): number {
+    try {
+      const st = fs.lstatSync(this.ledgerPath);
+      return st.isFile() ? st.size : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  /**
+   * Reads complete ledger lines starting at byte `offset`, calling `onEntry` for each valid
+   * entry, and returns the byte offset just after the last complete line. A trailing partial
+   * line is left for the next call; a runaway line longer than the line cap is skipped.
+   */
+  scanLedgerFrom(offset: number, onEntry: (entry: SpilloverLedgerEntry) => void): number {
+    assertNotSymlink(this.ledgerPath);
+    let fd: number;
+    try {
+      fd = fs.openSync(this.ledgerPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return offset;
+      throw err;
+    }
+    try {
+      if (!fs.fstatSync(fd).isFile()) return offset;
+      const chunk = Buffer.alloc(64 * 1024);
+      let committed = Math.max(0, offset); // byte offset after the last fully handled line
+      let pending: Buffer = Buffer.alloc(0); // bytes of the current incomplete line
+      let readPos = committed;
+      let skipping = false;
+      while (true) {
+        const bytesRead = fs.readSync(fd, chunk, 0, chunk.length, readPos);
+        if (bytesRead <= 0) break;
+        readPos += bytesRead;
+        let data = Buffer.concat([pending, chunk.subarray(0, bytesRead)]);
+        let nl = data.indexOf(0x0a);
+        while (nl >= 0) {
+          const lineBytes = data.subarray(0, nl);
+          if (skipping) {
+            skipping = false;
+          } else {
+            // A complete line is valid UTF-8 on its own: "\n" never occurs inside a multi-byte sequence.
+            const entry = parseLedgerLine(lineBytes.toString("utf8"));
+            if (entry) onEntry(entry);
+          }
+          committed += nl + 1;
+          data = data.subarray(nl + 1);
+          nl = data.indexOf(0x0a);
+        }
+        if (data.length > MAX_LEDGER_LINE_CHARS) {
+          committed += data.length;
+          pending = Buffer.alloc(0);
+          skipping = true;
+        } else {
+          pending = Buffer.from(data);
+        }
+      }
+      return committed;
     } finally {
       fs.closeSync(fd);
     }

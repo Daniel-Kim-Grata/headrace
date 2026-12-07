@@ -48,6 +48,12 @@ describe("OpenAI-compatible error envelopes", () => {
     const missingBody = (await missing.json()) as { error: { type: string } };
     expect(missingBody.error.type).toBe("not_found_error");
 
+    const anthropicSub = await fetch(`${gw.url}/v1/messages/count_tokens`);
+    expect(anthropicSub.status).toBe(404);
+    const anthropicBody = (await anthropicSub.json()) as { type: string; error: { type: string } };
+    expect(anthropicBody.type).toBe("error");
+    expect(anthropicBody.error.type).toBe("not_found_error");
+
     const dashboardMissing = await fetch(`${gw.url}/api/does-not-exist`);
     expect(dashboardMissing.status).toBe(404);
     const dashBody = (await dashboardMissing.json()) as { error: unknown };

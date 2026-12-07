@@ -57,11 +57,12 @@ export function classifyProviderError(signal: AuthErrorSignal): ErrorClass {
   const status = signal.httpStatus;
   const text = `${signal.code ?? ""} ${signal.message}`.toLowerCase();
 
-  // 0. Adapter-assigned local codes describe Headrace-side conditions, not provider faults.
-  if (signal.code === "account_misconfigured") {
+  // 0. Local conditions come only from the adapter-set `localCode`, never from the
+  //    upstream-controlled `code`, so a provider cannot dodge penalties by echoing them.
+  if (signal.localCode === "account_misconfigured") {
     return "account_misconfigured";
   }
-  if (signal.code === "empty_response") {
+  if (signal.localCode === "empty_response") {
     return "empty_response";
   }
 
@@ -475,12 +476,31 @@ export class AuthBroker {
     }
 
     if (errorClass === "empty_response") {
+      // Repeated empty answers (e.g. a CLI whose output format changed) must still push the
+      // account out of rotation, but they say nothing about the provider as a whole, so no
+      // provider-outage dampening or reliability cut is applied.
+      c.consecutiveFailures += 1;
+      c.consecutiveSuccesses = 0;
+      const lockedOut =
+        account.health === "disabled" ||
+        account.health === "auth_expired" ||
+        account.health === "throttled_weekly";
+      if (c.consecutiveFailures >= CIRCUIT_FAILURE_THRESHOLD && !lockedOut) {
+        account.health = "circuit_open";
+        if (existingCooldownMs(account) < nowMs + CIRCUIT_OPEN_COOLDOWN_MS) {
+          account.cooldownUntil = new Date(nowMs + CIRCUIT_OPEN_COOLDOWN_MS).toISOString();
+        }
+        account.lastHealthMessage = `Cooling down after ${c.consecutiveFailures} empty answers in a row.`;
+      } else if (c.consecutiveFailures >= 2 && account.health === "healthy") {
+        account.health = "degraded";
+        account.lastHealthMessage = `Degraded after ${c.consecutiveFailures} empty answers in a row.`;
+      }
       return {
         errorClass,
         nextAccountState: account.health,
         action: "failover_immediately",
         consumesTaskAttempt: true,
-        summary: `${account.label} returned no assistant text; rerouting without an outage penalty.`,
+        summary: `${account.label} returned no assistant text; rerouting without a provider-outage penalty.`,
       };
     }
 

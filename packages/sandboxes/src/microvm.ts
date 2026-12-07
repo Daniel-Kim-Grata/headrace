@@ -240,6 +240,8 @@ export function buildMicroVmArgs(
 export async function runMicroVmVerification(
   options: MicroVmRunOptions,
 ): Promise<SandboxExecutionResult> {
+  // Validate before any work so a bad timeout throws consistently across all runners.
+  const timeoutMs900 = resolveSandboxTimeoutMs(options.timeoutSec, 900);
   const timeoutSec = options.timeoutSec ?? 900;
   const instanceName = `headrace-vm-${randomUUID().slice(0, 12)}`;
   const compiled = buildMicroVmArgs(options, instanceName);
@@ -261,7 +263,7 @@ export async function runMicroVmVerification(
       binary: compiled.binary,
       args: compiled.args,
       env,
-      timeoutMs: resolveSandboxTimeoutMs(timeoutSec, 900),
+      timeoutMs: timeoutMs900,
       signal: options.signal,
     });
 

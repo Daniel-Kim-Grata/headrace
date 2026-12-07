@@ -164,7 +164,7 @@ describe("Isolated-vault Codex, Claude, and Gemini CLI adapters", () => {
     expect(badRes.ok).toBe(false);
     if (!badRes.ok) {
       expect(badRes.error.httpStatus).toBe(401);
-      expect(badRes.error.code).toBe("account_misconfigured");
+      expect(badRes.error.localCode).toBe("account_misconfigured");
     }
 
     const geminiAcc: AccountRecord = {

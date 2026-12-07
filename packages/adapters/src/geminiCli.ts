@@ -203,7 +203,7 @@ export class GeminiCliAdapter implements ProviderAdapter {
           accountId: account.id,
           provider: account.provider,
           httpStatus: 401,
-          code: "account_misconfigured",
+          localCode: "account_misconfigured",
           message: err instanceof Error ? err.message : String(err),
         },
       };
@@ -218,7 +218,7 @@ export class GeminiCliAdapter implements ProviderAdapter {
           accountId: account.id,
           provider: account.provider,
           httpStatus: 500,
-          code: "account_misconfigured",
+          localCode: "account_misconfigured",
           message: policyBlocker,
         },
       };
@@ -234,7 +234,7 @@ export class GeminiCliAdapter implements ProviderAdapter {
           accountId: account.id,
           provider: account.provider,
           httpStatus: 500,
-          code: "account_misconfigured",
+          localCode: "account_misconfigured",
           message: `Could not write Gemini tool policy: ${err instanceof Error ? err.message : String(err)}`,
         },
       };
@@ -265,7 +265,7 @@ export class GeminiCliAdapter implements ProviderAdapter {
             accountId: account.id,
             provider: account.provider,
             httpStatus: 500,
-            code: "account_misconfigured",
+            localCode: "account_misconfigured",
             modelId: safeModel,
             message:
               "Gemini CLI did not load Headrace's deny-all tool policy; refusing the response.",
@@ -322,7 +322,7 @@ export class GeminiCliAdapter implements ProviderAdapter {
             accountId: account.id,
             provider: account.provider,
             httpStatus: 502,
-            code: "empty_response",
+            localCode: "empty_response",
             modelId: safeModel,
             message: "Gemini CLI exited without producing a response.",
           },
@@ -373,7 +373,7 @@ export class GeminiCliAdapter implements ProviderAdapter {
             accountId: account.id,
             provider: account.provider,
             httpStatus: 502,
-            code: "empty_response",
+            localCode: "empty_response",
             modelId: safeModel,
             message: "Gemini CLI produced no assistant response.",
           },

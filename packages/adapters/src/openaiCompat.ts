@@ -159,7 +159,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
           accountId: account.id,
           provider: account.provider,
           httpStatus: 401,
-          code: "account_misconfigured",
+          localCode: "account_misconfigured",
           message: "Missing baseUrl for OpenAI-compatible account.",
         },
       };
@@ -175,7 +175,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
           accountId: account.id,
           provider: account.provider,
           httpStatus: 401,
-          code: "account_misconfigured",
+          localCode: "account_misconfigured",
           message: err instanceof Error ? err.message : "Invalid baseUrl.",
         },
       };
@@ -339,7 +339,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
           accountId: account.id,
           provider: account.provider,
           httpStatus: 401,
-          code: "account_misconfigured",
+          localCode: "account_misconfigured",
           message: "Missing baseUrl for OpenAI-compatible account.",
         },
       };
@@ -355,7 +355,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
           accountId: account.id,
           provider: account.provider,
           httpStatus: 401,
-          code: "account_misconfigured",
+          localCode: "account_misconfigured",
           message: err instanceof Error ? err.message : "Invalid baseUrl.",
         },
       };
@@ -742,12 +742,15 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
         };
       }
       if (timeoutReason) {
+        // No first response is treated like a network failure (e.g. a local model still
+        // loading); a stall or overrun after streaming began is an upstream fault (504).
+        const midStream = !timeoutReason.startsWith("no response");
         return {
           ok: false,
           error: {
             accountId: account.id,
             provider: account.provider,
-            httpStatus: 504,
+            ...(midStream ? { httpStatus: 504 } : {}),
             modelId: request.model,
             message: `Upstream stream timed out from ${safeLogUrl}: ${timeoutReason}.`,
           },

@@ -28,7 +28,7 @@ describe("Local-condition error classes", () => {
         accountId: "a",
         provider: "google",
         httpStatus: 500,
-        code: "account_misconfigured",
+        localCode: "account_misconfigured",
         message: "system policies override the deny-all policy",
       }),
     ).toBe("account_misconfigured");
@@ -37,10 +37,29 @@ describe("Local-condition error classes", () => {
         accountId: "a",
         provider: "openai",
         httpStatus: 502,
-        code: "empty_response",
+        localCode: "empty_response",
         message: "Codex CLI produced no assistant response.",
       }),
     ).toBe("empty_response");
+    // An upstream-supplied `code` with the same text is untrusted and changes nothing.
+    expect(
+      classifyProviderError({
+        accountId: "a",
+        provider: "openai",
+        httpStatus: 500,
+        code: "empty_response",
+        message: "x",
+      }),
+    ).toBe("provider_outage");
+    expect(
+      classifyProviderError({
+        accountId: "a",
+        provider: "openai",
+        httpStatus: 401,
+        code: "account_misconfigured",
+        message: "x",
+      }),
+    ).toBe("auth_expired");
     // Without the code, a 502 is still a provider outage.
     expect(
       classifyProviderError({ accountId: "a", provider: "openai", httpStatus: 502, message: "x" }),
@@ -57,7 +76,7 @@ describe("Local-condition error classes", () => {
           accountId: acc.id,
           provider: acc.provider,
           httpStatus: 500,
-          code: "account_misconfigured",
+          localCode: "account_misconfigured",
           message: "bad local config",
         },
         NOW,
@@ -70,7 +89,7 @@ describe("Local-condition error classes", () => {
           accountId: acc.id,
           provider: acc.provider,
           httpStatus: 502,
-          code: "empty_response",
+          localCode: "empty_response",
           message: "no assistant text",
         },
         NOW,
@@ -80,7 +99,34 @@ describe("Local-condition error classes", () => {
     }
     // Misconfiguration cools the account down, but there is no reliability cut or outage signal.
     expect(acc.health).toBe("circuit_open");
-    expect(acc.lastHealthMessage).toMatch(/misconfigured/i);
+    expect(acc.reliabilityScore).toBe(0.9);
+    expect(broker.getProviderHealthMultipliers(NOW)[acc.provider]).toBeUndefined();
+  });
+
+  it("takes an account that keeps returning empty answers out of rotation", () => {
+    const broker = new AuthBroker();
+    const acc = account();
+    const empty = () =>
+      broker.recordError(
+        acc,
+        {
+          accountId: acc.id,
+          provider: acc.provider,
+          httpStatus: 502,
+          localCode: "empty_response",
+          message: "no assistant text",
+        },
+        NOW,
+      );
+    empty();
+    expect(acc.health).toBe("healthy");
+    empty();
+    expect(acc.health).toBe("degraded");
+    empty();
+    empty();
+    expect(acc.health).toBe("circuit_open");
+    expect(acc.cooldownUntil).toBeDefined();
+    // Still no provider-wide dampening or reliability cut.
     expect(acc.reliabilityScore).toBe(0.9);
     expect(broker.getProviderHealthMultipliers(NOW)[acc.provider]).toBeUndefined();
   });

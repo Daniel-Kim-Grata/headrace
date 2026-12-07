@@ -77,6 +77,19 @@ describe("Streaming deadlines and premature end", () => {
     }
   });
 
+  it("treats a missing first response as a network failure, not a provider outage", async () => {
+    const account = await serve(() => {
+      // never send headers
+    });
+    const adapter = new OpenAICompatibleAdapter({ timeoutMs: 200 });
+    const res = await adapter.completeStream(account, request, { onDelta: () => {} });
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error.httpStatus).toBeUndefined();
+      expect(res.error.message).toMatch(/no response/);
+    }
+  });
+
   it("enforces the total stream duration cap", async () => {
     const account = await serve((_req, res) => {
       res.writeHead(200, { "content-type": "text/event-stream" });

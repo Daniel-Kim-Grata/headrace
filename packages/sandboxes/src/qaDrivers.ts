@@ -243,6 +243,8 @@ export interface RunPlaywrightQaOptions {
 export async function runPlaywrightQa(
   options: RunPlaywrightQaOptions,
 ): Promise<SandboxExecutionResult> {
+  // Validate before any work so a bad timeout throws consistently across all runners.
+  const timeoutMs300 = resolveSandboxTimeoutMs(options.timeoutSec, 300);
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-t3-playwright-"));
   const tempHome = path.join(tmpRoot, "home");
   const outDir = path.join(tmpRoot, "out");
@@ -271,7 +273,7 @@ export async function runPlaywrightQa(
         args,
         cwd: options.cwd ? path.resolve(options.cwd) : undefined,
         env: buildIsolatedQaEnv(tempHome, plan.env),
-        timeoutMs: resolveSandboxTimeoutMs(options.timeoutSec, 300),
+        timeoutMs: timeoutMs300,
         signal: options.signal,
       });
       exitCode = proc.exitCode;
@@ -335,6 +337,8 @@ export interface RunMobileQaOptions {
  * SHA-256 verified QA Evidence Pack with JUnit report artifacts.
  */
 export async function runMobileQa(options: RunMobileQaOptions): Promise<SandboxExecutionResult> {
+  // Validate before any work so a bad timeout throws consistently across all runners.
+  const timeoutMs600 = resolveSandboxTimeoutMs(options.timeoutSec, 600);
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-t4-mobile-"));
   const tempHome = path.join(tmpRoot, "home");
   const outDir = path.join(tmpRoot, "out");
@@ -362,7 +366,7 @@ export async function runMobileQa(options: RunMobileQaOptions): Promise<SandboxE
         binary,
         args,
         env: buildIsolatedQaEnv(tempHome, plan.env),
-        timeoutMs: resolveSandboxTimeoutMs(options.timeoutSec, 600),
+        timeoutMs: timeoutMs600,
         signal: options.signal,
       });
       exitCode = proc.exitCode;
@@ -426,6 +430,8 @@ export interface RunCreativeSensoryOptions {
 export async function runCreativeSensoryCheck(
   options: RunCreativeSensoryOptions,
 ): Promise<SandboxExecutionResult> {
+  // Validate before any work so a bad timeout throws consistently across all runners.
+  const timeoutMs180 = resolveSandboxTimeoutMs(options.timeoutSec, 180);
   const resolvedInput = assertLocalMediaFilePath(options.inputVideoPath, "inputVideoPath");
   const inputStat = fs.lstatSync(resolvedInput);
   if (inputStat.isSymbolicLink() || !inputStat.isFile()) {
@@ -458,7 +464,7 @@ export async function runCreativeSensoryCheck(
         binary,
         args,
         env: buildIsolatedQaEnv(tempHome, {}),
-        timeoutMs: (options.timeoutSec ?? 180) * 1000,
+        timeoutMs: timeoutMs180,
         signal: options.signal,
       });
       exitCode = proc.exitCode;

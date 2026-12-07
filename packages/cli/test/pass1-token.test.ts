@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -39,5 +40,10 @@ describe.skipIf(process.platform === "win32")("readGatewayTokenFile", () => {
     expect(() => readGatewayTokenFile(link)).toThrow();
 
     expect(() => readGatewayTokenFile(tmpDir)).toThrow(/regular file/);
+
+    // A FIFO must be rejected immediately rather than block `headrace serve` forever.
+    const fifo = path.join(tmpDir, "token.fifo");
+    execFileSync("mkfifo", ["-m", "600", fifo]);
+    expect(() => readGatewayTokenFile(fifo)).toThrow(/regular file/);
   });
 });

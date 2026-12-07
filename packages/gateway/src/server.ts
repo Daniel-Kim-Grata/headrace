@@ -33,7 +33,7 @@ import {
   routeTask,
   scanStalledSessions,
   summarizePoolSpillover,
-  summarizeSpilloverLedger,
+  summarizeStoreLedger,
 } from "@headrace/core";
 import { renderDashboardHtml } from "./dashboard.js";
 import { handleMcpJsonRpcRequest, projectSafeComposedPlan } from "./mcp.js";
@@ -1121,7 +1121,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     let isOpenAiPath = false;
     try {
       const url = new URL(req.url ?? "/", `http://${formatHostForUrl(host)}:${actualPort}`);
-      isAnthropicPath = url.pathname === "/v1/messages";
+      isAnthropicPath = url.pathname === "/v1/messages" || url.pathname.startsWith("/v1/messages/");
       isOpenAiPath = url.pathname.startsWith("/v1/") && !isAnthropicPath;
 
       assertLoopbackAndOriginSafety(req, host, actualPort, authToken);
@@ -1229,7 +1229,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       }
 
       if (method === "GET" && url.pathname === "/api/savings") {
-        sendJson(res, 200, summarizeSpilloverLedger(store.iterateLedgerEntries(), nowMs));
+        sendJson(res, 200, summarizeStoreLedger(store, nowMs));
         return;
       }
 
@@ -1530,6 +1530,13 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         return;
       }
 
+      if (isAnthropicPath) {
+        sendJson(res, 404, {
+          type: "error",
+          error: { type: "not_found_error", message: `Not found: ${method} ${url.pathname}` },
+        });
+        return;
+      }
       if (isOpenAiPath) {
         sendJson(res, 404, {
           error: { message: `Not found: ${method} ${url.pathname}`, type: "not_found_error" },

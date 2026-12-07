@@ -27,6 +27,8 @@ export interface WorktreeCheckOptions {
 export async function runWorktreeCheck(
   options: WorktreeCheckOptions,
 ): Promise<SandboxExecutionResult> {
+  // Validate before any work so a bad timeout throws consistently across all runners.
+  const timeoutMs300 = resolveSandboxTimeoutMs(options.timeoutSec, 300);
   if (!Array.isArray(options.command) || options.command.length === 0) {
     throw new Error("Worktree check requires a non-empty command array.");
   }
@@ -64,7 +66,7 @@ export async function runWorktreeCheck(
       args,
       cwd: resolvedCwd,
       env,
-      timeoutMs: resolveSandboxTimeoutMs(options.timeoutSec, 300),
+      timeoutMs: timeoutMs300,
       signal: options.signal,
     });
 

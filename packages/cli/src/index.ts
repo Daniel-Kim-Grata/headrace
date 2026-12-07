@@ -26,7 +26,7 @@ import {
   routeTask,
   scanStalledSessions,
   summarizePoolSpillover,
-  summarizeSpilloverLedger,
+  summarizeStoreLedger,
 } from "@headrace/core";
 import { startGateway } from "@headrace/gateway";
 import {
@@ -53,13 +53,18 @@ const DEFAULT_IO: CliIo = {
   stderr: (line) => console.error(line),
 };
 
-const BOOLEAN_FLAGS = new Set(["json", "help", "zero-retention", "run", "dry-run"]);
+const BOOLEAN_FLAGS = new Set(["json", "help", "zero-retention", "run", "dry-run", "force"]);
 /**
  * Reads a gateway token from a file (first line, trimmed). Refuses symlinks, non-regular
  * files, empty tokens, and files readable by group/other on POSIX systems.
  */
 export function readGatewayTokenFile(filePath: string): string {
-  const fd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  // O_NONBLOCK: a FIFO (or other special file) must not hang `headrace serve` at startup;
+  // it is rejected below as not a regular file.
+  const fd = fs.openSync(
+    filePath,
+    fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
+  );
   try {
     const st = fs.fstatSync(fd);
     if (!st.isFile()) {
@@ -324,7 +329,7 @@ Usage:
                             [--zero-retention] [--run] [--json]
       Run Auto-Composer to generate (or with --run, execute & persist) a multi-model DAG.
 
-  headrace runs <list|show <runId>|approve <runId> --digest <sha256>> [--home <dir>] [--json]
+  headrace runs <list|show <runId>|approve <runId> --digest <sha256>|resume <runId> [--force]> [--home <dir>] [--json]
       Inspect persisted DAG runs and resume runs paused at SHA-256 human approval gates.
 
   headrace verify [--tier 0|1|2|3|4|5] [--cwd <dir>] [--image <oci-image>] [--runtime gvisor|tart|firecracker]
@@ -748,6 +753,9 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           io.stdout(`    Error: ${o.error}`);
         }
       }
+      if (report.status === "failed") {
+        io.stdout(`  Resume later with: headrace runs resume ${report.runId}`);
+      }
       return report.status === "failed" ? 1 : 0;
     }
 
@@ -971,6 +979,9 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           io.stdout(JSON.stringify(report, null, 2));
         } else {
           io.stdout(`Resumed DAG RUN ${report.runId} — status: ${report.status.toUpperCase()}`);
+          if (report.status === "failed") {
+            io.stdout(`  Resume later with: headrace runs resume ${report.runId}`);
+          }
           for (const o of report.outcomes) {
             io.stdout(
               `  • ${o.nodeId}: ${o.status}${o.accountId ? ` (${o.accountId}/${o.modelId})` : ""}`,
@@ -994,12 +1005,20 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       const adapters = new AdapterRegistry(undefined, { headraceHome: homeOverride });
       try {
         const report = await withSigintAbort((signal) =>
-          resumeDagRun(store, runId, { accounts: pool, adapters, signal }),
+          resumeDagRun(store, runId, {
+            accounts: pool,
+            adapters,
+            signal,
+            force: flags.force === true,
+          }),
         );
         if (asJson) {
           io.stdout(JSON.stringify(report, null, 2));
         } else {
           io.stdout(`Resumed DAG RUN ${report.runId} — status: ${report.status.toUpperCase()}`);
+          if (report.status === "failed") {
+            io.stdout(`  Resume later with: headrace runs resume ${report.runId}`);
+          }
           for (const o of report.outcomes) {
             io.stdout(
               `  • ${o.nodeId}: ${o.status}${o.accountId ? ` (${o.accountId}/${o.modelId})` : ""}`,
@@ -1023,7 +1042,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
   }
 
   if (cmd === "savings") {
-    const summary = summarizeSpilloverLedger(store.iterateLedgerEntries(), nowMs);
+    const summary = summarizeStoreLedger(store, nowMs);
     if (asJson) {
       io.stdout(JSON.stringify(summary, null, 2));
       return 0;

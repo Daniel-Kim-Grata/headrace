@@ -13,6 +13,7 @@ import {
   type TaskClass,
   type TrustTier,
   UNAVAILABLE_HEALTH_STATES,
+  acquireVaultLock,
   buildSpilloverLedgerEntry,
   effectiveHealthState,
   resolveHeadraceHome,
@@ -146,6 +147,14 @@ function sendJson(res: ServerResponse, statusCode: number, body: unknown): void 
 export async function startSandboxBrokerProxy(
   options: SandboxBrokerProxyOptions,
 ): Promise<RunningSandboxBrokerProxy> {
+  const maxRequests = options.maxRequests ?? 50;
+  if (!Number.isInteger(maxRequests) || maxRequests < 1) {
+    // A non-integer (e.g. NaN from Number("abc")) would make every budget check false and
+    // silently remove the limit, so reject it instead of clamping.
+    throw new Error(
+      `Invalid broker maxRequests: ${String(options.maxRequests)} (must be a positive integer).`,
+    );
+  }
   const headraceHome = resolveHeadraceHome(options.headraceHome);
   const runDir = path.join(headraceHome, "run");
   const socketPath =
@@ -169,7 +178,33 @@ export async function startSandboxBrokerProxy(
     } catch {
       // Ignore on filesystems without POSIX chmod.
     }
+  } else if (process.platform !== "win32") {
+    // A caller-supplied directory must already be private: another user who can write it
+    // could swap the socket between creation and chmod.
+    const st = fs.lstatSync(socketParent);
+    const ownedByUs = typeof process.getuid !== "function" || st.uid === process.getuid();
+    if (!ownedByUs || (st.mode & 0o022) !== 0) {
+      throw new Error(
+        `Broker socket directory '${socketParent}' must be owned by the current user and not group/other-writable.`,
+      );
+    }
   }
+
+  // Hold a start lock from the liveness probe until the new socket is bound, so two brokers
+  // starting on the same path cannot both treat it as stale and orphan one another.
+  const startLock = await acquireVaultLock(socketParent, `${path.basename(socketPath)}.start`, {
+    timeoutMs: 10_000,
+  });
+  let startLockReleased = false;
+  const releaseStartLock = () => {
+    if (startLockReleased) return;
+    startLockReleased = true;
+    try {
+      startLock.release();
+    } catch {
+      // Stale reclamation will clean up.
+    }
+  };
 
   let existingSocket = false;
   try {
@@ -187,27 +222,36 @@ export async function startSandboxBrokerProxy(
     // Only replace a stale socket; never steal one that a live broker is still serving.
     const live = await new Promise<boolean>((resolve) => {
       const probe = net.connect(socketPath);
+      const timer = setTimeout(() => {
+        // No answer in time: assume a busy live broker rather than steal its socket.
+        probe.destroy();
+        resolve(true);
+      }, 1_000);
       probe.once("connect", () => {
+        clearTimeout(timer);
         probe.destroy();
         resolve(true);
       });
-      probe.once("error", () => resolve(false));
+      probe.once("error", (err: NodeJS.ErrnoException) => {
+        clearTimeout(timer);
+        // Only a refused/missing endpoint proves the socket is stale; anything else
+        // (e.g. EAGAIN on a full backlog) may be a live broker.
+        resolve(!(err.code === "ECONNREFUSED" || err.code === "ENOENT"));
+      });
     });
     if (live) {
+      releaseStartLock();
       throw new Error(`Broker socket '${socketPath}' is already in use by a running broker.`);
     }
-    fs.unlinkSync(socketPath);
+    try {
+      fs.unlinkSync(socketPath);
+    } catch (err) {
+      releaseStartLock();
+      throw err;
+    }
   }
 
   const sandboxToken = randomBytes(24).toString("hex");
-  const maxRequests = options.maxRequests ?? 50;
-  if (!Number.isInteger(maxRequests) || maxRequests < 1) {
-    // A non-integer (e.g. NaN from Number("abc")) would make every budget check false and
-    // silently remove the limit, so reject it instead of clamping.
-    throw new Error(
-      `Invalid broker maxRequests: ${String(options.maxRequests)} (must be a positive integer).`,
-    );
-  }
   const authBroker = options.authBroker ?? new AuthBroker();
   const pacer = options.pacer ?? new RequestPacer();
   const nowFn = options.nowMs ?? (() => Date.now());
@@ -478,19 +522,23 @@ export async function startSandboxBrokerProxy(
     }
   });
 
-  await new Promise<void>((resolve, reject) => {
-    const onError = (err: Error) => reject(err);
-    server.once("error", onError);
-    server.listen(socketPath, () => {
-      server.off("error", onError);
-      resolve();
-    });
-  });
-
   try {
-    fs.chmodSync(socketPath, 0o600);
-  } catch {
-    // Ignore on filesystems without POSIX chmod.
+    await new Promise<void>((resolve, reject) => {
+      const onError = (err: Error) => reject(err);
+      server.once("error", onError);
+      server.listen(socketPath, () => {
+        server.off("error", onError);
+        resolve();
+      });
+    });
+
+    try {
+      fs.chmodSync(socketPath, 0o600);
+    } catch {
+      // Ignore on filesystems without POSIX chmod.
+    }
+  } finally {
+    releaseStartLock();
   }
 
   let closePromise: Promise<void> | null = null;

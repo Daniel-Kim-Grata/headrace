@@ -15,7 +15,7 @@ import {
   computeAccountSpilloverUrgency,
   routeTask,
   summarizePoolSpillover,
-  summarizeSpilloverLedger,
+  summarizeStoreLedger,
 } from "@headrace/core";
 
 export interface McpToolDefinition {
@@ -182,12 +182,12 @@ export function projectSafeComposedPlan(plan: ComposedPlan): ComposedPlan {
   };
 }
 
-/** MCP protocol revisions this server speaks, newest first. */
-export const SUPPORTED_MCP_PROTOCOL_VERSIONS: readonly string[] = [
-  "2025-06-18",
-  "2025-03-26",
-  "2024-11-05",
-];
+/**
+ * MCP protocol revisions this server implements, newest first. Only 2025-06-18 is listed:
+ * 2025-03-26 also requires JSON-RPC batches and 2024-11-05 used the older HTTP+SSE transport,
+ * neither of which this endpoint provides.
+ */
+export const SUPPORTED_MCP_PROTOCOL_VERSIONS: readonly string[] = ["2025-06-18"];
 
 /**
  * Handles a single JSON-RPC 2.0 Streamable-HTTP MCP request (`initialize`,
@@ -420,7 +420,7 @@ export function handleMcpJsonRpcRequest(
           })),
         };
       } else if (toolName === "headrace_spillover_savings") {
-        payload = summarizeSpilloverLedger(ctx.store.iterateLedgerEntries(), ctx.nowMs);
+        payload = summarizeStoreLedger(ctx.store, ctx.nowMs);
       } else {
         return {
           statusCode: 200,

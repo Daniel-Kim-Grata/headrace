@@ -254,7 +254,13 @@ export interface AuthErrorSignal {
   accountId: string;
   provider: ProviderKind;
   httpStatus?: number;
+  /** Provider-supplied error code (may come from untrusted upstream bodies). */
   code?: string;
+  /**
+   * Headrace-side condition, set only by Headrace's own adapters and never copied from an
+   * upstream response, so a provider cannot use it to avoid failure penalties.
+   */
+  localCode?: "account_misconfigured" | "empty_response";
   message: string;
   modelId?: string;
   retryAfterMs?: number;

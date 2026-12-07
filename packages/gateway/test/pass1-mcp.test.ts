@@ -51,7 +51,7 @@ describe("MCP Streamable HTTP conformance", () => {
     }
   });
 
-  it("negotiates the protocol version during initialize", async () => {
+  it("answers initialize with the single protocol revision it implements", async () => {
     const g = await start();
     const known = await post(g.url, {
       jsonrpc: "2.0",
@@ -65,7 +65,7 @@ describe("MCP Streamable HTTP conformance", () => {
     });
     expect(
       ((await known.json()) as { result: { protocolVersion: string } }).result.protocolVersion,
-    ).toBe("2025-03-26");
+    ).toBe("2025-06-18");
     const unknown = await post(g.url, {
       jsonrpc: "2.0",
       id: 2,

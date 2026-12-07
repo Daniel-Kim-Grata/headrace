@@ -10,6 +10,7 @@ import {
   type PersistedDagRun,
   RequestPacer,
   UNAVAILABLE_HEALTH_STATES,
+  VaultLockTimeoutError,
   buildSpilloverLedgerEntry,
   computeBurstHeadroomScore,
   computeTopologicalDepths,
@@ -497,7 +498,7 @@ export async function approveAndResumeDagRun(
   approvalDigest: string,
   options: Omit<ExecuteDagOptions, "runId" | "store" | "resumeFrom" | "approvedDigests">,
 ): Promise<DagExecutionReport> {
-  return withVaultLock(store.locksDir, `dag-run-${runId}`, async () => {
+  return withRunLock(store, runId, async () => {
     const existing = store.loadDagRun(runId);
     if (!existing) {
       throw new Error(`Persisted DAG run '${runId}' not found.`);
@@ -529,6 +530,36 @@ export async function approveAndResumeDagRun(
   });
 }
 
+/** Run IDs currently executing in this process (guards same-process double execution). */
+const activeRunIds = new Set<string>();
+
+/**
+ * Run locks must outlive long runs: a holder's lock is only reclaimed early when its PID is
+ * dead (vaultLock's dead-PID check), never merely because the run has taken a while.
+ */
+const RUN_LOCK_OPTIONS = { staleMs: 7 * 24 * 60 * 60 * 1000 };
+
+async function withRunLock<T>(
+  store: HeadraceStore,
+  runId: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  if (activeRunIds.has(runId)) {
+    throw new Error(`DAG run '${runId}' is already executing in this process.`);
+  }
+  activeRunIds.add(runId);
+  try {
+    return await withVaultLock(store.locksDir, `dag-run-${runId}`, fn, RUN_LOCK_OPTIONS);
+  } catch (err) {
+    if (err instanceof VaultLockTimeoutError) {
+      throw new Error(`DAG run '${runId}' is locked by another Headrace process; try again later.`);
+    }
+    throw err;
+  } finally {
+    activeRunIds.delete(runId);
+  }
+}
+
 function isLocalPidAlive(pid: number | undefined): boolean {
   if (!pid || !Number.isInteger(pid) || pid <= 0) return false;
   try {
@@ -549,9 +580,7 @@ export async function startPersistedDagRun(
   options: Omit<ExecuteDagOptions, "runId" | "store" | "resumeFrom" | "createdAt">,
 ): Promise<DagExecutionReport> {
   const runId = `dag-${randomUUID().slice(0, 10)}`;
-  return withVaultLock(store.locksDir, `dag-run-${runId}`, () =>
-    executeComposedPlan(plan, { ...options, runId, store }),
-  );
+  return withRunLock(store, runId, () => executeComposedPlan(plan, { ...options, runId, store }));
 }
 
 /**
@@ -565,9 +594,16 @@ export async function resumeDagRun(
   options: Omit<
     ExecuteDagOptions,
     "runId" | "store" | "resumeFrom" | "approvedDigests" | "createdAt"
-  >,
+  > & {
+    /**
+     * Resume even if the recorded owner PID looks alive (e.g. the PID was reused after a
+     * crash). The run lock still prevents concurrent execution by live Headrace processes.
+     */
+    force?: boolean;
+  },
 ): Promise<DagExecutionReport> {
-  return withVaultLock(store.locksDir, `dag-run-${runId}`, async () => {
+  const { force, ...execOptions } = options;
+  return withRunLock(store, runId, async () => {
     const existing = store.loadDagRun(runId);
     if (!existing) {
       throw new Error(`Persisted DAG run '${runId}' not found.`);
@@ -581,16 +617,17 @@ export async function resumeDagRun(
       );
     }
     if (
+      !force &&
       existing.status === "running" &&
       existing.ownerPid !== process.pid &&
       isLocalPidAlive(existing.ownerPid)
     ) {
       throw new Error(
-        `DAG run '${runId}' is still running in process ${existing.ownerPid}; not resuming it twice.`,
+        `DAG run '${runId}' is still running in process ${existing.ownerPid}; not resuming it twice. If that process is gone (PID reused), pass --force.`,
       );
     }
     return executeComposedPlan(existing.plan, {
-      ...options,
+      ...execOptions,
       runId: existing.runId,
       store,
       createdAt: existing.createdAt,
