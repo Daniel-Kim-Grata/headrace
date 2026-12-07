@@ -1,6 +1,7 @@
 import { createDemoPool } from "@headrace/core";
 import { describe, expect, it } from "vitest";
 import {
+  AdapterRegistry,
   OpenAICompatibleAdapter,
   parseCliQuotaPayload,
   parseHttpRateLimitHeaders,
@@ -65,8 +66,13 @@ describe("Provider adapters & zero-burn quota parsers", () => {
   });
 
   it("executes OpenAI-compatible HTTP calls and captures rate-limit snapshots", async () => {
-    const account = createDemoPool(NOW).find((a) => a.id === "openrouter-payg");
-    if (!account) throw new Error("Missing openrouter-payg demo account");
+    const base = createDemoPool(NOW).find((a) => a.id === "enterprise-zdr-1");
+    if (!base) throw new Error("Missing enterprise-zdr-1 demo account");
+    const account = {
+      ...base,
+      baseUrl: "https://openrouter.ai/api/v1",
+      apiKeyEnvVar: "OPENROUTER_API_KEY",
+    };
     process.env.OPENROUTER_API_KEY = "test-placeholder-key";
 
     const fakeFetch: typeof fetch = async () =>
@@ -141,5 +147,26 @@ describe("Provider adapters & zero-burn quota parsers", () => {
     );
     expect(validateUpstreamBaseUrl("http://127.0.0.1:11434/v1").hostname).toBe("127.0.0.1");
     expect(validateUpstreamBaseUrl("https://openrouter.ai/api/v1").protocol).toBe("https:");
+  });
+
+  it("never falls through to MockProviderAdapter when an HTTP account is missing its API key", async () => {
+    const baseAcc = createDemoPool(NOW)[4];
+    if (!baseAcc) throw new Error("Missing demo account");
+    const httpAccount = {
+      ...baseAcc,
+      baseUrl: "https://api.openai.com/v1",
+      apiKeyEnvVar: "HEADRACE_UNSET_TEST_KEY",
+    };
+    Reflect.deleteProperty(process.env, "HEADRACE_UNSET_TEST_KEY");
+
+    const registry = new AdapterRegistry();
+    const res = await registry.complete(httpAccount, {
+      model: "gpt-5.3-codex",
+      messages: [{ role: "user", content: "hello" }],
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error.httpStatus).toBe(401);
+    }
   });
 });

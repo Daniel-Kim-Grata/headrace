@@ -2,18 +2,29 @@ import { randomUUID } from "node:crypto";
 import type { AccountRecord, AuthErrorSignal } from "@headrace/core";
 import type { AdapterExecutionResult, CompletionRequest, ProviderAdapter } from "./types.js";
 
+export interface MockAdapterOptions {
+  /** When false (default), only handles explicit mock accounts without a live baseUrl. */
+  allowAll?: boolean;
+}
+
 /**
  * Deterministic local/demo adapter supporting scripted fault injection per account.
- * Allows full end-to-end testing of multi-account failover, quota draining, and
- * OpenAI-compatible gateway behavior without spending live tokens.
+ * By default only matches explicit mock accounts (`quota.source === "mock"` with no `baseUrl`)
+ * so real configured accounts fail closed instead of receiving fabricated demo text.
  */
 export class MockProviderAdapter implements ProviderAdapter {
   readonly name = "mock";
+  private readonly allowAll: boolean;
   private readonly scriptedFaults = new Map<string, AuthErrorSignal[]>();
   public readonly callLog: Array<{ accountId: string; model: string }> = [];
 
-  supports(_account: AccountRecord): boolean {
-    return true;
+  constructor(options: MockAdapterOptions = {}) {
+    this.allowAll = options.allowAll === true;
+  }
+
+  supports(account: AccountRecord): boolean {
+    if (this.allowAll) return true;
+    return account.quota.source === "mock" && !account.baseUrl;
   }
 
   injectFault(accountId: string, error: Omit<AuthErrorSignal, "accountId">): void {

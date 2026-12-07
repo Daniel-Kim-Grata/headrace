@@ -72,7 +72,7 @@ codex-pro-2        openai      chatgpt-pro  100% ██████  2d 18h    2
 gemini-pro-1       google      ai-pro        92% █████▌  2d 04h    2.97x!!   95%     healthy
 claude-max-1       anthropic   claude-max    38% ██▎     5d 12h    0.48x     72%     healthy
 codex-pro-1        openai      chatgpt-pro   84% █████   6d 16h    0.88x     14%     throttled_burst
-openrouter-payg    openrouter  api-payg      ∞   PAYG    —         0.00x     100%    healthy
+enterprise-zdr-1   openai      api_payg      —         0.00x     100%    healthy
 ```
 
 ### 2. Explain an intelligent routing decision

@@ -226,8 +226,17 @@ export class AuthBroker {
     const promise = Promise.resolve()
       .then(() => refreshFn())
       .then((result): RefreshResult => {
+        const currentState = account.health;
         if (result.refreshed) {
-          if (PRESERVE_ON_REFRESH_STATES.has(previousState)) {
+          if (currentState === "disabled" || previousState === "disabled") {
+            account.health = "disabled";
+          } else if (
+            currentState !== "auth_refreshing" &&
+            PRESERVE_ON_REFRESH_STATES.has(currentState)
+          ) {
+            // Preserve newer lockouts/degradations recorded while refresh was in flight.
+            account.health = currentState;
+          } else if (PRESERVE_ON_REFRESH_STATES.has(previousState)) {
             account.health = previousState;
           } else {
             account.health = "healthy";
@@ -238,7 +247,10 @@ export class AuthBroker {
           account.tokenExpiresAt = result.tokenExpiresAt ?? account.tokenExpiresAt;
           account.lastHealthMessage = "OAuth session refreshed cleanly.";
         } else {
-          account.health = previousState === "disabled" ? "disabled" : "auth_expired";
+          account.health =
+            currentState === "disabled" || previousState === "disabled"
+              ? "disabled"
+              : "auth_expired";
           account.lastHealthMessage =
             result.errorMessage ?? "Token refresh rejected; manual re-authentication required.";
         }
@@ -246,7 +258,10 @@ export class AuthBroker {
       })
       .catch((err): RefreshResult => {
         const message = err instanceof Error ? err.message : String(err);
-        account.health = previousState === "disabled" ? "disabled" : "auth_expired";
+        account.health =
+          account.health === "disabled" || previousState === "disabled"
+            ? "disabled"
+            : "auth_expired";
         account.lastHealthMessage = `Token refresh threw: ${message}`;
         return { refreshed: false, errorMessage: message };
       })
@@ -303,7 +318,7 @@ export class AuthBroker {
     return transitions;
   }
 
-  recordSuccess(account: AccountRecord): void {
+  recordSuccess(account: AccountRecord, nowMs = Date.now()): void {
     const c = this.getCounters(account.id);
     c.consecutiveFailures = 0;
     c.consecutiveSuccesses += 1;
@@ -312,11 +327,15 @@ export class AuthBroker {
       Math.round((account.reliabilityScore * 0.85 + 0.15) * 1000) / 1000,
     );
 
-    if (account.health === "throttled_burst" || account.health === "throttled_weekly") {
+    const activeLockout = existingCooldownMs(account) > nowMs;
+    if (
+      (account.health === "throttled_burst" || account.health === "throttled_weekly") &&
+      !activeLockout
+    ) {
       account.health = "healthy";
       account.cooldownUntil = undefined;
       account.lastHealthMessage = "Recovered to healthy after successful completion.";
-    } else if (account.health === "circuit_open") {
+    } else if (account.health === "circuit_open" && !activeLockout) {
       account.health = "degraded";
       account.cooldownUntil = undefined;
       account.lastHealthMessage = "Half-open probe succeeded; monitoring in degraded state.";

@@ -229,4 +229,41 @@ describe("AuthBroker reliability & 7-state FSM", () => {
     expect(Number.isFinite(Date.parse(action.cooldownUntil ?? ""))).toBe(true);
     expect(Date.parse(action.cooldownUntil ?? "")).toBeGreaterThan(NOW);
   });
+
+  it("preserves active lockouts against stale concurrent recordSuccess and mid-refresh transitions", async () => {
+    const broker = new AuthBroker();
+    const acc = createDemoPool(NOW)[0];
+    if (!acc) throw new Error("missing demo account");
+
+    // Concurrent in-flight 429 weekly lockout must not be wiped by stale 200 recordSuccess
+    const weeklyUntil = new Date(NOW + 4 * 86_400_000).toISOString();
+    acc.health = "throttled_weekly";
+    acc.cooldownUntil = weeklyUntil;
+    broker.recordSuccess(acc, NOW);
+    expect(acc.health).toBe("throttled_weekly");
+    expect(acc.cooldownUntil).toBe(weeklyUntil);
+
+    // Mid-refresh transition to throttled_weekly must be preserved when refresh resolves
+    acc.health = "healthy";
+    acc.cooldownUntil = undefined;
+    const refreshPromise = broker.refreshAccount(acc, async () => {
+      await new Promise((r) => setTimeout(r, 15));
+      return { refreshed: true, tokenExpiresAt: new Date(NOW + 3_600_000).toISOString() };
+    });
+    broker.recordError(
+      acc,
+      {
+        accountId: acc.id,
+        provider: acc.provider,
+        httpStatus: 429,
+        windowKind: "weekly",
+        resetsAt: weeklyUntil,
+        message: "Weekly cap hit during refresh",
+      },
+      NOW,
+    );
+    await refreshPromise;
+    expect(acc.health).toBe("throttled_weekly");
+    expect(acc.cooldownUntil).toBe(weeklyUntil);
+  });
 });

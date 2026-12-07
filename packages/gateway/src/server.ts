@@ -752,8 +752,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
               account.activeTasks = Math.max(0, account.activeTasks - 1);
             }
 
+            const completedNow = nowFn();
+
             if (result.ok) {
-              authBroker.recordSuccess(account);
+              authBroker.recordSuccess(account, completedNow);
               if (result.response.updatedQuota) {
                 account.quota = mergeQuotaSnapshot(account.quota, result.response.updatedQuota);
               }
@@ -761,7 +763,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
                 setStickySession(stickySessions, sessionId, account.id);
               }
               store.appendAudit({
-                timestamp: new Date(tickNow).toISOString(),
+                timestamp: new Date(completedNow).toISOString(),
                 kind: "route",
                 summary: decision.explanation,
                 payload: {
@@ -779,7 +781,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
                 {
                   id: result.response.id,
                   object: "chat.completion",
-                  created: Math.floor(tickNow / 1000),
+                  created: Math.floor(completedNow / 1000),
                   model: result.response.model,
                   choices: [
                     {
@@ -824,11 +826,11 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             const failover = authBroker.recordError(
               account,
               { ...result.error, modelId: result.error.modelId ?? selected.modelId },
-              tickNow,
+              completedNow,
             );
             lastErrorMessage = failover.summary;
             store.appendAudit({
-              timestamp: new Date(tickNow).toISOString(),
+              timestamp: new Date(completedNow).toISOString(),
               kind: "failover",
               summary: failover.summary,
               payload: {

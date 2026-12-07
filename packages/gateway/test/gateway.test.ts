@@ -231,4 +231,28 @@ describe("Headrace local HTTP gateway & automatic failover", () => {
     expect(res.headers.get("x-headrace-attempts")).toBe("2");
     expect(res.headers.get("x-headrace-model")).toBe("gpt-5.4");
   });
+
+  it("fails over cleanly when a primary HTTP account has a misconfigured insecure baseUrl", async () => {
+    tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-misconfig-"));
+    const accounts = createDemoPool(NOW);
+    const badAcc = accounts[0];
+    if (!badAcc) throw new Error("missing demo account");
+    badAcc.baseUrl = "http://insecure.example.com/v1";
+
+    gw = await startGateway({
+      port: 0,
+      headraceHome: tmpHome,
+      accounts,
+      nowMs: () => NOW,
+    });
+
+    const res = await fetch(`${gw.url}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "auto", messages: [{ role: "user", content: "hello" }] }),
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-headrace-account")).not.toBe(badAcc.id);
+    expect(badAcc.health).toBe("auth_expired");
+  });
 });

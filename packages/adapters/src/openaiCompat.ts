@@ -113,10 +113,9 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
   }
 
   supports(account: AccountRecord): boolean {
-    if (!account.baseUrl) return false;
-    if (account.billingKind === "local_free") return true;
-    if (account.apiKeyEnvVar && process.env[account.apiKeyEnvVar]) return true;
-    return false;
+    // Match every HTTP-configured account so missing credentials and invalid
+    // baseUrls always fail closed through complete() instead of falling back to mock.
+    return Boolean(account.baseUrl);
   }
 
   async complete(
@@ -143,7 +142,8 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
         error: {
           accountId: account.id,
           provider: account.provider,
-          httpStatus: 400,
+          httpStatus: 401,
+          code: "account_misconfigured",
           message: "Missing baseUrl for OpenAI-compatible account.",
         },
       };
@@ -158,7 +158,8 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
         error: {
           accountId: account.id,
           provider: account.provider,
-          httpStatus: 400,
+          httpStatus: 401,
+          code: "account_misconfigured",
           message: err instanceof Error ? err.message : "Invalid baseUrl.",
         },
       };
