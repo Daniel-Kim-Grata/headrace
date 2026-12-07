@@ -244,7 +244,11 @@ export type ErrorClass =
   | "provider_outage"
   | "model_unsupported"
   | "invalid_request"
-  | "network_transient";
+  | "network_transient"
+  /** Local configuration prevents this account from running (not a provider fault). */
+  | "account_misconfigured"
+  /** The provider returned no assistant text; reroute without an outage penalty. */
+  | "empty_response";
 
 export interface AuthErrorSignal {
   accountId: string;

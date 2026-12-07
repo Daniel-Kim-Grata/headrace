@@ -4,6 +4,7 @@ import path from "node:path";
 import { spawnCliProcess } from "@headrace/adapters";
 import type { SandboxExecutionResult } from "./container.js";
 import { type VerificationVerdict, writeEvidencePack } from "./evidencePack.js";
+import { resolveSandboxTimeoutMs } from "./timeouts.js";
 
 const VALID_PLAYWRIGHT_PROJECTS = new Set(["chromium", "firefox", "webkit"]);
 const PROTOCOL_PREFIX_REGEX = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
@@ -252,7 +253,7 @@ export async function runPlaywrightQa(
         args,
         cwd: options.cwd ? path.resolve(options.cwd) : undefined,
         env: buildIsolatedQaEnv(tempHome, plan.env),
-        timeoutMs: (options.timeoutSec ?? 300) * 1000,
+        timeoutMs: resolveSandboxTimeoutMs(options.timeoutSec, 300),
         signal: options.signal,
       });
       exitCode = proc.exitCode;
@@ -343,7 +344,7 @@ export async function runMobileQa(options: RunMobileQaOptions): Promise<SandboxE
         binary,
         args,
         env: buildIsolatedQaEnv(tempHome, plan.env),
-        timeoutMs: (options.timeoutSec ?? 600) * 1000,
+        timeoutMs: resolveSandboxTimeoutMs(options.timeoutSec, 600),
         signal: options.signal,
       });
       exitCode = proc.exitCode;

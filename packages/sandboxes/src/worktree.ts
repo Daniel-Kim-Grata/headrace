@@ -4,6 +4,7 @@ import path from "node:path";
 import { buildScrubbedCliEnv, spawnCliProcess } from "@headrace/adapters";
 import type { SandboxExecutionResult } from "./container.js";
 import { type VerificationVerdict, writeEvidencePack } from "./evidencePack.js";
+import { resolveSandboxTimeoutMs } from "./timeouts.js";
 
 export interface WorktreeCheckOptions {
   /** Working directory (checkout or isolated git worktree). */
@@ -63,7 +64,7 @@ export async function runWorktreeCheck(
       args,
       cwd: resolvedCwd,
       env,
-      timeoutMs: (options.timeoutSec ?? 300) * 1000,
+      timeoutMs: resolveSandboxTimeoutMs(options.timeoutSec, 300),
       signal: options.signal,
     });
 

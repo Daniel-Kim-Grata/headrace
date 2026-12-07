@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import {
   AdapterRegistry,
   assertSafeModelId,
@@ -52,6 +53,35 @@ const DEFAULT_IO: CliIo = {
 };
 
 const BOOLEAN_FLAGS = new Set(["json", "help", "zero-retention", "run", "dry-run"]);
+/**
+ * Reads a gateway token from a file (first line, trimmed). Refuses symlinks, non-regular
+ * files, empty tokens, and files readable by group/other on POSIX systems.
+ */
+export function readGatewayTokenFile(filePath: string): string {
+  const fd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) {
+      throw new Error(`Gateway token file '${filePath}' is not a regular file.`);
+    }
+    if (process.platform !== "win32" && (st.mode & 0o077) !== 0) {
+      throw new Error(
+        `Gateway token file '${filePath}' must not be readable by group or others (chmod 600).`,
+      );
+    }
+    if (st.size > 4096) {
+      throw new Error(`Gateway token file '${filePath}' is too large.`);
+    }
+    const token = fs.readFileSync(fd, "utf8").split(/\r?\n/)[0]?.trim() ?? "";
+    if (!token) {
+      throw new Error(`Gateway token file '${filePath}' is empty.`);
+    }
+    return token;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 const VALUE_FLAGS = new Set([
   "home",
   "class",
@@ -62,6 +92,7 @@ const VALUE_FLAGS = new Set([
   "port",
   "host",
   "auth-token",
+  "auth-token-file",
   "id",
   "label",
   "provider",
@@ -298,7 +329,7 @@ Usage:
   headrace doctor [--json]
       Probe local container, MicroVM, mobile simulator, browser, media, and AI CLI runtimes.
 
-  headrace serve [--port 7842] [--host 127.0.0.1] [--auth-token <token>] [--home <dir>]
+  headrace serve [--port 7842] [--host 127.0.0.1] [--auth-token-file <path> | --auth-token <token>] [--home <dir>]
       Start the local OpenAI + Anthropic SSE gateway, MCP endpoint (/mcp), & Reservoir Dashboard.
 `);
 }
@@ -1166,7 +1197,23 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       port = parsedPort;
     }
     const host = typeof flags.host === "string" ? flags.host : "127.0.0.1";
-    const authToken = typeof flags["auth-token"] === "string" ? flags["auth-token"] : undefined;
+    let authToken = typeof flags["auth-token"] === "string" ? flags["auth-token"] : undefined;
+    if (typeof flags["auth-token-file"] === "string") {
+      if (authToken !== undefined) {
+        io.stderr("Use either '--auth-token' or '--auth-token-file', not both.");
+        return 1;
+      }
+      try {
+        authToken = readGatewayTokenFile(flags["auth-token-file"]);
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+    } else if (authToken !== undefined) {
+      io.stderr(
+        "Warning: '--auth-token' is visible to other local users in the process list; prefer HEADRACE_GATEWAY_TOKEN or '--auth-token-file'.",
+      );
+    }
 
     try {
       const gw = await startGateway({

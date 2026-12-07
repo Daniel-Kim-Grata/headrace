@@ -252,14 +252,21 @@ export async function executeComposedPlan(
           let skippedAfterWake = false;
 
           try {
+            let pacingFailed = false;
             try {
               await pacer.waitForSlot(account, options.signal);
             } catch (err) {
-              abortedDuringPacing = true;
               lastError = err instanceof Error ? err.message : String(err);
+              if (options.signal?.aborted) {
+                abortedDuringPacing = true;
+              } else {
+                // Pacer reset (not a caller abort): retry the stage within its attempt budget,
+                // matching the gateway, instead of failing the whole run.
+                pacingFailed = true;
+              }
             }
 
-            if (!abortedDuringPacing) {
+            if (!abortedDuringPacing && !pacingFailed) {
               const wakeNow = nowFn();
               if (UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, wakeNow))) {
                 skippedAfterWake = true;

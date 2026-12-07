@@ -332,6 +332,15 @@ function sendJson(
   res.end(payload);
 }
 
+function mapOpenAiErrorType(statusCode: number): string {
+  if (statusCode === 401) return "authentication_error";
+  if (statusCode === 403) return "permission_error";
+  if (statusCode === 404) return "not_found_error";
+  if (statusCode === 429) return "rate_limit_error";
+  if (statusCode >= 500) return "server_error";
+  return "invalid_request_error";
+}
+
 function mapAnthropicErrorType(statusCode: number): string {
   if (statusCode === 401) return "authentication_error";
   if (statusCode === 403) return "permission_error";
@@ -1104,9 +1113,11 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
 
   const server = http.createServer(async (req, res) => {
     let isAnthropicPath = false;
+    let isOpenAiPath = false;
     try {
       const url = new URL(req.url ?? "/", `http://${formatHostForUrl(host)}:${actualPort}`);
       isAnthropicPath = url.pathname === "/v1/messages";
+      isOpenAiPath = url.pathname.startsWith("/v1/") && !isAnthropicPath;
 
       assertLoopbackAndOriginSafety(req, host, actualPort, authToken);
 
@@ -1504,6 +1515,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         return;
       }
 
+      if (isOpenAiPath) {
+        sendJson(res, 404, {
+          error: { message: `Not found: ${method} ${url.pathname}`, type: "not_found_error" },
+        });
+        return;
+      }
       sendJson(res, 404, { error: `Not found: ${method} ${url.pathname}` });
     } catch (err) {
       if (res.headersSent) {
@@ -1526,6 +1543,11 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             type: mapAnthropicErrorType(statusCode),
             message,
           },
+        });
+      } else if (isOpenAiPath) {
+        // OpenAI-compatible clients expect the `{ error: { message, type } }` envelope.
+        sendJson(res, statusCode, {
+          error: { message, type: mapOpenAiErrorType(statusCode) },
         });
       } else {
         sendJson(res, statusCode, { error: message });

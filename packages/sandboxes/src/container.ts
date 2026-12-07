@@ -9,6 +9,7 @@ import {
   type VerificationVerdict,
   writeEvidencePack,
 } from "./evidencePack.js";
+import { resolveSandboxTimeoutMs } from "./timeouts.js";
 
 export interface ContainerRunOptions {
   /** Container runtime binary (default "docker", supports "podman"). */
@@ -194,7 +195,7 @@ export async function runContainerVerification(
   options: ContainerRunOptions,
 ): Promise<SandboxExecutionResult> {
   const binary = options.runtimeBinary ?? "docker";
-  const timeoutSec = options.timeoutSec ?? 600;
+  const timeoutMs = resolveSandboxTimeoutMs(options.timeoutSec, 600);
   const containerName = `headrace-t1-${randomUUID()}`;
   const args = buildContainerArgs(options, containerName);
   const startedAt = Date.now();
@@ -214,7 +215,7 @@ export async function runContainerVerification(
         TMPDIR: process.env.TMPDIR ?? os.tmpdir(),
         ...(process.env.DOCKER_HOST ? { DOCKER_HOST: process.env.DOCKER_HOST } : {}),
       },
-      timeoutMs: timeoutSec * 1000,
+      timeoutMs,
       signal: options.signal,
     });
 

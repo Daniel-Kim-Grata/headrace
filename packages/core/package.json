@@ -12,5 +12,5 @@
       "default": "./dist/index.js"
     }
   },
-  "files": ["dist"]
+  "files": ["dist", "LICENSE", "NOTICE"]
 }

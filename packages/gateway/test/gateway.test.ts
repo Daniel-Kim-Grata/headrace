@@ -253,7 +253,10 @@ describe("Headrace local HTTP gateway & automatic failover", () => {
     });
     expect(res.status).toBe(200);
     expect(res.headers.get("x-headrace-account")).not.toBe(badAcc.id);
-    expect(badAcc.health).toBe("auth_expired");
+    // A local configuration fault is not an auth failure: the account cools down (auto-recovers)
+    // instead of being marked as needing re-authentication.
+    expect(badAcc.health).toBe("circuit_open");
+    expect(badAcc.lastHealthMessage).toMatch(/misconfigured/i);
   });
 
   it("supports Anthropic /v1/messages with content blocks, x-api-key auth, failover, and sanitized /api/radar", async () => {

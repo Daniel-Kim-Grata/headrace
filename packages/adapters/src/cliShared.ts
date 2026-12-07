@@ -136,10 +136,34 @@ export function ensurePrivateCliHome(toolHome: string): string {
       }
     }
   }
+  if (process.platform === "win32") {
+    return home;
+  }
+  // Re-open without following links and verify/tighten through the descriptor, so a swap
+  // between the checks above and this point can never redirect the chmod elsewhere.
+  const dirFlags =
+    fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);
+  const fd = fs.openSync(home, dirFlags);
   try {
-    fs.chmodSync(home, 0o700);
-  } catch {
-    // Ignore on filesystems without POSIX permissions (matches ensureIsolatedAccountHome).
+    const st = fs.fstatSync(fd);
+    if (!st.isDirectory()) {
+      throw new Error(`Refusing non-directory private CLI home: ${home}`);
+    }
+    if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+      throw new Error(`Refusing private CLI home owned by another user: ${home}`);
+    }
+    try {
+      fs.fchmodSync(fd, 0o700);
+    } catch (chmodErr) {
+      // Only filesystems without POSIX permissions are tolerated; a real permission
+      // failure (EPERM/EACCES) must not leave a looser home in place silently.
+      const code = (chmodErr as NodeJS.ErrnoException).code;
+      if (code !== "ENOTSUP" && code !== "EOPNOTSUPP" && code !== "EINVAL" && code !== "ENOSYS") {
+        throw chmodErr;
+      }
+    }
+  } finally {
+    fs.closeSync(fd);
   }
   return home;
 }

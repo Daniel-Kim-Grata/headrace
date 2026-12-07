@@ -8,7 +8,12 @@ import type {
   HandoffCheckpoint,
   ProviderKind,
 } from "./types.js";
-import { type VaultLockOptions, VaultLockTimeoutError, withVaultLock } from "./vaultLock.js";
+import {
+  type VaultLockHandle,
+  type VaultLockOptions,
+  VaultLockTimeoutError,
+  acquireVaultLock,
+} from "./vaultLock.js";
 
 const MIN_COOLDOWN_MS = 1_000;
 const MAX_COOLDOWN_MS = 30 * 24 * 60 * 60 * 1000;
@@ -51,6 +56,14 @@ function looksLikeWeeklyOrBillingLimit(
 export function classifyProviderError(signal: AuthErrorSignal): ErrorClass {
   const status = signal.httpStatus;
   const text = `${signal.code ?? ""} ${signal.message}`.toLowerCase();
+
+  // 0. Adapter-assigned local codes describe Headrace-side conditions, not provider faults.
+  if (signal.code === "account_misconfigured") {
+    return "account_misconfigured";
+  }
+  if (signal.code === "empty_response") {
+    return "empty_response";
+  }
 
   // 1. Explicit HTTP status classes take strict precedence.
   if (status === 401) {
@@ -202,6 +215,16 @@ export interface AuthBrokerOptions {
 /**
  * Single-writer host-side Auth Broker and 7-state Account Health FSM.
  */
+/** The cross-process refresh lock could not be acquired for a reason other than timeout. */
+export class RefreshLockUnavailableError extends Error {
+  constructor(accountId: string, cause: unknown) {
+    super(
+      `Could not acquire the refresh lock for account '${accountId}': ${cause instanceof Error ? cause.message : String(cause)}`,
+    );
+    this.name = "RefreshLockUnavailableError";
+  }
+}
+
 export class AuthBroker {
   private readonly lockDir?: string;
   private readonly lockOptions?: VaultLockOptions;
@@ -242,9 +265,7 @@ export class AuthBroker {
 
     const promise = Promise.resolve()
       .then(() =>
-        this.lockDir
-          ? withVaultLock(this.lockDir, account.id, () => refreshFn(), this.lockOptions)
-          : refreshFn(),
+        this.lockDir ? this.runUnderRefreshLock(this.lockDir, account.id, refreshFn) : refreshFn(),
       )
       .then((result): RefreshResult => {
         const currentState = account.health;
@@ -279,7 +300,7 @@ export class AuthBroker {
       })
       .catch((err): RefreshResult => {
         const message = err instanceof Error ? err.message : String(err);
-        if (err instanceof VaultLockTimeoutError) {
+        if (err instanceof VaultLockTimeoutError || err instanceof RefreshLockUnavailableError) {
           // Another process is still refreshing this account. That is contention, not an
           // auth failure: keep the account's prior state instead of locking it out.
           if (account.health === "auth_refreshing") {
@@ -303,6 +324,34 @@ export class AuthBroker {
 
     this.inFlightRefreshes.set(account.id, promise);
     return promise;
+  }
+
+  /**
+   * Acquires the cross-process refresh lock, then runs `refreshFn`. Failures to acquire the
+   * lock (contention, unreadable lock dir, symlinked path) are local conditions, so they are
+   * surfaced as retryable errors and never mistaken for an auth failure.
+   */
+  private async runUnderRefreshLock(
+    lockDir: string,
+    accountId: string,
+    refreshFn: () => Promise<RefreshResult>,
+  ): Promise<RefreshResult> {
+    let handle: VaultLockHandle;
+    try {
+      handle = await acquireVaultLock(lockDir, accountId, this.lockOptions);
+    } catch (err) {
+      if (err instanceof VaultLockTimeoutError) throw err;
+      throw new RefreshLockUnavailableError(accountId, err);
+    }
+    try {
+      return await refreshFn();
+    } finally {
+      try {
+        handle.release();
+      } catch {
+        // A release failure must not mask the refresh result; stale reclamation cleans up.
+      }
+    }
   }
 
   needsProactiveRefresh(
@@ -396,6 +445,42 @@ export class AuthBroker {
         action: "compact_or_fail_fast",
         consumesTaskAttempt: true,
         summary: `Invalid request on ${account.label}; do not penalize account or fan out retries.`,
+      };
+    }
+
+    if (errorClass === "account_misconfigured") {
+      // Take the account out of rotation for a cooldown (auto-recovering via half-open) so
+      // every request does not retry it first, without reliability or provider-outage penalties.
+      const cooldownIso = new Date(nowMs + CIRCUIT_OPEN_COOLDOWN_MS).toISOString();
+      const lockedOut =
+        account.health === "disabled" ||
+        account.health === "auth_expired" ||
+        account.health === "throttled_weekly";
+      if (!lockedOut) {
+        account.health = "circuit_open";
+        if (existingCooldownMs(account) < nowMs + CIRCUIT_OPEN_COOLDOWN_MS) {
+          account.cooldownUntil = cooldownIso;
+        }
+      }
+      account.lastHealthMessage = `Account misconfigured: ${signal.message}`;
+      return {
+        errorClass,
+        nextAccountState: account.health,
+        action: "failover_immediately",
+        consumesTaskAttempt: false,
+        cooldownUntil: account.cooldownUntil ?? cooldownIso,
+        operatorAlert: `Fix local configuration for ${account.label} (${account.id}): ${signal.message}`,
+        summary: `${account.label} cannot run because of local configuration; rerouting without penalizing the provider.`,
+      };
+    }
+
+    if (errorClass === "empty_response") {
+      return {
+        errorClass,
+        nextAccountState: account.health,
+        action: "failover_immediately",
+        consumesTaskAttempt: true,
+        summary: `${account.label} returned no assistant text; rerouting without an outage penalty.`,
       };
     }
 

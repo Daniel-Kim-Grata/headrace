@@ -2,6 +2,20 @@
 
 All notable changes to Headrace are documented in this file.
 
+## [Unreleased]
+
+### Added
+- `headrace serve --auth-token-file <path>` reads the gateway token from a private (`0600`) regular file, so it no longer has to appear in the process list; `--auth-token` now prints a warning.
+- Each package now ships `LICENSE` and `NOTICE` in its published files.
+
+### Fixed
+- Local configuration faults (`account_misconfigured`, e.g. Gemini system policies overriding the deny-all policy) and empty assistant answers (`empty_response`) get their own error classes: they reroute without lowering the account's reliability score, opening the outage circuit, or dampening the whole provider. A misconfigured account cools down and recovers automatically instead of being marked `auth_expired`.
+- `AuthBroker.refreshAccount()` treats any failure to acquire the refresh lock (not only a timeout) as retryable and keeps the account's prior health.
+- The DAG runner retries a stage after a `RequestPacer.reset()` instead of failing the whole run; a real caller abort still fails fast.
+- Sandbox runners reject `timeoutSec` values (0, negative, NaN, more than 7 days) that would make Node fire the timeout immediately and report a spurious `timed_out`.
+- `ensurePrivateCliHome` verifies and tightens the private CLI home through a no-follow directory descriptor, refuses homes owned by another user, and no longer ignores real `chmod` permission errors.
+- `/v1/*` routes return OpenAI-style `{ "error": { "message", "type" } }` envelopes for validation and not-found errors.
+
 ## [0.3.0] - 2026-12-07
 
 ### Added

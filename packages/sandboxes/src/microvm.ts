@@ -10,6 +10,7 @@ import {
   assertSafeMountPath,
 } from "./container.js";
 import { type VerificationVerdict, writeEvidencePack } from "./evidencePack.js";
+import { resolveSandboxTimeoutMs } from "./timeouts.js";
 
 export type MicroVmRuntime = "gvisor" | "tart" | "firecracker";
 
@@ -260,7 +261,7 @@ export async function runMicroVmVerification(
       binary: compiled.binary,
       args: compiled.args,
       env,
-      timeoutMs: timeoutSec * 1000,
+      timeoutMs: resolveSandboxTimeoutMs(timeoutSec, 900),
       signal: options.signal,
     });
 
