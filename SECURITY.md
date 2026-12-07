@@ -1,20 +1,25 @@
 # Security Policy & Responsible Usage
 
-## Credential Isolation & Trust Boundaries
+## Current v0.1 Security Controls (Implemented)
 
-Headrace is designed around a **zero-credential sandbox boundary**:
+1. **Loopback-Only Gateway with DNS Rebinding & CSRF Guards**: `headrace serve` binds strictly to `127.0.0.1` by default, validates `Host`, `Origin`, and `Sec-Fetch-Site` headers on loopback requests, requires `Content-Type: application/json` on `POST` routes, sets strict `Content-Security-Policy` + `X-Frame-Options: DENY` headers on the dashboard, and refuses non-loopback binding unless an explicit Bearer token (`HEADRACE_GATEWAY_TOKEN` / `--auth-token`) is provided.
+2. **Hardened Local State Storage (`0700` / `0600`)**: `HeadraceStore` enforces `0700` directories and `0600` files under `$HEADRACE_HOME`, rejects symlinked paths (`O_NOFOLLOW`), uses exclusive atomic temp-file writes (`O_EXCL` + `fsync` + `rename`) with cleanup on error, and bounds `audit.ndjson` tail reads.
+3. **Fail-Closed Data Privacy & Zero-Retention Gates**: Workspaces or requests tagged `trustTier: "regulated"` or `requireZeroDataRetention: true` (`--zero-retention` / `X-Headrace-Zero-Retention: true`) refuse routing onto accounts without `zeroDataRetention: true`, and preserve those gates across mid-DAG replanning. Invalid explicit trust/privacy headers or CLI flags fail closed (`400` / exit `1`).
+4. **Upstream Transport Safety**: `OpenAICompatibleAdapter` reads API keys only from host environment variables (never inline in `pool.json`), enforces HTTPS (permitting `http://` strictly for loopback local models), rejects embedded URL credentials, disables redirects (`redirect: "error"`), and bounds upstream response reads.
+5. **Single-Flight Auth Refresh & Sandbox Planning**: `AuthBroker` serializes per-account refresh promises in-process to prevent refresh storms; `buildSandboxLaunchSpec()` compiles zero-credential Tier 0–5 specifications (`mountVaultCredentials: false`, `scrubHostEnv: true`).
 
-1. **Isolated Vault (`0700` / `0600`)**: Account tokens, isolated CLI homes (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`), and encrypted credential metadata live exclusively under `$HEADRACE_HOME/vault/` (default `~/.headrace/vault/`) and are never mounted into agent execution containers, MicroVMs, browser profiles, or test sandboxes.
-2. **Single-Writer Auth Broker**: Only the host-side Auth Broker refreshes OAuth sessions or reads API keys, serialized per account with exclusive locks to prevent refresh storms and credential corruption.
-3. **Scrubbed Worker Environments**: Untrusted agent processes and candidate verification checks receive stripped environments and speak only to a scoped loopback/Unix-socket gateway proxy — never receiving raw upstream bearer tokens, host `~/.ssh`, or database deployment secrets.
-4. **Data Privacy & Zero-Retention Policy Gates**: Workspaces tagged `zero_retention` or `regulated` (e.g., PHI, financial, private client data) are strictly blocked from routing to consumer subscription accounts unless explicitly flagged `zeroDataRetention: true`.
+## Planned Security Hardening (Roadmap v0.2+)
+
+- OS Keychain / SecretService envelope encryption at rest for isolated CLI credential vaults (`~/.headrace/vault/accounts/<id>`).
+- Cross-process exclusive file locks (`flock`) for multi-daemon refresh coordination.
+- Runtime execution drivers launching Firecracker/VZ MicroVMs, Browser QA VMs, and Mobile Simulator pools behind a live Unix-socket/vsock proxy.
+- Active request pacing enforcement (`minPacingMs`) and live CLI subscription daemon adapters (`codex`, `claude`, `gemini`).
 
 ## Responsible Usage & Provider Terms
 
 Headrace is built for **legitimate personal and authorized team capacity management**:
 - Only connect accounts and API keys you own or are explicitly authorized to operate.
 - Headrace uses official CLIs, official OAuth flows, and official provider APIs. It does **not** include CAPTCHA bypasses, anti-bot evasion, session scraping, or multi-tenant credential reselling.
-- Per-provider concurrency limits and pacing guards are enabled by default.
 
 ## Reporting a Vulnerability
 

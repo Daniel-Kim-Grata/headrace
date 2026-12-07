@@ -1,6 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { lookupModelSpec } from "./benchmarks.js";
-import { type RouterOptions, routeTask } from "./router.js";
+import {
+  type RouterOptions,
+  UNAVAILABLE_HEALTH_STATES,
+  effectiveHealthState,
+  routeTask,
+} from "./router.js";
 import { buildSandboxLaunchSpec } from "./sandbox.js";
 import type {
   AccountRecord,
@@ -44,13 +49,8 @@ export function inventoryPoolCapabilities(
 
   for (const account of pool) {
     providers.add(account.provider);
-    const unavailable =
-      account.health === "disabled" ||
-      account.health === "auth_expired" ||
-      ((account.health === "throttled_burst" ||
-        account.health === "throttled_weekly" ||
-        account.health === "circuit_open") &&
-        (!account.cooldownUntil || Date.parse(account.cooldownUntil) > nowMs));
+    const state = effectiveHealthState(account, nowMs);
+    const unavailable = UNAVAILABLE_HEALTH_STATES.has(state);
 
     if (!unavailable) {
       dispatchableAccounts += 1;
@@ -131,6 +131,161 @@ function applySimulatedDrain(
   }
 }
 
+interface DagStageLike {
+  id: string;
+  dependsOn: string[];
+}
+
+/**
+ * Computes exact topological wave depth via memoized DFS with explicit cycle
+ * detection and missing-dependency validation so out-of-order stage arrays
+ * always schedule dependencies strictly before dependents.
+ */
+export function computeTopologicalDepths<T extends DagStageLike>(stages: T[]): Map<string, number> {
+  const byId = new Map<string, T>();
+  for (const stage of stages) {
+    if (byId.has(stage.id)) {
+      throw new Error(`Duplicate stage id '${stage.id}' in workflow DAG.`);
+    }
+    byId.set(stage.id, stage);
+  }
+
+  const depths = new Map<string, number>();
+  const visiting = new Set<string>();
+
+  const dfs = (id: string): number => {
+    const cached = depths.get(id);
+    if (cached !== undefined) return cached;
+    if (visiting.has(id)) {
+      throw new Error(`Cycle detected in workflow DAG involving stage '${id}'.`);
+    }
+
+    const stage = byId.get(id);
+    if (!stage) {
+      throw new Error(`Unknown dependency stage '${id}' in workflow DAG.`);
+    }
+
+    visiting.add(id);
+    let maxDep = -1;
+    for (const dep of stage.dependsOn) {
+      if (!byId.has(dep)) {
+        throw new Error(`Stage '${id}' depends on unknown stage '${dep}'.`);
+      }
+      const d = dfs(dep);
+      if (d > maxDep) maxDep = d;
+    }
+    visiting.delete(id);
+
+    const depth = maxDep + 1;
+    depths.set(id, depth);
+    return depth;
+  };
+
+  for (const stage of stages) {
+    dfs(stage.id);
+  }
+  return depths;
+}
+
+function routeStageWithFallbacks(params: {
+  stageId: string;
+  title: string;
+  goal: string;
+  taskClass: ComposedNode["taskClass"];
+  weight: ComposedNode["weight"];
+  preset: RoutingPreset;
+  trustTier?: TrustTier;
+  requireZeroDataRetention?: boolean;
+  requiredCapabilities?: ModelCapability[];
+  excludeFamilies: ModelFamily[];
+  simPool: AccountRecord[];
+  inventory: PoolInventory;
+  advisories: string[];
+  routerOptions: RouterOptions;
+}) {
+  const {
+    stageId,
+    title,
+    goal,
+    taskClass,
+    weight,
+    preset,
+    trustTier,
+    requireZeroDataRetention,
+    requiredCapabilities,
+    excludeFamilies,
+    simPool,
+    inventory,
+    advisories,
+    routerOptions,
+  } = params;
+
+  const tryRoute = (caps?: ModelCapability[], excluded?: ModelFamily[]) =>
+    routeTask(
+      simPool,
+      {
+        taskId: stageId,
+        promptSummary: `${title}: ${goal}`,
+        taskClass,
+        weight,
+        preset,
+        requiredCapabilities: caps,
+        excludeFamilies: excluded && excluded.length > 0 ? excluded : undefined,
+        trustTier,
+        requireZeroDataRetention,
+      },
+      routerOptions,
+    );
+
+  let routing = tryRoute(requiredCapabilities, excludeFamilies);
+
+  const wantsVideoOrAudio = Boolean(
+    requiredCapabilities &&
+      (requiredCapabilities.includes("video") || requiredCapabilities.includes("audio")),
+  );
+
+  // If video+audio was requested and the pool actually HAS video+audio, relaxing cross-family
+  // preserves native multimodal fidelity rather than downgrading unnecessarily to vision-only.
+  if (
+    !routing.selected &&
+    wantsVideoOrAudio &&
+    excludeFamilies.length > 0 &&
+    inventory.hasMultimodalVideoAudio
+  ) {
+    advisories.push(
+      `Stage '${stageId}' relaxed cross-family exclusion to retain native video+audio multimodal verification.`,
+    );
+    routing = tryRoute(requiredCapabilities, []);
+  }
+
+  // If no eligible video+audio model exists, degrade gracefully to vision keyframes.
+  if (!routing.selected && wantsVideoOrAudio) {
+    advisories.push(
+      `Stage '${stageId}' prefers native video+audio multimodal; falling back to vision-capable model with extracted keyframes.`,
+    );
+    routing = tryRoute(["vision"], excludeFamilies);
+    if (!routing.selected && excludeFamilies.length > 0) {
+      advisories.push(
+        `Stage '${stageId}' could not enforce cross-family review (alternate families unavailable); fell back to clean fresh-context review.`,
+      );
+      routing = tryRoute(["vision"], []);
+    }
+  } else if (!routing.selected && excludeFamilies.length > 0) {
+    advisories.push(
+      `Stage '${stageId}' could not enforce cross-family review (alternate families unavailable); fell back to clean fresh-context review.`,
+    );
+    routing = tryRoute(requiredCapabilities, []);
+  }
+
+  if (!routing.selected) {
+    advisories.push(
+      `Stage '${stageId}' has no eligible account right now and will park until quota resets or an account is added.`,
+    );
+  }
+
+  return routing;
+}
+
 /**
  * Auto-Composer: inspects connected plans, selects or uses a Workflow Pack,
  * decomposes the goal into a typed execution DAG, routes each node using
@@ -153,13 +308,7 @@ export function composeGoal(
   const assignedFamilyByStage = new Map<string, ModelFamily>();
   const nodes: ComposedNode[] = [];
 
-  // Group stages into topological depth waves so sibling stages running in parallel
-  // accurately simulate concurrent slot occupancy before releasing for the next wave.
-  const depthByStage = new Map<string, number>();
-  for (const stage of pack.stages) {
-    const depDepths = stage.dependsOn.map((dep) => depthByStage.get(dep) ?? 0);
-    depthByStage.set(stage.id, depDepths.length > 0 ? Math.max(...depDepths) + 1 : 0);
-  }
+  const depthByStage = computeTopologicalDepths(pack.stages);
   const maxDepth = Math.max(0, ...depthByStage.values());
 
   for (let wave = 0; wave <= maxDepth; wave += 1) {
@@ -175,71 +324,22 @@ export function composeGoal(
         }
       }
 
-      let requiredCapabilities: ModelCapability[] | undefined = stage.requiredCapabilities;
-      let routing = routeTask(
+      const routing = routeStageWithFallbacks({
+        stageId: stage.id,
+        title: stage.title,
+        goal,
+        taskClass: stage.taskClass,
+        weight: stage.weight,
+        preset,
+        trustTier: options.trustTier,
+        requireZeroDataRetention: options.requireZeroDataRetention,
+        requiredCapabilities: stage.requiredCapabilities,
+        excludeFamilies,
         simPool,
-        {
-          taskId: stage.id,
-          promptSummary: `${stage.title}: ${goal}`,
-          taskClass: stage.taskClass,
-          weight: stage.weight,
-          preset,
-          requiredCapabilities,
-          excludeFamilies: excludeFamilies.length > 0 ? excludeFamilies : undefined,
-          trustTier: options.trustTier,
-          requireZeroDataRetention: options.requireZeroDataRetention,
-        },
-        options,
-      );
-
-      // Graceful capability downgrade if audio/video native multimodal isn't connected yet.
-      if (
-        !routing.selected &&
-        requiredCapabilities &&
-        (requiredCapabilities.includes("video") || requiredCapabilities.includes("audio"))
-      ) {
-        advisories.push(
-          `Stage '${stage.id}' prefers native video+audio multimodal; falling back to vision-capable model with extracted keyframes.`,
-        );
-        requiredCapabilities = ["vision"];
-        routing = routeTask(
-          simPool,
-          {
-            taskId: stage.id,
-            promptSummary: `${stage.title}: ${goal}`,
-            taskClass: stage.taskClass,
-            weight: stage.weight,
-            preset,
-            requiredCapabilities,
-            excludeFamilies: excludeFamilies.length > 0 ? excludeFamilies : undefined,
-            trustTier: options.trustTier,
-            requireZeroDataRetention: options.requireZeroDataRetention,
-          },
-          options,
-        );
-      }
-
-      // If strict cross-family exclusion yielded no healthy account (e.g., all other families throttled),
-      // relax exclusion cleanly with an explicit advisory instead of deadlocking the plan.
-      if (!routing.selected && excludeFamilies.length > 0) {
-        advisories.push(
-          `Stage '${stage.id}' could not enforce cross-family review (alternate families unavailable); fell back to clean fresh-context review.`,
-        );
-        routing = routeTask(
-          simPool,
-          {
-            taskId: stage.id,
-            promptSummary: `${stage.title}: ${goal}`,
-            taskClass: stage.taskClass,
-            weight: stage.weight,
-            preset,
-            requiredCapabilities,
-            trustTier: options.trustTier,
-            requireZeroDataRetention: options.requireZeroDataRetention,
-          },
-          options,
-        );
-      }
+        inventory,
+        advisories,
+        routerOptions: options,
+      });
 
       if (routing.selected) {
         assignedFamilyByStage.set(stage.id, routing.selected.family);
@@ -249,10 +349,6 @@ export function composeGoal(
           waveActiveAccountIds.push(targetAcc.id);
         }
         applySimulatedDrain(simPool, routing.selected.accountId, stage.weight);
-      } else {
-        advisories.push(
-          `Stage '${stage.id}' has no eligible account right now and will park until quota resets or an account is added.`,
-        );
       }
 
       const sandbox = buildSandboxLaunchSpec(stage.sandboxTier, {
@@ -268,6 +364,9 @@ export function composeGoal(
         taskClass: stage.taskClass,
         weight: stage.weight,
         dependsOn: [...stage.dependsOn],
+        requiredCapabilities: stage.requiredCapabilities
+          ? [...stage.requiredCapabilities]
+          : undefined,
         crossFamilyReviewOf: stage.crossFamilyReviewOf,
         requiresHumanApproval: stage.requiresHumanApproval === true,
         routing,
@@ -275,7 +374,6 @@ export function composeGoal(
       });
     }
 
-    // Release simulated concurrency slots after the wave completes.
     for (const accId of waveActiveAccountIds) {
       const targetAcc = simPool.find((a) => a.id === accId);
       if (targetAcc && targetAcc.activeTasks > 0) {
@@ -291,6 +389,8 @@ export function composeGoal(
     packId: pack.id,
     packName: pack.name,
     preset,
+    trustTier: options.trustTier,
+    requireZeroDataRetention: options.requireZeroDataRetention,
     inventory,
     nodes,
     advisories,
@@ -298,8 +398,9 @@ export function composeGoal(
 }
 
 /**
- * Dynamic mid-DAG replanner: preserves completed nodes and their model-family provenance
- * while re-routing all remaining uncompleted nodes against updated live pool telemetry.
+ * Dynamic mid-DAG replanner: preserves completed nodes and their model-family provenance,
+ * while re-routing all remaining uncompleted nodes in topological wave order with full
+ * preservation of trustTier, requireZeroDataRetention, and requiredCapabilities.
  */
 export function replanRemainingNodes(
   plan: ComposedPlan,
@@ -320,62 +421,72 @@ export function replanRemainingNodes(
     }
   }
 
-  const nextNodes: ComposedNode[] = plan.nodes.map((node) => {
-    if (completed.has(node.id)) {
-      return node;
-    }
-    const excludeFamilies: ModelFamily[] = [];
-    if (node.crossFamilyReviewOf && inventory.hasCrossFamilyDiversity) {
-      const targetFamily = assignedFamilyByStage.get(node.crossFamilyReviewOf);
-      if (targetFamily) excludeFamilies.push(targetFamily);
-    }
+  const depthByStage = computeTopologicalDepths(plan.nodes);
+  const maxDepth = Math.max(0, ...depthByStage.values());
+  const updatedById = new Map<string, ComposedNode>();
 
-    let routing = routeTask(
-      simPool,
-      {
-        taskId: node.id,
-        promptSummary: `${node.title}: ${plan.goal}`,
+  for (let wave = 0; wave <= maxDepth; wave += 1) {
+    const waveNodes = plan.nodes.filter((n) => depthByStage.get(n.id) === wave);
+    const waveActiveAccountIds: string[] = [];
+
+    for (const node of waveNodes) {
+      if (completed.has(node.id)) {
+        updatedById.set(node.id, node);
+        continue;
+      }
+
+      const excludeFamilies: ModelFamily[] = [];
+      if (node.crossFamilyReviewOf && inventory.hasCrossFamilyDiversity) {
+        const targetFamily = assignedFamilyByStage.get(node.crossFamilyReviewOf);
+        if (targetFamily) excludeFamilies.push(targetFamily);
+      }
+
+      const routing = routeStageWithFallbacks({
+        stageId: node.id,
+        title: node.title,
+        goal: plan.goal,
         taskClass: node.taskClass,
         weight: node.weight,
         preset: plan.preset,
-        excludeFamilies: excludeFamilies.length > 0 ? excludeFamilies : undefined,
-      },
-      options,
-    );
-
-    if (!routing.selected && excludeFamilies.length > 0) {
-      advisories.push(
-        `Replan relaxed cross-family constraint on '${node.id}' due to pool exhaustion.`,
-      );
-      routing = routeTask(
+        trustTier: plan.trustTier,
+        requireZeroDataRetention: plan.requireZeroDataRetention,
+        requiredCapabilities: node.requiredCapabilities,
+        excludeFamilies,
         simPool,
-        {
-          taskId: node.id,
-          promptSummary: `${node.title}: ${plan.goal}`,
-          taskClass: node.taskClass,
-          weight: node.weight,
-          preset: plan.preset,
-        },
-        options,
-      );
+        inventory,
+        advisories,
+        routerOptions: options,
+      });
+
+      if (routing.selected) {
+        assignedFamilyByStage.set(node.id, routing.selected.family);
+        const targetAcc = simPool.find((a) => a.id === routing.selected?.accountId);
+        if (targetAcc) {
+          targetAcc.activeTasks += 1;
+          waveActiveAccountIds.push(targetAcc.id);
+        }
+        applySimulatedDrain(simPool, routing.selected.accountId, node.weight);
+      }
+
+      updatedById.set(node.id, {
+        ...node,
+        routing,
+      });
     }
 
-    if (routing.selected) {
-      assignedFamilyByStage.set(node.id, routing.selected.family);
-      applySimulatedDrain(simPool, routing.selected.accountId, node.weight);
+    for (const accId of waveActiveAccountIds) {
+      const targetAcc = simPool.find((a) => a.id === accId);
+      if (targetAcc && targetAcc.activeTasks > 0) {
+        targetAcc.activeTasks -= 1;
+      }
     }
-
-    return {
-      ...node,
-      routing,
-    };
-  });
+  }
 
   return {
     ...plan,
     createdAt: new Date(nowMs).toISOString(),
     inventory,
-    nodes: nextNodes,
+    nodes: plan.nodes.map((n) => updatedById.get(n.id) ?? n),
     advisories,
   };
 }

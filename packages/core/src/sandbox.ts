@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { resolveHeadraceHome } from "./store.js";
 import type { HostCapabilities, SandboxLaunchSpec, SandboxTier, TaskClass } from "./types.js";
 
 const execFileAsync = promisify(execFile);
@@ -44,7 +45,7 @@ export function buildSandboxLaunchSpec(
   tier: SandboxTier,
   options: BuildSandboxOptions = {},
 ): SandboxLaunchSpec {
-  const home = options.headraceHome ?? path.join(os.homedir(), ".headrace");
+  const home = resolveHeadraceHome(options.headraceHome);
   const proxySocketPath = path.join(home, "run", "broker.sock");
   const services = options.services ?? [];
   const personas = options.multiPersonaContexts ?? [];

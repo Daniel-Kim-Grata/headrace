@@ -1,7 +1,7 @@
 [
   {
     "id": "codex-pro-main",
-    "label": "Codex Pro (Primary)",
+    "label": "Codex Pro (Consumer Plan)",
     "provider": "openai",
     "planName": "chatgpt-pro",
     "billingKind": "subscription",
@@ -10,8 +10,8 @@
     "maxConcurrency": 2,
     "activeTasks": 0,
     "minPacingMs": 1200,
-    "zeroDataRetention": true,
-    "allowedTrustTiers": ["public", "private", "regulated"],
+    "zeroDataRetention": false,
+    "allowedTrustTiers": ["public", "private"],
     "health": "healthy",
     "reliabilityScore": 0.99,
     "quota": {
@@ -35,7 +35,7 @@
   },
   {
     "id": "claude-max-main",
-    "label": "Claude Max (Primary)",
+    "label": "Claude Max (Consumer Plan)",
     "provider": "anthropic",
     "planName": "claude-max-20x",
     "billingKind": "subscription",
@@ -44,8 +44,8 @@
     "maxConcurrency": 2,
     "activeTasks": 0,
     "minPacingMs": 1200,
-    "zeroDataRetention": true,
-    "allowedTrustTiers": ["public", "private", "regulated"],
+    "zeroDataRetention": false,
+    "allowedTrustTiers": ["public", "private"],
     "health": "healthy",
     "reliabilityScore": 0.99,
     "quota": {
@@ -65,6 +65,27 @@
           "resetsAt": "2026-12-12T08:00:00.000Z"
         }
       ]
+    }
+  },
+  {
+    "id": "enterprise-zdr-api",
+    "label": "Enterprise API (Zero Data Retention)",
+    "provider": "openai",
+    "planName": "enterprise-api-zdr",
+    "billingKind": "api_payg",
+    "baseUrl": "https://api.openai.com/v1",
+    "apiKeyEnvVar": "OPENAI_API_KEY",
+    "models": ["gpt-5.3-codex", "gpt-5.4"],
+    "maxConcurrency": 4,
+    "activeTasks": 0,
+    "zeroDataRetention": true,
+    "allowedTrustTiers": ["public", "private", "regulated"],
+    "health": "healthy",
+    "reliabilityScore": 0.99,
+    "quota": {
+      "capturedAt": "2026-12-06T20:00:00.000Z",
+      "source": "http_headers",
+      "windows": []
     }
   },
   {

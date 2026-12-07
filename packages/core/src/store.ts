@@ -6,13 +6,30 @@ import type { AccountRecord, AuditEntry, EmpiricalObservation } from "./types.js
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
+const MAX_AUDIT_TAIL_BYTES = 512 * 1024; // 512 KiB bounded tail read
 
 export function resolveHeadraceHome(override?: string): string {
   return override ?? process.env.HEADRACE_HOME ?? path.join(os.homedir(), ".headrace");
 }
 
+function assertNotSymlink(targetPath: string): void {
+  try {
+    const stat = fs.lstatSync(targetPath);
+    if (stat.isSymbolicLink()) {
+      throw new Error(`Refusing to operate on symlinked path: ${targetPath}`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return;
+    }
+    throw err;
+  }
+}
+
 function ensurePrivateDir(dirPath: string): void {
+  assertNotSymlink(dirPath);
   fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  assertNotSymlink(dirPath);
   try {
     fs.chmodSync(dirPath, 0o700);
   } catch {
@@ -21,23 +38,52 @@ function ensurePrivateDir(dirPath: string): void {
 }
 
 /**
- * Crash-safe atomic JSON writer with strict 0600 file permissions and fsync.
+ * Crash-safe atomic JSON writer with O_EXCL, O_NOFOLLOW, strict 0600 permissions,
+ * fsync, and guaranteed temp-file cleanup on failure.
  */
 export function writeJsonAtomic(filePath: string, data: unknown): void {
   ensurePrivateDir(path.dirname(filePath));
-  const tmpPath = `${filePath}.tmp.${process.pid}.${randomUUID().slice(0, 8)}`;
+  assertNotSymlink(filePath);
+  const tmpPath = `${filePath}.tmp.${process.pid}.${randomUUID()}`;
   const serialized = `${JSON.stringify(data, null, 2)}\n`;
-  const fd = fs.openSync(tmpPath, "w", 0o600);
+  const flags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_CREAT |
+    fs.constants.O_EXCL |
+    (fs.constants.O_NOFOLLOW ?? 0);
+
+  let fd: number | undefined;
   try {
+    fd = fs.openSync(tmpPath, flags, 0o600);
+    try {
+      fs.fchmodSync(fd, 0o600);
+    } catch {
+      // Ignore on filesystems without POSIX fchmod.
+    }
     fs.writeSync(fd, serialized, 0, "utf8");
     fs.fsyncSync(fd);
-  } finally {
     fs.closeSync(fd);
+    fd = undefined;
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error during cleanup.
+      }
+    }
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup error if temp file was never created.
+    }
+    throw err;
   }
-  fs.renameSync(tmpPath, filePath);
 }
 
 export function readJsonIfExists<T>(filePath: string, fallback: T): T {
+  assertNotSymlink(filePath);
   try {
     const raw = fs.readFileSync(filePath, "utf8");
     return JSON.parse(raw) as T;
@@ -68,6 +114,7 @@ export class HeadraceStore {
     ensurePrivateDir(this.homeDir);
     ensurePrivateDir(path.join(this.homeDir, "state"));
     ensurePrivateDir(path.join(this.homeDir, "run"));
+    ensurePrivateDir(path.join(this.homeDir, "vault"));
     ensurePrivateDir(this.vaultDir);
     ensurePrivateDir(path.join(this.homeDir, "artifacts"));
   }
@@ -92,21 +139,73 @@ export class HeadraceStore {
 
   appendAudit(entry: AuditEntry): void {
     this.initDirs();
+    assertNotSymlink(this.auditPath);
     const line = `${JSON.stringify(entry)}\n`;
-    fs.appendFileSync(this.auditPath, line, { encoding: "utf8", mode: 0o600 });
+    const flags =
+      fs.constants.O_WRONLY |
+      fs.constants.O_CREAT |
+      fs.constants.O_APPEND |
+      (fs.constants.O_NOFOLLOW ?? 0);
+    const fd = fs.openSync(this.auditPath, flags, 0o600);
+    try {
+      try {
+        fs.fchmodSync(fd, 0o600);
+      } catch {
+        // Ignore on filesystems without POSIX fchmod.
+      }
+      fs.writeSync(fd, line, undefined, "utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
   }
 
+  /**
+   * Reads up to the last 512 KiB of `audit.ndjson` (bounded memory) and safely
+   * skips any truncated or malformed JSON lines rather than throwing.
+   */
   readRecentAudit(limit = 50): AuditEntry[] {
+    const safeLimit = Math.max(1, Math.min(limit, 500));
+    assertNotSymlink(this.auditPath);
+    let fd: number;
     try {
-      const raw = fs.readFileSync(this.auditPath, "utf8").trim();
-      if (!raw) return [];
-      const lines = raw.split("\n");
-      return lines.slice(-Math.max(1, limit)).map((line) => JSON.parse(line) as AuditEntry);
+      fd = fs.openSync(this.auditPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") {
         return [];
       }
       throw err;
+    }
+
+    try {
+      const stat = fs.fstatSync(fd);
+      if (stat.size === 0) return [];
+      const bytesToRead = Math.min(stat.size, MAX_AUDIT_TAIL_BYTES);
+      const offset = stat.size - bytesToRead;
+      const buf = Buffer.alloc(bytesToRead);
+      fs.readSync(fd, buf, 0, bytesToRead, offset);
+      let text = buf.toString("utf8");
+      // If we started mid-line due to tail slicing, discard the partial leading line.
+      if (offset > 0) {
+        const firstNewline = text.indexOf("\n");
+        text = firstNewline >= 0 ? text.slice(firstNewline + 1) : "";
+      }
+      const lines = text.trim().split("\n");
+      const parsed: AuditEntry[] = [];
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          const item = JSON.parse(trimmed) as AuditEntry;
+          if (item && typeof item === "object" && typeof item.kind === "string") {
+            parsed.push(item);
+          }
+        } catch {
+          // Ignore corrupted/partial audit lines gracefully.
+        }
+      }
+      return parsed.slice(-safeLimit);
+    } finally {
+      fs.closeSync(fd);
     }
   }
 }

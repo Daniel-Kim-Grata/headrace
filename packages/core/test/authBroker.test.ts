@@ -150,4 +150,83 @@ describe("AuthBroker reliability & 7-state FSM", () => {
     expect(chk.resumeBrief).toContain("src/webhooks.ts");
     expect(chk.resumeBrief).toContain("e2e:duplicate-replay");
   });
+
+  it("releases single-flight lock on synchronous throw and preserves throttled/disabled states on refresh", async () => {
+    const broker = new AuthBroker();
+    const account = createDemoPool(NOW)[0];
+    if (!account) throw new Error("missing demo account");
+
+    const failRes = await broker.refreshAccount(account, () => {
+      throw new Error("sync boom");
+    });
+    expect(failRes.refreshed).toBe(false);
+    expect(account.health).toBe("auth_expired");
+
+    // Subsequent refresh MUST NOT be stuck on the previous failed promise
+    const okRes = await broker.refreshAccount(account, async () => ({
+      refreshed: true,
+      tokenExpiresAt: new Date(NOW + 3_600_000).toISOString(),
+    }));
+    expect(okRes.refreshed).toBe(true);
+    expect(account.health).toBe("healthy");
+
+    // Proactive refresh on a throttled_weekly account preserves throttle + cooldown
+    const weeklyUntil = new Date(NOW + 3 * 86_400_000).toISOString();
+    account.health = "throttled_weekly";
+    account.cooldownUntil = weeklyUntil;
+    const proactive = await broker.refreshAccount(account, async () => ({
+      refreshed: true,
+      tokenExpiresAt: new Date(NOW + 7_200_000).toISOString(),
+    }));
+    expect(proactive.refreshed).toBe(true);
+    expect(account.health).toBe("throttled_weekly");
+    expect(account.cooldownUntil).toBe(weeklyUntil);
+  });
+
+  it("enforces HTTP status precedence (400 with 'sign in' stays invalid_request; 403 does not trigger provider outage)", () => {
+    expect(
+      classifyProviderError({
+        accountId: "a",
+        provider: "openai",
+        httpStatus: 400,
+        message: "User prompt mentioned sign in and rate limit",
+      }),
+    ).toBe("invalid_request");
+
+    expect(
+      classifyProviderError({
+        accountId: "a",
+        provider: "anthropic",
+        httpStatus: 403,
+        message: "Credit balance is too low",
+      }),
+    ).toBe("rate_limit_weekly");
+
+    expect(
+      classifyProviderError({
+        accountId: "a",
+        provider: "openai",
+        code: "rate_limit_exceeded",
+        message: "Limit reached",
+      }),
+    ).toBe("rate_limit_burst");
+
+    // Invalid/past resetsAt must not deadlock or set a past cooldown
+    const broker = new AuthBroker();
+    const acc = createDemoPool(NOW)[0];
+    if (!acc) throw new Error("missing demo account");
+    const action = broker.recordError(
+      acc,
+      {
+        accountId: acc.id,
+        provider: acc.provider,
+        httpStatus: 429,
+        message: "Burst limit",
+        resetsAt: "not-a-valid-date",
+      },
+      NOW,
+    );
+    expect(Number.isFinite(Date.parse(action.cooldownUntil ?? ""))).toBe(true);
+    expect(Date.parse(action.cooldownUntil ?? "")).toBeGreaterThan(NOW);
+  });
 });

@@ -27,36 +27,133 @@ const DEFAULT_IO: CliIo = {
   stderr: (line) => console.error(line),
 };
 
-interface ParsedArgs {
+const BOOLEAN_FLAGS = new Set(["json", "help", "zero-retention"]);
+const VALUE_FLAGS = new Set([
+  "home",
+  "class",
+  "preset",
+  "weight",
+  "trust",
+  "pack",
+  "port",
+  "host",
+  "auth-token",
+]);
+
+const VALID_TASK_CLASSES = new Set<TaskClass>([
+  "architecture_planning",
+  "backend_implementation",
+  "frontend_ui_design",
+  "bug_triage_debugging",
+  "adversarial_code_review",
+  "browser_e2e_qa",
+  "mobile_qa",
+  "multimodal_creative_review",
+  "copy_and_scriptwriting",
+  "quant_math_modeling",
+  "fast_indexing_grep",
+]);
+
+const VALID_PRESETS = new Set<RoutingPreset>([
+  "balanced",
+  "drain_first",
+  "quality_first",
+  "conserve_cost",
+]);
+
+const VALID_WEIGHTS = new Set<TaskWeight>(["light", "medium", "heavy"]);
+const VALID_TRUST_TIERS = new Set<TrustTier>(["public", "private", "regulated"]);
+
+export interface ParsedArgs {
   positionals: string[];
   flags: Record<string, string | boolean>;
+  error?: string;
 }
 
+/**
+ * Strict schema-aware CLI argument parser.
+ * Explicitly separates boolean flags (e.g. --zero-retention, --json, --help)
+ * from string value flags so boolean flags never swallow positional prompts
+ * and invalid/unknown flags fail closed.
+ */
 export function parseArgs(argv: string[]): ParsedArgs {
   const positionals: string[] = [];
   const flags: Record<string, string | boolean> = {};
 
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i] ?? "";
+    if (token === "--") {
+      positionals.push(...argv.slice(i + 1));
+      break;
+    }
     if (!token.startsWith("--")) {
       positionals.push(token);
       continue;
     }
+
     const stripped = token.slice(2);
     const eqIdx = stripped.indexOf("=");
-    if (eqIdx !== -1) {
-      flags[stripped.slice(0, eqIdx)] = stripped.slice(eqIdx + 1);
+    const name = eqIdx !== -1 ? stripped.slice(0, eqIdx) : stripped;
+    const inlineValue = eqIdx !== -1 ? stripped.slice(eqIdx + 1) : undefined;
+
+    if (BOOLEAN_FLAGS.has(name)) {
+      if (inlineValue === undefined) {
+        flags[name] = true;
+      } else if (inlineValue === "true") {
+        flags[name] = true;
+      } else if (inlineValue === "false") {
+        flags[name] = false;
+      } else {
+        return {
+          positionals,
+          flags,
+          error: `Flag '--${name}' expects a boolean ('true' or 'false'), got '${inlineValue}'.`,
+        };
+      }
       continue;
     }
-    const next = argv[i + 1];
-    if (next && !next.startsWith("--")) {
-      flags[stripped] = next;
+
+    if (VALUE_FLAGS.has(name)) {
+      if (inlineValue !== undefined) {
+        if (!inlineValue) {
+          return { positionals, flags, error: `Flag '--${name}' requires a non-empty value.` };
+        }
+        flags[name] = inlineValue;
+        continue;
+      }
+      const next = argv[i + 1];
+      if (!next || next.startsWith("--")) {
+        return { positionals, flags, error: `Flag '--${name}' requires a value.` };
+      }
+      flags[name] = next;
       i += 1;
-    } else {
-      flags[stripped] = true;
+      continue;
     }
+
+    return {
+      positionals,
+      flags,
+      error: `Unknown flag '--${name}'. Run 'headrace help' for usage.`,
+    };
   }
+
   return { positionals, flags };
+}
+
+function validateEnumFlag<T extends string>(
+  raw: string | boolean | undefined,
+  valid: ReadonlySet<T>,
+  flagName: string,
+  fallback: T,
+): { ok: true; value: T } | { ok: false; error: string } {
+  if (raw === undefined) return { ok: true, value: fallback };
+  if (typeof raw !== "string" || !valid.has(raw as T)) {
+    return {
+      ok: false,
+      error: `Invalid '--${flagName}' value '${String(raw)}'. Allowed: ${[...valid].join(", ")}.`,
+    };
+  }
+  return { ok: true, value: raw as T };
 }
 
 function renderBar(fraction: number, width = 8): string {
@@ -95,7 +192,8 @@ Usage:
                           [--trust public|private|regulated] [--zero-retention] [--json]
       Explain the optimal (account, model) routing choice and score breakdown.
 
-  headrace compose "<goal>" [--pack <packId>] [--preset <preset>] [--trust <tier>] [--json]
+  headrace compose "<goal>" [--pack <packId>] [--preset <preset>] [--trust <tier>]
+                            [--zero-retention] [--json]
       Run Auto-Composer to generate a multi-model execution DAG + Tier 0-5 sandboxes.
 
   headrace workflows [--json]
@@ -104,13 +202,19 @@ Usage:
   headrace doctor [--json]
       Probe local container, MicroVM, mobile simulator, browser, media, and AI CLI runtimes.
 
-  headrace serve [--port 7842] [--host 127.0.0.1] [--home <dir>]
+  headrace serve [--port 7842] [--host 127.0.0.1] [--auth-token <token>] [--home <dir>]
       Start the local OpenAI-compatible gateway (/v1/chat/completions) and Reservoir Dashboard.
 `);
 }
 
 export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<number> {
-  const { positionals, flags } = parseArgs(argv);
+  const parsed = parseArgs(argv);
+  if (parsed.error) {
+    io.stderr(parsed.error);
+    return 1;
+  }
+
+  const { positionals, flags } = parsed;
   const cmd = positionals[0];
   const asJson = flags.json === true;
   const homeOverride = typeof flags.home === "string" ? flags.home : undefined;
@@ -188,22 +292,41 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
 
   if (cmd === "route") {
     const prompt = positionals.slice(1).join(" ").trim() || "Routing simulation";
-    const pool = loadOrCreatePool(store, nowMs);
-    const taskClass = (
-      typeof flags.class === "string" ? flags.class : "backend_implementation"
-    ) as TaskClass;
-    const preset = (typeof flags.preset === "string" ? flags.preset : "balanced") as RoutingPreset;
-    const weight = (typeof flags.weight === "string" ? flags.weight : "medium") as TaskWeight;
-    const trustTier = (typeof flags.trust === "string" ? flags.trust : "private") as TrustTier;
+    const taskClassRes = validateEnumFlag(
+      flags.class,
+      VALID_TASK_CLASSES,
+      "class",
+      "backend_implementation",
+    );
+    if (!taskClassRes.ok) {
+      io.stderr(taskClassRes.error);
+      return 1;
+    }
+    const presetRes = validateEnumFlag(flags.preset, VALID_PRESETS, "preset", "balanced");
+    if (!presetRes.ok) {
+      io.stderr(presetRes.error);
+      return 1;
+    }
+    const weightRes = validateEnumFlag(flags.weight, VALID_WEIGHTS, "weight", "medium");
+    if (!weightRes.ok) {
+      io.stderr(weightRes.error);
+      return 1;
+    }
+    const trustRes = validateEnumFlag(flags.trust, VALID_TRUST_TIERS, "trust", "private");
+    if (!trustRes.ok) {
+      io.stderr(trustRes.error);
+      return 1;
+    }
 
+    const pool = loadOrCreatePool(store, nowMs);
     const decision = routeTask(
       pool,
       {
         promptSummary: prompt,
-        taskClass,
-        preset,
-        weight,
-        trustTier,
+        taskClass: taskClassRes.value,
+        preset: presetRes.value,
+        weight: weightRes.value,
+        trustTier: trustRes.value,
         requireZeroDataRetention: flags["zero-retention"] === true,
       },
       { nowMs, observations: store.loadObservations() },
@@ -240,18 +363,39 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       io.stderr('Please provide a goal: headrace compose "<goal>" [--pack <packId>]');
       return 1;
     }
-    const pool = loadOrCreatePool(store, nowMs);
-    const packId =
-      typeof flags.pack === "string" && flags.pack in WORKFLOW_PACKS
-        ? (flags.pack as WorkflowPackId)
-        : undefined;
-    if (typeof flags.pack === "string" && !packId) {
-      io.stderr(`Unknown workflow pack '${flags.pack}'. Run 'headrace workflows' to list packs.`);
-      return 1;
-    }
-    const preset = typeof flags.preset === "string" ? (flags.preset as RoutingPreset) : undefined;
-    const trustTier = typeof flags.trust === "string" ? (flags.trust as TrustTier) : undefined;
 
+    let packId: WorkflowPackId | undefined;
+    if (flags.pack !== undefined) {
+      if (typeof flags.pack !== "string" || !(flags.pack in WORKFLOW_PACKS)) {
+        io.stderr(
+          `Unknown workflow pack '${String(flags.pack)}'. Run 'headrace workflows' to list packs.`,
+        );
+        return 1;
+      }
+      packId = flags.pack as WorkflowPackId;
+    }
+
+    let preset: RoutingPreset | undefined;
+    if (flags.preset !== undefined) {
+      const presetRes = validateEnumFlag(flags.preset, VALID_PRESETS, "preset", "balanced");
+      if (!presetRes.ok) {
+        io.stderr(presetRes.error);
+        return 1;
+      }
+      preset = presetRes.value;
+    }
+
+    let trustTier: TrustTier | undefined;
+    if (flags.trust !== undefined) {
+      const trustRes = validateEnumFlag(flags.trust, VALID_TRUST_TIERS, "trust", "private");
+      if (!trustRes.ok) {
+        io.stderr(trustRes.error);
+        return 1;
+      }
+      trustTier = trustRes.value;
+    }
+
+    const pool = loadOrCreatePool(store, nowMs);
     const plan = composeGoal(goal, pool, {
       nowMs,
       packId,
@@ -331,28 +475,44 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
   }
 
   if (cmd === "serve") {
-    const port = typeof flags.port === "string" ? Number(flags.port) : 7842;
+    let port = 7842;
+    if (flags.port !== undefined) {
+      const parsedPort = Number(flags.port);
+      if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
+        io.stderr(`Invalid '--port' value '${String(flags.port)}': expected integer in 0..65535.`);
+        return 1;
+      }
+      port = parsedPort;
+    }
     const host = typeof flags.host === "string" ? flags.host : "127.0.0.1";
-    const gw = await startGateway({
-      host,
-      port: Number.isFinite(port) ? port : 7842,
-      headraceHome: homeOverride,
-    });
-    io.stdout(`Headrace gateway listening on ${gw.url}`);
-    io.stdout(`  Dashboard:       ${gw.url}/`);
-    io.stdout(`  OpenAI Gateway:  ${gw.url}/v1/chat/completions`);
-    io.stdout(`  Pool Status API: ${gw.url}/api/pool/status`);
-    io.stdout("Press Ctrl+C to stop.");
+    const authToken = typeof flags["auth-token"] === "string" ? flags["auth-token"] : undefined;
 
-    await new Promise<void>((resolve) => {
-      const stop = async () => {
-        await gw.close();
-        resolve();
-      };
-      process.once("SIGINT", () => void stop());
-      process.once("SIGTERM", () => void stop());
-    });
-    return 0;
+    try {
+      const gw = await startGateway({
+        host,
+        port,
+        authToken,
+        headraceHome: homeOverride,
+      });
+      io.stdout(`Headrace gateway listening on ${gw.url}`);
+      io.stdout(`  Dashboard:       ${gw.url}/`);
+      io.stdout(`  OpenAI Gateway:  ${gw.url}/v1/chat/completions`);
+      io.stdout(`  Pool Status API: ${gw.url}/api/pool/status`);
+      io.stdout("Press Ctrl+C to stop.");
+
+      await new Promise<void>((resolve) => {
+        const stop = async () => {
+          await gw.close();
+          resolve();
+        };
+        process.once("SIGINT", () => void stop());
+        process.once("SIGTERM", () => void stop());
+      });
+      return 0;
+    } catch (err) {
+      io.stderr(err instanceof Error ? err.message : String(err));
+      return 1;
+    }
   }
 
   io.stderr(`Unknown command: ${cmd}. Run 'headrace help' for usage.`);

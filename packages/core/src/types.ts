@@ -252,6 +252,7 @@ export interface AuthErrorSignal {
   retryAfterMs?: number;
   resetsAt?: string;
   windowKind?: QuotaWindowKind;
+  aborted?: boolean;
 }
 
 export interface FailoverAction {
@@ -392,6 +393,7 @@ export interface ComposedNode {
   taskClass: TaskClass;
   weight: TaskWeight;
   dependsOn: string[];
+  requiredCapabilities?: ModelCapability[];
   crossFamilyReviewOf?: string;
   requiresHumanApproval: boolean;
   routing: RoutingDecision;
@@ -417,6 +419,8 @@ export interface ComposedPlan {
   packId: WorkflowPackId;
   packName: string;
   preset: RoutingPreset;
+  trustTier?: TrustTier;
+  requireZeroDataRetention?: boolean;
   inventory: PoolInventory;
   nodes: ComposedNode[];
   advisories: string[];

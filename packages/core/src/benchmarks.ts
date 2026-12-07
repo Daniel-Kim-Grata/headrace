@@ -256,14 +256,24 @@ export const DEFAULT_BENCHMARK_PRIORS: Record<string, Partial<Record<TaskClass, 
 
 const DEFAULT_PRIOR_STRENGTH = 8;
 
+function normalizeModelKey(modelId: string): string {
+  const slashIdx = modelId.lastIndexOf("/");
+  return slashIdx >= 0 ? modelId.slice(slashIdx + 1) : modelId;
+}
+
 export function lookupModelSpec(
   modelId: string,
   customCatalog?: Record<string, ModelSpec>,
 ): ModelSpec {
-  const exact = customCatalog?.[modelId] ?? DEFAULT_MODEL_CATALOG[modelId];
+  const bareId = normalizeModelKey(modelId);
+  const exact =
+    customCatalog?.[modelId] ??
+    customCatalog?.[bareId] ??
+    DEFAULT_MODEL_CATALOG[modelId] ??
+    DEFAULT_MODEL_CATALOG[bareId];
   if (exact) return exact;
 
-  const lower = modelId.toLowerCase();
+  const lower = bareId.toLowerCase();
   if (lower.includes("claude")) {
     return {
       id: modelId,
@@ -288,12 +298,7 @@ export function lookupModelSpec(
       latencyTier: 2,
     };
   }
-  if (
-    lower.includes("gpt") ||
-    lower.includes("codex") ||
-    lower.includes("o3") ||
-    lower.includes("o4")
-  ) {
+  if (lower.includes("gpt") || lower.includes("codex") || /\bo[134](?:-|$)/.test(lower)) {
     return {
       id: modelId,
       displayName: modelId,
@@ -327,7 +332,11 @@ export function computeEvalScore(
   observations: EmpiricalObservation[] = [],
   priorStrength = DEFAULT_PRIOR_STRENGTH,
 ): number {
-  const prior = DEFAULT_BENCHMARK_PRIORS[modelId]?.[taskClass] ?? 0.65;
+  const bareId = normalizeModelKey(modelId);
+  const prior =
+    DEFAULT_BENCHMARK_PRIORS[modelId]?.[taskClass] ??
+    DEFAULT_BENCHMARK_PRIORS[bareId]?.[taskClass] ??
+    0.65;
   const obs = observations.find((o) => o.modelId === modelId && o.taskClass === taskClass);
   if (!obs || obs.trials <= 0) {
     return prior;

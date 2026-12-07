@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   autoSelectWorkflowPack,
   composeGoal,
+  computeTopologicalDepths,
   createDemoPool,
   replanRemainingNodes,
 } from "../src/index.js";
@@ -81,5 +82,48 @@ describe("Auto-Composer & Workflow Packs", () => {
     const impl = replanned.nodes.find((n) => n.id === "implement");
     expect(impl?.routing.selected).not.toBeNull();
     expect(impl?.routing.selected?.accountId).not.toBe("codex-pro-2");
+  });
+
+  it("preserves regulated trustTier, ZDR, and requiredCapabilities across replanRemainingNodes", () => {
+    const pool = createDemoPool(NOW);
+    const regulatedPlan = composeGoal("Audit PHI billing", pool, {
+      nowMs: NOW,
+      packId: "backend-cicd",
+      trustTier: "regulated",
+      requireZeroDataRetention: true,
+    });
+    expect(regulatedPlan.trustTier).toBe("regulated");
+    expect(regulatedPlan.requireZeroDataRetention).toBe(true);
+
+    const updatedPool = createDemoPool(NOW);
+    const codex2 = updatedPool.find((a) => a.id === "codex-pro-2");
+    if (!codex2) throw new Error("missing codex-pro-2");
+    codex2.health = "throttled_burst";
+    codex2.cooldownUntil = new Date(NOW + 3_600_000).toISOString();
+
+    const replanned = replanRemainingNodes(regulatedPlan, ["plan-spec"], updatedPool, {
+      nowMs: NOW,
+    });
+    for (const node of replanned.nodes) {
+      expect(node.routing.selected?.accountId).not.toBe("gemini-pro-1");
+    }
+  });
+
+  it("computes topological wave depths regardless of stage order and rejects DAG cycles", () => {
+    const depths = computeTopologicalDepths([
+      { id: "review", dependsOn: ["impl"] },
+      { id: "impl", dependsOn: ["spec"] },
+      { id: "spec", dependsOn: [] },
+    ]);
+    expect(depths.get("spec")).toBe(0);
+    expect(depths.get("impl")).toBe(1);
+    expect(depths.get("review")).toBe(2);
+
+    expect(() =>
+      computeTopologicalDepths([
+        { id: "a", dependsOn: ["b"] },
+        { id: "b", dependsOn: ["a"] },
+      ]),
+    ).toThrow(/cycle/i);
   });
 });

@@ -9,6 +9,7 @@ import type {
   PoolSpilloverSummary,
   ProviderKind,
   QuotaWindow,
+  QuotaWindowKind,
   RoutingDecision,
   RoutingPreset,
   RoutingRequest,
@@ -62,7 +63,7 @@ export interface RouterOptions {
   customModelCatalog?: Record<string, ModelSpec>;
   /** Provider-wide outage health multipliers in [0.1, 1.0]. */
   providerHealthMultipliers?: Partial<Record<ProviderKind, number>>;
-  /** Minimum burst remaining fraction before session stickiness yields. */
+  /** Minimum headroom fraction before session stickiness yields. */
   stickyBurstFloor?: number;
 }
 
@@ -72,21 +73,31 @@ const BURST_HARD_FLOOR = 0.02;
 const STICKY_DEFAULT_FLOOR = 0.12;
 const NEAR_RESET_BURST_MS = 90 * 60 * 1000;
 
+const DEFAULT_DURATION_BY_KIND: Record<QuotaWindowKind, number> = {
+  burst_5h: 5 * 60 * 60 * 1000,
+  daily: 24 * 60 * 60 * 1000,
+  weekly: 7 * 24 * 60 * 60 * 1000,
+  monthly: 30 * 24 * 60 * 60 * 1000,
+  credits: 30 * 24 * 60 * 60 * 1000,
+};
+
 const TASK_WEIGHT_BURST_NEED: Record<TaskWeight, number> = {
   light: 0.03,
   medium: 0.08,
   heavy: 0.18,
 };
 
-const UNAVAILABLE_STATES: ReadonlySet<AccountHealthState> = new Set([
+export const UNAVAILABLE_HEALTH_STATES: ReadonlySet<AccountHealthState> = new Set([
   "disabled",
   "auth_expired",
+  "auth_refreshing",
   "circuit_open",
   "throttled_burst",
   "throttled_weekly",
 ]);
 
 function clamp(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min;
   return Math.max(min, Math.min(max, value));
 }
 
@@ -97,18 +108,33 @@ function round4(value: number): number {
 /**
  * Computes spillover pressure and drain urgency for a single quota window.
  *
- * Example:
- * - 100% remaining on a 7-day weekly window resetting in 3 days:
- *   timeRemainingFraction = 3/7 = 0.4286 -> paceRatio = 2.33x -> urgencyScore ~ 0.95 (critical!)
- * - 100% remaining on a fresh 7-day window resetting in 6.8 days:
- *   timeRemainingFraction = 0.971 -> paceRatio = 1.03x -> urgencyScore ~ 0.52 (normal)
- * - 30% remaining with 5 days left:
- *   timeRemainingFraction = 0.714 -> paceRatio = 0.42x -> urgencyScore ~ 0.19 (conserve)
+ * When a window's `resetsAt` has already passed (`resetMs <= nowMs`), it is
+ * treated consistently with `computeBurstHeadroomScore` as freshly reset
+ * (100% remaining, neutral urgency 0.5).
  */
 export function computeWindowUrgency(window: QuotaWindow, nowMs = Date.now()): WindowUrgencyMetric {
-  const remainingFraction = clamp(window.remainingFraction, 0, 1);
+  const durationMs =
+    Number.isFinite(window.windowDurationMs) && window.windowDurationMs > 0
+      ? window.windowDurationMs
+      : DEFAULT_DURATION_BY_KIND[window.kind];
+
   const resetMs = Date.parse(window.resetsAt);
-  const durationMs = Math.max(1, window.windowDurationMs);
+  if (Number.isFinite(resetMs) && resetMs <= nowMs) {
+    return {
+      kind: window.kind,
+      remainingFraction: 1,
+      timeRemainingFraction: 1,
+      timeToResetMs: durationMs,
+      paceRatio: 1,
+      surplusFraction: 0,
+      urgencyScore: 0.5,
+      riskLevel: "normal",
+    };
+  }
+
+  const remainingFraction = Number.isFinite(window.remainingFraction)
+    ? clamp(window.remainingFraction, 0, 1)
+    : 0;
   const timeToResetMs = Number.isFinite(resetMs) ? Math.max(0, resetMs - nowMs) : durationMs;
   const rawTimeFraction = clamp(timeToResetMs / durationMs, 0, 1);
   const timeRemainingFraction = Math.max(MIN_TIME_FRACTION, rawTimeFraction);
@@ -154,8 +180,6 @@ export function computeWindowUrgency(window: QuotaWindow, nowMs = Date.now()): W
 
 /**
  * Combines multi-horizon windows into a single spillover urgency score in [0, 1].
- * Long-horizon resetting windows (weekly / monthly / expiring credits) dominate;
- * near-reset burst windows contribute an extra push so near-expiring burst capacity isn't wasted.
  */
 export function computeAccountSpilloverUrgency(
   account: AccountRecord,
@@ -199,33 +223,39 @@ export function computeAccountSpilloverUrgency(
   return { score: round4(clamp(combined, 0, 1)), metrics };
 }
 
+/**
+ * Computes safety headroom across ALL active quota windows (`burst_5h`, `daily`,
+ * `weekly`, `monthly`, `credits`) so exhaustion on any horizon disqualifies cleanly
+ * and sticky affinity yields whenever the tightest active window drops below floor.
+ */
 export function computeBurstHeadroomScore(
   account: AccountRecord,
   weight: TaskWeight = "medium",
   nowMs = Date.now(),
 ): { score: number; exhausted: boolean; burstRemaining: number } {
-  const burst = account.quota.windows.find((w) => w.kind === "burst_5h");
-  const weekly = account.quota.windows.find((w) => w.kind === "weekly");
-
-  // If a window's reset timestamp has already passed, treat it as freshly reset.
-  const effectiveRemaining = (w: QuotaWindow | undefined): number => {
-    if (!w) return 1;
-    const resetMs = Date.parse(w.resetsAt);
-    if (Number.isFinite(resetMs) && resetMs <= nowMs) return 1;
-    return clamp(w.remainingFraction, 0, 1);
-  };
-
-  const burstRemaining = effectiveRemaining(burst);
-  const weeklyRemaining = effectiveRemaining(weekly);
-
-  if (burstRemaining <= BURST_HARD_FLOOR || weeklyRemaining <= BURST_HARD_FLOOR) {
-    return { score: 0, exhausted: true, burstRemaining: Math.min(burstRemaining, weeklyRemaining) };
+  const needed = TASK_WEIGHT_BURST_NEED[weight];
+  if (needed === undefined) {
+    throw new Error(`Unsupported task weight: '${String(weight)}'`);
   }
 
-  const needed = TASK_WEIGHT_BURST_NEED[weight];
-  const minWindow = Math.min(burstRemaining, weeklyRemaining);
+  let minWindow = 1;
+  for (const w of account.quota.windows) {
+    const resetMs = Date.parse(w.resetsAt);
+    const remaining =
+      Number.isFinite(resetMs) && resetMs <= nowMs
+        ? 1
+        : Number.isFinite(w.remainingFraction)
+          ? clamp(w.remainingFraction, 0, 1)
+          : 0;
+    if (remaining < minWindow) {
+      minWindow = remaining;
+    }
+  }
 
-  // Smooth headroom curve: full credit once remaining >= 2.5x estimated task consumption.
+  if (minWindow <= BURST_HARD_FLOOR) {
+    return { score: 0, exhausted: true, burstRemaining: minWindow };
+  }
+
   const ratio = minWindow / (needed * 2.5);
   const concurrencyFactor =
     account.maxConcurrency > 0 ? 1 - 0.15 * (account.activeTasks / account.maxConcurrency) : 1;
@@ -233,11 +263,11 @@ export function computeBurstHeadroomScore(
   return {
     score: round4(clamp(Math.min(1, ratio) * concurrencyFactor, 0, 1)),
     exhausted: false,
-    burstRemaining,
+    burstRemaining: minWindow,
   };
 }
 
-function effectiveHealthState(account: AccountRecord, nowMs: number): AccountHealthState {
+export function effectiveHealthState(account: AccountRecord, nowMs: number): AccountHealthState {
   if (
     (account.health === "throttled_burst" ||
       account.health === "throttled_weekly" ||
@@ -259,7 +289,6 @@ function computeMarginalCostPenalty(account: AccountRecord, model: ModelSpec): n
   if (account.billingKind === "prepaid_credits") {
     return clamp(model.paygBlendedCostPer1M / 60, 0, 0.35);
   }
-  // api_payg normalized against expensive frontier models (~$25/1M blended).
   return round4(clamp(model.paygBlendedCostPer1M / 25, 0.05, 1));
 }
 
@@ -280,11 +309,20 @@ export function routeTask(
 ): RoutingDecision {
   const nowMs = options.nowMs ?? Date.now();
   const preset: RoutingPreset = request.preset ?? "balanced";
+  const baseWeights = ROUTING_PRESETS[preset];
+  if (!baseWeights) {
+    throw new Error(`Invalid routing preset: '${String(preset)}'`);
+  }
+
+  const weight: TaskWeight = request.weight ?? "medium";
+  if (!(weight in TASK_WEIGHT_BURST_NEED)) {
+    throw new Error(`Invalid task weight: '${String(weight)}'`);
+  }
+
   const weights: RoutingWeights = {
-    ...ROUTING_PRESETS[preset],
+    ...baseWeights,
     ...request.customWeights,
   };
-  const weight: TaskWeight = request.weight ?? "medium";
   const stickyFloor = options.stickyBurstFloor ?? STICKY_DEFAULT_FLOOR;
   const requiredCaps = request.requiredCapabilities ?? [];
   const excludedAccounts = new Set(request.excludeAccountIds ?? []);
@@ -307,7 +345,7 @@ export function routeTask(
     }
 
     const healthState = effectiveHealthState(account, nowMs);
-    if (UNAVAILABLE_STATES.has(healthState)) {
+    if (UNAVAILABLE_HEALTH_STATES.has(healthState)) {
       disqualified.push({
         accountId: account.id,
         accountLabel: account.label,
@@ -394,6 +432,15 @@ export function routeTask(
       request.preferredAccountId && request.preferredAccountId === account.id,
     );
 
+    const longMetrics = spillover.metrics.filter(
+      (m) =>
+        m.kind === "weekly" || m.kind === "monthly" || m.kind === "credits" || m.kind === "daily",
+    );
+    const primaryUrgent =
+      longMetrics.length > 0
+        ? longMetrics.reduce((best, cur) => (cur.urgencyScore > best.urgencyScore ? cur : best))
+        : undefined;
+
     for (const modelId of filteredModels) {
       const spec = lookupModelSpec(modelId, options.customModelCatalog);
 
@@ -450,9 +497,6 @@ export function routeTask(
       );
 
       const reasons: string[] = [];
-      const primaryUrgent = spillover.metrics.find(
-        (m) => m.kind === "weekly" || m.kind === "monthly" || m.kind === "credits",
-      );
       if (
         primaryUrgent &&
         (primaryUrgent.riskLevel === "critical" || primaryUrgent.riskLevel === "high")
@@ -570,21 +614,31 @@ export function summarizePoolSpillover(
     else if (state === "auth_expired") authExpiredAccounts += 1;
 
     const spillover = computeAccountSpilloverUrgency(account, nowMs);
-    const weekly = spillover.metrics.find((m) => m.kind === "weekly" || m.kind === "monthly");
-    if (weekly) {
-      weeklyRemainings.push(weekly.remainingFraction * 100);
+    const longWindows = spillover.metrics.filter(
+      (m) =>
+        m.kind === "weekly" || m.kind === "monthly" || m.kind === "credits" || m.kind === "daily",
+    );
+    const primaryLong =
+      longWindows.length > 0
+        ? longWindows.reduce((best, cur) => (cur.urgencyScore > best.urgencyScore ? cur : best))
+        : undefined;
+
+    if (primaryLong) {
+      if (primaryLong.kind === "weekly" || primaryLong.kind === "monthly") {
+        weeklyRemainings.push(primaryLong.remainingFraction * 100);
+      }
       if (
         (state === "healthy" || state === "degraded") &&
-        (weekly.riskLevel === "critical" || weekly.riskLevel === "high")
+        (primaryLong.riskLevel === "critical" || primaryLong.riskLevel === "high")
       ) {
         urgentDrainAccounts.push({
           accountId: account.id,
           label: account.label,
           provider: account.provider,
-          remainingPercent: Math.round(weekly.remainingFraction * 100),
-          timeToResetHours: round4(weekly.timeToResetMs / 3_600_000),
-          paceRatio: weekly.paceRatio,
-          urgencyScore: weekly.urgencyScore,
+          remainingPercent: Math.round(primaryLong.remainingFraction * 100),
+          timeToResetHours: round4(primaryLong.timeToResetMs / 3_600_000),
+          paceRatio: primaryLong.paceRatio,
+          urgencyScore: primaryLong.urgencyScore,
         });
       }
     }

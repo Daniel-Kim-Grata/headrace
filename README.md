@@ -115,6 +115,18 @@ npm run headrace -- serve --port 7842
 
 ---
 
+## Current Status (v0.1 Foundation vs Roadmap)
+
+| Layer | v0.1 (Shipped Today) | Roadmap (v0.2–v0.4) |
+|---|---|---|
+| **Spillover & Reset-Urgency Router** | Complete multi-horizon math, 4 presets, sticky cache affinity, ZDR/regulated gates, empirical Bayesian recalibration | Automated historical spillover-rescue savings ledger |
+| **Auth Reliability & Quota Parsers** | 7-state FSM, single-flight refresh lock, typed error classifier, provider outage dampening, HTTP/Codex/Claude quota parsers, Handoff Checkpoints | Live CLI daemon adapters (`codex app-server`, Claude Code, Gemini CLI), OS Keychain encryption, cross-process `flock` |
+| **Auto-Composer & Workflow Packs** | Live pool inventory, 6 built-in Workflow Packs, topological wave DAG planning, cross-family adversarial review, dynamic mid-DAG replanning | Live DAG runner with git worktree execution and held-out verification controller |
+| **Sandboxes & Human-Grade QA** | Tier 0–5 `SandboxLaunchSpec` compiler + `headrace doctor` host capability probe | Live OCI/Firecracker/VZ MicroVM, Playwright Browser VM, warm iOS `simctl`/Android AVD, and GPU render drivers |
+| **Gateway, Dashboard & CLI** | Hardened local OpenAI-compatible `/v1/chat/completions` failover proxy, Control Plane REST API, dark-mode Web Dashboard, `headrace` CLI | Anthropic `/v1/messages` & MCP proxy endpoints, live WebRTC takeover console, Tailscale home-lab worker mesh |
+
+---
+
 ## Documentation & Design RFCs
 
 Headrace's architecture is fully specified in `docs/`:

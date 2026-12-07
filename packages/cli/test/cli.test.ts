@@ -62,4 +62,58 @@ describe("headrace CLI", () => {
     expect(workflows.code).toBe(0);
     expect(workflows.stdout).toContain("creative-content-pipeline");
   });
+
+  it("handles boolean --zero-retention before prompt and fails closed on invalid flags", async () => {
+    tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-cli-flags-"));
+    const run = async (args: string[]) => {
+      const out: string[] = [];
+      const err: string[] = [];
+      const code = await runCli([...args, "--home", tmpHome], {
+        stdout: (line) => out.push(line),
+        stderr: (line) => err.push(line),
+      });
+      return { code, stdout: out.join("\n"), stderr: err.join("\n") };
+    };
+
+    const beforePrompt = await run([
+      "route",
+      "--zero-retention",
+      "Audit PHI",
+      "--class",
+      "multimodal_creative_review",
+      "--json",
+    ]);
+    expect(beforePrompt.code).toBe(0);
+    const parsedBefore = JSON.parse(beforePrompt.stdout) as {
+      selected: { accountId: string };
+      disqualified: Array<{ accountId: string; reasonCode: string }>;
+    };
+    expect(parsedBefore.selected.accountId).not.toBe("gemini-pro-1");
+    expect(parsedBefore.disqualified.find((d) => d.accountId === "gemini-pro-1")?.reasonCode).toBe(
+      "zero_retention_required",
+    );
+
+    const inlineTrue = await run([
+      "route",
+      "Audit PHI",
+      "--zero-retention=true",
+      "--class",
+      "multimodal_creative_review",
+      "--json",
+    ]);
+    expect(inlineTrue.code).toBe(0);
+    expect(JSON.parse(inlineTrue.stdout).selected.accountId).not.toBe("gemini-pro-1");
+
+    const badPreset = await run(["route", "Test", "--preset", "drain-first"]);
+    expect(badPreset.code).toBe(1);
+    expect(badPreset.stderr).toContain("Invalid '--preset'");
+
+    const missingTrust = await run(["route", "Test", "--trust"]);
+    expect(missingTrust.code).toBe(1);
+    expect(missingTrust.stderr).toContain("requires a value");
+
+    const unknownFlag = await run(["route", "Test", "--bogus"]);
+    expect(unknownFlag.code).toBe(1);
+    expect(unknownFlag.stderr).toContain("Unknown flag");
+  });
 });

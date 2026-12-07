@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import {
@@ -9,6 +10,8 @@ import {
   type AccountRecord,
   AuthBroker,
   HeadraceStore,
+  type HostCapabilities,
+  type QuotaSnapshot,
   type RoutingPreset,
   type RoutingRequest,
   type TaskClass,
@@ -27,6 +30,11 @@ import {
 import { renderDashboardHtml } from "./dashboard.js";
 
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
+const MAX_STICKY_SESSIONS = 1000;
+const MAX_SESSION_ID_LENGTH = 128;
+const PROBE_CACHE_TTL_MS = 30_000;
+
+const LOOPBACK_BIND_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
 
 const VALID_TASK_CLASSES = new Set<TaskClass>([
   "architecture_planning",
@@ -51,6 +59,12 @@ const VALID_PRESETS = new Set<RoutingPreset>([
 
 const VALID_WEIGHTS = new Set<TaskWeight>(["light", "medium", "heavy"]);
 const VALID_TRUST_TIERS = new Set<TrustTier>(["public", "private", "regulated"]);
+const VALID_MESSAGE_ROLES = new Set<CompletionMessage["role"]>([
+  "system",
+  "user",
+  "assistant",
+  "tool",
+]);
 
 export interface GatewayOptions {
   host?: string;
@@ -59,6 +73,8 @@ export interface GatewayOptions {
   accounts?: AccountRecord[];
   adapters?: AdapterRegistry;
   authBroker?: AuthBroker;
+  /** Optional Bearer token required when binding non-loopback or when configured. */
+  authToken?: string;
   /** Optional deterministic clock provider for tests. */
   nowMs?: () => number;
 }
@@ -73,7 +89,88 @@ export interface RunningGateway {
   close(): Promise<void>;
 }
 
+function httpError(statusCode: number, message: string): Error & { statusCode: number } {
+  return Object.assign(new Error(message), { statusCode });
+}
+
+function formatHostForUrl(host: string): string {
+  return host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+}
+
+function isLoopbackHost(host: string): boolean {
+  const normalized = host.replace(/^\[|\]$/g, "").toLowerCase();
+  return LOOPBACK_BIND_HOSTS.has(normalized);
+}
+
+function verifyBearerToken(headerValue: string | undefined, expectedToken: string): boolean {
+  if (!headerValue || !headerValue.startsWith("Bearer ")) return false;
+  const supplied = Buffer.from(headerValue.slice(7), "utf8");
+  const expected = Buffer.from(expectedToken, "utf8");
+  if (supplied.length !== expected.length) return false;
+  return timingSafeEqual(supplied, expected);
+}
+
+function assertLoopbackAndOriginSafety(
+  req: IncomingMessage,
+  bindHost: string,
+  actualPort: number,
+  authToken?: string,
+): void {
+  if (authToken) {
+    const authHeader =
+      typeof req.headers.authorization === "string" ? req.headers.authorization : undefined;
+    if (!verifyBearerToken(authHeader, authToken)) {
+      throw httpError(401, "Missing or invalid Bearer token.");
+    }
+  }
+
+  if (isLoopbackHost(bindHost)) {
+    const allowedHosts = new Set([
+      `127.0.0.1:${actualPort}`,
+      `localhost:${actualPort}`,
+      `[::1]:${actualPort}`,
+      "127.0.0.1",
+      "localhost",
+      "[::1]",
+    ]);
+    const hostHeader = typeof req.headers.host === "string" ? req.headers.host.toLowerCase() : "";
+    if (!hostHeader || !allowedHosts.has(hostHeader)) {
+      throw httpError(403, "Forbidden Host header (DNS rebinding guard).");
+    }
+
+    const originHeader =
+      typeof req.headers.origin === "string" ? req.headers.origin.toLowerCase() : undefined;
+    if (originHeader) {
+      const allowedOrigins = new Set([
+        `http://127.0.0.1:${actualPort}`,
+        `http://localhost:${actualPort}`,
+        `http://[::1]:${actualPort}`,
+      ]);
+      if (!allowedOrigins.has(originHeader)) {
+        throw httpError(403, "Forbidden cross-origin request.");
+      }
+    }
+
+    const fetchSite =
+      typeof req.headers["sec-fetch-site"] === "string"
+        ? req.headers["sec-fetch-site"].toLowerCase()
+        : undefined;
+    if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
+      throw httpError(403, "Forbidden cross-site browser request.");
+    }
+  }
+}
+
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const contentType =
+    typeof req.headers["content-type"] === "string"
+      ? req.headers["content-type"].toLowerCase()
+      : "";
+  const mediaType = contentType.split(";")[0]?.trim() ?? "";
+  if (mediaType !== "application/json") {
+    throw httpError(415, "Content-Type must be application/json.");
+  }
+
   const chunks: Buffer[] = [];
   let total = 0;
 
@@ -81,7 +178,7 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
     if (total > MAX_BODY_BYTES) {
-      throw Object.assign(new Error("Request body exceeds 1 MiB limit."), { statusCode: 413 });
+      throw httpError(413, "Request body exceeds 1 MiB limit.");
     }
     chunks.push(buf);
   }
@@ -96,10 +193,85 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
     }
     return parsed as Record<string, unknown>;
   } catch (err) {
-    throw Object.assign(
-      new Error(`Invalid JSON body: ${err instanceof Error ? err.message : String(err)}`),
-      { statusCode: 400 },
+    throw httpError(400, `Invalid JSON body: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function parseStrictEnum<T extends string>(
+  raw: unknown,
+  valid: ReadonlySet<T>,
+  fieldName: string,
+  fallback: T,
+): T {
+  if (raw === undefined) return fallback;
+  if (typeof raw !== "string" || !valid.has(raw as T)) {
+    throw httpError(400, `Invalid '${fieldName}': expected one of [${[...valid].join(", ")}].`);
+  }
+  return raw as T;
+}
+
+function parseStrictOptionalBoolHeader(
+  raw: string | string[] | undefined,
+  headerName: string,
+): boolean {
+  if (raw === undefined) return false;
+  if (typeof raw !== "string") {
+    throw httpError(400, `Duplicate or malformed header '${headerName}'.`);
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "true") return true;
+  if (normalized === "false") return false;
+  throw httpError(400, `Invalid header '${headerName}': expected 'true' or 'false'.`);
+}
+
+function parseStrictOptionalBoolField(raw: unknown, fieldName: string): boolean {
+  if (raw === undefined) return false;
+  if (typeof raw !== "boolean") {
+    throw httpError(400, `Field '${fieldName}' must be a boolean.`);
+  }
+  return raw;
+}
+
+function parseStrictHeaderEnum<T extends string>(
+  raw: string | string[] | undefined,
+  valid: ReadonlySet<T>,
+  headerName: string,
+  fallback: T,
+): T {
+  if (raw === undefined) return fallback;
+  if (typeof raw !== "string" || !valid.has(raw as T)) {
+    throw httpError(
+      400,
+      `Invalid header '${headerName}': expected one of [${[...valid].join(", ")}].`,
     );
+  }
+  return raw as T;
+}
+
+function mergeQuotaSnapshot(existing: QuotaSnapshot, incoming: QuotaSnapshot): QuotaSnapshot {
+  const byKind = new Map(existing.windows.map((w) => [w.kind, w]));
+  for (const w of incoming.windows) {
+    byKind.set(w.kind, w);
+  }
+  return {
+    capturedAt: incoming.capturedAt,
+    source: incoming.source,
+    limitReached: incoming.limitReached ?? existing.limitReached,
+    windows: [...byKind.values()],
+  };
+}
+
+function setStickySession(map: Map<string, string>, sessionId: string, accountId: string): void {
+  if (sessionId.length > MAX_SESSION_ID_LENGTH) return;
+  if (map.has(sessionId)) {
+    map.delete(sessionId);
+  }
+  map.set(sessionId, accountId);
+  if (map.size > MAX_STICKY_SESSIONS) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) {
+      map.delete(oldestKey);
+    }
   }
 }
 
@@ -109,11 +281,13 @@ function sendJson(
   body: unknown,
   extraHeaders?: Record<string, string>,
 ): void {
+  if (res.headersSent || res.writableEnded) return;
   const payload = JSON.stringify(body);
   res.writeHead(statusCode, {
     "content-type": "application/json; charset=utf-8",
     "content-length": Buffer.byteLength(payload),
     "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
     ...extraHeaders,
   });
   res.end(payload);
@@ -146,16 +320,49 @@ function inferTaskClassFromMessages(messages: CompletionMessage[]): TaskClass {
 }
 
 function sanitizeHeaderValue(value: string): string {
-  return value.replace(/[\r\n]+/g, " ").slice(0, 240);
+  return value
+    .replace(/[^\x20-\x7e]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 240);
+}
+
+function projectSafeAccount(account: AccountRecord) {
+  return {
+    id: account.id,
+    label: account.label,
+    provider: account.provider,
+    planName: account.planName,
+    billingKind: account.billingKind,
+    models: account.models,
+    unsupportedModels: account.unsupportedModels,
+    maxConcurrency: account.maxConcurrency,
+    activeTasks: account.activeTasks,
+    zeroDataRetention: account.zeroDataRetention,
+    allowedTrustTiers: account.allowedTrustTiers,
+    health: account.health,
+    reliabilityScore: account.reliabilityScore,
+    cooldownUntil: account.cooldownUntil,
+    quota: account.quota,
+  };
 }
 
 /**
  * Starts the local-first Headrace OpenAI-compatible HTTP gateway and Control Plane.
- * Binds strictly to 127.0.0.1 by default so the local control plane is never exposed on LAN.
+ * Binds strictly to 127.0.0.1 by default, guards against DNS rebinding and CSRF,
+ * and refuses non-loopback binding unless an explicit auth token is provided.
  */
 export async function startGateway(options: GatewayOptions = {}): Promise<RunningGateway> {
   const host = options.host ?? "127.0.0.1";
   const port = options.port ?? 7842;
+  const authToken = options.authToken ?? process.env.HEADRACE_GATEWAY_TOKEN;
+
+  if (!isLoopbackHost(host) && !authToken) {
+    throw new Error(
+      `Refusing to bind Headrace gateway to non-loopback host '${host}' without an authToken or HEADRACE_GATEWAY_TOKEN.`,
+    );
+  }
+
   const store = new HeadraceStore(options.headraceHome);
   const nowFn = options.nowMs ?? (() => Date.now());
   const authBroker = options.authBroker ?? new AuthBroker();
@@ -165,9 +372,32 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
   const accounts: AccountRecord[] = loaded.length > 0 ? loaded : createDemoPool(nowFn());
   const stickySessions = new Map<string, string>();
 
+  let cachedProbe: { value: HostCapabilities; expiresAt: number } | null = null;
+  let probeInFlight: Promise<HostCapabilities> | null = null;
+  let actualPort = port;
+
+  const getCachedProbe = async (nowMs: number): Promise<HostCapabilities> => {
+    if (cachedProbe && cachedProbe.expiresAt > nowMs) {
+      return cachedProbe.value;
+    }
+    if (!probeInFlight) {
+      probeInFlight = probeHostCapabilities()
+        .then((caps) => {
+          cachedProbe = { value: caps, expiresAt: nowFn() + PROBE_CACHE_TTL_MS };
+          return caps;
+        })
+        .finally(() => {
+          probeInFlight = null;
+        });
+    }
+    return probeInFlight;
+  };
+
   const server = http.createServer(async (req, res) => {
     try {
-      const url = new URL(req.url ?? "/", `http://${host}:${port}`);
+      assertLoopbackAndOriginSafety(req, host, actualPort, authToken);
+
+      const url = new URL(req.url ?? "/", `http://${formatHostForUrl(host)}:${actualPort}`);
       const method = (req.method ?? "GET").toUpperCase();
       const nowMs = nowFn();
 
@@ -176,7 +406,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         res.writeHead(200, {
           "content-type": "text/html; charset=utf-8",
           "content-length": Buffer.byteLength(html),
+          "cache-control": "no-store",
           "x-content-type-options": "nosniff",
+          "x-frame-options": "DENY",
+          "referrer-policy": "no-referrer",
+          "content-security-policy":
+            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
         });
         res.end(html);
         return;
@@ -218,11 +453,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         const enriched = accounts.map((account) => {
           const spillover = computeAccountSpilloverUrgency(account, nowMs);
           return {
-            account: {
-              ...account,
-              // Never expose vaultDir or apiKey details beyond safe metadata
-              vaultDir: account.vaultDir ? "[isolated-vault]" : undefined,
-            },
+            account: projectSafeAccount(account),
             spilloverUrgency: spillover.score,
             windowUrgencies: spillover.metrics,
           };
@@ -242,7 +473,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       }
 
       if (method === "GET" && url.pathname === "/api/sandboxes/probe") {
-        const caps = await probeHostCapabilities();
+        const caps = await getCachedProbe(nowMs);
         sendJson(res, 200, caps);
         return;
       }
@@ -259,22 +490,25 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         const body = await readJsonBody(req);
         authBroker.reconcileClock(accounts, nowMs);
 
-        const taskClass =
-          typeof body.taskClass === "string" && VALID_TASK_CLASSES.has(body.taskClass as TaskClass)
-            ? (body.taskClass as TaskClass)
-            : "backend_implementation";
-        const preset =
-          typeof body.preset === "string" && VALID_PRESETS.has(body.preset as RoutingPreset)
-            ? (body.preset as RoutingPreset)
-            : "balanced";
-        const weight =
-          typeof body.weight === "string" && VALID_WEIGHTS.has(body.weight as TaskWeight)
-            ? (body.weight as TaskWeight)
-            : "medium";
-        const trustTier =
-          typeof body.trustTier === "string" && VALID_TRUST_TIERS.has(body.trustTier as TrustTier)
-            ? (body.trustTier as TrustTier)
-            : "private";
+        const taskClass = parseStrictEnum(
+          body.taskClass,
+          VALID_TASK_CLASSES,
+          "taskClass",
+          "backend_implementation",
+        );
+        const preset = parseStrictEnum(body.preset, VALID_PRESETS, "preset", "balanced");
+        const weight = parseStrictEnum(body.weight, VALID_WEIGHTS, "weight", "medium");
+        const trustTier = parseStrictEnum(
+          body.trustTier,
+          VALID_TRUST_TIERS,
+          "trustTier",
+          "private",
+        );
+        const requireZeroDataRetention = parseStrictOptionalBoolField(
+          body.requireZeroDataRetention,
+          "requireZeroDataRetention",
+        );
+        const requireModel = parseStrictOptionalBoolField(body.requireModel, "requireModel");
 
         const routingRequest: RoutingRequest = {
           promptSummary:
@@ -287,8 +521,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             typeof body.preferredModel === "string" && body.preferredModel !== "auto"
               ? body.preferredModel
               : undefined,
-          requireModel: body.requireModel === true,
-          requireZeroDataRetention: body.requireZeroDataRetention === true,
+          requireModel,
+          requireZeroDataRetention,
         };
 
         const decision = routeTask(accounts, routingRequest, {
@@ -307,18 +541,25 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           sendJson(res, 400, { error: "Field 'goal' is required." });
           return;
         }
-        const packId =
-          typeof body.packId === "string" && body.packId in WORKFLOW_PACKS
-            ? (body.packId as WorkflowPackId)
-            : undefined;
+        let packId: WorkflowPackId | undefined;
+        if (body.packId !== undefined) {
+          if (typeof body.packId !== "string" || !(body.packId in WORKFLOW_PACKS)) {
+            throw httpError(400, `Unknown workflow pack '${String(body.packId)}'.`);
+          }
+          packId = body.packId as WorkflowPackId;
+        }
         const preset =
-          typeof body.preset === "string" && VALID_PRESETS.has(body.preset as RoutingPreset)
-            ? (body.preset as RoutingPreset)
+          body.preset !== undefined
+            ? parseStrictEnum(body.preset, VALID_PRESETS, "preset", "balanced")
             : undefined;
         const trustTier =
-          typeof body.trustTier === "string" && VALID_TRUST_TIERS.has(body.trustTier as TrustTier)
-            ? (body.trustTier as TrustTier)
+          body.trustTier !== undefined
+            ? parseStrictEnum(body.trustTier, VALID_TRUST_TIERS, "trustTier", "private")
             : undefined;
+        const requireZeroDataRetention = parseStrictOptionalBoolField(
+          body.requireZeroDataRetention,
+          "requireZeroDataRetention",
+        );
 
         authBroker.reconcileClock(accounts, nowMs);
         const plan = composeGoal(goal, accounts, {
@@ -326,7 +567,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           packId,
           preset,
           trustTier,
-          requireZeroDataRetention: body.requireZeroDataRetention === true,
+          requireZeroDataRetention,
           headraceHome: options.headraceHome,
           observations: store.loadObservations(),
           providerHealthMultipliers: authBroker.getProviderHealthMultipliers(nowMs),
@@ -337,206 +578,290 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
 
       if (method === "POST" && url.pathname === "/v1/chat/completions") {
         const body = await readJsonBody(req);
-        const rawMessages = Array.isArray(body.messages) ? body.messages : [];
-        const messages: CompletionMessage[] = rawMessages
-          .filter(
-            (m): m is { role: CompletionMessage["role"]; content: string } =>
-              Boolean(m) &&
-              typeof m === "object" &&
-              typeof (m as { role?: unknown }).role === "string" &&
-              typeof (m as { content?: unknown }).content === "string",
-          )
-          .map((m) => ({ role: m.role, content: m.content }));
-
-        if (messages.length === 0) {
+        if (!Array.isArray(body.messages) || body.messages.length === 0) {
           sendJson(res, 400, {
             error: {
-              message: "Field 'messages' must contain at least one message.",
+              message: "Field 'messages' must be a non-empty array.",
               type: "invalid_request_error",
             },
           });
           return;
         }
 
-        const headerTaskClass = req.headers["x-headrace-task-class"];
-        const taskClass: TaskClass =
-          typeof headerTaskClass === "string" &&
-          VALID_TASK_CLASSES.has(headerTaskClass as TaskClass)
-            ? (headerTaskClass as TaskClass)
-            : inferTaskClassFromMessages(messages);
+        const messages: CompletionMessage[] = [];
+        for (const rawMsg of body.messages) {
+          if (
+            !rawMsg ||
+            typeof rawMsg !== "object" ||
+            typeof (rawMsg as { role?: unknown }).role !== "string" ||
+            !VALID_MESSAGE_ROLES.has((rawMsg as { role: CompletionMessage["role"] }).role) ||
+            typeof (rawMsg as { content?: unknown }).content !== "string"
+          ) {
+            throw httpError(
+              400,
+              "Each message must include a valid role (system|user|assistant|tool) and string content.",
+            );
+          }
+          messages.push({
+            role: (rawMsg as { role: CompletionMessage["role"] }).role,
+            content: (rawMsg as { content: string }).content,
+          });
+        }
 
-        const headerPreset = req.headers["x-headrace-preset"];
-        const preset: RoutingPreset =
-          typeof headerPreset === "string" && VALID_PRESETS.has(headerPreset as RoutingPreset)
-            ? (headerPreset as RoutingPreset)
-            : "balanced";
+        let temperature: number | undefined;
+        if (body.temperature !== undefined) {
+          if (
+            typeof body.temperature !== "number" ||
+            !Number.isFinite(body.temperature) ||
+            body.temperature < 0 ||
+            body.temperature > 2
+          ) {
+            throw httpError(400, "Field 'temperature' must be a finite number in [0, 2].");
+          }
+          temperature = body.temperature;
+        }
 
-        const headerWeight = req.headers["x-headrace-weight"];
-        const weight: TaskWeight =
-          typeof headerWeight === "string" && VALID_WEIGHTS.has(headerWeight as TaskWeight)
-            ? (headerWeight as TaskWeight)
-            : "medium";
+        let maxTokens: number | undefined;
+        if (body.max_tokens !== undefined) {
+          if (
+            typeof body.max_tokens !== "number" ||
+            !Number.isInteger(body.max_tokens) ||
+            body.max_tokens <= 0
+          ) {
+            throw httpError(400, "Field 'max_tokens' must be a positive integer.");
+          }
+          maxTokens = body.max_tokens;
+        }
 
-        const headerTrust = req.headers["x-headrace-trust-tier"];
-        const trustTier: TrustTier =
-          typeof headerTrust === "string" && VALID_TRUST_TIERS.has(headerTrust as TrustTier)
-            ? (headerTrust as TrustTier)
-            : "private";
+        const taskClass = parseStrictHeaderEnum(
+          req.headers["x-headrace-task-class"],
+          VALID_TASK_CLASSES,
+          "x-headrace-task-class",
+          inferTaskClassFromMessages(messages),
+        );
+        const preset = parseStrictHeaderEnum(
+          req.headers["x-headrace-preset"],
+          VALID_PRESETS,
+          "x-headrace-preset",
+          "balanced",
+        );
+        const weight = parseStrictHeaderEnum(
+          req.headers["x-headrace-weight"],
+          VALID_WEIGHTS,
+          "x-headrace-weight",
+          "medium",
+        );
+        const trustTier = parseStrictHeaderEnum(
+          req.headers["x-headrace-trust-tier"],
+          VALID_TRUST_TIERS,
+          "x-headrace-trust-tier",
+          "private",
+        );
+        const requireZeroDataRetention = parseStrictOptionalBoolHeader(
+          req.headers["x-headrace-zero-retention"],
+          "x-headrace-zero-retention",
+        );
+        const requireModel = parseStrictOptionalBoolHeader(
+          req.headers["x-headrace-require-model"],
+          "x-headrace-require-model",
+        );
 
         const sessionId =
           typeof req.headers["x-headrace-session-id"] === "string"
-            ? req.headers["x-headrace-session-id"]
+            ? req.headers["x-headrace-session-id"].slice(0, MAX_SESSION_ID_LENGTH)
             : undefined;
         const requestedModel =
           typeof body.model === "string" && body.model !== "auto" ? body.model : undefined;
-        const requireModel = req.headers["x-headrace-require-model"] === "true";
+
+        const abortController = new AbortController();
+        const onClientClose = () => {
+          if (!res.writableEnded) {
+            abortController.abort();
+          }
+        };
+        res.once("close", onClientClose);
 
         const attemptedAccounts: string[] = [];
-        const maxAttempts = Math.max(1, Math.min(accounts.length, 5));
+        const totalModels = accounts.reduce((acc, a) => acc + Math.max(1, a.models.length), 0);
+        const maxAttempts = Math.max(1, Math.min(totalModels, 10));
         let lastErrorMessage = "No eligible account available in pool.";
 
-        for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-          const tickNow = nowFn();
-          authBroker.reconcileClock(accounts, tickNow);
-
-          const decision = routeTask(
-            accounts,
-            {
-              promptSummary: messages[messages.length - 1]?.content.slice(0, 120) ?? "",
-              taskClass,
-              preset,
-              weight,
-              trustTier,
-              preferredModel: requestedModel,
-              requireModel,
-              sessionId,
-              stickyAccountId: sessionId ? stickySessions.get(sessionId) : undefined,
-              excludeAccountIds: attemptedAccounts,
-            },
-            {
-              nowMs: tickNow,
-              observations: store.loadObservations(),
-              providerHealthMultipliers: authBroker.getProviderHealthMultipliers(tickNow),
-            },
-          );
-
-          if (!decision.selected) {
-            lastErrorMessage = decision.explanation;
-            break;
-          }
-
-          const selected = decision.selected;
-          const account = accounts.find((a) => a.id === selected.accountId);
-          if (!account) break;
-
-          attemptedAccounts.push(account.id);
-          account.activeTasks += 1;
-          let result: AdapterExecutionResult;
-          try {
-            result = await adapters.complete(account, {
-              model: selected.modelId,
-              messages,
-              temperature: typeof body.temperature === "number" ? body.temperature : undefined,
-              maxTokens: typeof body.max_tokens === "number" ? body.max_tokens : undefined,
-            });
-          } finally {
-            account.activeTasks = Math.max(0, account.activeTasks - 1);
-          }
-
-          if (result.ok) {
-            authBroker.recordSuccess(account);
-            if (result.response.updatedQuota) {
-              account.quota = result.response.updatedQuota;
+        try {
+          for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+            if (abortController.signal.aborted) {
+              return;
             }
-            if (sessionId) {
-              stickySessions.set(sessionId, account.id);
-            }
-            store.appendAudit({
-              timestamp: new Date(tickNow).toISOString(),
-              kind: "route",
-              summary: decision.explanation,
-              payload: {
-                accountId: account.id,
-                modelId: selected.modelId,
-                attempt,
+            const tickNow = nowFn();
+            authBroker.reconcileClock(accounts, tickNow);
+
+            const decision = routeTask(
+              accounts,
+              {
+                promptSummary: messages[messages.length - 1]?.content.slice(0, 120) ?? "",
                 taskClass,
-                score: selected.breakdown.totalScore,
-              },
-            });
-
-            sendJson(
-              res,
-              200,
-              {
-                id: result.response.id,
-                object: "chat.completion",
-                created: Math.floor(tickNow / 1000),
-                model: result.response.model,
-                choices: [
-                  {
-                    index: 0,
-                    message: {
-                      role: "assistant",
-                      content: result.response.content,
-                    },
-                    finish_reason: result.response.finishReason,
-                  },
-                ],
-                usage: {
-                  prompt_tokens: result.response.usage.promptTokens,
-                  completion_tokens: result.response.usage.completionTokens,
-                  total_tokens: result.response.usage.totalTokens,
-                },
-                headrace: {
-                  accountId: account.id,
-                  accountLabel: account.label,
-                  provider: account.provider,
-                  modelId: selected.modelId,
-                  attempts: attempt,
-                  score: selected.breakdown,
-                  explanation: decision.explanation,
-                },
+                preset,
+                weight,
+                trustTier,
+                requireZeroDataRetention,
+                preferredModel: requestedModel,
+                requireModel,
+                sessionId,
+                stickyAccountId: sessionId ? stickySessions.get(sessionId) : undefined,
+                excludeAccountIds: attemptedAccounts,
               },
               {
-                "x-headrace-account": sanitizeHeaderValue(account.id),
-                "x-headrace-model": sanitizeHeaderValue(selected.modelId),
-                "x-headrace-attempts": String(attempt),
-                "x-headrace-score": selected.breakdown.totalScore.toFixed(3),
-                "x-headrace-reason": sanitizeHeaderValue(decision.explanation),
+                nowMs: tickNow,
+                observations: store.loadObservations(),
+                providerHealthMultipliers: authBroker.getProviderHealthMultipliers(tickNow),
               },
             );
-            return;
-          }
 
-          const failover = authBroker.recordError(account, result.error, tickNow);
-          lastErrorMessage = failover.summary;
-          store.appendAudit({
-            timestamp: new Date(tickNow).toISOString(),
-            kind: "failover",
-            summary: failover.summary,
-            payload: {
-              accountId: account.id,
-              errorClass: failover.errorClass,
-              action: failover.action,
-              attempt,
-            },
-          });
+            if (!decision.selected) {
+              lastErrorMessage = decision.explanation;
+              break;
+            }
 
-          if (failover.action === "compact_or_fail_fast") {
-            sendJson(res, 400, {
-              error: {
-                message: result.error.message,
-                type: "invalid_request_error",
-                headrace_action: failover.action,
+            const selected = decision.selected;
+            const account = accounts.find((a) => a.id === selected.accountId);
+            if (!account) break;
+
+            account.activeTasks += 1;
+            let result: AdapterExecutionResult;
+            try {
+              result = await adapters.complete(
+                account,
+                {
+                  model: selected.modelId,
+                  messages,
+                  temperature,
+                  maxTokens,
+                },
+                abortController.signal,
+              );
+            } catch (adapterErr) {
+              result = {
+                ok: false,
+                error: {
+                  accountId: account.id,
+                  provider: account.provider,
+                  modelId: selected.modelId,
+                  message: adapterErr instanceof Error ? adapterErr.message : String(adapterErr),
+                },
+              };
+            } finally {
+              account.activeTasks = Math.max(0, account.activeTasks - 1);
+            }
+
+            if (result.ok) {
+              authBroker.recordSuccess(account);
+              if (result.response.updatedQuota) {
+                account.quota = mergeQuotaSnapshot(account.quota, result.response.updatedQuota);
+              }
+              if (sessionId) {
+                setStickySession(stickySessions, sessionId, account.id);
+              }
+              store.appendAudit({
+                timestamp: new Date(tickNow).toISOString(),
+                kind: "route",
+                summary: decision.explanation,
+                payload: {
+                  accountId: account.id,
+                  modelId: selected.modelId,
+                  attempt,
+                  taskClass,
+                  score: selected.breakdown.totalScore,
+                },
+              });
+
+              sendJson(
+                res,
+                200,
+                {
+                  id: result.response.id,
+                  object: "chat.completion",
+                  created: Math.floor(tickNow / 1000),
+                  model: result.response.model,
+                  choices: [
+                    {
+                      index: 0,
+                      message: {
+                        role: "assistant",
+                        content: result.response.content,
+                      },
+                      finish_reason: result.response.finishReason,
+                    },
+                  ],
+                  usage: {
+                    prompt_tokens: result.response.usage.promptTokens,
+                    completion_tokens: result.response.usage.completionTokens,
+                    total_tokens: result.response.usage.totalTokens,
+                  },
+                  headrace: {
+                    accountId: account.id,
+                    accountLabel: account.label,
+                    provider: account.provider,
+                    modelId: selected.modelId,
+                    attempts: attempt,
+                    score: selected.breakdown,
+                    explanation: decision.explanation,
+                  },
+                },
+                {
+                  "x-headrace-account": sanitizeHeaderValue(account.id),
+                  "x-headrace-model": sanitizeHeaderValue(selected.modelId),
+                  "x-headrace-attempts": String(attempt),
+                  "x-headrace-score": selected.breakdown.totalScore.toFixed(3),
+                  "x-headrace-reason": sanitizeHeaderValue(decision.explanation),
+                },
+              );
+              return;
+            }
+
+            if (result.error.aborted || abortController.signal.aborted) {
+              return;
+            }
+
+            const failover = authBroker.recordError(
+              account,
+              { ...result.error, modelId: result.error.modelId ?? selected.modelId },
+              tickNow,
+            );
+            lastErrorMessage = failover.summary;
+            store.appendAudit({
+              timestamp: new Date(tickNow).toISOString(),
+              kind: "failover",
+              summary: failover.summary,
+              payload: {
+                accountId: account.id,
+                errorClass: failover.errorClass,
+                action: failover.action,
+                attempt,
               },
             });
-            return;
+
+            if (failover.action === "compact_or_fail_fast") {
+              sendJson(res, 400, {
+                error: {
+                  message: result.error.message,
+                  type: "invalid_request_error",
+                  headrace_action: failover.action,
+                },
+              });
+              return;
+            }
+
+            // Only exclude the whole account if the failure was NOT a model-scoped reroute.
+            if (failover.action !== "reroute_capable_model") {
+              attemptedAccounts.push(account.id);
+            }
           }
+        } finally {
+          res.removeListener("close", onClientClose);
         }
 
         sendJson(res, 503, {
           error: {
-            message: `Headrace exhausted all eligible accounts (${attemptedAccounts.length} tried): ${lastErrorMessage}`,
+            message: `Headrace exhausted all eligible accounts (${attemptedAccounts.length} accounts excluded): ${lastErrorMessage}`,
             type: "pool_exhausted",
             attempted_accounts: attemptedAccounts,
           },
@@ -550,7 +875,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         typeof (err as { statusCode?: unknown }).statusCode === "number"
           ? (err as { statusCode: number }).statusCode
           : 500;
-      const message = err instanceof Error ? err.message : String(err);
+      const message =
+        statusCode < 500 && err instanceof Error ? err.message : "Internal server error.";
       sendJson(res, statusCode, { error: message });
     }
   });
@@ -561,8 +887,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
   });
 
   const addr = server.address() as AddressInfo;
-  const actualPort = addr.port;
-  const baseUrl = `http://${host}:${actualPort}`;
+  actualPort = addr.port;
+  const baseUrl = `http://${formatHostForUrl(host)}:${actualPort}`;
 
   return {
     server,

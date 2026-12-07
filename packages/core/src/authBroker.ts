@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type {
+  AccountHealthState,
   AccountRecord,
   AuthErrorSignal,
   ErrorClass,
@@ -8,6 +9,8 @@ import type {
   ProviderKind,
 } from "./types.js";
 
+const MIN_COOLDOWN_MS = 1_000;
+const MAX_COOLDOWN_MS = 30 * 24 * 60 * 60 * 1000;
 const DEFAULT_BURST_COOLDOWN_MS = 15 * 60 * 1000;
 const DEFAULT_WEEKLY_COOLDOWN_MS = 60 * 60 * 1000;
 const CIRCUIT_OPEN_COOLDOWN_MS = 5 * 60 * 1000;
@@ -15,66 +18,99 @@ const CIRCUIT_FAILURE_THRESHOLD = 4;
 const PROVIDER_OUTAGE_WINDOW_MS = 60_000;
 const PROACTIVE_REFRESH_FRACTION = 0.7;
 
+function looksLikeModelUnsupported(text: string): boolean {
+  return (
+    text.includes("model_not_found") ||
+    text.includes("unsupported model") ||
+    text.includes("does not have access to model") ||
+    text.includes("model is not supported")
+  );
+}
+
+function looksLikeWeeklyOrBillingLimit(
+  text: string,
+  windowKind: AuthErrorSignal["windowKind"],
+): boolean {
+  return (
+    windowKind === "weekly" ||
+    windowKind === "monthly" ||
+    windowKind === "credits" ||
+    text.includes("weekly") ||
+    text.includes("monthly") ||
+    text.includes("spend limit") ||
+    text.includes("insufficient_quota") ||
+    text.includes("credit balance")
+  );
+}
+
+/**
+ * Classifies upstream provider errors using HTTP status precedence first so
+ * echoed user prompt substrings inside 400 error bodies cannot corrupt account state.
+ */
 export function classifyProviderError(signal: AuthErrorSignal): ErrorClass {
   const status = signal.httpStatus;
   const text = `${signal.code ?? ""} ${signal.message}`.toLowerCase();
 
+  // 1. Explicit HTTP status classes take strict precedence.
+  if (status === 401) {
+    return "auth_expired";
+  }
+
+  if (status === 429) {
+    return looksLikeWeeklyOrBillingLimit(text, signal.windowKind)
+      ? "rate_limit_weekly"
+      : "rate_limit_burst";
+  }
+
+  if (status === 400 || status === 422) {
+    return looksLikeModelUnsupported(text) ? "model_unsupported" : "invalid_request";
+  }
+
+  if (status === 403) {
+    if (looksLikeModelUnsupported(text)) return "model_unsupported";
+    if (looksLikeWeeklyOrBillingLimit(text, signal.windowKind)) return "rate_limit_weekly";
+    return "auth_expired";
+  }
+
+  if (status === 404 && (looksLikeModelUnsupported(text) || text.includes("model"))) {
+    return "model_unsupported";
+  }
+
+  if (status === 529 || status === 503 || status === 502 || status === 500 || status === 504) {
+    return "provider_outage";
+  }
+
+  // 2. Fallback classification for CLI RPC / transport errors without HTTP status.
   if (
-    status === 401 ||
     text.includes("invalid_grant") ||
     text.includes("token expired") ||
     text.includes("unauthorized") ||
     text.includes("re-authenticate") ||
     text.includes("session expired") ||
-    text.includes("sign in")
+    text.includes("sign in") ||
+    text.includes("invalid_api_key")
   ) {
     return "auth_expired";
   }
 
   if (
-    status === 429 ||
+    text.includes("rate_limit") ||
     text.includes("rate limit") ||
     text.includes("usage limit") ||
     text.includes("quota exceeded") ||
+    text.includes("insufficient_quota") ||
     text.includes("too many requests")
   ) {
-    if (
-      signal.windowKind === "weekly" ||
-      signal.windowKind === "monthly" ||
-      text.includes("weekly") ||
-      text.includes("monthly") ||
-      text.includes("spend limit")
-    ) {
-      return "rate_limit_weekly";
-    }
-    return "rate_limit_burst";
+    return looksLikeWeeklyOrBillingLimit(text, signal.windowKind)
+      ? "rate_limit_weekly"
+      : "rate_limit_burst";
   }
 
-  if (
-    text.includes("model_not_found") ||
-    text.includes("unsupported model") ||
-    text.includes("does not have access to model") ||
-    (status === 404 && text.includes("model"))
-  ) {
+  if (looksLikeModelUnsupported(text)) {
     return "model_unsupported";
   }
 
   if (
-    status === 529 ||
-    status === 503 ||
-    status === 502 ||
-    status === 500 ||
-    status === 504 ||
-    text.includes("overloaded") ||
-    text.includes("service unavailable") ||
-    text.includes("bad gateway")
-  ) {
-    return "provider_outage";
-  }
-
-  if (
-    status === 400 ||
-    status === 422 ||
     text.includes("context_length_exceeded") ||
     text.includes("invalid_request") ||
     text.includes("maximum context length")
@@ -92,7 +128,41 @@ export function classifyProviderError(signal: AuthErrorSignal): ErrorClass {
     return "network_transient";
   }
 
-  return "provider_outage";
+  if (
+    text.includes("overloaded") ||
+    text.includes("service unavailable") ||
+    text.includes("bad gateway")
+  ) {
+    return "provider_outage";
+  }
+
+  return "network_transient";
+}
+
+function computeSafeCooldownIso(
+  nowMs: number,
+  fallbackMs: number,
+  resetsAt?: string,
+  retryAfterMs?: number,
+): string {
+  if (resetsAt) {
+    const parsed = Date.parse(resetsAt);
+    if (Number.isFinite(parsed) && parsed > nowMs) {
+      const clamped = Math.min(parsed, nowMs + MAX_COOLDOWN_MS);
+      return new Date(clamped).toISOString();
+    }
+  }
+  const delta =
+    retryAfterMs !== undefined && Number.isFinite(retryAfterMs) && retryAfterMs > 0
+      ? Math.max(MIN_COOLDOWN_MS, Math.min(retryAfterMs, MAX_COOLDOWN_MS))
+      : fallbackMs;
+  return new Date(nowMs + delta).toISOString();
+}
+
+function existingCooldownMs(account: AccountRecord): number {
+  if (!account.cooldownUntil) return 0;
+  const parsed = Date.parse(account.cooldownUntil);
+  return Number.isFinite(parsed) ? parsed : 0;
 }
 
 interface AccountRuntimeCounters {
@@ -111,12 +181,16 @@ export interface RefreshResult {
   errorMessage?: string;
 }
 
+const PRESERVE_ON_REFRESH_STATES: ReadonlySet<AccountHealthState> = new Set([
+  "disabled",
+  "throttled_burst",
+  "throttled_weekly",
+  "circuit_open",
+  "degraded",
+]);
+
 /**
  * Single-writer host-side Auth Broker and 7-state Account Health FSM.
- *
- * Prevents concurrent OAuth refresh storms via per-account single-flight locks,
- * classifies upstream errors into exact failover directives, and dampens
- * provider-wide outages so traffic moves across model families cleanly.
  */
 export class AuthBroker {
   private readonly inFlightRefreshes = new Map<string, Promise<RefreshResult>>();
@@ -133,9 +207,9 @@ export class AuthBroker {
   }
 
   /**
-   * Serializes OAuth token refresh per account using a single-flight promise lock.
-   * Concurrent callers for the same account share one upstream refresh call,
-   * preventing rotating refresh token invalidation.
+   * Serializes OAuth token refresh per account using a microtask-deferred
+   * single-flight promise lock. Prevents both concurrent refresh storms and
+   * permanent lock leaks when `refreshFn` throws synchronously.
    */
   async refreshAccount(
     account: AccountRecord,
@@ -149,40 +223,43 @@ export class AuthBroker {
     const previousState = account.health;
     account.health = "auth_refreshing";
 
-    const promise = (async (): Promise<RefreshResult> => {
-      try {
-        const result = await refreshFn();
+    const promise = Promise.resolve()
+      .then(() => refreshFn())
+      .then((result): RefreshResult => {
         if (result.refreshed) {
-          account.health = previousState === "disabled" ? "disabled" : "healthy";
-          account.cooldownUntil = undefined;
+          if (PRESERVE_ON_REFRESH_STATES.has(previousState)) {
+            account.health = previousState;
+          } else {
+            account.health = "healthy";
+            account.cooldownUntil = undefined;
+            const c = this.getCounters(account.id);
+            c.consecutiveFailures = 0;
+          }
           account.tokenExpiresAt = result.tokenExpiresAt ?? account.tokenExpiresAt;
           account.lastHealthMessage = "OAuth session refreshed cleanly.";
-          const c = this.getCounters(account.id);
-          c.consecutiveFailures = 0;
         } else {
-          account.health = "auth_expired";
+          account.health = previousState === "disabled" ? "disabled" : "auth_expired";
           account.lastHealthMessage =
             result.errorMessage ?? "Token refresh rejected; manual re-authentication required.";
         }
         return result;
-      } catch (err) {
+      })
+      .catch((err): RefreshResult => {
         const message = err instanceof Error ? err.message : String(err);
-        account.health = "auth_expired";
+        account.health = previousState === "disabled" ? "disabled" : "auth_expired";
         account.lastHealthMessage = `Token refresh threw: ${message}`;
         return { refreshed: false, errorMessage: message };
-      } finally {
-        this.inFlightRefreshes.delete(account.id);
-      }
-    })();
+      })
+      .finally(() => {
+        if (this.inFlightRefreshes.get(account.id) === promise) {
+          this.inFlightRefreshes.delete(account.id);
+        }
+      });
 
     this.inFlightRefreshes.set(account.id, promise);
     return promise;
   }
 
-  /**
-   * Returns true if an account's access token has consumed >= 70% of its TTL
-   * and should be proactively refreshed before an active agent turn starts.
-   */
   needsProactiveRefresh(
     account: AccountRecord,
     tokenIssuedAtIso: string | undefined,
@@ -195,7 +272,6 @@ export class AuthBroker {
 
     const issuedMs = tokenIssuedAtIso ? Date.parse(tokenIssuedAtIso) : Number.NaN;
     if (!Number.isFinite(issuedMs) || expMs <= issuedMs) {
-      // Fallback: refresh when under 10 minutes remain.
       return expMs - nowMs <= 10 * 60_000;
     }
 
@@ -204,10 +280,6 @@ export class AuthBroker {
     return elapsed / totalTtl >= PROACTIVE_REFRESH_FRACTION;
   }
 
-  /**
-   * Advances time-based transitions (e.g., releasing burst/weekly throttles once
-   * resetsAt has passed and moving circuit_open -> degraded for half-open probing).
-   */
   reconcileClock(accounts: AccountRecord[], nowMs = Date.now()): string[] {
     const transitions: string[] = [];
     for (const account of accounts) {
@@ -240,13 +312,31 @@ export class AuthBroker {
       Math.round((account.reliabilityScore * 0.85 + 0.15) * 1000) / 1000,
     );
 
-    if (account.health === "degraded" && c.consecutiveSuccesses >= 2) {
+    if (account.health === "throttled_burst" || account.health === "throttled_weekly") {
+      account.health = "healthy";
+      account.cooldownUntil = undefined;
+      account.lastHealthMessage = "Recovered to healthy after successful completion.";
+    } else if (account.health === "circuit_open") {
+      account.health = "degraded";
+      account.cooldownUntil = undefined;
+      account.lastHealthMessage = "Half-open probe succeeded; monitoring in degraded state.";
+    } else if (account.health === "degraded" && c.consecutiveSuccesses >= 2) {
       account.health = "healthy";
       account.lastHealthMessage = "Recovered to healthy after consecutive successes.";
     }
   }
 
   recordError(account: AccountRecord, signal: AuthErrorSignal, nowMs = Date.now()): FailoverAction {
+    if (signal.aborted) {
+      return {
+        errorClass: "network_transient",
+        nextAccountState: account.health,
+        action: "compact_or_fail_fast",
+        consumesTaskAttempt: false,
+        summary: `Caller aborted request on ${account.label}; no account penalty applied.`,
+      };
+    }
+
     const errorClass = classifyProviderError(signal);
     const c = this.getCounters(account.id);
 
@@ -271,7 +361,7 @@ export class AuthBroker {
         nextAccountState: account.health,
         action: "reroute_capable_model",
         consumesTaskAttempt: false,
-        summary: `Model '${signal.modelId ?? "unknown"}' unsupported on ${account.label}; reroute to capable account.`,
+        summary: `Model '${signal.modelId ?? "unknown"}' unsupported on ${account.label}; reroute to capable model.`,
       };
     }
 
@@ -279,29 +369,49 @@ export class AuthBroker {
       const nextState = errorClass === "rate_limit_weekly" ? "throttled_weekly" : "throttled_burst";
       const fallbackMs =
         errorClass === "rate_limit_weekly" ? DEFAULT_WEEKLY_COOLDOWN_MS : DEFAULT_BURST_COOLDOWN_MS;
-      const cooldownIso =
-        signal.resetsAt ?? new Date(nowMs + (signal.retryAfterMs ?? fallbackMs)).toISOString();
+      const computedCooldownIso = computeSafeCooldownIso(
+        nowMs,
+        fallbackMs,
+        signal.resetsAt,
+        signal.retryAfterMs,
+      );
+      const computedMs = Date.parse(computedCooldownIso);
+      const prevCooldown = existingCooldownMs(account);
 
-      account.health = nextState;
-      account.cooldownUntil = cooldownIso;
-      account.lastHealthMessage = `${nextState} until ${cooldownIso}: ${signal.message}`;
+      // Never downgrade disabled, auth_expired, or a longer existing weekly lockout.
+      if (account.health !== "disabled" && account.health !== "auth_expired") {
+        if (
+          !(
+            account.health === "throttled_weekly" &&
+            nextState === "throttled_burst" &&
+            prevCooldown > computedMs
+          )
+        ) {
+          account.health = nextState;
+          account.cooldownUntil =
+            prevCooldown > computedMs ? account.cooldownUntil : computedCooldownIso;
+        }
+      }
+      account.lastHealthMessage = `${account.health} until ${account.cooldownUntil ?? computedCooldownIso}: ${signal.message}`;
 
       return {
         errorClass,
-        nextAccountState: nextState,
+        nextAccountState: account.health,
         action: "failover_immediately",
         consumesTaskAttempt: false,
-        cooldownUntil: cooldownIso,
-        summary: `${account.label} hit ${nextState} (resets ${cooldownIso}); failing over without spending an attempt.`,
+        cooldownUntil: account.cooldownUntil ?? computedCooldownIso,
+        summary: `${account.label} hit ${nextState} (resets ${account.cooldownUntil ?? computedCooldownIso}); failing over without spending an attempt.`,
       };
     }
 
     if (errorClass === "auth_expired") {
-      account.health = "auth_expired";
+      if (account.health !== "disabled") {
+        account.health = "auth_expired";
+      }
       account.lastHealthMessage = `Auth expired: ${signal.message}`;
       return {
         errorClass,
-        nextAccountState: "auth_expired",
+        nextAccountState: account.health,
         action: "refresh_then_failover",
         consumesTaskAttempt: false,
         operatorAlert: `Re-authenticate ${account.label} (${account.id}) via 'headrace auth login ${account.id}'.`,
@@ -321,18 +431,28 @@ export class AuthBroker {
       this.recordProviderOutage(account.provider, account.id, nowMs);
     }
 
+    const lockedOut =
+      account.health === "disabled" ||
+      account.health === "auth_expired" ||
+      account.health === "throttled_weekly";
+
     if (c.consecutiveFailures >= CIRCUIT_FAILURE_THRESHOLD) {
       const cooldownIso = new Date(nowMs + CIRCUIT_OPEN_COOLDOWN_MS).toISOString();
-      account.health = "circuit_open";
-      account.cooldownUntil = cooldownIso;
+      if (!lockedOut) {
+        account.health = "circuit_open";
+        const prevCooldown = existingCooldownMs(account);
+        if (prevCooldown < nowMs + CIRCUIT_OPEN_COOLDOWN_MS) {
+          account.cooldownUntil = cooldownIso;
+        }
+      }
       account.lastHealthMessage = `Circuit opened after ${c.consecutiveFailures} consecutive failures.`;
       return {
         errorClass,
-        nextAccountState: "circuit_open",
+        nextAccountState: account.health,
         action: "reroute_other_provider",
         consumesTaskAttempt: false,
-        cooldownUntil: cooldownIso,
-        summary: `Opened circuit breaker for ${account.label} until ${cooldownIso}; routing to alternate provider.`,
+        cooldownUntil: account.cooldownUntil ?? cooldownIso,
+        summary: `Opened circuit breaker for ${account.label} until ${account.cooldownUntil ?? cooldownIso}; routing to alternate provider.`,
       };
     }
 
@@ -357,11 +477,6 @@ export class AuthBroker {
     this.providerOutages.set(provider, recent);
   }
 
-  /**
-   * Provider-wide incident damper: if 2+ distinct accounts (or 3+ total events)
-   * on the same provider suffer 5xx/529 outages inside 60s, lower that provider's
-   * health multiplier so routing shifts to alternate model families.
-   */
   getProviderHealthMultipliers(nowMs = Date.now()): Partial<Record<ProviderKind, number>> {
     const multipliers: Partial<Record<ProviderKind, number>> = {};
     for (const [provider, events] of this.providerOutages.entries()) {

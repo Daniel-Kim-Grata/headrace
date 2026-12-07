@@ -131,4 +131,104 @@ describe("Headrace local HTTP gateway & automatic failover", () => {
     expect(res.status).toBe(400);
     expect(mock.callLog).toHaveLength(1);
   });
+
+  it("blocks DNS rebinding, cross-origin CSRF, non-JSON POST, and fail-open privacy headers", async () => {
+    tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-sec-"));
+    const accounts = createDemoPool(NOW);
+    // Include non-ASCII characters in label to verify safe header sanitization
+    if (accounts[0]) accounts[0].label = "Codex Pro #2 — Surplus 🚀";
+
+    gw = await startGateway({
+      port: 0,
+      headraceHome: tmpHome,
+      accounts,
+      adapters: new AdapterRegistry([new MockProviderAdapter()]),
+      nowMs: () => NOW,
+    });
+
+    // Dashboard has clickjacking & CSP headers
+    const dash = await fetch(`${gw.url}/`);
+    expect(dash.headers.get("x-frame-options")).toBe("DENY");
+    expect(dash.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+
+    // Cross-origin CSRF rejected
+    const csrf = await fetch(`${gw.url}/api/route/explain`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "https://evil.example",
+      },
+      body: JSON.stringify({ taskClass: "backend_implementation" }),
+    });
+    expect(csrf.status).toBe(403);
+
+    // Non-JSON Content-Type rejected (blocks CORS simple POST)
+    const plain = await fetch(`${gw.url}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "text/plain" },
+      body: JSON.stringify({ model: "auto", messages: [{ role: "user", content: "hi" }] }),
+    });
+    expect(plain.status).toBe(415);
+
+    // Invalid trustTier fails closed with 400 (never silently falls back to 'private')
+    const badTrust = await fetch(`${gw.url}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-headrace-trust-tier": "REGULATED",
+      },
+      body: JSON.stringify({ model: "auto", messages: [{ role: "user", content: "PHI" }] }),
+    });
+    expect(badTrust.status).toBe(400);
+
+    // Valid ZDR + non-ASCII label succeeds with sanitized ASCII header
+    const okRes = await fetch(`${gw.url}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-headrace-task-class": "multimodal_creative_review",
+        "x-headrace-zero-retention": "true",
+      },
+      body: JSON.stringify({ model: "auto", messages: [{ role: "user", content: "Inspect" }] }),
+    });
+    expect(okRes.status).toBe(200);
+    expect(okRes.headers.get("x-headrace-account")).not.toBe("gemini-pro-1");
+    expect(okRes.headers.get("x-headrace-reason")).toMatch(/^[\x20-\x7e]+$/);
+
+    // Non-loopback bind without authToken is refused
+    await expect(startGateway({ host: "0.0.0.0", port: 0, headraceHome: tmpHome })).rejects.toThrow(
+      /non-loopback/i,
+    );
+  });
+
+  it("reroutes model_unsupported to sibling models on a single-account pool", async () => {
+    tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-model-reroute-"));
+    const singleAccount = createDemoPool(NOW)[0];
+    if (!singleAccount) throw new Error("missing demo account");
+    const mock = new MockProviderAdapter();
+    mock.injectFault(singleAccount.id, {
+      provider: "openai",
+      httpStatus: 404,
+      code: "model_not_found",
+      modelId: "gpt-5.3-codex",
+      message: "model_not_found: gpt-5.3-codex",
+    });
+
+    gw = await startGateway({
+      port: 0,
+      headraceHome: tmpHome,
+      accounts: [singleAccount],
+      adapters: new AdapterRegistry([mock]),
+      nowMs: () => NOW,
+    });
+
+    const res = await fetch(`${gw.url}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "auto", messages: [{ role: "user", content: "hello" }] }),
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-headrace-attempts")).toBe("2");
+    expect(res.headers.get("x-headrace-model")).toBe("gpt-5.4");
+  });
 });

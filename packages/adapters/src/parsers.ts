@@ -3,13 +3,25 @@ import type { ProviderKind, QuotaSnapshot, QuotaWindow } from "@headrace/core";
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
 const DAY_MS = 24 * HOUR_MS;
+const MAX_RESET_HORIZON_MS = 365 * DAY_MS;
+
+function parseFiniteHeaderNumber(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
 
 function parseDurationStringMs(raw: string): number | undefined {
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
-  const plainNumber = Number(trimmed);
-  if (Number.isFinite(plainNumber) && plainNumber >= 0) {
-    return plainNumber * 1000;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const num = Number(trimmed);
+    if (!Number.isFinite(num) || num < 0) return undefined;
+    // Plain large integers are Unix timestamps, not relative seconds.
+    if (num >= 1e9) return undefined;
+    return Math.round(num * 1000);
   }
 
   let totalMs = 0;
@@ -27,26 +39,79 @@ function parseDurationStringMs(raw: string): number | undefined {
     else if (unit === "d") totalMs += value * DAY_MS;
     match = regex.exec(trimmed);
   }
-  return matched ? Math.round(totalMs) : undefined;
+  return matched && Number.isFinite(totalMs) ? Math.round(totalMs) : undefined;
 }
 
 function getHeaderCaseInsensitive(
   headers: Headers | Record<string, string | undefined>,
   name: string,
 ): string | undefined {
+  let raw: string | undefined;
   if (typeof Headers !== "undefined" && headers instanceof Headers) {
-    return headers.get(name) ?? undefined;
+    raw = headers.get(name) ?? undefined;
+  } else {
+    const lower = name.toLowerCase();
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === lower) {
+        raw = v;
+        break;
+      }
+    }
   }
-  const lower = name.toLowerCase();
-  for (const [k, v] of Object.entries(headers)) {
-    if (k.toLowerCase() === lower) return v;
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function clampResetMs(targetMs: number, nowMs: number): number {
+  if (!Number.isFinite(targetMs)) return nowMs + MINUTE_MS;
+  return Math.max(nowMs, Math.min(targetMs, nowMs + MAX_RESET_HORIZON_MS));
+}
+
+function parseResetTimestampMs(
+  raw: string | undefined,
+  nowMs: number,
+  fallbackDurationMs: number,
+): number {
+  if (!raw) return nowMs + fallbackDurationMs;
+  const trimmed = raw.trim();
+
+  // Plain integer: distinguish relative seconds vs Unix epoch seconds vs Unix epoch ms.
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const num = Number(trimmed);
+    if (Number.isFinite(num) && num >= 0) {
+      if (num >= 1e14) {
+        // Reject microsecond/nanosecond garbage safely instead of throwing RangeError.
+        return nowMs + fallbackDurationMs;
+      }
+      if (num >= 1e12) {
+        return clampResetMs(num, nowMs);
+      }
+      if (num >= 1e9) {
+        return clampResetMs(num * 1000, nowMs);
+      }
+      return clampResetMs(nowMs + num * 1000, nowMs);
+    }
   }
-  return undefined;
+
+  // Relative duration string like "2m30s" or "1h15m".
+  const durMs = parseDurationStringMs(trimmed);
+  if (durMs !== undefined) {
+    return clampResetMs(nowMs + durMs, nowMs);
+  }
+
+  // ISO-8601 or RFC-7231 HTTP date (e.g., "Sun, 06 Dec 2026 20:05:00 GMT").
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return clampResetMs(dateMs, nowMs);
+  }
+
+  return nowMs + fallbackDurationMs;
 }
 
 /**
  * Zero-burn HTTP rate-limit header parser supporting OpenAI, Anthropic, and
- * OpenAI-compatible gateway headers.
+ * OpenAI-compatible gateway headers (relative durations, Unix epochs, and HTTP-dates).
  */
 export function parseHttpRateLimitHeaders(
   headers: Headers | Record<string, string | undefined>,
@@ -55,20 +120,22 @@ export function parseHttpRateLimitHeaders(
   const retryAfterRaw = getHeaderCaseInsensitive(headers, "retry-after");
   let retryAfterMs: number | undefined;
   if (retryAfterRaw) {
-    const secs = Number(retryAfterRaw);
-    if (Number.isFinite(secs)) {
-      retryAfterMs = Math.max(0, secs * 1000);
+    const secs = parseFiniteHeaderNumber(retryAfterRaw);
+    if (secs !== undefined && secs >= 0 && secs < 1e9) {
+      retryAfterMs = Math.min(Math.round(secs * 1000), MAX_RESET_HORIZON_MS);
     } else {
       const dateMs = Date.parse(retryAfterRaw);
-      if (Number.isFinite(dateMs)) retryAfterMs = Math.max(0, dateMs - nowMs);
+      if (Number.isFinite(dateMs)) {
+        retryAfterMs = Math.max(0, Math.min(dateMs - nowMs, MAX_RESET_HORIZON_MS));
+      }
     }
   }
 
-  const tokenLimit = Number(
+  const tokenLimit = parseFiniteHeaderNumber(
     getHeaderCaseInsensitive(headers, "x-ratelimit-limit-tokens") ??
       getHeaderCaseInsensitive(headers, "anthropic-ratelimit-tokens-limit"),
   );
-  const tokenRemaining = Number(
+  const tokenRemaining = parseFiniteHeaderNumber(
     getHeaderCaseInsensitive(headers, "x-ratelimit-remaining-tokens") ??
       getHeaderCaseInsensitive(headers, "anthropic-ratelimit-tokens-remaining"),
   );
@@ -76,11 +143,11 @@ export function parseHttpRateLimitHeaders(
     getHeaderCaseInsensitive(headers, "x-ratelimit-reset-tokens") ??
     getHeaderCaseInsensitive(headers, "anthropic-ratelimit-tokens-reset");
 
-  const reqLimit = Number(
+  const reqLimit = parseFiniteHeaderNumber(
     getHeaderCaseInsensitive(headers, "x-ratelimit-limit-requests") ??
       getHeaderCaseInsensitive(headers, "anthropic-ratelimit-requests-limit"),
   );
-  const reqRemaining = Number(
+  const reqRemaining = parseFiniteHeaderNumber(
     getHeaderCaseInsensitive(headers, "x-ratelimit-remaining-requests") ??
       getHeaderCaseInsensitive(headers, "anthropic-ratelimit-requests-remaining"),
   );
@@ -88,42 +155,55 @@ export function parseHttpRateLimitHeaders(
     getHeaderCaseInsensitive(headers, "x-ratelimit-reset-requests") ??
     getHeaderCaseInsensitive(headers, "anthropic-ratelimit-requests-reset");
 
-  const parseResetIso = (raw: string | undefined, fallbackMs: number): string => {
-    if (raw) {
-      const asDate = Date.parse(raw);
-      if (Number.isFinite(asDate) && raw.includes("-")) {
-        return new Date(asDate).toISOString();
-      }
-      const dur = parseDurationStringMs(raw);
-      if (dur !== undefined) return new Date(nowMs + dur).toISOString();
-    }
-    return new Date(nowMs + fallbackMs).toISOString();
-  };
+  const candidates: Array<{
+    remainingFraction: number;
+    resetMs: number;
+    remainingUnits: number;
+    totalUnits: number;
+  }> = [];
 
-  const windows: QuotaWindow[] = [];
-  if (Number.isFinite(tokenLimit) && tokenLimit > 0 && Number.isFinite(tokenRemaining)) {
-    windows.push({
-      kind: "burst_5h",
+  if (tokenLimit !== undefined && tokenLimit > 0 && tokenRemaining !== undefined) {
+    candidates.push({
       remainingFraction: Math.max(0, Math.min(1, tokenRemaining / tokenLimit)),
-      windowDurationMs: HOUR_MS,
-      resetsAt: parseResetIso(tokenResetRaw, MINUTE_MS),
+      resetMs: parseResetTimestampMs(tokenResetRaw, nowMs, MINUTE_MS),
       remainingUnits: tokenRemaining,
       totalUnits: tokenLimit,
     });
-  } else if (Number.isFinite(reqLimit) && reqLimit > 0 && Number.isFinite(reqRemaining)) {
-    windows.push({
-      kind: "burst_5h",
+  }
+  if (reqLimit !== undefined && reqLimit > 0 && reqRemaining !== undefined) {
+    candidates.push({
       remainingFraction: Math.max(0, Math.min(1, reqRemaining / reqLimit)),
-      windowDurationMs: HOUR_MS,
-      resetsAt: parseResetIso(reqResetRaw, MINUTE_MS),
+      resetMs: parseResetTimestampMs(reqResetRaw, nowMs, MINUTE_MS),
       remainingUnits: reqRemaining,
       totalUnits: reqLimit,
     });
   }
 
-  const resetsAt =
-    windows[0]?.resetsAt ??
-    (retryAfterMs !== undefined ? new Date(nowMs + retryAfterMs).toISOString() : undefined);
+  const windows: QuotaWindow[] = [];
+  let tightestResetMs: number | undefined;
+  if (candidates.length > 0) {
+    // Pick the tightest remaining fraction so an exhausted RPM limit isn't masked by full TPM.
+    candidates.sort((a, b) => a.remainingFraction - b.remainingFraction);
+    const tightest = candidates[0];
+    if (tightest) {
+      tightestResetMs = tightest.resetMs;
+      const inferredDurationMs = Math.max(MINUTE_MS, tightest.resetMs - nowMs);
+      windows.push({
+        kind: "burst_5h",
+        remainingFraction: Math.round(tightest.remainingFraction * 10_000) / 10_000,
+        windowDurationMs: inferredDurationMs,
+        resetsAt: new Date(tightest.resetMs).toISOString(),
+        remainingUnits: tightest.remainingUnits,
+        totalUnits: tightest.totalUnits,
+      });
+    }
+  }
+
+  const retryEndMs = retryAfterMs !== undefined ? nowMs + retryAfterMs : undefined;
+  const effectiveResetMs =
+    tightestResetMs !== undefined && retryEndMs !== undefined
+      ? Math.max(tightestResetMs, retryEndMs)
+      : (tightestResetMs ?? retryEndMs);
 
   return {
     snapshot:
@@ -135,7 +215,10 @@ export function parseHttpRateLimitHeaders(
           }
         : undefined,
     retryAfterMs,
-    resetsAt,
+    resetsAt:
+      effectiveResetMs !== undefined
+        ? new Date(clampResetMs(effectiveResetMs, nowMs)).toISOString()
+        : undefined,
   };
 }
 
@@ -147,14 +230,20 @@ interface RawWindowLike {
   resets_at?: number | string;
 }
 
-function toIsoTimestamp(raw: number | string | undefined, fallbackMs: number): string {
-  if (typeof raw === "number" && Number.isFinite(raw)) {
-    const ms = raw > 10_000_000_000 ? raw : raw * 1000;
-    return new Date(ms).toISOString();
+function toIsoTimestamp(
+  raw: number | string | undefined,
+  nowMs: number,
+  fallbackMs: number,
+): string {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0 && raw < 1e14) {
+    const ms = raw >= 1e12 ? raw : raw * 1000;
+    return new Date(clampResetMs(ms, nowMs)).toISOString();
   }
   if (typeof raw === "string") {
     const parsed = Date.parse(raw);
-    if (Number.isFinite(parsed)) return new Date(parsed).toISOString();
+    if (Number.isFinite(parsed)) {
+      return new Date(clampResetMs(parsed, nowMs)).toISOString();
+    }
   }
   return new Date(fallbackMs).toISOString();
 }
@@ -164,7 +253,7 @@ function normalizePercentUsed(w: RawWindowLike): number | undefined {
     return Math.max(0, Math.min(100, w.usedPercent));
   }
   if (typeof w.utilization === "number" && Number.isFinite(w.utilization)) {
-    const scaled = w.utilization <= 1 ? w.utilization * 100 : w.utilization;
+    const scaled = w.utilization >= 0 && w.utilization <= 1 ? w.utilization * 100 : w.utilization;
     return Math.max(0, Math.min(100, scaled));
   }
   return undefined;
@@ -191,7 +280,9 @@ export function parseCliQuotaPayload(
     const used = normalizePercentUsed(obj);
     if (used === undefined) return;
     const durationMs =
-      typeof obj.windowDurationMins === "number" && obj.windowDurationMins > 0
+      typeof obj.windowDurationMins === "number" &&
+      Number.isFinite(obj.windowDurationMins) &&
+      obj.windowDurationMins > 0
         ? obj.windowDurationMins * MINUTE_MS
         : defaultDurationMs;
     const kind: QuotaWindow["kind"] =
@@ -207,11 +298,10 @@ export function parseCliQuotaPayload(
       kind,
       remainingFraction: Math.round(((100 - used) / 100) * 10_000) / 10_000,
       windowDurationMs: durationMs,
-      resetsAt: toIsoTimestamp(obj.resetsAt ?? obj.resets_at, nowMs + durationMs),
+      resetsAt: toIsoTimestamp(obj.resetsAt ?? obj.resets_at, nowMs, nowMs + durationMs),
     });
   };
 
-  // Codex-shaped rateLimits payload
   const rateLimits =
     payload.rateLimits && typeof payload.rateLimits === "object"
       ? (payload.rateLimits as Record<string, unknown>)
@@ -219,7 +309,6 @@ export function parseCliQuotaPayload(
   maybeAddWindow(rateLimits.primary, "burst_5h", 5 * HOUR_MS);
   maybeAddWindow(rateLimits.secondary, "weekly", 7 * DAY_MS);
 
-  // Claude-shaped usage payload
   maybeAddWindow(payload.five_hour, "burst_5h", 5 * HOUR_MS);
   maybeAddWindow(payload.seven_day, "weekly", 7 * DAY_MS);
   maybeAddWindow(payload.monthly, "monthly", 30 * DAY_MS);

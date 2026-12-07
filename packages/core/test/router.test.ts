@@ -222,4 +222,80 @@ describe("Reset-urgency & spillover routing engine", () => {
     expect(summary.throttledAccounts).toBe(0);
     expect(summary.urgentDrainAccounts.map((a) => a.accountId)).toContain("codex-pro-2");
   });
+
+  it("treats expired reset windows as freshly reset (not critical 20x urgency) and blocks auth_refreshing", () => {
+    const expired = computeWindowUrgency(
+      {
+        kind: "weekly",
+        remainingFraction: 0.5,
+        windowDurationMs: 7 * DAY_MS,
+        resetsAt: new Date(NOW - 60_000).toISOString(),
+      },
+      NOW,
+    );
+    expect(expired.remainingFraction).toBe(1);
+    expect(expired.paceRatio).toBe(1);
+    expect(expired.urgencyScore).toBe(0.5);
+    expect(expired.riskLevel).toBe("normal");
+
+    const pool = createDemoPool(NOW);
+    const codex2 = pool.find((a) => a.id === "codex-pro-2");
+    if (!codex2) throw new Error("missing codex-pro-2");
+    codex2.health = "auth_refreshing";
+
+    const decision = routeTask(
+      pool,
+      { promptSummary: "Test refreshing exclusion", taskClass: "backend_implementation" },
+      { nowMs: NOW },
+    );
+    expect(decision.selected?.accountId).not.toBe("codex-pro-2");
+    expect(decision.disqualified.find((d) => d.accountId === "codex-pro-2")?.reasonCode).toBe(
+      "health_unavailable",
+    );
+  });
+
+  it("enforces zero_retention_required independently on private trust tier and disqualifies exhausted credits", () => {
+    const pool = createDemoPool(NOW);
+    const decision = routeTask(
+      pool,
+      {
+        promptSummary: "Private task with ZDR required",
+        taskClass: "multimodal_creative_review",
+        trustTier: "private",
+        requireZeroDataRetention: true,
+      },
+      { nowMs: NOW },
+    );
+    expect(decision.disqualified.find((d) => d.accountId === "gemini-pro-1")?.reasonCode).toBe(
+      "zero_retention_required",
+    );
+
+    const baseAcc = pool[0];
+    if (!baseAcc) throw new Error("missing demo account");
+    const creditOnly: AccountRecord = {
+      ...baseAcc,
+      id: "credit-empty",
+      label: "Empty Credits",
+      billingKind: "prepaid_credits",
+      quota: {
+        capturedAt: new Date(NOW).toISOString(),
+        source: "manual",
+        windows: [
+          {
+            kind: "credits",
+            remainingFraction: 0,
+            windowDurationMs: 30 * DAY_MS,
+            resetsAt: new Date(NOW + 10 * DAY_MS).toISOString(),
+          },
+        ],
+      },
+    };
+    const creditDecision = routeTask(
+      [creditOnly],
+      { promptSummary: "Credit test", taskClass: "backend_implementation" },
+      { nowMs: NOW },
+    );
+    expect(creditDecision.selected).toBeNull();
+    expect(creditDecision.disqualified[0]?.reasonCode).toBe("burst_exhausted");
+  });
 });

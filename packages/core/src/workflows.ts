@@ -323,7 +323,7 @@ export const WORKFLOW_PACKS: Record<WorkflowPackId, WorkflowPack> = {
       "strategy",
       "experiment",
       "hypothesis",
-      "kalshi",
+      "prediction market",
       "forecast",
       "model",
       "analytics",

@@ -4,6 +4,7 @@ import {
   OpenAICompatibleAdapter,
   parseCliQuotaPayload,
   parseHttpRateLimitHeaders,
+  validateUpstreamBaseUrl,
 } from "../src/index.js";
 
 const NOW = Date.parse("2026-12-06T20:00:00.000Z");
@@ -102,5 +103,43 @@ describe("Provider adapters & zero-burn quota parsers", () => {
     } finally {
       Reflect.deleteProperty(process.env, "OPENROUTER_API_KEY");
     }
+  });
+
+  it("handles Unix epoch resets, empty headers, tighter RPM limits, and retry-after precedence safely", () => {
+    const unixSec = Math.floor((NOW + 120_000) / 1000);
+    const parsedEpoch = parseHttpRateLimitHeaders(
+      {
+        "x-ratelimit-limit-tokens": "100000",
+        "x-ratelimit-remaining-tokens": "80000",
+        "x-ratelimit-reset-tokens": String(unixSec),
+        "x-ratelimit-limit-requests": "60",
+        "x-ratelimit-remaining-requests": "0",
+        "x-ratelimit-reset-requests": "2s",
+        "retry-after": "120",
+      },
+      NOW,
+    );
+    // Tighter exhausted RPM window (0/60) wins over 80% TPM, and retry-after (120s) wins over 2s
+    expect(parsedEpoch.snapshot?.windows[0]?.remainingFraction).toBe(0);
+    expect(parsedEpoch.resetsAt).toBe(new Date(NOW + 120_000).toISOString());
+
+    // Empty header values must not coerce to 0 exhaustion
+    const emptyHeader = parseHttpRateLimitHeaders(
+      {
+        "x-ratelimit-limit-tokens": "1000",
+        "x-ratelimit-remaining-tokens": "   ",
+      },
+      NOW,
+    );
+    expect(emptyHeader.snapshot).toBeUndefined();
+  });
+
+  it("rejects cleartext non-loopback HTTP baseUrls and embedded credentials", () => {
+    expect(() => validateUpstreamBaseUrl("http://api.example.com/v1")).toThrow(/insecure/i);
+    expect(() => validateUpstreamBaseUrl("https://user:pass@api.example.com/v1")).toThrow(
+      /credentials/i,
+    );
+    expect(validateUpstreamBaseUrl("http://127.0.0.1:11434/v1").hostname).toBe("127.0.0.1");
+    expect(validateUpstreamBaseUrl("https://openrouter.ai/api/v1").protocol).toBe("https:");
   });
 });
