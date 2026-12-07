@@ -22,7 +22,7 @@ Subscription pooling and intelligent routing are only the foundation. The real l
   1. `boot-sut` (Tier 2/3) -> Boot exact candidate build + seed deterministic fixtures.
   2. `multi-persona-e2e` (Tier 3 Browser VM) -> Parallel browser contexts (`admin`, `standard_user`, `unauthenticated`) verifying real user journeys, auth boundaries, RLS, and checkout return paths.
   3. `sensory-a11y-audit` (Tier 3 Browser VM) -> WCAG contrast, keyboard focus order, responsive breakpoints, console/HAR zero-5xx verification, visual diff against golden frames.
-  4. `triage-and-report` (Tier 0) -> Produce signed QA Evidence Pack + actionable bug tickets with exact repro traces.
+  4. `triage-and-report` (Tier 0) -> Produce integrity-checked QA Evidence Pack + actionable bug tickets with exact repro traces.
 
 ### Pack 3: `mobile-app-qa` — Native iOS & Android Engineering + Store Release Gate
 - **Target**: SwiftUI/UIKit, Kotlin/Android, React Native, Expo, Flutter apps.

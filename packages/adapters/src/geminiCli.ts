@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import type { AccountRecord } from "@headrace/core";
 import {
   assertSafeModelId,
@@ -10,6 +12,48 @@ import {
   withEphemeralEmptyCwd,
 } from "./cliShared.js";
 import type { AdapterExecutionResult, CompletionRequest, ProviderAdapter } from "./types.js";
+
+/**
+ * Admin-tier (highest priority) Gemini CLI policy that denies every built-in and MCP tool, so
+ * gateway completions are text-in/text-out and the model cannot read files, search the web,
+ * or call MCP servers.
+ */
+export const GEMINI_DENY_ALL_POLICY = `# Written by Headrace: gateway completions run with no tools.
+[[rule]]
+toolName = "*"
+decision = "deny"
+priority = 999
+
+[[rule]]
+toolName = "*"
+mcpName = "*"
+decision = "deny"
+priority = 999
+`;
+
+/** Writes the deny-all policy into the account's isolated Gemini home (0600, no symlinks). */
+export function writeGeminiDenyAllPolicy(geminiHome: string): string {
+  const policyPath = path.join(geminiHome, "headrace-deny-all-tools.toml");
+  const fd = fs.openSync(
+    policyPath,
+    fs.constants.O_WRONLY |
+      fs.constants.O_CREAT |
+      fs.constants.O_TRUNC |
+      (fs.constants.O_NOFOLLOW ?? 0),
+    0o600,
+  );
+  try {
+    fs.writeSync(fd, GEMINI_DENY_ALL_POLICY, 0, "utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+  return policyPath;
+}
+
+/** Builds the `gemini` argv for a tool-less gateway completion. */
+export function buildGeminiArgs(safeModel: string, policyPath: string): string[] {
+  return ["--output-format", "json", "--admin-policy", policyPath, "--model", safeModel];
+}
 
 export interface GeminiCliAdapterOptions {
   binary?: string;
@@ -75,7 +119,22 @@ export class GeminiCliAdapter implements ProviderAdapter {
     }
 
     const prompt = formatMessagesAsPrompt(request.messages);
-    const args = ["--output-format", "json", "--model", safeModel];
+    let policyPath: string;
+    try {
+      policyPath = writeGeminiDenyAllPolicy(geminiHome);
+    } catch (err) {
+      return {
+        ok: false,
+        error: {
+          accountId: account.id,
+          provider: account.provider,
+          httpStatus: 500,
+          code: "account_misconfigured",
+          message: `Could not write Gemini tool policy: ${err instanceof Error ? err.message : String(err)}`,
+        },
+      };
+    }
+    const args = buildGeminiArgs(safeModel, policyPath);
 
     try {
       const proc = await withEphemeralEmptyCwd((emptyCwd) =>
@@ -119,7 +178,7 @@ export class GeminiCliAdapter implements ProviderAdapter {
         };
       }
 
-      if (proc.truncated) {
+      if (proc.stdoutTruncated) {
         // Output hit the capture cap; a cut-off response must never be returned as success.
         return {
           ok: false,

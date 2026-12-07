@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -128,7 +129,7 @@ export function assertSafeContainerImage(image: string): string {
  * - validated positive PID, memory, and CPU cgroup limits
  * - read-only workspace and optional read-only held-out assertions mount
  */
-export function buildContainerArgs(options: ContainerRunOptions): string[] {
+export function buildContainerArgs(options: ContainerRunOptions, containerName?: string): string[] {
   if (!Array.isArray(options.command) || options.command.length === 0) {
     throw new Error("Container verification requires a non-empty command array.");
   }
@@ -150,9 +151,14 @@ export function buildContainerArgs(options: ContainerRunOptions): string[] {
     throw new Error(`Invalid container cpuLimitCores: ${cpus} (must be > 0).`);
   }
 
+  if (containerName !== undefined && !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(containerName)) {
+    throw new Error(`Invalid container name: '${containerName}'`);
+  }
+
   const args = [
     "run",
     "--rm",
+    ...(containerName ? ["--name", containerName] : []),
     "--init",
     "--network=none",
     "--read-only",
@@ -182,14 +188,15 @@ export function buildContainerArgs(options: ContainerRunOptions): string[] {
 
 /**
  * Executes a candidate verification command inside a hermetic Tier 1 OCI container
- * and writes a SHA-256 signed QA Evidence Pack.
+ * and writes a SHA-256-indexed (unsigned) QA Evidence Pack.
  */
 export async function runContainerVerification(
   options: ContainerRunOptions,
 ): Promise<SandboxExecutionResult> {
   const binary = options.runtimeBinary ?? "docker";
   const timeoutSec = options.timeoutSec ?? 600;
-  const args = buildContainerArgs(options);
+  const containerName = `headrace-t1-${randomUUID()}`;
+  const args = buildContainerArgs(options, containerName);
   const startedAt = Date.now();
 
   let exitCode: number | null = null;
@@ -214,6 +221,26 @@ export async function runContainerVerification(
     exitCode = proc.exitCode;
     stdout = proc.stdout;
     stderr = proc.stderr;
+
+    if (proc.timedOut || proc.aborted) {
+      // Killing the `docker run` client does not stop a container whose process ignores the
+      // forwarded SIGTERM; stop it explicitly (best effort, `--rm` then removes it).
+      try {
+        await spawnCliProcess({
+          binary,
+          args: ["kill", containerName],
+          env: {
+            PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+            HOME: process.env.HOME ?? os.homedir(),
+            TMPDIR: process.env.TMPDIR ?? os.tmpdir(),
+            ...(process.env.DOCKER_HOST ? { DOCKER_HOST: process.env.DOCKER_HOST } : {}),
+          },
+          timeoutMs: 15_000,
+        });
+      } catch {
+        // Runtime unavailable; nothing further to stop.
+      }
+    }
 
     if (proc.timedOut) {
       verdict = "timed_out";

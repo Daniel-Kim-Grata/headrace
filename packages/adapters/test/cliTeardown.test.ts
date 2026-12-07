@@ -90,7 +90,7 @@ describe.skipIf(process.platform === "win32")("CLI subprocess teardown", () => {
       binary: bin,
       args: [],
       env: buildScrubbedCliEnv({}),
-      timeoutMs: 600,
+      timeoutMs: 2_000,
     });
     const grandchild = Number(fs.readFileSync(pidFile, "utf8"));
     pids.push(grandchild);
@@ -153,7 +153,7 @@ describe("Codex completion tool lockdown", () => {
     spawnSync("codex", ["debug", "prompt-input", "--help"], { stdio: "ignore" }).status === 0;
 
   it.skipIf(!codexAvailable)(
-    "hides shell tools from the model in the installed Codex CLI (zero-token prompt render)",
+    "hides shell and file-reading tools from the model in the installed Codex CLI (zero-token prompt render)",
     () => {
       const home = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-codex-tools-"));
       const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-codex-cwd-"));
@@ -165,11 +165,14 @@ describe("Codex completion tool lockdown", () => {
             { cwd, env: buildScrubbedCliEnv({ CODEX_HOME: home }), encoding: "utf8" },
           );
         const disableArgs = CODEX_COMPLETION_DISABLED_FEATURES.flatMap((f) => ["--disable", f]);
-        const shellToolPattern =
-          /"name":\s*"(exec_command|write_stdin|shell|local_shell)"|### `(exec_command|write_stdin)`/;
-        // Control: the default tool surface exposes a shell, which is what we must remove.
-        expect(render([])).toMatch(shellToolPattern);
-        expect(render(disableArgs)).not.toMatch(shellToolPattern);
+        const hostReadToolPattern =
+          /"name":\s*"(exec_command|write_stdin|shell|local_shell|view_image)"|### `(exec_command|write_stdin|view_image)`/;
+        // Control: the default tool surface exposes a shell and an image reader, both of
+        // which can read host files by absolute path; the completion flags must remove them.
+        const baseline = render([]);
+        expect(baseline).toMatch(/### `exec_command`/);
+        expect(baseline).toMatch(/### `view_image`/);
+        expect(render(disableArgs)).not.toMatch(hostReadToolPattern);
       } finally {
         fs.rmSync(home, { recursive: true, force: true });
         fs.rmSync(cwd, { recursive: true, force: true });

@@ -14,7 +14,7 @@ All notable changes to Headrace are documented in this file.
   - `acquireVaultLock` / `withVaultLock` (`O_CREAT | O_EXCL | O_NOFOLLOW` advisory lockfiles with owner-token verification and dead-PID stale reclamation), wired into `AuthBroker.refreshAccount()`.
   - `RequestPacer` enforcing per-account `minPacingMs` across concurrent requests in both the gateway and live DAG runner.
 - **Execution & Human-Grade QA Sandboxes Package (`@headrace/sandboxes`)**:
-  - `writeEvidencePack` / `verifyEvidencePack`: SHA-256-indexed, tamper-detectable QA Evidence Packs (`manifest.json`, `console.ndjson`, custom artifacts).
+  - `writeEvidencePack` / `verifyEvidencePack`: SHA-256-indexed, integrity-checked (unsigned) QA Evidence Packs (`manifest.json`, `console.ndjson`, custom artifacts).
   - `runContainerVerification` / `buildContainerArgs`: Tier 1 rootless OCI container runner (`--network=none`, `--read-only`, `--cap-drop=ALL`, `no-new-privileges`, UID `65534:65534`, credential-directory mount blocking, strict `infra_error` vs `failed` classification).
   - `runWorktreeCheck`: Tier 0 scrubbed worktree runner with isolated temporary `$HOME`.
   - Zero-shell-interpolation QA command compilers for Tier 3 Playwright, Tier 4 Mobile Maestro (iOS/Android), and Tier 5 Creative FFmpeg sensory storyboards.
@@ -27,13 +27,16 @@ All notable changes to Headrace are documented in this file.
   - `headrace pool add`, `headrace pool probe`, `headrace radar`, `headrace verify`.
 
 ### Security
-- Codex gateway completions are now tool-less: `codex exec` runs with `--disable shell_tool` (plus `--ephemeral`), so prompts sent to the gateway can no longer have the model run shell commands that read host files (such as `~/.ssh` or other accounts' vault tokens) outside the empty working directory. A zero-token test renders the installed Codex CLI's model-visible tool list to verify this.
+- Codex gateway completions no longer expose shell, file-reading or connector tools: `codex exec` runs `--ephemeral` with `--disable` for `shell_tool`, `view_image`, `apps`, `plugins`, `image_generation`, `browser_use` and `computer_use`. Prompts sent to the gateway can no longer have the model read host files (such as `~/.ssh`, images, or other accounts' vault tokens). A zero-token test renders the installed Codex CLI's model-visible tool list to verify this.
+- Gemini gateway completions run with an admin-tier deny-all tool policy (`--admin-policy`), so the model cannot read files, search the web, or call MCP servers.
+- Timed-out or aborted Tier 1 container runs now stop the named container explicitly instead of relying on the `docker run` client's signal forwarding.
 - Documentation now states plainly that Tier 0 worktree runs are not an OS sandbox, and SECURITY.md lists known v0.2.0 limitations.
 
 ### Fixed
 - CLI subprocesses (completions and quota probes) now reap their whole process group before resolving, so SIGTERM-ignoring or background descendants cannot outlive a request, including in short-lived hosts such as `headrace pool probe`.
 - `AuthBroker.refreshAccount()` treats a cross-process lock timeout as retryable contention and keeps the account's prior health instead of marking it `auth_expired`.
-- CLI output truncated at the 4 MiB capture cap now fails with a `502`-class error instead of being returned as a successful completion.
+- CLI output truncated at the 4 MiB capture cap now fails with a `502`-class error instead of being returned as a successful completion (stderr-only overflow no longer fails a good response).
+- A CLI that exits successfully while a background descendant still holds its stdout no longer waits out the full timeout and gets reported as a `504`; it settles with its real exit code once output goes quiet.
 - `VaultLock.release()` no longer leaks a live lock for the full `staleMs` window when the reclaim guard is orphaned or contended; it falls back to an owner-verified unlink while the lock is safely inside `staleMs`.
 - The gateway now answers (retry, then `503`) when `RequestPacer.reset()` interrupts a pacing wait, instead of leaving the HTTP client hanging.
 - `CodexCliAdapter.probeQuota()` keeps its `SIGKILL` escalation armed after the app-server exits, so SIGTERM-ignoring process-group descendants cannot leak.

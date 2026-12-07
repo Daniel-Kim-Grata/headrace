@@ -247,7 +247,7 @@ export interface EvidenceVerificationResult {
 
 /**
  * Re-hashes every file declared in `manifest.json` using O_NOFOLLOW and
- * component-by-component intermediate symlink verification to prove zero tampering.
+ * component-by-component intermediate symlink verification to detect corruption or partial edits (manifests are unsigned).
  */
 export function verifyEvidencePack(packDir: string): EvidenceVerificationResult {
   const resolvedPack = path.resolve(packDir);

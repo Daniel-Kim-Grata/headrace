@@ -6,6 +6,8 @@ import { type AccountRecord, resolveHeadraceHome } from "@headrace/core";
 import type { CompletionMessage } from "./types.js";
 
 const MAX_CLI_OUTPUT_BYTES = 4 * 1024 * 1024; // 4 MiB
+/** After a normal exit, settle once output has been quiet this long even if `close` is held. */
+const POST_EXIT_QUIET_MS = 500;
 const SAFE_MODEL_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._:/@-]{0,127}$/;
 
 /**
@@ -143,7 +145,10 @@ export interface SpawnCliResult {
   stderr: string;
   timedOut: boolean;
   aborted: boolean;
+  /** True when stdout or stderr hit the capture cap. */
   truncated: boolean;
+  /** True when stdout (the completion payload) hit the capture cap. */
+  stdoutTruncated: boolean;
 }
 
 function isProcessGroupAlive(pgid: number): boolean {
@@ -209,6 +214,7 @@ export async function spawnCliProcess(options: {
       timedOut: false,
       aborted: true,
       truncated: false,
+      stdoutTruncated: false,
     };
   }
 
@@ -230,6 +236,8 @@ export async function spawnCliProcess(options: {
     let stdoutBytes = 0;
     let stderrBytes = 0;
     let truncated = false;
+    let stdoutTruncated = false;
+    let lastOutputAt = Date.now();
     let timedOut = false;
     let aborted = false;
     let settled = false;
@@ -304,6 +312,7 @@ export async function spawnCliProcess(options: {
         timedOut,
         aborted,
         truncated,
+        stdoutTruncated,
       };
       // Reap any surviving process-group members (e.g. SIGTERM-ignoring grandchildren or
       // background helpers that closed stdio) before settling.
@@ -315,17 +324,23 @@ export async function spawnCliProcess(options: {
     };
 
     child.stdout.on("data", (chunk: Buffer) => {
+      lastOutputAt = Date.now();
       if (stdoutBytes >= MAX_CLI_OUTPUT_BYTES) {
         truncated = true;
+        stdoutTruncated = true;
         return;
       }
       const allowed = Math.min(chunk.length, MAX_CLI_OUTPUT_BYTES - stdoutBytes);
       stdoutChunks.push(chunk.subarray(0, allowed));
       stdoutBytes += allowed;
-      if (allowed < chunk.length) truncated = true;
+      if (allowed < chunk.length) {
+        truncated = true;
+        stdoutTruncated = true;
+      }
     });
 
     child.stderr.on("data", (chunk: Buffer) => {
+      lastOutputAt = Date.now();
       if (stderrBytes >= MAX_CLI_OUTPUT_BYTES) {
         truncated = true;
         return;
@@ -353,7 +368,22 @@ export async function spawnCliProcess(options: {
           settleOk(code);
         }, 150);
         closeGraceTimer.unref();
+        return;
       }
+      // Normal exit: `close` can be held back indefinitely by a background descendant that
+      // inherited stdout/stderr. Once output has been quiet for POST_EXIT_QUIET_MS after exit,
+      // settle with the real exit code (not a timeout); reapProcessGroup sweeps the rest.
+      const waitForQuiet = () => {
+        if (settled) return;
+        const quietFor = Date.now() - lastOutputAt;
+        if (quietFor >= POST_EXIT_QUIET_MS) {
+          destroyStreams();
+          settleOk(code);
+          return;
+        }
+        closeGraceTimer = setTimeout(waitForQuiet, POST_EXIT_QUIET_MS - quietFor);
+      };
+      closeGraceTimer = setTimeout(waitForQuiet, POST_EXIT_QUIET_MS);
     });
 
     child.once("close", (code) => {

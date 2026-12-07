@@ -185,7 +185,7 @@ export class ClaudeCliAdapter implements ProviderAdapter {
         };
       }
 
-      if (proc.truncated) {
+      if (proc.stdoutTruncated) {
         // Output hit the capture cap; a cut-off response must never be returned as success.
         return {
           ok: false,

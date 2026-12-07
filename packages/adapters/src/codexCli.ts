@@ -23,11 +23,20 @@ const MAX_PROBE_BUFFER_BYTES = 1024 * 1024; // 1 MiB
 
 /**
  * Codex features disabled for gateway completions. `--sandbox read-only` only blocks
- * writes and network: with the shell tool enabled, the model could still read any file
- * the gateway owner can read (e.g. `~/.ssh`, other accounts' vault tokens) by absolute
- * path. Completions are plain text-in/text-out, so the shell tool is removed entirely.
+ * writes and network: with these tools enabled, the model could still read host files by
+ * absolute path (`shell_tool`), load and return any readable image (`view_image`), or reach
+ * connected apps, plugins, browsers or the desktop. Completions are text-in/text-out.
+ * Unknown feature names make `codex exec` exit non-zero, so older CLIs fail closed.
  */
-export const CODEX_COMPLETION_DISABLED_FEATURES: readonly string[] = ["shell_tool"];
+export const CODEX_COMPLETION_DISABLED_FEATURES: readonly string[] = [
+  "shell_tool",
+  "view_image",
+  "apps",
+  "plugins",
+  "image_generation",
+  "browser_use",
+  "computer_use",
+];
 
 /** Builds the `codex exec` argv for a tool-less, non-persistent gateway completion. */
 export function buildCodexExecArgs(safeModel: string): string[] {
@@ -220,7 +229,7 @@ export class CodexCliAdapter implements ProviderAdapter {
         };
       }
 
-      if (proc.truncated) {
+      if (proc.stdoutTruncated) {
         // Output hit the capture cap; a cut-off response must never be returned as success.
         return {
           ok: false,

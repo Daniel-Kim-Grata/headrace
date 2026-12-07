@@ -21,7 +21,7 @@ export interface WorktreeCheckOptions {
 /**
  * Executes a Tier 0 verification check in a checkout or git worktree with a
  * scrubbed host environment (no ambient API keys, cloud creds, or gateway tokens)
- * and emits a SHA-256 signed QA Evidence Pack.
+ * and emits a SHA-256-indexed (unsigned) QA Evidence Pack.
  */
 export async function runWorktreeCheck(
   options: WorktreeCheckOptions,
