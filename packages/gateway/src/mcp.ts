@@ -2,6 +2,7 @@ import path from "node:path";
 import {
   type AccountRecord,
   type AuthBroker,
+  type ComposedPlan,
   type HeadraceStore,
   type RadarReport,
   type RoutingPreset,
@@ -56,6 +57,13 @@ const VALID_PRESETS = new Set<RoutingPreset>([
 
 const VALID_WEIGHTS = new Set<TaskWeight>(["light", "medium", "heavy"]);
 const VALID_TRUST_TIERS = new Set<TrustTier>(["public", "private", "regulated"]);
+
+class McpParamError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "McpParamError";
+  }
+}
 
 export const HEADRACE_MCP_TOOLS: McpToolDefinition[] = [
   {
@@ -150,20 +158,40 @@ function parseOptionalEnum<T extends string>(
 ): T {
   if (raw === undefined) return fallback;
   if (typeof raw !== "string" || !allowed.has(raw as T)) {
-    throw new Error(`Invalid MCP parameter '${field}': '${String(raw)}'`);
+    throw new McpParamError(`Invalid MCP parameter '${field}': '${String(raw)}'`);
   }
   return raw as T;
 }
 
 /**
+ * Redacts absolute host paths from ComposedPlan sandbox specs before returning
+ * over HTTP or MCP (e.g. replaces full `$HEADRACE_HOME/run/broker.sock` with basename).
+ */
+export function projectSafeComposedPlan(plan: ComposedPlan): ComposedPlan {
+  return {
+    ...plan,
+    nodes: plan.nodes.map((node) => ({
+      ...node,
+      sandbox: {
+        ...node.sandbox,
+        proxySocketPath: node.sandbox.proxySocketPath
+          ? path.basename(node.sandbox.proxySocketPath)
+          : node.sandbox.proxySocketPath,
+      },
+    })),
+  };
+}
+
+/**
  * Handles a single JSON-RPC 2.0 Streamable-HTTP MCP request (`initialize`,
- * `notifications/initialized`, `ping`, `tools/list`, `tools/call`).
+ * notifications, `ping`, `tools/list`, `tools/call`).
  */
 export function handleMcpJsonRpcRequest(
   body: Record<string, unknown>,
   ctx: McpContext,
 ): { statusCode: number; response: Record<string, unknown> | null } {
-  const id = Object.hasOwn(body, "id") ? body.id : undefined;
+  const hasId = Object.hasOwn(body, "id");
+  const id = hasId ? body.id : undefined;
   const method = body.method;
 
   if (body.jsonrpc !== "2.0" || typeof method !== "string" || !method.trim()) {
@@ -173,7 +201,9 @@ export function handleMcpJsonRpcRequest(
     };
   }
 
-  if (method === "notifications/initialized") {
+  // Per JSON-RPC 2.0 §4.1 and MCP Streamable HTTP: any valid message without an `id`
+  // is a notification and MUST NOT produce a JSON-RPC response body (HTTP 202 empty).
+  if (!hasId) {
     return { statusCode: 202, response: null };
   }
 
@@ -205,15 +235,35 @@ export function handleMcpJsonRpcRequest(
   }
 
   if (method === "tools/call") {
-    const params =
-      body.params && typeof body.params === "object" && !Array.isArray(body.params)
-        ? (body.params as Record<string, unknown>)
-        : null;
-    const toolName = typeof params?.name === "string" ? params.name : "";
-    const args =
-      params?.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
-        ? (params.arguments as Record<string, unknown>)
-        : {};
+    if (!body.params || typeof body.params !== "object" || Array.isArray(body.params)) {
+      return {
+        statusCode: 200,
+        response: jsonRpcError(id, -32602, "Method 'tools/call' requires an object 'params'."),
+      };
+    }
+    const params = body.params as Record<string, unknown>;
+    if (typeof params.name !== "string" || !params.name.trim()) {
+      return {
+        statusCode: 200,
+        response: jsonRpcError(
+          id,
+          -32602,
+          "Method 'tools/call' requires non-empty string 'params.name'.",
+        ),
+      };
+    }
+    if (
+      params.arguments !== undefined &&
+      (!params.arguments || typeof params.arguments !== "object" || Array.isArray(params.arguments))
+    ) {
+      return {
+        statusCode: 200,
+        response: jsonRpcError(id, -32602, "Parameter 'params.arguments' must be a JSON object."),
+      };
+    }
+
+    const toolName = params.name;
+    const args = (params.arguments as Record<string, unknown> | undefined) ?? {};
 
     try {
       ctx.authBroker.reconcileClock(ctx.accounts, ctx.nowMs);
@@ -235,14 +285,12 @@ export function handleMcpJsonRpcRequest(
         const promptSummary =
           typeof args.promptSummary === "string" ? args.promptSummary.trim() : "";
         if (!promptSummary) {
-          return {
-            statusCode: 200,
-            response: jsonRpcError(
-              id,
-              -32602,
-              "Tool 'headrace_route_task' requires 'promptSummary'.",
-            ),
-          };
+          throw new McpParamError(
+            "Tool 'headrace_route_task' requires non-empty string 'promptSummary'.",
+          );
+        }
+        if (args.preferredModel !== undefined && typeof args.preferredModel !== "string") {
+          throw new McpParamError("MCP parameter 'preferredModel' must be a string.");
         }
         const taskClass = parseOptionalEnum(
           args.taskClass,
@@ -262,7 +310,7 @@ export function handleMcpJsonRpcRequest(
           args.requireZeroDataRetention !== undefined &&
           typeof args.requireZeroDataRetention !== "boolean"
         ) {
-          throw new Error("MCP parameter 'requireZeroDataRetention' must be a boolean.");
+          throw new McpParamError("MCP parameter 'requireZeroDataRetention' must be a boolean.");
         }
         payload = routeTask(
           ctx.accounts,
@@ -287,15 +335,12 @@ export function handleMcpJsonRpcRequest(
       } else if (toolName === "headrace_compose_goal") {
         const goal = typeof args.goal === "string" ? args.goal.trim() : "";
         if (!goal) {
-          return {
-            statusCode: 200,
-            response: jsonRpcError(id, -32602, "Tool 'headrace_compose_goal' requires 'goal'."),
-          };
+          throw new McpParamError("Tool 'headrace_compose_goal' requires non-empty string 'goal'.");
         }
         let packId: WorkflowPackId | undefined;
         if (args.packId !== undefined) {
-          if (typeof args.packId !== "string" || !(args.packId in WORKFLOW_PACKS)) {
-            throw new Error(`Unknown workflow pack '${String(args.packId)}'.`);
+          if (typeof args.packId !== "string" || !Object.hasOwn(WORKFLOW_PACKS, args.packId)) {
+            throw new McpParamError(`Unknown workflow pack '${String(args.packId)}'.`);
           }
           packId = args.packId as WorkflowPackId;
         }
@@ -311,9 +356,9 @@ export function handleMcpJsonRpcRequest(
           args.requireZeroDataRetention !== undefined &&
           typeof args.requireZeroDataRetention !== "boolean"
         ) {
-          throw new Error("MCP parameter 'requireZeroDataRetention' must be a boolean.");
+          throw new McpParamError("MCP parameter 'requireZeroDataRetention' must be a boolean.");
         }
-        payload = composeGoal(goal, ctx.accounts, {
+        const plan = composeGoal(goal, ctx.accounts, {
           nowMs: ctx.nowMs,
           packId,
           preset,
@@ -323,6 +368,7 @@ export function handleMcpJsonRpcRequest(
           observations: ctx.store.loadObservations(),
           providerHealthMultipliers: ctx.authBroker.getProviderHealthMultipliers(ctx.nowMs),
         });
+        payload = projectSafeComposedPlan(plan);
       } else if (toolName === "headrace_session_radar") {
         const report = ctx.getCachedRadar(ctx.nowMs);
         payload = {
@@ -338,7 +384,7 @@ export function handleMcpJsonRpcRequest(
       } else {
         return {
           statusCode: 200,
-          response: jsonRpcError(id, -32601, `Unknown Headrace MCP tool '${toolName}'.`),
+          response: jsonRpcError(id, -32602, `Unknown Headrace MCP tool '${toolName}'.`),
         };
       }
 
@@ -350,9 +396,15 @@ export function handleMcpJsonRpcRequest(
         }),
       };
     } catch (err) {
+      if (err instanceof McpParamError) {
+        return {
+          statusCode: 200,
+          response: jsonRpcError(id, -32602, err.message),
+        };
+      }
       return {
         statusCode: 200,
-        response: jsonRpcError(id, -32602, err instanceof Error ? err.message : String(err)),
+        response: jsonRpcError(id, -32603, "Internal server error."),
       };
     }
   }

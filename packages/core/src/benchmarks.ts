@@ -333,10 +333,18 @@ export function computeEvalScore(
   priorStrength = DEFAULT_PRIOR_STRENGTH,
 ): number {
   const bareId = normalizeModelKey(modelId);
+  const exactPriors = Object.hasOwn(DEFAULT_BENCHMARK_PRIORS, modelId)
+    ? DEFAULT_BENCHMARK_PRIORS[modelId]
+    : undefined;
+  const barePriors = Object.hasOwn(DEFAULT_BENCHMARK_PRIORS, bareId)
+    ? DEFAULT_BENCHMARK_PRIORS[bareId]
+    : undefined;
+  const exactScore =
+    exactPriors && Object.hasOwn(exactPriors, taskClass) ? exactPriors[taskClass] : undefined;
+  const bareScore =
+    barePriors && Object.hasOwn(barePriors, taskClass) ? barePriors[taskClass] : undefined;
   const prior =
-    DEFAULT_BENCHMARK_PRIORS[modelId]?.[taskClass] ??
-    DEFAULT_BENCHMARK_PRIORS[bareId]?.[taskClass] ??
-    0.65;
+    typeof exactScore === "number" ? exactScore : typeof bareScore === "number" ? bareScore : 0.65;
   const obs = observations.find((o) => o.modelId === modelId && o.taskClass === taskClass);
   if (!obs || obs.trials <= 0) {
     return prior;

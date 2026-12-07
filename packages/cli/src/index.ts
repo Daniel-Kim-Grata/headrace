@@ -245,7 +245,7 @@ function loadOrCreatePool(store: HeadraceStore, nowMs: number): AccountRecord[] 
 }
 
 function printHelp(io: CliIo): void {
-  io.stdout(`Headrace v0.2.0 — Zero-Spillover AI Subscription Router, Auto-Composer & QA Sandboxes
+  io.stdout(`Headrace v0.3.0 — Zero-Spillover AI Subscription Router, Auto-Composer & QA Sandboxes
 
 Usage:
   headrace pool demo [--home <dir>] [--json]
@@ -635,7 +635,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
 
     let packId: WorkflowPackId | undefined;
     if (flags.pack !== undefined) {
-      if (typeof flags.pack !== "string" || !(flags.pack in WORKFLOW_PACKS)) {
+      if (typeof flags.pack !== "string" || !Object.hasOwn(WORKFLOW_PACKS, flags.pack)) {
         io.stderr(
           `Unknown workflow pack '${String(flags.pack)}'. Run 'headrace workflows' to list packs.`,
         );

@@ -41,7 +41,7 @@ sleep 30
       checkoutDir: checkout,
       command: ["npm", "test"],
       headraceHome: home,
-      timeoutSec: 1,
+      timeoutSec: 2.5,
     });
     expect(res.verdict).toBe("timed_out");
 

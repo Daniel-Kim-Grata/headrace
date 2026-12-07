@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
+import path from "node:path";
 import { spawnCliProcess } from "@headrace/adapters";
-import { buildSandboxLaunchSpec } from "@headrace/core";
+import { buildSandboxLaunchSpec, resolveHeadraceHome } from "@headrace/core";
 import {
   type SandboxExecutionResult,
   assertSafeContainerImage,
@@ -47,15 +48,53 @@ function assertSafeVmName(raw: string): string {
   return trimmed;
 }
 
-function assertSafeBrokerSocket(socketPath: string): string {
-  if (!socketPath || socketPath.includes("\0") || socketPath.includes(":")) {
+function realpathOrResolved(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  const trailing: string[] = [];
+  let current = resolved;
+  while (true) {
+    try {
+      const canonical = fs.realpathSync.native(current);
+      return trailing.length > 0 ? path.join(canonical, ...trailing.reverse()) : canonical;
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) return resolved;
+      trailing.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+function normalizeForComparison(p: string): string {
+  return process.platform === "darwin" || process.platform === "win32" ? p.toLowerCase() : p;
+}
+
+function assertSafeBrokerSocket(socketPath: string, headraceHome?: string): string {
+  if (!socketPath || socketPath.includes("\0")) {
     throw new Error(`Invalid broker socket path: '${socketPath}'`);
   }
-  const st = fs.lstatSync(socketPath);
+  const resolved = path.resolve(socketPath);
+  const st = fs.lstatSync(resolved);
   if (st.isSymbolicLink() || !st.isSocket()) {
-    throw new Error(`Broker socket must be a non-symlink Unix domain socket: ${socketPath}`);
+    throw new Error(`Broker socket must be a non-symlink Unix domain socket: ${resolved}`);
   }
-  return fs.realpathSync.native(socketPath);
+  const real = fs.realpathSync.native(resolved);
+  if (real.includes(":") || real.includes("\0")) {
+    throw new Error(`Refusing broker socket path containing ':' or NUL characters: ${real}`);
+  }
+
+  // Only allow Headrace's own private run directory ($HEADRACE_HOME/run) so arbitrary
+  // host control sockets (/var/run/docker.sock, $SSH_AUTH_SOCK, gpg-agent) can never be mounted.
+  const allowedRunDir = realpathOrResolved(path.join(resolveHeadraceHome(headraceHome), "run"));
+  const normAllowed = normalizeForComparison(allowedRunDir);
+  const normReal = normalizeForComparison(real);
+  const prefix = normAllowed.endsWith(path.sep) ? normAllowed : `${normAllowed}${path.sep}`;
+  if (!normReal.startsWith(prefix)) {
+    throw new Error(
+      `Refusing to mount Unix socket outside Headrace run directory (${allowedRunDir}): ${real}`,
+    );
+  }
+  return real;
 }
 
 /**
@@ -90,7 +129,7 @@ export function buildMicroVmArgs(
     ? assertSafeMountPath(options.heldOutDir, options.headraceHome)
     : undefined;
   const brokerSocketReal = options.brokerSocketPath
-    ? assertSafeBrokerSocket(options.brokerSocketPath)
+    ? assertSafeBrokerSocket(options.brokerSocketPath, options.headraceHome)
     : undefined;
 
   if (instanceName !== undefined && !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(instanceName)) {
@@ -137,13 +176,18 @@ export function buildMicroVmArgs(
   }
 
   if (options.runtime === "tart") {
+    if (brokerSocketReal) {
+      throw new Error(
+        "Tier 2 'tart' runtime does not support direct Unix broker socket bind-mounts.",
+      );
+    }
     const binary = options.runtimeBinary ?? "tart";
     const vmName = assertSafeVmName(options.imageOrVm);
     const args = [
       "run",
       "--no-graphics",
       "--no-clipboard",
-      "--net-softnet-allow=none",
+      "--no-net",
       `--dir=workspace:${checkoutReal}:ro`,
     ];
     if (heldOutReal) {
@@ -161,6 +205,7 @@ export function buildMicroVmArgs(
   const binary = options.runtimeBinary ?? "firecracker";
   const image = assertSafeVmName(options.imageOrVm);
   const args = [
+    ...(instanceName ? ["--instance-name", instanceName] : []),
     "--image",
     image,
     "--memory-mb",
@@ -179,7 +224,11 @@ export function buildMicroVmArgs(
     args.push("--broker-socket", brokerSocketReal);
   }
   args.push("--", ...options.command);
-  return { binary, args };
+  return {
+    binary,
+    args,
+    stopCommand: instanceName ? { binary, args: ["stop", instanceName] } : undefined,
+  };
 }
 
 /**

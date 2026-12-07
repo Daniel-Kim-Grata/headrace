@@ -233,7 +233,62 @@ describe("Gateway v0.3.0: SSE Streaming, Spillover Savings, Persisted Runs, and 
     ).json()) as { result: { structuredContent: { selected: { accountId: string } } } };
     expect(routed.result.structuredContent.selected.accountId).toBe("codex-pro-2");
 
-    // GET /api/runs and /api/runs/:id
+    // Notification without id (notifications/cancelled) -> HTTP 202 empty body
+    const notif = await fetch(`${gw.url}/mcp`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        method: "notifications/cancelled",
+        params: { requestId: 1 },
+      }),
+    });
+    expect(notif.status).toBe(202);
+    expect(await notif.text()).toBe("");
+
+    // Malformed JSON on /mcp -> JSON-RPC -32700 Parse Error
+    const parseErrRes = await fetch(`${gw.url}/mcp`, {
+      method: "POST",
+      headers,
+      body: "{bad-json",
+    });
+    expect(parseErrRes.status).toBe(400);
+    const parseErr = (await parseErrRes.json()) as { error: { code: number } };
+    expect(parseErr.error.code).toBe(-32700);
+
+    // Invalid params.arguments on tools/call -> JSON-RPC -32602
+    const badArgs = (await (
+      await fetch(`${gw.url}/mcp`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 4,
+          method: "tools/call",
+          params: { name: "headrace_pool_status", arguments: "invalid" },
+        }),
+      })
+    ).json()) as { error: { code: number } };
+    expect(badArgs.error.code).toBe(-32602);
+
+    // Prototype key packId rejected with 400 (never crashes with 500) + redacted proxySocketPath
+    const protoPack = await fetch(`${gw.url}/api/compose`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ goal: "Test", packId: "toString" }),
+    });
+    expect(protoPack.status).toBe(400);
+
+    const safeCompose = (await (
+      await fetch(`${gw.url}/api/compose`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ goal: "Ship backend service" }),
+      })
+    ).json()) as { nodes: Array<{ sandbox: { proxySocketPath: string } }> };
+    expect(safeCompose.nodes[0]?.sandbox.proxySocketPath).toBe("broker.sock");
+
+    // GET /api/runs and /api/runs/:id (including malformed URI encoding -> 400)
     const runsRes = await fetch(`${gw.url}/api/runs`, { headers });
     expect(runsRes.status).toBe(200);
     const runs = (await runsRes.json()) as { runs: Array<{ runId: string }> };
@@ -244,5 +299,8 @@ describe("Gateway v0.3.0: SSE Streaming, Spillover Savings, Persisted Runs, and 
 
     const badRunId = await fetch(`${gw.url}/api/runs/..%2Fsecret`, { headers });
     expect(badRunId.status).toBe(400);
+
+    const badEncoding = await fetch(`${gw.url}/api/runs/%E0%A4%A`, { headers });
+    expect(badEncoding.status).toBe(400);
   });
 });

@@ -36,7 +36,9 @@ import {
   summarizeSpilloverLedger,
 } from "@headrace/core";
 import { renderDashboardHtml } from "./dashboard.js";
-import { handleMcpJsonRpcRequest } from "./mcp.js";
+import { handleMcpJsonRpcRequest, projectSafeComposedPlan } from "./mcp.js";
+
+const SAFE_RUN_ID_REGEX = /^[a-zA-Z0-9._-]{1,96}$/;
 
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
 const MAX_STICKY_SESSIONS = 1000;
@@ -859,30 +861,34 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           if (sessionId) {
             setStickySession(stickySessions, sessionId, account.id);
           }
-          store.appendAudit({
-            timestamp: new Date(completedNow).toISOString(),
-            kind: "route",
-            summary: decision.explanation,
-            payload: {
-              protocol,
-              stream,
-              accountId: account.id,
-              modelId: selected.modelId,
-              attempt,
-              taskClass,
-              score: selected.breakdown.totalScore,
-            },
-          });
-          store.appendLedgerEntry(
-            buildSpilloverLedgerEntry({
-              account,
-              modelId: selected.modelId,
-              taskClass,
-              promptTokens: result.response.usage.promptTokens,
-              completionTokens: result.response.usage.completionTokens,
-              nowMs: completedNow,
-            }),
-          );
+          try {
+            store.appendAudit({
+              timestamp: new Date(completedNow).toISOString(),
+              kind: "route",
+              summary: decision.explanation,
+              payload: {
+                protocol,
+                stream,
+                accountId: account.id,
+                modelId: selected.modelId,
+                attempt,
+                taskClass,
+                score: selected.breakdown.totalScore,
+              },
+            });
+            store.appendLedgerEntry(
+              buildSpilloverLedgerEntry({
+                account,
+                modelId: selected.modelId,
+                taskClass,
+                promptTokens: result.response.usage.promptTokens,
+                completionTokens: result.response.usage.completionTokens,
+                nowMs: completedNow,
+              }),
+            );
+          } catch {
+            // Telemetry persistence failure must never hang an already-committed SSE response.
+          }
 
           if (stream) {
             commitSseHeaders({ id: result.response.id, model: result.response.model });
@@ -1033,20 +1039,24 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           completedNow,
         );
         lastErrorMessage = failover.summary;
-        store.appendAudit({
-          timestamp: new Date(completedNow).toISOString(),
-          kind: "failover",
-          summary: failover.summary,
-          payload: {
-            protocol,
-            stream,
-            midStream: sseCommitted,
-            accountId: account.id,
-            errorClass: failover.errorClass,
-            action: failover.action,
-            attempt,
-          },
-        });
+        try {
+          store.appendAudit({
+            timestamp: new Date(completedNow).toISOString(),
+            kind: "failover",
+            summary: failover.summary,
+            payload: {
+              protocol,
+              stream,
+              midStream: sseCommitted,
+              accountId: account.id,
+              errorClass: failover.errorClass,
+              action: failover.action,
+              attempt,
+            },
+          });
+        } catch {
+          // Audit write failure must never hang a committed SSE stream.
+        }
 
         // Once SSE headers/deltas are committed to the client, never failover or rewrite headers.
         if (sseCommitted) {
@@ -1227,22 +1237,58 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       }
 
       if (method === "GET" && url.pathname.startsWith("/api/runs/")) {
-        const rawId = decodeURIComponent(url.pathname.slice("/api/runs/".length));
+        let rawId: string;
         try {
-          const run = store.loadDagRun(rawId);
-          if (!run) {
-            sendJson(res, 404, { error: `DAG run '${rawId}' not found.` });
-            return;
-          }
-          sendJson(res, 200, run);
-          return;
-        } catch (err) {
-          throw httpError(400, err instanceof Error ? err.message : "Invalid DAG run ID.");
+          rawId = decodeURIComponent(url.pathname.slice("/api/runs/".length)).trim();
+        } catch {
+          throw httpError(400, "Invalid URL encoding in DAG run ID.");
         }
+        if (!rawId || rawId === "." || rawId === ".." || !SAFE_RUN_ID_REGEX.test(rawId)) {
+          throw httpError(400, "Invalid DAG run ID.");
+        }
+        const run = store.loadDagRun(rawId);
+        if (!run) {
+          sendJson(res, 404, { error: `DAG run '${rawId}' not found.` });
+          return;
+        }
+        sendJson(res, 200, {
+          ...run,
+          plan: projectSafeComposedPlan(run.plan),
+        });
+        return;
       }
 
       if (method === "POST" && url.pathname === "/mcp") {
-        const body = await readJsonBody(req);
+        let body: Record<string, unknown>;
+        try {
+          body = await readJsonBody(req);
+        } catch (parseErr) {
+          const code =
+            typeof (parseErr as { statusCode?: unknown }).statusCode === "number"
+              ? (parseErr as { statusCode: number }).statusCode
+              : 400;
+          if (code === 413) {
+            sendJson(res, 413, {
+              jsonrpc: "2.0",
+              id: null,
+              error: { code: -32600, message: "Request body too large." },
+            });
+            return;
+          }
+          const errMsg = parseErr instanceof Error ? parseErr.message : "";
+          const isNotObject = errMsg.toLowerCase().includes("json object");
+          sendJson(res, 400, {
+            jsonrpc: "2.0",
+            id: null,
+            error: {
+              code: isNotObject ? -32600 : -32700,
+              message: isNotObject
+                ? "Invalid Request: expected a JSON object."
+                : "Parse error: invalid JSON.",
+            },
+          });
+          return;
+        }
         const mcpRes = handleMcpJsonRpcRequest(body, {
           accounts,
           authBroker,
@@ -1318,7 +1364,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         }
         let packId: WorkflowPackId | undefined;
         if (body.packId !== undefined) {
-          if (typeof body.packId !== "string" || !(body.packId in WORKFLOW_PACKS)) {
+          if (typeof body.packId !== "string" || !Object.hasOwn(WORKFLOW_PACKS, body.packId)) {
             throw httpError(400, `Unknown workflow pack '${String(body.packId)}'.`);
           }
           packId = body.packId as WorkflowPackId;
@@ -1347,7 +1393,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           observations: store.loadObservations(),
           providerHealthMultipliers: authBroker.getProviderHealthMultipliers(nowMs),
         });
-        sendJson(res, 200, plan);
+        sendJson(res, 200, projectSafeComposedPlan(plan));
         return;
       }
 
@@ -1452,6 +1498,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
 
       sendJson(res, 404, { error: `Not found: ${method} ${url.pathname}` });
     } catch (err) {
+      if (res.headersSent) {
+        if (!res.writableEnded) {
+          res.end();
+        }
+        return;
+      }
       const statusCode =
         typeof (err as { statusCode?: unknown }).statusCode === "number"
           ? (err as { statusCode: number }).statusCode

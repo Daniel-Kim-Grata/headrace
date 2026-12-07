@@ -500,7 +500,7 @@ export class CodexCliAdapter implements ProviderAdapter {
         jsonrpc: "2.0",
         id: 1,
         method: "initialize",
-        params: { clientInfo: { name: "headrace", version: "0.2.0" } },
+        params: { clientInfo: { name: "headrace", version: "0.3.0" } },
       });
     });
   }

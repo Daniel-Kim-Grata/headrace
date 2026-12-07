@@ -96,7 +96,7 @@ export class MockProviderAdapter implements ProviderAdapter {
     if (!res.ok) return res;
 
     callbacks.onStart?.({ id: res.response.id, model: res.response.model });
-    const parts = res.response.content.match(/.{1,24}/g) ?? [];
+    const parts = res.response.content.match(/[\s\S]{1,24}/g) ?? [];
     for (const part of parts) {
       if (signal?.aborted) {
         return {

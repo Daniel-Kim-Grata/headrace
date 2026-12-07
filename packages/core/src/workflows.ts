@@ -428,6 +428,9 @@ export function listWorkflowPacks(): WorkflowPack[] {
 }
 
 export function getWorkflowPack(id: WorkflowPackId): WorkflowPack {
+  if (!Object.hasOwn(WORKFLOW_PACKS, id)) {
+    throw new Error(`Unknown workflow pack '${String(id)}'.`);
+  }
   return WORKFLOW_PACKS[id];
 }
 

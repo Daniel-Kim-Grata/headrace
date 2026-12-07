@@ -34,7 +34,11 @@ function collectOutputArtifacts(
         if (!st.isFile() || st.size === 0 || st.size > MAX_ARTIFACT_FILE_BYTES) continue;
         const buf = Buffer.alloc(st.size);
         const bytesRead = fs.readSync(fd, buf, 0, st.size, 0);
-        artifacts.push({ relativePath: entry.name, content: buf.subarray(0, bytesRead) });
+        const relPath =
+          entry.name === "manifest.json" || entry.name === "console.ndjson"
+            ? `artifacts/${entry.name}`
+            : entry.name;
+        artifacts.push({ relativePath: relPath, content: buf.subarray(0, bytesRead) });
       } finally {
         fs.closeSync(fd);
       }

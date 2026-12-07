@@ -458,6 +458,9 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       let responseId = `chatcmpl_${randomUUID().slice(0, 12)}`;
       let responseModel = request.model;
       let started = false;
+      let sawValidChunk = false;
+      let currentEvent = "";
+      let streamError: { httpStatus?: number; code?: string; message: string } | null = null;
       let finishReason: "stop" | "length" | "tool_calls" = "stop";
       let promptTokens = 0;
       let completionTokens = 0;
@@ -473,14 +476,26 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
 
       const processLine = (rawLine: string): boolean => {
         const line = rawLine.replace(/\r$/, "");
+        if (!line) {
+          currentEvent = "";
+          return false;
+        }
+        if (line.startsWith("event:")) {
+          currentEvent = line.slice(6).trim().toLowerCase();
+          return false;
+        }
         if (!line.startsWith("data:")) return false;
         const payload = line.slice(5).trim();
         if (!payload) return false;
-        if (payload === "[DONE]") return true;
+        if (payload === "[DONE]") {
+          sawValidChunk = true;
+          return true;
+        }
 
         let parsed: {
           id?: unknown;
           model?: unknown;
+          error?: unknown;
           choices?: Array<{
             delta?: { content?: unknown };
             finish_reason?: unknown;
@@ -494,11 +509,51 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
         try {
           parsed = JSON.parse(payload);
         } catch {
+          if (currentEvent === "error") {
+            streamError = { httpStatus: 502, message: payload.slice(0, 400) };
+            return true;
+          }
           return false;
+        }
+
+        if (currentEvent === "error" || (parsed && typeof parsed === "object" && parsed.error)) {
+          const errObj =
+            parsed.error && typeof parsed.error === "object"
+              ? (parsed.error as {
+                  status?: unknown;
+                  code?: unknown;
+                  type?: unknown;
+                  message?: unknown;
+                })
+              : undefined;
+          const httpStatus =
+            typeof errObj?.status === "number"
+              ? errObj.status
+              : typeof errObj?.code === "number" && errObj.code >= 400 && errObj.code <= 599
+                ? errObj.code
+                : 502;
+          const code =
+            typeof errObj?.code === "string"
+              ? errObj.code
+              : typeof errObj?.type === "string"
+                ? errObj.type
+                : undefined;
+          const message =
+            typeof errObj?.message === "string"
+              ? errObj.message.slice(0, 400)
+              : typeof parsed.error === "string"
+                ? parsed.error.slice(0, 400)
+                : "Upstream SSE emitted an error event.";
+          streamError = { httpStatus, code, message };
+          return true;
         }
 
         if (typeof parsed.id === "string" && parsed.id) responseId = parsed.id;
         if (typeof parsed.model === "string" && parsed.model) responseModel = parsed.model;
+
+        if (Array.isArray(parsed.choices)) {
+          sawValidChunk = true;
+        }
 
         const choice = parsed.choices?.[0];
         if (choice?.delta && typeof choice.delta.content === "string" && choice.delta.content) {
@@ -512,6 +567,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
           finishReason = "tool_calls";
         }
         if (parsed.usage) {
+          sawValidChunk = true;
           if (typeof parsed.usage.prompt_tokens === "number") {
             promptTokens = parsed.usage.prompt_tokens;
           }
@@ -554,6 +610,36 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
         }
       } finally {
         reader.releaseLock();
+      }
+
+      if (streamError) {
+        const err = streamError as { httpStatus?: number; code?: string; message: string };
+        return {
+          ok: false,
+          error: {
+            accountId: account.id,
+            provider: account.provider,
+            httpStatus: err.httpStatus,
+            code: err.code,
+            modelId: request.model,
+            retryAfterMs: rateMeta.retryAfterMs,
+            resetsAt: rateMeta.resetsAt,
+            message: err.message,
+          },
+        };
+      }
+
+      if (!sawValidChunk) {
+        return {
+          ok: false,
+          error: {
+            accountId: account.id,
+            provider: account.provider,
+            httpStatus: 502,
+            modelId: request.model,
+            message: "Upstream SSE response ended without any valid completion chunks.",
+          },
+        };
       }
 
       const content = contentParts.join("");

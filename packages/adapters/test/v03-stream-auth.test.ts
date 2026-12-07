@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { type AccountRecord, createDemoPool } from "@headrace/core";
 import { afterEach, describe, expect, it } from "vitest";
-import { OpenAICompatibleAdapter, buildVaultLoginPlan } from "../src/index.js";
+import { MockProviderAdapter, OpenAICompatibleAdapter, buildVaultLoginPlan } from "../src/index.js";
 
 const NOW = Date.parse("2026-12-07T00:30:00.000Z");
 
@@ -34,6 +34,14 @@ describe("SSE streaming adapter & isolated vault login plans", () => {
       if (callCount === 1) {
         res.writeHead(429, { "content-type": "application/json", "retry-after": "3" });
         res.end(JSON.stringify({ error: { code: "rate_limit_exceeded", message: "Slow down" } }));
+        return;
+      }
+      if (callCount === 2) {
+        res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+        res.write(
+          `event: error\ndata: ${JSON.stringify({ error: { status: 429, message: "Upstream SSE limit" } })}\n\n`,
+        );
+        res.end();
         return;
       }
       res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
@@ -83,7 +91,25 @@ describe("SSE streaming adapter & isolated vault login plans", () => {
       expect(errRes.error.httpStatus).toBe(429);
     }
 
-    // Second call streams SSE deltas cleanly
+    // Second call returns HTTP 200 SSE event: error -> must fail cleanly before commit
+    let startedSseErr = false;
+    const sseErrRes = await adapter.completeStream(
+      account,
+      { model: "local-qwen", messages: [{ role: "user", content: "hi" }] },
+      {
+        onStart: () => {
+          startedSseErr = true;
+        },
+        onDelta: () => {},
+      },
+    );
+    expect(sseErrRes.ok).toBe(false);
+    expect(startedSseErr).toBe(false);
+    if (!sseErrRes.ok) {
+      expect(sseErrRes.error.httpStatus).toBe(429);
+    }
+
+    // Third call streams SSE deltas cleanly
     let startMeta: { id: string; model: string } | null = null;
     const deltas2: string[] = [];
     const okRes = await adapter.completeStream(
@@ -102,6 +128,20 @@ describe("SSE streaming adapter & isolated vault login plans", () => {
     if (okRes.ok) {
       expect(okRes.response.content).toBe("Hello world!");
       expect(okRes.response.usage.totalTokens).toBe(20);
+    }
+
+    // MockProviderAdapter.completeStream must preserve newlines across chunk boundaries
+    const mock = new MockProviderAdapter({ allowAll: true });
+    const mockDeltas: string[] = [];
+    const mockRes = await mock.completeStream(
+      account,
+      { model: "local-qwen", messages: [{ role: "user", content: "line1\nline2\nline3" }] },
+      { onDelta: (d) => mockDeltas.push(d) },
+    );
+    expect(mockRes.ok).toBe(true);
+    if (mockRes.ok) {
+      expect(mockDeltas.join("")).toBe(mockRes.response.content);
+      expect(mockDeltas.join("")).toContain("line1\nline2\nline3");
     }
   });
 

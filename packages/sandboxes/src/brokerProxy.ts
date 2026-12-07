@@ -21,6 +21,20 @@ import {
 const MAX_PROXY_BODY_BYTES = 512 * 1024; // 512 KiB
 const MAX_UNIX_SOCKET_PATH_BYTES = 100; // macOS sun_path safety margin (< 104)
 
+const VALID_TASK_CLASSES = new Set<TaskClass>([
+  "architecture_planning",
+  "backend_implementation",
+  "frontend_ui_design",
+  "bug_triage_debugging",
+  "adversarial_code_review",
+  "browser_e2e_qa",
+  "mobile_qa",
+  "multimodal_creative_review",
+  "copy_and_scriptwriting",
+  "quant_math_modeling",
+  "fast_indexing_grep",
+]);
+
 export interface SandboxBrokerProxyOptions {
   /** Path to the private 0600 Unix domain socket. Defaults to $HEADRACE_HOME/run/broker-<id>.sock. */
   socketPath?: string;
@@ -240,9 +254,22 @@ export async function startSandboxBrokerProxy(
           return;
         }
 
-        const taskClass = (
-          typeof body.task_class === "string" ? body.task_class : "backend_implementation"
-        ) as TaskClass;
+        let taskClass: TaskClass = "backend_implementation";
+        if (body.task_class !== undefined) {
+          if (
+            typeof body.task_class !== "string" ||
+            !VALID_TASK_CLASSES.has(body.task_class as TaskClass)
+          ) {
+            sendJson(res, 400, {
+              error: {
+                type: "invalid_request_error",
+                message: `Invalid task_class '${String(body.task_class).slice(0, 64)}'.`,
+              },
+            });
+            return;
+          }
+          taskClass = body.task_class as TaskClass;
+        }
         if (allowedTaskSet && !allowedTaskSet.has(taskClass)) {
           sendJson(res, 403, {
             error: {
@@ -253,7 +280,17 @@ export async function startSandboxBrokerProxy(
           return;
         }
 
-        // Reserve budget slot upfront so concurrent burst cannot bypass maxRequests
+        // Re-check and reserve budget synchronously AFTER await readJsonBody(req)
+        // so concurrent connections can never TOCTOU-bypass maxRequests.
+        if (requestsUsed >= maxRequests) {
+          sendJson(res, 429, {
+            error: {
+              type: "sandbox_budget_exceeded",
+              message: `Sandbox broker request budget exhausted (${maxRequests}/${maxRequests}).`,
+            },
+          });
+          return;
+        }
         requestsUsed += 1;
 
         const abortController = new AbortController();
@@ -315,11 +352,23 @@ export async function startSandboxBrokerProxy(
               skipped = true;
             }
             if (!skipped) {
-              result = await options.adapters.complete(
-                account,
-                { model: selected.modelId, messages },
-                abortController.signal,
-              );
+              try {
+                result = await options.adapters.complete(
+                  account,
+                  { model: selected.modelId, messages },
+                  abortController.signal,
+                );
+              } catch (adapterErr) {
+                result = {
+                  ok: false,
+                  error: {
+                    accountId: account.id,
+                    provider: account.provider,
+                    modelId: selected.modelId,
+                    message: adapterErr instanceof Error ? adapterErr.message : String(adapterErr),
+                  },
+                };
+              }
             }
           } finally {
             account.activeTasks = Math.max(0, account.activeTasks - 1);

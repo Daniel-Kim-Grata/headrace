@@ -20,7 +20,7 @@ Headrace combines four layers into one clean, local-first, open-source platform:
 1. **Zero-Spillover, Reset-Aware Quota Router**: Models every account's multi-horizon clocks (5-hour burst, 7-day weekly, 30-day billing/credits). If `codex-pro-2` has 100% weekly quota remaining and resets in 3 days (`2.33x` drain urgency), Headrace actively prioritizes draining it before expiry — while conserving accounts that are burning ahead of pace.
 2. **Auto-Composer (Benchmark-Driven Multi-Agent DAGs)**: Inspects *which* subscriptions you actually have connected, maps sub-tasks to live capability benchmarks (recalibrated by your own repo's verified pass/fail outcomes), splits goals into typed DAGs, and **automatically enforces cross-family adversarial review** (e.g., Codex implements -> Claude audits).
 3. **Single-Writer Auth Broker & 7-State Health FSM**: Isolates every account in its own `0700` vault home, serializes OAuth refreshes to eliminate refresh storms, reads quota with **zero-token telemetry**, dampens provider-wide `529` outages, and generates portable **Handoff Checkpoints** for mid-task failover without burning logical retry attempts.
-4. **Workload-Matched Execution Sandboxes (Tiers 0–5) & Human-Grade QA**: Matches each sub-task to the right isolation tier — from `<50ms` Tier 0 worktree runs (scrubbed env + private `$HOME` on the host; trusted commands only, not an OS sandbox in v0.2) to Firecracker/VZ MicroVMs for backend CI/CD, multi-persona Playwright VMs with full **QA Evidence Packs** (video, HAR, console, WCAG a11y, visual diffs), warm iOS Simulator / Android AVD mobile pools, and dedicated GPU creative render workers.
+4. **Workload-Matched Execution Sandboxes (Tiers 0–5) & Human-Grade QA**: Matches each sub-task to the right isolation tier — from `<50ms` Tier 0 worktree runs (scrubbed env + private `$HOME` on the host; trusted commands only, not an OS sandbox in v0.3) to Tier 1 rootless OCI containers, Tier 2 MicroVMs (gVisor/Tart/Firecracker), Playwright Browser QA with SHA-256 **QA Evidence Packs**, Mobile Maestro iOS/Android runs, and FFmpeg creative sensory checks.
 
 ---
 
@@ -116,8 +116,9 @@ npm run headrace -- serve --port 7842
 ### 6. Run Tier 0–5 Verification, Isolated Vault Login, Resumable DAGs & Session Radar
 
 ```bash
-# Authenticate a pooled CLI account inside an isolated 0700 vault without touching ~/.codex or ~/.claude
-npm run headrace -- auth login codex-pro-2 --dry-run
+# Add a CLI subscription account and inspect its isolated 0700 vault login plan (never touches ~/.codex or ~/.claude)
+npm run headrace -- pool add --id my-codex --provider openai --adapter codex_cli --models gpt-5.3-codex
+npm run headrace -- auth login my-codex --dry-run
 
 # Execute and persist a composed DAG; resume any human approval gate with its SHA-256 digest
 npm run headrace -- compose "Ship mobile release" --pack mobile-app-qa --run

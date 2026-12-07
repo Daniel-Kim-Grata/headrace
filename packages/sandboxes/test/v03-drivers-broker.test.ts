@@ -97,6 +97,20 @@ describe("v0.3.0 Unix Broker Proxy, Persistent DAG Resume, and Tier 2-5 Drivers"
     const unauth = await unixRequest(sockPath, "GET", "/health", {});
     expect(unauth.status).toBe(401);
 
+    // Invalid prototype-key task_class rejected with 400
+    const badClass = await unixRequest(
+      sockPath,
+      "POST",
+      "/v1/chat/completions",
+      { authorization: `Bearer ${broker.sandboxToken}` },
+      {
+        model: "auto",
+        task_class: "toString",
+        messages: [{ role: "user", content: "proto test" }],
+      },
+    );
+    expect(badClass.status).toBe(400);
+
     // Disallowed task class -> 403
     const forbidden = await unixRequest(
       sockPath,
@@ -111,35 +125,26 @@ describe("v0.3.0 Unix Broker Proxy, Persistent DAG Resume, and Tier 2-5 Drivers"
     );
     expect(forbidden.status).toBe(403);
 
-    // Allowed request succeeds and records spillover ledger entry
-    const ok = await unixRequest(
-      sockPath,
-      "POST",
-      "/v1/chat/completions",
-      { authorization: `Bearer ${broker.sandboxToken}` },
-      {
-        model: "auto",
-        task_class: "backend_implementation",
-        messages: [{ role: "user", content: "implement lock" }],
-      },
+    // Concurrent burst of 4 requests against maxRequests: 1 -> EXACTLY 1 returns 200, 3 return 429
+    const burst = await Promise.all(
+      [1, 2, 3, 4].map((i) =>
+        unixRequest(
+          sockPath,
+          "POST",
+          "/v1/chat/completions",
+          { authorization: `Bearer ${broker.sandboxToken}` },
+          {
+            model: "auto",
+            task_class: "backend_implementation",
+            messages: [{ role: "user", content: `burst req ${i}` }],
+          },
+        ),
+      ),
     );
-    expect(ok.status).toBe(200);
+    expect(burst.filter((r) => r.status === 200)).toHaveLength(1);
+    expect(burst.filter((r) => r.status === 429)).toHaveLength(3);
     expect(broker.getRequestsUsed()).toBe(1);
     expect(store.readLedgerEntries()).toHaveLength(1);
-
-    // Second request exceeds sandbox budget -> 429
-    const overBudget = await unixRequest(
-      sockPath,
-      "POST",
-      "/v1/chat/completions",
-      { authorization: `Bearer ${broker.sandboxToken}` },
-      {
-        model: "auto",
-        task_class: "backend_implementation",
-        messages: [{ role: "user", content: "second request" }],
-      },
-    );
-    expect(overBudget.status).toBe(429);
 
     await broker.close();
     broker = null;
@@ -194,6 +199,25 @@ describe("v0.3.0 Unix Broker Proxy, Persistent DAG Resume, and Tier 2-5 Drivers"
     expect(resumeMock.callLog).toHaveLength(1);
     expect(store.loadDagRun("run-mobile-persist")?.status).toBe("completed");
     expect(store.readLedgerEntries().length).toBeGreaterThanOrEqual(plan.nodes.length);
+
+    // A throwing verifyStage must mark persisted run "failed" (never stuck "running")
+    // and must never wipe previously saved on-disk observations.
+    const priorObsCount = store.loadObservations().length;
+    await expect(
+      executeComposedPlan(plan, {
+        runId: "run-throwing-verifier",
+        store,
+        observations: [],
+        accounts: createDemoPool(NOW).map((a) => ({ ...a, minPacingMs: 0 })),
+        adapters: new AdapterRegistry([new MockProviderAdapter()]),
+        verifyStage: async () => {
+          throw new Error("verifier exploded");
+        },
+        nowMs: () => NOW,
+      }),
+    ).rejects.toThrow(/verifier exploded/);
+    expect(store.loadDagRun("run-throwing-verifier")?.status).toBe("failed");
+    expect(store.loadObservations().length).toBe(priorObsCount);
   });
 
   it("executes Tier 2 MicroVM, Tier 3 Playwright, Tier 4 Maestro, and Tier 5 FFmpeg drivers emitting SHA-256 Evidence Packs", async () => {
@@ -227,7 +251,29 @@ describe("v0.3.0 Unix Broker Proxy, Persistent DAG Resume, and Tier 2-5 Drivers"
     expect(t2.manifest.sandboxTier).toBe("tier2_microvm");
     expect(verifyEvidencePack(t2.packDir).valid).toBe(true);
 
-    // Tier 3: Playwright stub writes trace.zip -> hashed into Evidence Pack
+    // Tier 2: Tart uses --no-net and Firecracker provides stopCommand
+    const tartArgs = buildMicroVmArgs({
+      runtime: "tart",
+      imageOrVm: "ubuntu-ci",
+      checkoutDir: checkout,
+      command: ["pytest"],
+      headraceHome: home,
+    });
+    expect(tartArgs.args).toContain("--no-net");
+
+    const fcArgs = buildMicroVmArgs(
+      {
+        runtime: "firecracker",
+        imageOrVm: "ubuntu-ci",
+        checkoutDir: checkout,
+        command: ["pytest"],
+        headraceHome: home,
+      },
+      "hr-fc-1",
+    );
+    expect(fcArgs.stopCommand?.args).toEqual(["stop", "hr-fc-1"]);
+
+    // Tier 3: Playwright stub writes trace.zip + reserved console.ndjson -> both hashed cleanly
     const fakePw = path.join(tmpDir, "fake-pw.mjs");
     fs.writeFileSync(
       fakePw,
@@ -235,7 +281,11 @@ describe("v0.3.0 Unix Broker Proxy, Persistent DAG Resume, and Tier 2-5 Drivers"
 import fs from "node:fs";
 import path from "node:path";
 const outArg = process.argv.find((a) => a.startsWith("--output="));
-if (outArg) fs.writeFileSync(path.join(outArg.slice("--output=".length), "trace.zip"), "fake-trace");
+if (outArg) {
+  const dir = outArg.slice("--output=".length);
+  fs.writeFileSync(path.join(dir, "trace.zip"), "fake-trace");
+  fs.writeFileSync(path.join(dir, "console.ndjson"), "custom-console-log");
+}
 console.log('{"status":"passed"}');
 `,
       { mode: 0o755 },
@@ -249,6 +299,9 @@ console.log('{"status":"passed"}');
     });
     expect(t3.verdict).toBe("passed");
     expect(t3.manifest.artifacts.some((a) => a.relativePath === "trace.zip")).toBe(true);
+    expect(t3.manifest.artifacts.some((a) => a.relativePath === "artifacts/console.ndjson")).toBe(
+      true,
+    );
     expect(verifyEvidencePack(t3.packDir).valid).toBe(true);
 
     // Tier 4: Maestro stub writes maestro-report.xml -> hashed into Evidence Pack
