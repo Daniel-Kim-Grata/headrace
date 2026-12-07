@@ -5,6 +5,7 @@ import {
   assertSafeModelId,
   buildScrubbedCliEnv,
   ensureIsolatedAccountHome,
+  ensurePrivateCliHome,
   formatMessagesAsPrompt,
   isolatedXdgEnv,
   reapProcessGroup,
@@ -46,6 +47,19 @@ export function buildCodexExecArgs(safeModel: string): string[] {
   }
   args.push("--model", safeModel, "-");
   return args;
+}
+
+/**
+ * Scrubbed Codex environment: isolated `CODEX_HOME`, XDG dirs and a private vault-local
+ * `HOME`, so host dotfiles (such as `~/.agents/skills`) and the host username never reach
+ * prompts sent to a pooled account.
+ */
+export function buildCodexEnv(codexHome: string): NodeJS.ProcessEnv {
+  return buildScrubbedCliEnv({
+    ...isolatedXdgEnv(codexHome),
+    CODEX_HOME: codexHome,
+    HOME: ensurePrivateCliHome(codexHome),
+  });
 }
 
 export interface CodexCliAdapterOptions {
@@ -192,10 +206,7 @@ export class CodexCliAdapter implements ProviderAdapter {
           binary: this.binary,
           args,
           cwd: emptyCwd,
-          env: buildScrubbedCliEnv({
-            ...isolatedXdgEnv(codexHome),
-            CODEX_HOME: codexHome,
-          }),
+          env: buildCodexEnv(codexHome),
           stdinText: prompt,
           timeoutMs: this.timeoutMs,
           signal,
@@ -271,7 +282,20 @@ export class CodexCliAdapter implements ProviderAdapter {
         };
       }
 
-      const content = parsed.content || proc.stdout.trim();
+      const content = parsed.content;
+      if (content.trim() === "") {
+        // No assistant text (e.g. only lifecycle events): not an answer; fail so the gateway reroutes.
+        return {
+          ok: false,
+          error: {
+            accountId: account.id,
+            provider: account.provider,
+            httpStatus: 502,
+            modelId: safeModel,
+            message: "Codex CLI produced no assistant response.",
+          },
+        };
+      }
       const promptTokens = parsed.promptTokens || Math.ceil(prompt.length / 4);
       const completionTokens = parsed.completionTokens || Math.ceil(content.length / 4);
 
@@ -315,15 +339,19 @@ export class CodexCliAdapter implements ProviderAdapter {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
 
+    let probeEnv: NodeJS.ProcessEnv;
+    try {
+      probeEnv = buildCodexEnv(codexHome);
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+
     return new Promise<QuotaProbeResult>((resolve) => {
       const useProcessGroup = process.platform !== "win32";
       const child = spawn(this.binary, ["app-server"], {
         cwd: codexHome,
         detached: useProcessGroup,
-        env: buildScrubbedCliEnv({
-          ...isolatedXdgEnv(codexHome),
-          CODEX_HOME: codexHome,
-        }),
+        env: probeEnv,
         stdio: ["pipe", "pipe", "pipe"],
       });
 

@@ -66,10 +66,20 @@ export function writeGeminiDenyAllPolicy(geminiHome: string): string {
     0o600,
   );
   try {
-    fs.writeSync(fd, GEMINI_DENY_ALL_POLICY, 0, "utf8");
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
+    try {
+      fs.fchmodSync(fd, 0o600);
+      fs.writeSync(fd, GEMINI_DENY_ALL_POLICY, 0, "utf8");
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup failure.
+    }
+    throw err;
   }
   try {
     fs.renameSync(tmpPath, policyPath);
@@ -84,15 +94,59 @@ export function writeGeminiDenyAllPolicy(geminiHome: string): string {
   return policyPath;
 }
 
-/** Builds the `gemini` argv for a tool-less gateway completion. */
+/**
+ * Builds the `gemini` argv for a tool-less gateway completion. The deny-all policy is loaded
+ * at admin tier and again at user tier, so it still outranks Gemini's default allow rules if
+ * the admin copy were ever skipped.
+ */
 export function buildGeminiArgs(safeModel: string, policyPath: string): string[] {
-  return ["--output-format", "json", "--admin-policy", policyPath, "--model", safeModel];
+  return [
+    "--output-format",
+    "json",
+    "--admin-policy",
+    policyPath,
+    "--policy",
+    policyPath,
+    "--model",
+    safeModel,
+  ];
 }
+
+/** Gemini CLI's system policies directory (mirrors gemini-cli `Storage.getSystemPoliciesDir`). */
+export function geminiSystemPoliciesDir(platform: NodeJS.Platform = process.platform): string {
+  if (platform === "darwin") return "/Library/Application Support/GeminiCli/policies";
+  if (platform === "win32") return "C:\\ProgramData\\gemini-cli\\policies";
+  return "/etc/gemini-cli/policies";
+}
+
+/**
+ * Gemini CLI silently ignores `--admin-policy` when its system policies directory contains
+ * any `*.toml` file. Returns the reason to refuse the run in that case (fail closed), or null.
+ */
+export function geminiAdminPolicyBlocker(systemPoliciesDir: string): string | null {
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(systemPoliciesDir);
+  } catch {
+    // Missing or unreadable: gemini-cli cannot read it either and keeps --admin-policy.
+    return null;
+  }
+  if (entries.some((f) => f.endsWith(".toml"))) {
+    return `Gemini system policies in ${systemPoliciesDir} would override Headrace's deny-all tool policy; refusing to run tool-enabled.`;
+  }
+  return null;
+}
+
+/** Gemini CLI stderr text that means a policy file was skipped or failed to load. */
+const GEMINI_POLICY_FAILURE_PATTERN =
+  /Ignoring --admin-policy|Policy file (error|warning)|TOML parsing failed/i;
 
 export interface GeminiCliAdapterOptions {
   binary?: string;
   headraceHome?: string;
   timeoutMs?: number;
+  /** Override for Gemini's system policies directory (tests). */
+  systemPoliciesDir?: string;
 }
 
 /**
@@ -105,11 +159,13 @@ export class GeminiCliAdapter implements ProviderAdapter {
   private readonly binary: string;
   private readonly headraceHome?: string;
   private readonly timeoutMs: number;
+  private readonly systemPoliciesDir: string;
 
   constructor(options: GeminiCliAdapterOptions = {}) {
     this.binary = options.binary ?? process.env.HEADRACE_GEMINI_BIN ?? "gemini";
     this.headraceHome = options.headraceHome;
     this.timeoutMs = options.timeoutMs ?? 120_000;
+    this.systemPoliciesDir = options.systemPoliciesDir ?? geminiSystemPoliciesDir();
   }
 
   supports(account: AccountRecord): boolean {
@@ -153,6 +209,20 @@ export class GeminiCliAdapter implements ProviderAdapter {
     }
 
     const prompt = formatMessagesAsPrompt(request.messages);
+    const policyBlocker = geminiAdminPolicyBlocker(this.systemPoliciesDir);
+    if (policyBlocker) {
+      return {
+        ok: false,
+        error: {
+          accountId: account.id,
+          provider: account.provider,
+          httpStatus: 500,
+          code: "account_misconfigured",
+          message: policyBlocker,
+        },
+      };
+    }
+
     let policyPath: string;
     try {
       policyPath = writeGeminiDenyAllPolicy(geminiHome);
@@ -185,6 +255,22 @@ export class GeminiCliAdapter implements ProviderAdapter {
           signal,
         }),
       );
+
+      if (GEMINI_POLICY_FAILURE_PATTERN.test(proc.stderr)) {
+        // The deny-all policy was skipped or failed to load: never return that run's output.
+        return {
+          ok: false,
+          error: {
+            accountId: account.id,
+            provider: account.provider,
+            httpStatus: 500,
+            code: "account_misconfigured",
+            modelId: safeModel,
+            message:
+              "Gemini CLI did not load Headrace's deny-all tool policy; refusing the response.",
+          },
+        };
+      }
 
       if (proc.aborted) {
         return {
@@ -274,6 +360,20 @@ export class GeminiCliAdapter implements ProviderAdapter {
         if (typeof modelStats?.candidates === "number") completionTokens = modelStats.candidates;
       } catch {
         // Plain text fallback if CLI emitted non-JSON output.
+      }
+
+      if (content.trim() === "") {
+        // No assistant text (e.g. only lifecycle events): not an answer; fail so the gateway reroutes.
+        return {
+          ok: false,
+          error: {
+            accountId: account.id,
+            provider: account.provider,
+            httpStatus: 502,
+            modelId: safeModel,
+            message: "Gemini CLI produced no assistant response.",
+          },
+        };
       }
 
       return {

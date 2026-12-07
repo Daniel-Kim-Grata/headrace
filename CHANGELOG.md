@@ -28,7 +28,8 @@ All notable changes to Headrace are documented in this file.
 
 ### Security
 - Codex gateway completions no longer expose shell, file-reading or connector tools: `codex exec` runs `--ephemeral` with `--disable` for `shell_tool`, `view_image`, `apps`, `plugins`, `image_generation`, `browser_use` and `computer_use`. Prompts sent to the gateway can no longer have the model read host files (such as `~/.ssh`, images, or other accounts' vault tokens). A zero-token test renders the installed Codex CLI's model-visible tool list to verify this.
-- Gemini gateway completions run with an admin-tier deny-all tool policy (`--admin-policy`), so the model cannot read files, search the web, or call MCP servers.
+- Gemini gateway completions run with a deny-all tool policy loaded at admin and user tier, so the model cannot read files, search the web, or call MCP servers. Headrace refuses to run Gemini when system-level Gemini policies would make the CLI ignore `--admin-policy`, and discards any response whose stderr reports a skipped or broken policy.
+- Codex runs with a private vault-local `HOME`, so host dotfiles (such as `~/.agents/skills`) and the host home path never appear in prompts sent to a pooled account.
 - Timed-out or aborted Tier 1 container runs now stop the named container explicitly instead of relying on the `docker run` client's signal forwarding.
 - Documentation now states plainly that Tier 0 worktree runs are not an OS sandbox, and SECURITY.md lists known v0.2.0 limitations.
 
@@ -36,8 +37,8 @@ All notable changes to Headrace are documented in this file.
 - CLI subprocesses (completions and quota probes) now reap their whole process group before resolving, so SIGTERM-ignoring or background descendants cannot outlive a request, including in short-lived hosts such as `headrace pool probe`.
 - `AuthBroker.refreshAccount()` treats a cross-process lock timeout as retryable contention and keeps the account's prior health instead of marking it `auth_expired`.
 - CLI output truncated at the 4 MiB capture cap now fails with a `502`-class error instead of being returned as a successful completion (stderr-only overflow no longer fails a good response).
-- A CLI that exits successfully while a background descendant still holds or writes to its stdio no longer waits out the full timeout and gets reported as a `504`; it settles with its real exit code once stdout is quiet (at most 3s after exit).
-- A CLI that exits `0` without producing any output now fails with a `502` so the gateway can reroute, instead of returning an empty completion.
+- A CLI that exits successfully while a background descendant still holds or writes to its stdio no longer waits out the full timeout and gets reported as a `504`; it stops waiting for output once stdout is quiet (at most 3s after exit, plus up to 2.5s of process-group teardown) and reports its real exit code. Output still streaming at that cap is flagged as truncated and fails with a `502`.
+- A CLI run that produces no assistant text (empty stdout, only lifecycle events, or an empty result) now fails with a `502` so the gateway can reroute, instead of returning an empty completion or raw event stream.
 - `VaultLock.release()` no longer leaks a live lock for the full `staleMs` window when the reclaim guard is orphaned or contended; it falls back to an owner-verified unlink while the lock is safely inside `staleMs`.
 - The gateway now answers (retry, then `503`) when `RequestPacer.reset()` interrupts a pacing wait, instead of leaving the HTTP client hanging.
 - `CodexCliAdapter.probeQuota()` keeps its `SIGKILL` escalation armed after the app-server exits, so SIGTERM-ignoring process-group descendants cannot leak.

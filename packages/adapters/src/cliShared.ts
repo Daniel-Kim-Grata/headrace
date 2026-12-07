@@ -112,6 +112,26 @@ export function isolatedXdgEnv(accountHome: string): Record<string, string> {
 }
 
 /**
+ * Creates (0700, no symlinks) and returns a private `HOME` inside an isolated tool home, so a
+ * CLI never reads the host user's dotfiles (e.g. `~/.agents/skills`) or reveals the host
+ * username in prompts sent to a pooled account.
+ */
+export function ensurePrivateCliHome(toolHome: string): string {
+  const home = path.join(toolHome, "home");
+  try {
+    const st = fs.lstatSync(home);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`Refusing non-directory or symlinked private CLI home: ${home}`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    fs.mkdirSync(home, { mode: 0o700 });
+  }
+  fs.chmodSync(home, 0o700);
+  return home;
+}
+
+/**
  * Builds a minimal scrubbed environment for subscription CLI subprocesses so
  * ambient host API keys (OPENAI_API_KEY, ANTHROPIC_API_KEY, AWS_*, etc.) never
  * leak into subscription sessions or accidentally override OAuth billing.
@@ -284,7 +304,12 @@ export async function spawnCliProcess(options: {
     const timer = setTimeout(() => {
       if (exitedAt !== null && !aborted) {
         // The CLI already exited on its own; only descendants are holding the pipes open.
-        // Report its real exit code rather than a timeout.
+        // Report its real exit code rather than a timeout, but flag stdout as cut off if it
+        // was still streaming, so adapters never return a partial payload as success.
+        if (Date.now() - lastStdoutAt < POST_EXIT_QUIET_MS) {
+          truncated = true;
+          stdoutTruncated = true;
+        }
         destroyStreams();
         settleOk(exitCodeAtExit);
         return;
@@ -393,6 +418,11 @@ export async function spawnCliProcess(options: {
         const now = Date.now();
         const quietFor = now - lastStdoutAt;
         if (quietFor >= POST_EXIT_QUIET_MS || now - exitAt >= POST_EXIT_MAX_WAIT_MS) {
+          if (quietFor < POST_EXIT_QUIET_MS) {
+            // Hit the post-exit cap while stdout was still streaming: the payload is incomplete.
+            truncated = true;
+            stdoutTruncated = true;
+          }
           destroyStreams();
           settleOk(code);
           return;

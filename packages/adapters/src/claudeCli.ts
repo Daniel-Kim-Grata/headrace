@@ -230,6 +230,19 @@ export class ClaudeCliAdapter implements ProviderAdapter {
       }
 
       const content = parsed.content;
+      if (content.trim() === "") {
+        // No assistant text (e.g. only lifecycle events): not an answer; fail so the gateway reroutes.
+        return {
+          ok: false,
+          error: {
+            accountId: account.id,
+            provider: account.provider,
+            httpStatus: 502,
+            modelId: safeModel,
+            message: "Claude CLI produced no assistant response.",
+          },
+        };
+      }
       const promptTokens = parsed.promptTokens || Math.ceil(prompt.length / 4);
       const completionTokens = parsed.completionTokens || Math.ceil(content.length / 4);
 

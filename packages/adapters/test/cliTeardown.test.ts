@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   CODEX_COMPLETION_DISABLED_FEATURES,
   GeminiCliAdapter,
+  buildCodexEnv,
   buildCodexExecArgs,
   buildScrubbedCliEnv,
   spawnCliProcess,
@@ -162,7 +163,7 @@ describe("Codex completion tool lockdown", () => {
           execFileSync(
             "codex",
             ["debug", "prompt-input", "-c", 'sandbox_mode="read-only"', ...extra, "hi"],
-            { cwd, env: buildScrubbedCliEnv({ CODEX_HOME: home }), encoding: "utf8" },
+            { cwd, env: buildCodexEnv(home), encoding: "utf8" },
           );
         const disableArgs = CODEX_COMPLETION_DISABLED_FEATURES.flatMap((f) => ["--disable", f]);
         const hostReadToolPattern =
@@ -172,7 +173,11 @@ describe("Codex completion tool lockdown", () => {
         const baseline = render([]);
         expect(baseline).toMatch(/### `exec_command`/);
         expect(baseline).toMatch(/### `view_image`/);
-        expect(render(disableArgs)).not.toMatch(hostReadToolPattern);
+        const locked = render(disableArgs);
+        expect(locked).not.toMatch(hostReadToolPattern);
+        // The adapter's private HOME keeps host dotfiles (e.g. ~/.agents/skills) and the host
+        // home path out of prompts sent to pooled accounts.
+        expect(locked).not.toContain(os.homedir());
       } finally {
         fs.rmSync(home, { recursive: true, force: true });
         fs.rmSync(cwd, { recursive: true, force: true });
