@@ -1,3 +1,4 @@
+import { type ChildProcess, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -21,15 +22,17 @@ const NOW = Date.parse("2026-12-08T00:00:00.000Z");
 
 describe("Recovery paths", () => {
   let tmpDir = "";
+  const children: ChildProcess[] = [];
 
   afterEach(() => {
+    for (const child of children.splice(0)) child.kill("SIGKILL");
     if (tmpDir) {
       fs.rmSync(tmpDir, { recursive: true, force: true });
       tmpDir = "";
     }
   });
 
-  it("lets --force take over a run lock whose recorded holder PID was reused", async () => {
+  async function setupCrashedRun(holderPid: number, lockAcquiredAtMs: number) {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-force-"));
     const store = new HeadraceStore(tmpDir);
     const accounts = createDemoPool(NOW).map((a) => ({ ...a, minPacingMs: 0 }));
@@ -44,30 +47,72 @@ describe("Recovery paths", () => {
     });
     const persisted = store.loadDagRun(first.runId);
     if (!persisted) throw new Error("missing run");
-    // Simulate a crash whose PID is now held by an unrelated live process (PID 1).
     store.saveDagRun({
       ...persisted,
       status: "running",
-      ownerPid: 1,
+      ownerPid: holderPid,
+      updatedAt: new Date(lockAcquiredAtMs).toISOString(),
       outcomes: persisted.outcomes.slice(0, 1),
     });
     fs.mkdirSync(store.locksDir, { recursive: true });
     fs.writeFileSync(
       path.join(store.locksDir, `dag-run-${first.runId}.lock`),
-      `${JSON.stringify({ pid: 1, ownerToken: "crashed", acquiredAtMs: Date.now() - 60_000 })}\n`,
+      `${JSON.stringify({ pid: holderPid, ownerToken: "crashed", acquiredAtMs: lockAcquiredAtMs })}\n`,
       { mode: 0o600 },
     );
+    return { store, accounts, runId: first.runId };
+  }
 
-    const started = Date.now();
-    const resumed = await resumeDagRun(store, first.runId, {
-      accounts,
-      adapters: new AdapterRegistry([new MockProviderAdapter()]),
-      nowMs: () => NOW,
-      force: true,
-    });
-    expect(Date.now() - started).toBeLessThan(5_000);
-    expect(resumed.status).toBe("completed");
-  });
+  function startIdleProcess(): ChildProcess {
+    return spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  }
+
+  it.skipIf(process.platform === "win32")(
+    "lets --force take over a run whose owner PID was reused by a process started after the lock",
+    async () => {
+      // The lock was taken 30s ago; the process now holding that PID started just now.
+      const reused = startIdleProcess();
+      children.push(reused);
+      const { store, accounts, runId } = await setupCrashedRun(
+        reused.pid ?? 0,
+        Date.now() - 30_000,
+      );
+      const started = Date.now();
+      const resumed = await resumeDagRun(store, runId, {
+        accounts,
+        adapters: new AdapterRegistry([new MockProviderAdapter()]),
+        nowMs: () => NOW,
+        force: true,
+      });
+      expect(Date.now() - started).toBeLessThan(8_000);
+      expect(resumed.status).toBe("completed");
+    },
+    20_000,
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "refuses --force while the original owner process is still alive",
+    async () => {
+      // The holder started before the lock was taken, i.e. it is the genuine owner.
+      const owner = startIdleProcess();
+      children.push(owner);
+      await new Promise((r) => setTimeout(r, 2_500));
+      const { store, accounts, runId } = await setupCrashedRun(owner.pid ?? 0, Date.now());
+      const adapter = new MockProviderAdapter();
+      await expect(
+        resumeDagRun(store, runId, {
+          accounts,
+          adapters: new AdapterRegistry([adapter]),
+          nowMs: () => NOW,
+          force: true,
+        }),
+      ).rejects.toThrow(/live process/);
+      expect(adapter.callLog).toHaveLength(0);
+      // The genuine owner's lock is left in place.
+      expect(fs.existsSync(path.join(store.locksDir, `dag-run-${runId}.lock`))).toBe(true);
+    },
+    20_000,
+  );
 
   it("releases the broker start lock when it refuses a non-socket file, so a retry works", async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hr-brk-retry-"));

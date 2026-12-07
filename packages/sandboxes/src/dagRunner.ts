@@ -1,4 +1,7 @@
+import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import type { AdapterExecutionResult, AdapterRegistry } from "@headrace/adapters";
 import {
   type AccountRecord,
@@ -537,17 +540,75 @@ const activeRunIds = new Set<string>();
 
 /**
  * Run locks must outlive long runs: a holder's lock is only reclaimed early when its PID is
- * dead (vaultLock's dead-PID check), never merely because the run has taken a while.
+ * dead (vaultLock's dead-PID check) or, with `--force`, when that PID is proven to have been
+ * reused by a process started after the lock was taken; never merely because a run is long.
  */
 const RUN_LOCK_OPTIONS = { staleMs: 7 * 24 * 60 * 60 * 1000 };
 
 /**
- * `force` takes over the run lock even if its recorded holder PID looks alive. This exists for
- * the case where a crashed holder's PID was reused by an unrelated process, which would
- * otherwise block the run for the full 7-day stale window. The in-process guard still stops
- * this process from executing a run twice.
+ * Start time of a local process in epoch ms, or null if it cannot be determined. Used only to
+ * prove that a PID was reused (its current process started after the recorded event).
  */
-const FORCED_RUN_LOCK_OPTIONS = { staleMs: 1, timeoutMs: 2_000 };
+function processStartTimeMs(pid: number): number | null {
+  if (process.platform === "win32" || !Number.isInteger(pid) || pid <= 0) return null;
+  const res = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+    encoding: "utf8",
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin", LC_ALL: "C", LANG: "C" },
+    timeout: 5_000,
+  });
+  const text = res.status === 0 ? res.stdout.trim() : "";
+  if (!text) return null;
+  const ms = Date.parse(text);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * True only when `pid` provably no longer belongs to the process that recorded it at
+ * `recordedAtMs`: it is dead, it is this process (a restarted container reusing the PID while
+ * this process is not running the run), or its current process started after the record.
+ * Unknown start times are treated as "not proven", so `--force` fails closed.
+ */
+function pidProvablyReusedSince(pid: number | undefined, recordedAtMs: number): boolean {
+  if (!pid || !Number.isInteger(pid) || pid <= 0) return true;
+  if (pid === process.pid) return true;
+  if (!isLocalPidAlive(pid)) return true;
+  const startedAt = processStartTimeMs(pid);
+  return startedAt !== null && Number.isFinite(recordedAtMs) && startedAt > recordedAtMs + 1_000;
+}
+
+/**
+ * For `--force`: removes the run's lock file only if its holder PID was provably reused since
+ * the lock was taken, then lets the normal lock acquisition proceed. A lock held by a live
+ * process that really owns it is never taken over.
+ */
+function takeOverReusedRunLock(store: HeadraceStore, runId: string): void {
+  const lockPath = path.join(store.locksDir, `dag-run-${runId}.lock`);
+  let record: { pid?: unknown; ownerToken?: unknown; acquiredAtMs?: unknown };
+  try {
+    record = JSON.parse(fs.readFileSync(lockPath, "utf8")) as typeof record;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw new Error(
+      `Cannot inspect the lock for DAG run '${runId}' (${lockPath}); remove it manually only if no Headrace process is running this run.`,
+    );
+  }
+  const pid = typeof record.pid === "number" ? record.pid : undefined;
+  const acquiredAtMs = typeof record.acquiredAtMs === "number" ? record.acquiredAtMs : Number.NaN;
+  if (!pidProvablyReusedSince(pid, acquiredAtMs)) {
+    throw new Error(
+      `DAG run '${runId}' is held by live process ${String(pid)}, which has been running since before the lock was taken; refusing --force. Stop that process first.`,
+    );
+  }
+  // Unlink only the exact lock we inspected, so a fresh holder is never removed.
+  try {
+    const recheck = JSON.parse(fs.readFileSync(lockPath, "utf8")) as { ownerToken?: unknown };
+    if (recheck.ownerToken === record.ownerToken) {
+      fs.unlinkSync(lockPath);
+    }
+  } catch {
+    // Already gone or replaced; the normal acquisition below decides.
+  }
+}
 
 async function withRunLock<T>(
   store: HeadraceStore,
@@ -560,16 +621,14 @@ async function withRunLock<T>(
   }
   activeRunIds.add(runId);
   try {
-    return await withVaultLock(
-      store.locksDir,
-      `dag-run-${runId}`,
-      fn,
-      opts.force ? FORCED_RUN_LOCK_OPTIONS : RUN_LOCK_OPTIONS,
-    );
+    if (opts.force) {
+      takeOverReusedRunLock(store, runId);
+    }
+    return await withVaultLock(store.locksDir, `dag-run-${runId}`, fn, RUN_LOCK_OPTIONS);
   } catch (err) {
     if (err instanceof VaultLockTimeoutError) {
       throw new Error(
-        `DAG run '${runId}' is locked by another Headrace process. If no Headrace process is running it (e.g. after a crash whose PID was reused), retry with 'headrace runs resume ${runId} --force'.`,
+        `DAG run '${runId}' is locked by another Headrace process. If that process crashed and its PID now belongs to an unrelated process, 'headrace runs resume ${runId} --force' can take the run over (it refuses while the original process is alive).`,
       );
     }
     throw err;
@@ -614,8 +673,9 @@ export async function resumeDagRun(
     "runId" | "store" | "resumeFrom" | "approvedDigests" | "createdAt"
   > & {
     /**
-     * Resume even if the recorded owner PID looks alive (e.g. the PID was reused after a
-     * crash). The run lock still prevents concurrent execution by live Headrace processes.
+     * Take over a run whose recorded owner PID now belongs to an unrelated process (the PID
+     * was reused after a crash). The takeover is refused unless that process provably started
+     * after the run's lock/last update, so a live original owner is never displaced.
      */
     force?: boolean;
   },
@@ -638,13 +698,15 @@ export async function resumeDagRun(
         );
       }
       if (
-        !force &&
         existing.status === "running" &&
         existing.ownerPid !== process.pid &&
-        isLocalPidAlive(existing.ownerPid)
+        isLocalPidAlive(existing.ownerPid) &&
+        !(force && pidProvablyReusedSince(existing.ownerPid, Date.parse(existing.updatedAt)))
       ) {
         throw new Error(
-          `DAG run '${runId}' is still running in process ${existing.ownerPid}; not resuming it twice. If that process is gone (PID reused), pass --force.`,
+          force
+            ? `DAG run '${runId}' is still being executed by live process ${existing.ownerPid}; refusing --force.`
+            : `DAG run '${runId}' is still running in process ${existing.ownerPid}; not resuming it twice. If that process is gone and its PID was reused, pass --force.`,
         );
       }
       return executeComposedPlan(existing.plan, {

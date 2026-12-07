@@ -998,7 +998,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
     if (sub === "resume") {
       const runId = positionals[2] ?? "";
       if (!runId) {
-        io.stderr("Usage: headrace runs resume <runId>");
+        io.stderr("Usage: headrace runs resume <runId> [--force]");
         return 1;
       }
       const pool = loadOrCreatePool(store, nowMs);
