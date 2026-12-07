@@ -178,12 +178,13 @@ export async function startSandboxBrokerProxy(
     } catch {
       // Ignore on filesystems without POSIX chmod.
     }
-  } else if (process.platform !== "win32") {
-    // A caller-supplied directory must already be private: another user who can write it
-    // could swap the socket between creation and chmod.
+  }
+  if (process.platform !== "win32") {
+    // Whoever created it, the socket directory must end up private: another user who can
+    // write it (or who created it first) could swap the socket between creation and chmod.
     const st = fs.lstatSync(socketParent);
     const ownedByUs = typeof process.getuid !== "function" || st.uid === process.getuid();
-    if (!ownedByUs || (st.mode & 0o022) !== 0) {
+    if (st.isSymbolicLink() || !st.isDirectory() || !ownedByUs || (st.mode & 0o022) !== 0) {
       throw new Error(
         `Broker socket directory '${socketParent}' must be owned by the current user and not group/other-writable.`,
       );
@@ -215,6 +216,8 @@ export async function startSandboxBrokerProxy(
     existingSocket = true;
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      // Every early exit must release the start lock, or a retry would wait it out.
+      releaseStartLock();
       throw err;
     }
   }

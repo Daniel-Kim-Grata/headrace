@@ -181,6 +181,8 @@ export function summarizeSpilloverLedger(
 interface LedgerScanState {
   accumulator: SpilloverLedgerAccumulator;
   offset: number;
+  skipping: boolean;
+  identity: string;
 }
 
 const ledgerScanStates = new WeakMap<HeadraceStore, LedgerScanState>();
@@ -195,12 +197,20 @@ export function summarizeStoreLedger(
   nowMs = Date.now(),
 ): SpilloverLedgerSummary {
   let state = ledgerScanStates.get(store);
-  const size = store.ledgerSizeBytes();
-  if (!state || size < state.offset) {
-    state = { accumulator: new SpilloverLedgerAccumulator(), offset: 0 };
+  const { size, identity } = store.ledgerFileInfo();
+  // Start over if the file shrank or was replaced (different dev:ino), e.g. rotated.
+  if (!state || size < state.offset || identity !== state.identity) {
+    state = {
+      accumulator: new SpilloverLedgerAccumulator(),
+      offset: 0,
+      skipping: false,
+      identity,
+    };
     ledgerScanStates.set(store, state);
   }
   const current = state;
-  current.offset = store.scanLedgerFrom(current.offset, (entry) => current.accumulator.add(entry));
+  const next = store.scanLedgerFrom(current, (entry) => current.accumulator.add(entry));
+  current.offset = next.offset;
+  current.skipping = next.skipping;
   return current.accumulator.snapshot(nowMs);
 }

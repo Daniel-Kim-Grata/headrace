@@ -57,11 +57,16 @@ describe("Pass 1b hardening", () => {
     const runId = store.listDagRuns(5)[0]?.runId;
     if (!runId) throw new Error("run not persisted");
 
-    // Age every lock file well past the old 60s stale window.
-    for (const f of fs.readdirSync(store.locksDir)) {
-      const old = (Date.now() - 10 * 60_000) / 1000;
-      fs.utimesSync(path.join(store.locksDir, f), old, old);
-    }
+    // Age the run lock record well past the old 60s stale window (vaultLock judges staleness
+    // by the record's acquiredAtMs, not the file mtime). The 7-day run-lock window and the
+    // in-process guard must both still refuse a second execution.
+    const lockFile = path.join(store.locksDir, `dag-run-${runId}.lock`);
+    const record = JSON.parse(fs.readFileSync(lockFile, "utf8")) as Record<string, unknown>;
+    fs.writeFileSync(
+      lockFile,
+      `${JSON.stringify({ ...record, acquiredAtMs: Date.now() - 10 * 60_000 })}\n`,
+      { mode: 0o600 },
+    );
 
     const second = new MockProviderAdapter();
     await expect(

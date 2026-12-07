@@ -92,6 +92,8 @@ export function computeApprovalDigest(
  *   `replanRemainingNodes` (preserving trustTier, ZDR, capabilities, and cross-family rules).
  * - Supports deterministic resume via `resumeFrom` so human approval gates verify the
  *   exact dependency outputs approved by the operator without re-running upstream stages.
+ * - Takes no run lock: for persisted runs that other processes may resume, use
+ *   `startPersistedDagRun` / `resumeDagRun` / `approveAndResumeDagRun`, which do.
  */
 export async function executeComposedPlan(
   initialPlan: ComposedPlan,
@@ -539,20 +541,36 @@ const activeRunIds = new Set<string>();
  */
 const RUN_LOCK_OPTIONS = { staleMs: 7 * 24 * 60 * 60 * 1000 };
 
+/**
+ * `force` takes over the run lock even if its recorded holder PID looks alive. This exists for
+ * the case where a crashed holder's PID was reused by an unrelated process, which would
+ * otherwise block the run for the full 7-day stale window. The in-process guard still stops
+ * this process from executing a run twice.
+ */
+const FORCED_RUN_LOCK_OPTIONS = { staleMs: 1, timeoutMs: 2_000 };
+
 async function withRunLock<T>(
   store: HeadraceStore,
   runId: string,
   fn: () => Promise<T>,
+  opts: { force?: boolean } = {},
 ): Promise<T> {
   if (activeRunIds.has(runId)) {
     throw new Error(`DAG run '${runId}' is already executing in this process.`);
   }
   activeRunIds.add(runId);
   try {
-    return await withVaultLock(store.locksDir, `dag-run-${runId}`, fn, RUN_LOCK_OPTIONS);
+    return await withVaultLock(
+      store.locksDir,
+      `dag-run-${runId}`,
+      fn,
+      opts.force ? FORCED_RUN_LOCK_OPTIONS : RUN_LOCK_OPTIONS,
+    );
   } catch (err) {
     if (err instanceof VaultLockTimeoutError) {
-      throw new Error(`DAG run '${runId}' is locked by another Headrace process; try again later.`);
+      throw new Error(
+        `DAG run '${runId}' is locked by another Headrace process. If no Headrace process is running it (e.g. after a crash whose PID was reused), retry with 'headrace runs resume ${runId} --force'.`,
+      );
     }
     throw err;
   } finally {
@@ -603,36 +621,41 @@ export async function resumeDagRun(
   },
 ): Promise<DagExecutionReport> {
   const { force, ...execOptions } = options;
-  return withRunLock(store, runId, async () => {
-    const existing = store.loadDagRun(runId);
-    if (!existing) {
-      throw new Error(`Persisted DAG run '${runId}' not found.`);
-    }
-    if (existing.status === "completed") {
-      throw new Error(`DAG run '${runId}' already completed.`);
-    }
-    if (existing.status === "paused_for_approval") {
-      throw new Error(
-        `DAG run '${runId}' is waiting for approval; use 'headrace runs approve ${runId} --digest <sha256>'.`,
-      );
-    }
-    if (
-      !force &&
-      existing.status === "running" &&
-      existing.ownerPid !== process.pid &&
-      isLocalPidAlive(existing.ownerPid)
-    ) {
-      throw new Error(
-        `DAG run '${runId}' is still running in process ${existing.ownerPid}; not resuming it twice. If that process is gone (PID reused), pass --force.`,
-      );
-    }
-    return executeComposedPlan(existing.plan, {
-      ...execOptions,
-      runId: existing.runId,
-      store,
-      createdAt: existing.createdAt,
-      resumeFrom: { outcomes: existing.outcomes },
-      approvedDigests: new Set(existing.approvedDigests),
-    });
-  });
+  return withRunLock(
+    store,
+    runId,
+    async () => {
+      const existing = store.loadDagRun(runId);
+      if (!existing) {
+        throw new Error(`Persisted DAG run '${runId}' not found.`);
+      }
+      if (existing.status === "completed") {
+        throw new Error(`DAG run '${runId}' already completed.`);
+      }
+      if (existing.status === "paused_for_approval") {
+        throw new Error(
+          `DAG run '${runId}' is waiting for approval; use 'headrace runs approve ${runId} --digest <sha256>'.`,
+        );
+      }
+      if (
+        !force &&
+        existing.status === "running" &&
+        existing.ownerPid !== process.pid &&
+        isLocalPidAlive(existing.ownerPid)
+      ) {
+        throw new Error(
+          `DAG run '${runId}' is still running in process ${existing.ownerPid}; not resuming it twice. If that process is gone (PID reused), pass --force.`,
+        );
+      }
+      return executeComposedPlan(existing.plan, {
+        ...execOptions,
+        runId: existing.runId,
+        store,
+        createdAt: existing.createdAt,
+        resumeFrom: { outcomes: existing.outcomes },
+        approvedDigests: new Set(existing.approvedDigests),
+      });
+    },
+    { force },
+  );
 }

@@ -14,11 +14,11 @@ export function resolveSandboxTimeoutMs(
   if (
     typeof sec !== "number" ||
     !Number.isFinite(sec) ||
-    sec <= 0 ||
+    sec < 0.001 || // below 1 ms rounds to setTimeout(0)
     sec > MAX_SANDBOX_TIMEOUT_SEC
   ) {
     throw new Error(
-      `Invalid sandbox timeoutSec: ${String(timeoutSec)} (must be > 0 and <= ${MAX_SANDBOX_TIMEOUT_SEC}).`,
+      `Invalid sandbox timeoutSec: ${String(timeoutSec)} (must be >= 0.001 and <= ${MAX_SANDBOX_TIMEOUT_SEC}).`,
     );
   }
   return Math.round(sec * 1000);

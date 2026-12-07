@@ -330,13 +330,15 @@ export class HeadraceStore {
     }
   }
 
-  /** Current ledger size in bytes (0 if it does not exist). */
-  ledgerSizeBytes(): number {
+  /** Current ledger size and file identity (`dev:ino`), or size 0 if it does not exist. */
+  ledgerFileInfo(): { size: number; identity: string } {
     try {
       const st = fs.lstatSync(this.ledgerPath);
-      return st.isFile() ? st.size : 0;
+      return st.isFile()
+        ? { size: st.size, identity: `${st.dev}:${st.ino}` }
+        : { size: 0, identity: "" };
     } catch {
-      return 0;
+      return { size: 0, identity: "" };
     }
   }
 
@@ -345,22 +347,29 @@ export class HeadraceStore {
    * entry, and returns the byte offset just after the last complete line. A trailing partial
    * line is left for the next call; a runaway line longer than the line cap is skipped.
    */
-  scanLedgerFrom(offset: number, onEntry: (entry: SpilloverLedgerEntry) => void): number {
+  scanLedgerFrom(
+    cursor: { offset: number; skipping?: boolean },
+    onEntry: (entry: SpilloverLedgerEntry) => void,
+  ): { offset: number; skipping: boolean } {
+    const offset = cursor.offset;
     assertNotSymlink(this.ledgerPath);
     let fd: number;
     try {
       fd = fs.openSync(this.ledgerPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") return offset;
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        return { offset, skipping: cursor.skipping === true };
+      }
       throw err;
     }
     try {
-      if (!fs.fstatSync(fd).isFile()) return offset;
+      if (!fs.fstatSync(fd).isFile()) return { offset, skipping: cursor.skipping === true };
       const chunk = Buffer.alloc(64 * 1024);
       let committed = Math.max(0, offset); // byte offset after the last fully handled line
       let pending: Buffer = Buffer.alloc(0); // bytes of the current incomplete line
       let readPos = committed;
-      let skipping = false;
+      // Carried across calls: a dropped oversized line may end in a later append.
+      let skipping = cursor.skipping === true;
       while (true) {
         const bytesRead = fs.readSync(fd, chunk, 0, chunk.length, readPos);
         if (bytesRead <= 0) break;
@@ -388,7 +397,7 @@ export class HeadraceStore {
           pending = Buffer.from(data);
         }
       }
-      return committed;
+      return { offset: committed, skipping };
     } finally {
       fs.closeSync(fd);
     }
