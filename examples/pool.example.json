@@ -1,0 +1,90 @@
+[
+  {
+    "id": "codex-pro-main",
+    "label": "Codex Pro (Primary)",
+    "provider": "openai",
+    "planName": "chatgpt-pro",
+    "billingKind": "subscription",
+    "vaultDir": "codex-pro-main",
+    "models": ["gpt-5.3-codex", "gpt-5.4", "gpt-5-mini"],
+    "maxConcurrency": 2,
+    "activeTasks": 0,
+    "minPacingMs": 1200,
+    "zeroDataRetention": true,
+    "allowedTrustTiers": ["public", "private", "regulated"],
+    "health": "healthy",
+    "reliabilityScore": 0.99,
+    "quota": {
+      "capturedAt": "2026-12-06T20:00:00.000Z",
+      "source": "cli_rpc",
+      "windows": [
+        {
+          "kind": "burst_5h",
+          "remainingFraction": 1.0,
+          "windowDurationMs": 18000000,
+          "resetsAt": "2026-12-07T01:00:00.000Z"
+        },
+        {
+          "kind": "weekly",
+          "remainingFraction": 1.0,
+          "windowDurationMs": 604800000,
+          "resetsAt": "2026-12-09T20:00:00.000Z"
+        }
+      ]
+    }
+  },
+  {
+    "id": "claude-max-main",
+    "label": "Claude Max (Primary)",
+    "provider": "anthropic",
+    "planName": "claude-max-20x",
+    "billingKind": "subscription",
+    "vaultDir": "claude-max-main",
+    "models": ["claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"],
+    "maxConcurrency": 2,
+    "activeTasks": 0,
+    "minPacingMs": 1200,
+    "zeroDataRetention": true,
+    "allowedTrustTiers": ["public", "private", "regulated"],
+    "health": "healthy",
+    "reliabilityScore": 0.99,
+    "quota": {
+      "capturedAt": "2026-12-06T20:00:00.000Z",
+      "source": "cli_rpc",
+      "windows": [
+        {
+          "kind": "burst_5h",
+          "remainingFraction": 0.78,
+          "windowDurationMs": 18000000,
+          "resetsAt": "2026-12-06T23:30:00.000Z"
+        },
+        {
+          "kind": "weekly",
+          "remainingFraction": 0.42,
+          "windowDurationMs": 604800000,
+          "resetsAt": "2026-12-12T08:00:00.000Z"
+        }
+      ]
+    }
+  },
+  {
+    "id": "local-ollama",
+    "label": "Local Qwen3 Coder (Ollama)",
+    "provider": "local",
+    "planName": "local-free",
+    "billingKind": "local_free",
+    "baseUrl": "http://127.0.0.1:11434/v1",
+    "models": ["qwen3-coder-local"],
+    "maxConcurrency": 2,
+    "activeTasks": 0,
+    "zeroDataRetention": true,
+    "allowedTrustTiers": ["public", "private", "regulated"],
+    "health": "healthy",
+    "reliabilityScore": 0.98,
+    "quota": {
+      "capturedAt": "2026-12-06T20:00:00.000Z",
+      "source": "manual",
+      "windows": []
+    }
+  }
+]

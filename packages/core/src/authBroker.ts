@@ -1,0 +1,424 @@
+import { randomUUID } from "node:crypto";
+import type {
+  AccountRecord,
+  AuthErrorSignal,
+  ErrorClass,
+  FailoverAction,
+  HandoffCheckpoint,
+  ProviderKind,
+} from "./types.js";
+
+const DEFAULT_BURST_COOLDOWN_MS = 15 * 60 * 1000;
+const DEFAULT_WEEKLY_COOLDOWN_MS = 60 * 60 * 1000;
+const CIRCUIT_OPEN_COOLDOWN_MS = 5 * 60 * 1000;
+const CIRCUIT_FAILURE_THRESHOLD = 4;
+const PROVIDER_OUTAGE_WINDOW_MS = 60_000;
+const PROACTIVE_REFRESH_FRACTION = 0.7;
+
+export function classifyProviderError(signal: AuthErrorSignal): ErrorClass {
+  const status = signal.httpStatus;
+  const text = `${signal.code ?? ""} ${signal.message}`.toLowerCase();
+
+  if (
+    status === 401 ||
+    text.includes("invalid_grant") ||
+    text.includes("token expired") ||
+    text.includes("unauthorized") ||
+    text.includes("re-authenticate") ||
+    text.includes("session expired") ||
+    text.includes("sign in")
+  ) {
+    return "auth_expired";
+  }
+
+  if (
+    status === 429 ||
+    text.includes("rate limit") ||
+    text.includes("usage limit") ||
+    text.includes("quota exceeded") ||
+    text.includes("too many requests")
+  ) {
+    if (
+      signal.windowKind === "weekly" ||
+      signal.windowKind === "monthly" ||
+      text.includes("weekly") ||
+      text.includes("monthly") ||
+      text.includes("spend limit")
+    ) {
+      return "rate_limit_weekly";
+    }
+    return "rate_limit_burst";
+  }
+
+  if (
+    text.includes("model_not_found") ||
+    text.includes("unsupported model") ||
+    text.includes("does not have access to model") ||
+    (status === 404 && text.includes("model"))
+  ) {
+    return "model_unsupported";
+  }
+
+  if (
+    status === 529 ||
+    status === 503 ||
+    status === 502 ||
+    status === 500 ||
+    status === 504 ||
+    text.includes("overloaded") ||
+    text.includes("service unavailable") ||
+    text.includes("bad gateway")
+  ) {
+    return "provider_outage";
+  }
+
+  if (
+    status === 400 ||
+    status === 422 ||
+    text.includes("context_length_exceeded") ||
+    text.includes("invalid_request") ||
+    text.includes("maximum context length")
+  ) {
+    return "invalid_request";
+  }
+
+  if (
+    text.includes("econnreset") ||
+    text.includes("etimedout") ||
+    text.includes("socket hang up") ||
+    text.includes("fetch failed") ||
+    text.includes("network")
+  ) {
+    return "network_transient";
+  }
+
+  return "provider_outage";
+}
+
+interface AccountRuntimeCounters {
+  consecutiveFailures: number;
+  consecutiveSuccesses: number;
+}
+
+interface ProviderOutageEvent {
+  accountId: string;
+  atMs: number;
+}
+
+export interface RefreshResult {
+  refreshed: boolean;
+  tokenExpiresAt?: string;
+  errorMessage?: string;
+}
+
+/**
+ * Single-writer host-side Auth Broker and 7-state Account Health FSM.
+ *
+ * Prevents concurrent OAuth refresh storms via per-account single-flight locks,
+ * classifies upstream errors into exact failover directives, and dampens
+ * provider-wide outages so traffic moves across model families cleanly.
+ */
+export class AuthBroker {
+  private readonly inFlightRefreshes = new Map<string, Promise<RefreshResult>>();
+  private readonly counters = new Map<string, AccountRuntimeCounters>();
+  private readonly providerOutages = new Map<ProviderKind, ProviderOutageEvent[]>();
+
+  private getCounters(accountId: string): AccountRuntimeCounters {
+    let entry = this.counters.get(accountId);
+    if (!entry) {
+      entry = { consecutiveFailures: 0, consecutiveSuccesses: 0 };
+      this.counters.set(accountId, entry);
+    }
+    return entry;
+  }
+
+  /**
+   * Serializes OAuth token refresh per account using a single-flight promise lock.
+   * Concurrent callers for the same account share one upstream refresh call,
+   * preventing rotating refresh token invalidation.
+   */
+  async refreshAccount(
+    account: AccountRecord,
+    refreshFn: () => Promise<RefreshResult>,
+  ): Promise<RefreshResult> {
+    const existing = this.inFlightRefreshes.get(account.id);
+    if (existing) {
+      return existing;
+    }
+
+    const previousState = account.health;
+    account.health = "auth_refreshing";
+
+    const promise = (async (): Promise<RefreshResult> => {
+      try {
+        const result = await refreshFn();
+        if (result.refreshed) {
+          account.health = previousState === "disabled" ? "disabled" : "healthy";
+          account.cooldownUntil = undefined;
+          account.tokenExpiresAt = result.tokenExpiresAt ?? account.tokenExpiresAt;
+          account.lastHealthMessage = "OAuth session refreshed cleanly.";
+          const c = this.getCounters(account.id);
+          c.consecutiveFailures = 0;
+        } else {
+          account.health = "auth_expired";
+          account.lastHealthMessage =
+            result.errorMessage ?? "Token refresh rejected; manual re-authentication required.";
+        }
+        return result;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        account.health = "auth_expired";
+        account.lastHealthMessage = `Token refresh threw: ${message}`;
+        return { refreshed: false, errorMessage: message };
+      } finally {
+        this.inFlightRefreshes.delete(account.id);
+      }
+    })();
+
+    this.inFlightRefreshes.set(account.id, promise);
+    return promise;
+  }
+
+  /**
+   * Returns true if an account's access token has consumed >= 70% of its TTL
+   * and should be proactively refreshed before an active agent turn starts.
+   */
+  needsProactiveRefresh(
+    account: AccountRecord,
+    tokenIssuedAtIso: string | undefined,
+    nowMs = Date.now(),
+  ): boolean {
+    if (!account.tokenExpiresAt) return false;
+    const expMs = Date.parse(account.tokenExpiresAt);
+    if (!Number.isFinite(expMs)) return false;
+    if (nowMs >= expMs) return true;
+
+    const issuedMs = tokenIssuedAtIso ? Date.parse(tokenIssuedAtIso) : Number.NaN;
+    if (!Number.isFinite(issuedMs) || expMs <= issuedMs) {
+      // Fallback: refresh when under 10 minutes remain.
+      return expMs - nowMs <= 10 * 60_000;
+    }
+
+    const totalTtl = expMs - issuedMs;
+    const elapsed = nowMs - issuedMs;
+    return elapsed / totalTtl >= PROACTIVE_REFRESH_FRACTION;
+  }
+
+  /**
+   * Advances time-based transitions (e.g., releasing burst/weekly throttles once
+   * resetsAt has passed and moving circuit_open -> degraded for half-open probing).
+   */
+  reconcileClock(accounts: AccountRecord[], nowMs = Date.now()): string[] {
+    const transitions: string[] = [];
+    for (const account of accounts) {
+      if (!account.cooldownUntil) continue;
+      const untilMs = Date.parse(account.cooldownUntil);
+      if (!Number.isFinite(untilMs) || untilMs > nowMs) continue;
+
+      if (account.health === "throttled_burst" || account.health === "throttled_weekly") {
+        const prev = account.health;
+        account.health = "healthy";
+        account.cooldownUntil = undefined;
+        account.lastHealthMessage = `Cooldown elapsed; recovered from ${prev}.`;
+        transitions.push(`${account.id}: ${prev} -> healthy`);
+      } else if (account.health === "circuit_open") {
+        account.health = "degraded";
+        account.cooldownUntil = undefined;
+        account.lastHealthMessage = "Circuit breaker half-open; eligible for cautious probe.";
+        transitions.push(`${account.id}: circuit_open -> degraded`);
+      }
+    }
+    return transitions;
+  }
+
+  recordSuccess(account: AccountRecord): void {
+    const c = this.getCounters(account.id);
+    c.consecutiveFailures = 0;
+    c.consecutiveSuccesses += 1;
+    account.reliabilityScore = Math.min(
+      1,
+      Math.round((account.reliabilityScore * 0.85 + 0.15) * 1000) / 1000,
+    );
+
+    if (account.health === "degraded" && c.consecutiveSuccesses >= 2) {
+      account.health = "healthy";
+      account.lastHealthMessage = "Recovered to healthy after consecutive successes.";
+    }
+  }
+
+  recordError(account: AccountRecord, signal: AuthErrorSignal, nowMs = Date.now()): FailoverAction {
+    const errorClass = classifyProviderError(signal);
+    const c = this.getCounters(account.id);
+
+    if (errorClass === "invalid_request") {
+      return {
+        errorClass,
+        nextAccountState: account.health,
+        action: "compact_or_fail_fast",
+        consumesTaskAttempt: true,
+        summary: `Invalid request on ${account.label}; do not penalize account or fan out retries.`,
+      };
+    }
+
+    if (errorClass === "model_unsupported") {
+      if (signal.modelId) {
+        const existing = new Set(account.unsupportedModels ?? []);
+        existing.add(signal.modelId);
+        account.unsupportedModels = [...existing];
+      }
+      return {
+        errorClass,
+        nextAccountState: account.health,
+        action: "reroute_capable_model",
+        consumesTaskAttempt: false,
+        summary: `Model '${signal.modelId ?? "unknown"}' unsupported on ${account.label}; reroute to capable account.`,
+      };
+    }
+
+    if (errorClass === "rate_limit_burst" || errorClass === "rate_limit_weekly") {
+      const nextState = errorClass === "rate_limit_weekly" ? "throttled_weekly" : "throttled_burst";
+      const fallbackMs =
+        errorClass === "rate_limit_weekly" ? DEFAULT_WEEKLY_COOLDOWN_MS : DEFAULT_BURST_COOLDOWN_MS;
+      const cooldownIso =
+        signal.resetsAt ?? new Date(nowMs + (signal.retryAfterMs ?? fallbackMs)).toISOString();
+
+      account.health = nextState;
+      account.cooldownUntil = cooldownIso;
+      account.lastHealthMessage = `${nextState} until ${cooldownIso}: ${signal.message}`;
+
+      return {
+        errorClass,
+        nextAccountState: nextState,
+        action: "failover_immediately",
+        consumesTaskAttempt: false,
+        cooldownUntil: cooldownIso,
+        summary: `${account.label} hit ${nextState} (resets ${cooldownIso}); failing over without spending an attempt.`,
+      };
+    }
+
+    if (errorClass === "auth_expired") {
+      account.health = "auth_expired";
+      account.lastHealthMessage = `Auth expired: ${signal.message}`;
+      return {
+        errorClass,
+        nextAccountState: "auth_expired",
+        action: "refresh_then_failover",
+        consumesTaskAttempt: false,
+        operatorAlert: `Re-authenticate ${account.label} (${account.id}) via 'headrace auth login ${account.id}'.`,
+        summary: `${account.label} returned auth error; run single-flight refresh or fail over and alert operator.`,
+      };
+    }
+
+    // provider_outage or network_transient
+    c.consecutiveFailures += 1;
+    c.consecutiveSuccesses = 0;
+    account.reliabilityScore = Math.max(
+      0.1,
+      Math.round(account.reliabilityScore * 0.75 * 1000) / 1000,
+    );
+
+    if (errorClass === "provider_outage") {
+      this.recordProviderOutage(account.provider, account.id, nowMs);
+    }
+
+    if (c.consecutiveFailures >= CIRCUIT_FAILURE_THRESHOLD) {
+      const cooldownIso = new Date(nowMs + CIRCUIT_OPEN_COOLDOWN_MS).toISOString();
+      account.health = "circuit_open";
+      account.cooldownUntil = cooldownIso;
+      account.lastHealthMessage = `Circuit opened after ${c.consecutiveFailures} consecutive failures.`;
+      return {
+        errorClass,
+        nextAccountState: "circuit_open",
+        action: "reroute_other_provider",
+        consumesTaskAttempt: false,
+        cooldownUntil: cooldownIso,
+        summary: `Opened circuit breaker for ${account.label} until ${cooldownIso}; routing to alternate provider.`,
+      };
+    }
+
+    if (c.consecutiveFailures >= 2 && account.health === "healthy") {
+      account.health = "degraded";
+      account.lastHealthMessage = `Degraded after ${c.consecutiveFailures} transient failures.`;
+    }
+
+    return {
+      errorClass,
+      nextAccountState: account.health,
+      action: errorClass === "provider_outage" ? "reroute_other_provider" : "failover_immediately",
+      consumesTaskAttempt: false,
+      summary: `${errorClass} on ${account.label}; shifting traffic to healthier candidate.`,
+    };
+  }
+
+  private recordProviderOutage(provider: ProviderKind, accountId: string, nowMs: number): void {
+    const existing = this.providerOutages.get(provider) ?? [];
+    const recent = existing.filter((e) => nowMs - e.atMs <= PROVIDER_OUTAGE_WINDOW_MS);
+    recent.push({ accountId, atMs: nowMs });
+    this.providerOutages.set(provider, recent);
+  }
+
+  /**
+   * Provider-wide incident damper: if 2+ distinct accounts (or 3+ total events)
+   * on the same provider suffer 5xx/529 outages inside 60s, lower that provider's
+   * health multiplier so routing shifts to alternate model families.
+   */
+  getProviderHealthMultipliers(nowMs = Date.now()): Partial<Record<ProviderKind, number>> {
+    const multipliers: Partial<Record<ProviderKind, number>> = {};
+    for (const [provider, events] of this.providerOutages.entries()) {
+      const recent = events.filter((e) => nowMs - e.atMs <= PROVIDER_OUTAGE_WINDOW_MS);
+      this.providerOutages.set(provider, recent);
+      if (recent.length === 0) continue;
+
+      const distinctAccounts = new Set(recent.map((e) => e.accountId)).size;
+      if (distinctAccounts >= 2 || recent.length >= 4) {
+        multipliers[provider] = 0.25;
+      } else if (recent.length >= 2) {
+        multipliers[provider] = 0.6;
+      }
+    }
+    return multipliers;
+  }
+}
+
+export function buildHandoffCheckpoint(input: {
+  taskId: string;
+  fromAccountId: string;
+  fromModelId: string;
+  reason: ErrorClass;
+  worktreePath?: string;
+  headSha?: string;
+  modifiedFiles: string[];
+  verifiedAssertions: string[];
+  failingAssertions: string[];
+  remainingSteps: string[];
+  nowIso?: string;
+}): HandoffCheckpoint {
+  const createdAt = input.nowIso ?? new Date().toISOString();
+  const lines = [
+    `# Headrace Mid-Task Handoff (${input.taskId})`,
+    `- Trigger: ${input.reason} on ${input.fromAccountId} (${input.fromModelId})`,
+    input.worktreePath ? `- Worktree: ${input.worktreePath}` : null,
+    input.headSha ? `- Candidate SHA: ${input.headSha}` : null,
+    `- Modified files (${input.modifiedFiles.length}): ${input.modifiedFiles.join(", ") || "none"}`,
+    `- Verified assertions (${input.verifiedAssertions.length}): ${input.verifiedAssertions.join("; ") || "none yet"}`,
+    `- Failing assertions (${input.failingAssertions.length}): ${input.failingAssertions.join("; ") || "none"}`,
+    `- Remaining steps: ${input.remainingSteps.join(" -> ") || "complete verification and summarize"}`,
+    "Continue directly in the preserved workspace without redoing verified work.",
+  ].filter((line): line is string => Boolean(line));
+
+  return {
+    checkpointId: `chk_${randomUUID().slice(0, 12)}`,
+    createdAt,
+    taskId: input.taskId,
+    fromAccountId: input.fromAccountId,
+    fromModelId: input.fromModelId,
+    reason: input.reason,
+    worktreePath: input.worktreePath,
+    headSha: input.headSha,
+    modifiedFiles: [...input.modifiedFiles],
+    verifiedAssertions: [...input.verifiedAssertions],
+    failingAssertions: [...input.failingAssertions],
+    remainingSteps: [...input.remainingSteps],
+    resumeBrief: lines.join("\n"),
+  };
+}

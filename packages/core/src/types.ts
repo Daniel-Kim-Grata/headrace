@@ -1,0 +1,438 @@
+export type ProviderKind = "openai" | "anthropic" | "google" | "openrouter" | "local" | "custom";
+
+export type ModelFamily = "openai" | "anthropic" | "google" | "open_weights";
+
+export type AccountBillingKind = "subscription" | "prepaid_credits" | "api_payg" | "local_free";
+
+export type AccountHealthState =
+  | "healthy"
+  | "degraded"
+  | "throttled_burst"
+  | "throttled_weekly"
+  | "auth_refreshing"
+  | "auth_expired"
+  | "circuit_open"
+  | "disabled";
+
+export type QuotaWindowKind = "burst_5h" | "daily" | "weekly" | "monthly" | "credits";
+
+export interface QuotaWindow {
+  kind: QuotaWindowKind;
+  /** Fraction remaining in [0, 1]. */
+  remainingFraction: number;
+  /** Total duration of the rolling/fixed window in milliseconds. */
+  windowDurationMs: number;
+  /** ISO-8601 timestamp when the window resets or credits expire. */
+  resetsAt: string;
+  /** Optional raw remaining units (e.g., USD credits or tokens). */
+  remainingUnits?: number;
+  /** Optional total capacity units for the window. */
+  totalUnits?: number;
+}
+
+export interface QuotaSnapshot {
+  capturedAt: string;
+  source: "cli_rpc" | "http_headers" | "rate_limit_event" | "manual" | "mock";
+  windows: QuotaWindow[];
+  limitReached?: string;
+}
+
+export type ModelCapability =
+  | "tool_use"
+  | "vision"
+  | "audio"
+  | "video"
+  | "structured_output"
+  | "extended_thinking"
+  | "long_context";
+
+export interface ModelSpec {
+  id: string;
+  displayName: string;
+  provider: ProviderKind;
+  family: ModelFamily;
+  contextWindow: number;
+  capabilities: ModelCapability[];
+  /** Approximate marginal USD cost per 1M blended tokens when used via PAYG API. */
+  paygBlendedCostPer1M: number;
+  /** Optional relative latency tier (1 = fastest, 5 = deep reasoning). */
+  latencyTier: 1 | 2 | 3 | 4 | 5;
+}
+
+export type TrustTier = "public" | "private" | "regulated";
+
+export interface AccountRecord {
+  id: string;
+  label: string;
+  provider: ProviderKind;
+  planName: string;
+  billingKind: AccountBillingKind;
+  /** Isolated credential home directory name under $HEADRACE_HOME/vault/accounts/<id>. */
+  vaultDir?: string;
+  /** Optional API base URL for OpenAI-compatible or local providers. */
+  baseUrl?: string;
+  /** Environment variable name holding an API key (never persisted inline in pool.json). */
+  apiKeyEnvVar?: string;
+  /** Models currently confirmed available on this account. */
+  models: string[];
+  /** Models explicitly marked unsupported by upstream responses. */
+  unsupportedModels?: string[];
+  /** Max simultaneous active agent turns on this account. */
+  maxConcurrency: number;
+  /** Current number of active in-flight tasks/turns. */
+  activeTasks: number;
+  /** Minimum milliseconds between requests for pacing compliance. */
+  minPacingMs?: number;
+  /** Whether the plan guarantees zero data retention / no training on prompts. */
+  zeroDataRetention: boolean;
+  /** Highest sensitivity tier permitted on this account. */
+  allowedTrustTiers: TrustTier[];
+  /** Account health finite state. */
+  health: AccountHealthState;
+  /** Recent reliability score in [0, 1], maintained by AuthBroker. */
+  reliabilityScore: number;
+  /** ISO-8601 timestamp until which throttled/circuit_open state applies. */
+  cooldownUntil?: string;
+  /** Last observed quota telemetry. */
+  quota: QuotaSnapshot;
+  /** Optional token TTL metadata for proactive pre-expiry refresh. */
+  tokenExpiresAt?: string;
+  /** Last human-readable health note or error summary. */
+  lastHealthMessage?: string;
+}
+
+export type TaskClass =
+  | "architecture_planning"
+  | "backend_implementation"
+  | "frontend_ui_design"
+  | "bug_triage_debugging"
+  | "adversarial_code_review"
+  | "browser_e2e_qa"
+  | "mobile_qa"
+  | "multimodal_creative_review"
+  | "copy_and_scriptwriting"
+  | "quant_math_modeling"
+  | "fast_indexing_grep";
+
+export type TaskWeight = "light" | "medium" | "heavy";
+
+export type RoutingPreset = "balanced" | "drain_first" | "quality_first" | "conserve_cost";
+
+export interface RoutingWeights {
+  eval: number;
+  spillover: number;
+  headroom: number;
+  affinity: number;
+  health: number;
+  cost: number;
+  qualityFloor: number;
+}
+
+export interface RoutingRequest {
+  taskId?: string;
+  promptSummary: string;
+  taskClass: TaskClass;
+  weight?: TaskWeight;
+  preset?: RoutingPreset;
+  customWeights?: Partial<RoutingWeights>;
+  requiredCapabilities?: ModelCapability[];
+  minContextWindow?: number;
+  preferredModel?: string;
+  requireModel?: boolean;
+  preferredAccountId?: string;
+  sessionId?: string;
+  /** Optional account currently holding a warm prompt cache for sessionId. */
+  stickyAccountId?: string;
+  /** Exclude specific model families (e.g., enforce cross-family adversarial review). */
+  excludeFamilies?: ModelFamily[];
+  /** Exclude specific account IDs (e.g., already attempted during failover). */
+  excludeAccountIds?: string[];
+  trustTier?: TrustTier;
+  requireZeroDataRetention?: boolean;
+}
+
+export interface WindowUrgencyMetric {
+  kind: QuotaWindowKind;
+  remainingFraction: number;
+  timeRemainingFraction: number;
+  timeToResetMs: number;
+  paceRatio: number;
+  surplusFraction: number;
+  urgencyScore: number;
+  riskLevel: "critical" | "high" | "normal" | "conserve" | "exhausted";
+}
+
+export interface CandidateScoreBreakdown {
+  evalScore: number;
+  spilloverUrgency: number;
+  burstHeadroom: number;
+  cacheAffinity: number;
+  healthScore: number;
+  marginalCostPenalty: number;
+  totalScore: number;
+}
+
+export interface CandidateEvaluation {
+  accountId: string;
+  accountLabel: string;
+  provider: ProviderKind;
+  family: ModelFamily;
+  modelId: string;
+  billingKind: AccountBillingKind;
+  breakdown: CandidateScoreBreakdown;
+  windowUrgencies: WindowUrgencyMetric[];
+  belowQualityFloor: boolean;
+  reasons: string[];
+}
+
+export interface DisqualifiedCandidate {
+  accountId: string;
+  accountLabel: string;
+  modelId?: string;
+  reasonCode:
+    | "health_unavailable"
+    | "concurrency_full"
+    | "account_excluded"
+    | "family_excluded"
+    | "model_unsupported"
+    | "missing_capability"
+    | "context_too_small"
+    | "trust_tier_denied"
+    | "zero_retention_required"
+    | "burst_exhausted";
+  detail: string;
+}
+
+export interface RoutingDecision {
+  decidedAt: string;
+  preset: RoutingPreset;
+  taskClass: TaskClass;
+  selected: CandidateEvaluation | null;
+  rankedCandidates: CandidateEvaluation[];
+  disqualified: DisqualifiedCandidate[];
+  usedQualityFloorFallback: boolean;
+  explanation: string;
+}
+
+export interface PoolSpilloverSummary {
+  capturedAt: string;
+  totalAccounts: number;
+  healthyAccounts: number;
+  degradedAccounts: number;
+  throttledAccounts: number;
+  authExpiredAccounts: number;
+  urgentDrainAccounts: Array<{
+    accountId: string;
+    label: string;
+    provider: ProviderKind;
+    remainingPercent: number;
+    timeToResetHours: number;
+    paceRatio: number;
+    urgencyScore: number;
+  }>;
+  averageWeeklyRemainingPercent: number | null;
+}
+
+export type ErrorClass =
+  | "rate_limit_burst"
+  | "rate_limit_weekly"
+  | "auth_expired"
+  | "provider_outage"
+  | "model_unsupported"
+  | "invalid_request"
+  | "network_transient";
+
+export interface AuthErrorSignal {
+  accountId: string;
+  provider: ProviderKind;
+  httpStatus?: number;
+  code?: string;
+  message: string;
+  modelId?: string;
+  retryAfterMs?: number;
+  resetsAt?: string;
+  windowKind?: QuotaWindowKind;
+}
+
+export interface FailoverAction {
+  errorClass: ErrorClass;
+  nextAccountState: AccountHealthState;
+  action:
+    | "failover_immediately"
+    | "refresh_then_failover"
+    | "reroute_other_provider"
+    | "reroute_capable_model"
+    | "compact_or_fail_fast";
+  consumesTaskAttempt: boolean;
+  cooldownUntil?: string;
+  operatorAlert?: string;
+  summary: string;
+}
+
+export interface HandoffCheckpoint {
+  checkpointId: string;
+  createdAt: string;
+  taskId: string;
+  fromAccountId: string;
+  fromModelId: string;
+  reason: ErrorClass;
+  worktreePath?: string;
+  headSha?: string;
+  modifiedFiles: string[];
+  verifiedAssertions: string[];
+  failingAssertions: string[];
+  remainingSteps: string[];
+  resumeBrief: string;
+}
+
+export type SandboxTier =
+  | "tier0_worktree"
+  | "tier1_container"
+  | "tier2_microvm"
+  | "tier3_browser_vm"
+  | "tier4_mobile_pool"
+  | "tier5_creative_gpu";
+
+export interface QaEvidenceSpec {
+  captureVideo: boolean;
+  captureHar: boolean;
+  captureConsole: boolean;
+  captureA11yAudit: boolean;
+  captureVisualDiffs: boolean;
+  captureSensoryReview: boolean;
+  heldOutChecksReadOnly: boolean;
+  multiPersonaContexts: string[];
+}
+
+export interface SandboxLaunchSpec {
+  tier: SandboxTier;
+  driver:
+    | "git_worktree"
+    | "oci_rootless_container"
+    | "microvm_snapshot"
+    | "browser_qa_vm"
+    | "mobile_device_pool"
+    | "creative_gpu_worker";
+  readOnlyRootFs: boolean;
+  networkMode: "none" | "broker_socket_only" | "private_sut_bridge" | "scoped_allowlist";
+  scrubHostEnv: boolean;
+  mountVaultCredentials: false;
+  proxySocketPath: string;
+  memoryLimitMb: number;
+  cpuLimitCores: number;
+  timeoutSec: number;
+  humanTakeoverEnabled: boolean;
+  services: string[];
+  qaEvidence: QaEvidenceSpec;
+  notes: string[];
+}
+
+export interface HostCapabilities {
+  platform: string;
+  arch: string;
+  nodeVersion: string;
+  runtimes: {
+    docker: boolean;
+    colima: boolean;
+    podman: boolean;
+    firecracker: boolean;
+    tart: boolean;
+    xcodeSimctl: boolean;
+    androidAdb: boolean;
+    playwright: boolean;
+    ffmpeg: boolean;
+    blender: boolean;
+  };
+  clis: {
+    codex: boolean;
+    claude: boolean;
+    gemini: boolean;
+    ollama: boolean;
+  };
+  supportedTiers: SandboxTier[];
+}
+
+export type WorkflowPackId =
+  | "backend-cicd"
+  | "web-human-qa"
+  | "mobile-app-qa"
+  | "creative-content-pipeline"
+  | "research-quant-lab"
+  | "ops-preflight-verify";
+
+export interface WorkflowStageTemplate {
+  id: string;
+  title: string;
+  description: string;
+  taskClass: TaskClass;
+  weight: TaskWeight;
+  sandboxTier: SandboxTier;
+  dependsOn: string[];
+  requiredCapabilities?: ModelCapability[];
+  crossFamilyReviewOf?: string;
+  requiresHumanApproval?: boolean;
+  services?: string[];
+  multiPersonaContexts?: string[];
+}
+
+export interface WorkflowPack {
+  id: WorkflowPackId;
+  name: string;
+  tagline: string;
+  description: string;
+  keywords: string[];
+  defaultPreset: RoutingPreset;
+  stages: WorkflowStageTemplate[];
+}
+
+export interface ComposedNode {
+  id: string;
+  title: string;
+  description: string;
+  taskClass: TaskClass;
+  weight: TaskWeight;
+  dependsOn: string[];
+  crossFamilyReviewOf?: string;
+  requiresHumanApproval: boolean;
+  routing: RoutingDecision;
+  sandbox: SandboxLaunchSpec;
+}
+
+export interface PoolInventory {
+  connectedAccounts: number;
+  dispatchableAccounts: number;
+  providers: ProviderKind[];
+  modelFamilies: ModelFamily[];
+  models: string[];
+  hasCrossFamilyDiversity: boolean;
+  hasMultimodalVision: boolean;
+  hasMultimodalVideoAudio: boolean;
+  advisories: string[];
+}
+
+export interface ComposedPlan {
+  planId: string;
+  createdAt: string;
+  goal: string;
+  packId: WorkflowPackId;
+  packName: string;
+  preset: RoutingPreset;
+  inventory: PoolInventory;
+  nodes: ComposedNode[];
+  advisories: string[];
+}
+
+export interface EmpiricalObservation {
+  modelId: string;
+  taskClass: TaskClass;
+  successes: number;
+  trials: number;
+  updatedAt: string;
+}
+
+export interface AuditEntry {
+  timestamp: string;
+  kind: "route" | "failover" | "compose" | "auth_transition" | "replan";
+  summary: string;
+  payload: Record<string, unknown>;
+}

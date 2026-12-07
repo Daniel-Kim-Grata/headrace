@@ -1,0 +1,20 @@
+{
+  "name": "@headrace/gateway",
+  "version": "0.1.0",
+  "description": "Local-first OpenAI-compatible routing gateway, control-plane API, and interactive reservoir dashboard for Headrace.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@headrace/core": "0.1.0",
+    "@headrace/adapters": "0.1.0"
+  },
+  "files": ["dist"]
+}

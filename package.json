@@ -1,0 +1,30 @@
+{
+  "name": "headrace",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Pool AI subscriptions and API quotas, route by reset-window urgency and live benchmarks, and execute multi-agent workflows in workload-matched QA and runtime sandboxes.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "tsc -b packages/core packages/adapters packages/gateway packages/cli",
+    "typecheck": "tsc -b --noEmit packages/core packages/adapters packages/gateway packages/cli",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "lint": "biome check packages",
+    "format": "biome format --write packages",
+    "headrace": "node packages/cli/dist/bin.js",
+    "clean": "rm -rf packages/*/dist packages/*/tsconfig.tsbuildinfo"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^1.9.4",
+    "@types/node": "^22.10.2",
+    "typescript": "^5.7.3",
+    "vitest": "^5.1.2"
+  }
+}

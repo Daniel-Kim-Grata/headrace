@@ -1,0 +1,24 @@
+{
+  "name": "@headrace/cli",
+  "version": "0.1.0",
+  "description": "CLI for inspecting AI subscription pools, simulating reset-urgency routing, running Auto-Composer, and launching the Headrace gateway.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "headrace": "./dist/bin.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@headrace/core": "0.1.0",
+    "@headrace/adapters": "0.1.0",
+    "@headrace/gateway": "0.1.0"
+  },
+  "files": ["dist"]
+}
