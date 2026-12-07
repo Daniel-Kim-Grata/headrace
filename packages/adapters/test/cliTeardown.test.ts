@@ -175,8 +175,9 @@ describe("Codex completion tool lockdown", () => {
         expect(baseline).toMatch(/### `view_image`/);
         const locked = render(disableArgs);
         expect(locked).not.toMatch(hostReadToolPattern);
-        // The adapter's private HOME keeps host dotfiles (e.g. ~/.agents/skills) and the host
-        // home path out of prompts sent to pooled accounts.
+        // The adapter's private HOME keeps host dotfiles (e.g. ~/.agents/skills) out of prompts
+        // sent to pooled accounts. CODEX_HOME is under os.tmpdir() here, so any host-home path in
+        // the render can only come from the host HOME leaking through.
         expect(locked).not.toContain(os.homedir());
       } finally {
         fs.rmSync(home, { recursive: true, force: true });
