@@ -61,12 +61,16 @@ export interface ModelSpec {
 
 export type TrustTier = "public" | "private" | "regulated";
 
+export type AdapterKind = "openai_compat" | "codex_cli" | "claude_cli" | "gemini_cli" | "mock";
+
 export interface AccountRecord {
   id: string;
   label: string;
   provider: ProviderKind;
   planName: string;
   billingKind: AccountBillingKind;
+  /** Optional explicit runtime adapter kind. */
+  adapterKind?: AdapterKind;
   /** Isolated credential home directory name under $HEADRACE_HOME/vault/accounts/<id>. */
   vaultDir?: string;
   /** Optional API base URL for OpenAI-compatible or local providers. */
@@ -432,6 +436,32 @@ export interface EmpiricalObservation {
   successes: number;
   trials: number;
   updatedAt: string;
+}
+
+export type StalledStopReason =
+  | "rate_limit_burst"
+  | "rate_limit_weekly"
+  | "auth_expired"
+  | "needs_human"
+  | "normal";
+
+export interface StalledSessionRecord {
+  sessionId: string;
+  tool: "claude" | "codex";
+  cwd?: string;
+  lastActivityAt: string;
+  stopReason: StalledStopReason;
+  resetsAt?: string;
+  detail: string;
+  recommendedAccountId?: string;
+  recommendedModelId?: string;
+  handoffCommand?: string;
+}
+
+export interface RadarReport {
+  scannedAt: string;
+  scannedFiles: number;
+  stalledSessions: StalledSessionRecord[];
 }
 
 export interface AuditEntry {

@@ -8,6 +8,7 @@ import type {
   HandoffCheckpoint,
   ProviderKind,
 } from "./types.js";
+import { withVaultLock } from "./vaultLock.js";
 
 const MIN_COOLDOWN_MS = 1_000;
 const MAX_COOLDOWN_MS = 30 * 24 * 60 * 60 * 1000;
@@ -189,13 +190,23 @@ const PRESERVE_ON_REFRESH_STATES: ReadonlySet<AccountHealthState> = new Set([
   "degraded",
 ]);
 
+export interface AuthBrokerOptions {
+  /** Optional cross-process lock directory (e.g. ~/.headrace/vault/locks). */
+  lockDir?: string;
+}
+
 /**
  * Single-writer host-side Auth Broker and 7-state Account Health FSM.
  */
 export class AuthBroker {
+  private readonly lockDir?: string;
   private readonly inFlightRefreshes = new Map<string, Promise<RefreshResult>>();
   private readonly counters = new Map<string, AccountRuntimeCounters>();
   private readonly providerOutages = new Map<ProviderKind, ProviderOutageEvent[]>();
+
+  constructor(options: AuthBrokerOptions = {}) {
+    this.lockDir = options.lockDir;
+  }
 
   private getCounters(accountId: string): AccountRuntimeCounters {
     let entry = this.counters.get(accountId);
@@ -224,7 +235,9 @@ export class AuthBroker {
     account.health = "auth_refreshing";
 
     const promise = Promise.resolve()
-      .then(() => refreshFn())
+      .then(() =>
+        this.lockDir ? withVaultLock(this.lockDir, account.id, () => refreshFn()) : refreshFn(),
+      )
       .then((result): RefreshResult => {
         const currentState = account.health;
         if (result.refreshed) {

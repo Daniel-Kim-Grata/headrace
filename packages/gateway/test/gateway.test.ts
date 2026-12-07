@@ -255,4 +255,83 @@ describe("Headrace local HTTP gateway & automatic failover", () => {
     expect(res.headers.get("x-headrace-account")).not.toBe(badAcc.id);
     expect(badAcc.health).toBe("auth_expired");
   });
+
+  it("supports Anthropic /v1/messages with content blocks, x-api-key auth, failover, and sanitized /api/radar", async () => {
+    tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-anthropic-"));
+    const radarDir = path.join(tmpHome, "fake-claude-sessions");
+    fs.mkdirSync(radarDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(radarDir, "stalled-1.jsonl"),
+      `${JSON.stringify({ cwd: "/Users/secret/private-repo", type: "rate_limit_event", message: "hit your limit 429" })}\n`,
+    );
+
+    const accounts = createDemoPool(NOW).map((a) => ({ ...a, minPacingMs: 0 }));
+    const mock = new MockProviderAdapter();
+    mock.injectFault("codex-pro-2", {
+      provider: "openai",
+      httpStatus: 429,
+      message: "5h limit reached",
+    });
+
+    gw = await startGateway({
+      port: 0,
+      headraceHome: tmpHome,
+      accounts,
+      adapters: new AdapterRegistry([mock]),
+      authToken: "secret-gw-token",
+      radarScanRoots: [{ tool: "claude", dir: radarDir }],
+      nowMs: () => NOW,
+    });
+
+    // Missing token -> 401
+    const unauth = await fetch(`${gw.url}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "auto",
+        max_tokens: 256,
+        messages: [{ role: "user", content: "hello" }],
+      }),
+    });
+    expect(unauth.status).toBe(401);
+
+    // Valid x-api-key + Anthropic content blocks -> 200 with failover
+    const ok = await fetch(`${gw.url}/v1/messages`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-api-key": "secret-gw-token",
+        "x-headrace-task-class": "backend_implementation",
+      },
+      body: JSON.stringify({
+        model: "auto",
+        max_tokens: 256,
+        system: "Be concise.",
+        messages: [{ role: "user", content: [{ type: "text", text: "Fix webhook lock" }] }],
+      }),
+    });
+    expect(ok.status).toBe(200);
+    const body = (await ok.json()) as {
+      type: string;
+      role: string;
+      content: Array<{ type: string; text: string }>;
+      usage: { input_tokens: number; output_tokens: number };
+    };
+    expect(body.type).toBe("message");
+    expect(body.role).toBe("assistant");
+    expect(body.content[0]?.type).toBe("text");
+    expect(body.usage.input_tokens).toBeGreaterThan(0);
+    expect(ok.headers.get("x-headrace-attempts")).toBe("2");
+
+    // /api/radar exposes basename only (never full /Users/... path)
+    const radarRes = await fetch(`${gw.url}/api/radar`, {
+      headers: { authorization: "Bearer secret-gw-token" },
+    });
+    expect(radarRes.status).toBe(200);
+    const radar = (await radarRes.json()) as {
+      stalledSessions: Array<{ sessionId: string; cwd?: string }>;
+    };
+    expect(radar.stalledSessions[0]?.sessionId).toBe("stalled-1");
+    expect(radar.stalledSessions[0]?.cwd).toBe("private-repo");
+  });
 });

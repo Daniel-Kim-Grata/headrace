@@ -1,0 +1,232 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnCliProcess } from "@headrace/adapters";
+import { buildSandboxLaunchSpec, resolveHeadraceHome } from "@headrace/core";
+import {
+  type QaEvidenceManifest,
+  type VerificationVerdict,
+  writeEvidencePack,
+} from "./evidencePack.js";
+
+export interface ContainerRunOptions {
+  /** Container runtime binary (default "docker", supports "podman"). */
+  runtimeBinary?: string;
+  /** Container image reference (e.g. "node:22-alpine"). */
+  image: string;
+  /** Host checkout directory mounted read-only at /workspace. */
+  checkoutDir: string;
+  /** Optional held-out assertions directory mounted read-only at /heldout. */
+  heldOutDir?: string;
+  /** Command argv executed inside the container (never shell-interpolated). */
+  command: string[];
+  commitSha?: string;
+  headraceHome?: string;
+  timeoutSec?: number;
+  memoryLimitMb?: number;
+  cpuLimitCores?: number;
+  signal?: AbortSignal;
+}
+
+export interface SandboxExecutionResult {
+  verdict: VerificationVerdict;
+  exitCode: number | null;
+  durationMs: number;
+  stdout: string;
+  stderr: string;
+  packDir: string;
+  manifestPath: string;
+  manifest: QaEvidenceManifest;
+}
+
+function realpathOrResolved(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    const parent = path.dirname(resolved);
+    if (parent !== resolved) {
+      try {
+        return path.join(fs.realpathSync(parent), path.basename(resolved));
+      } catch {
+        return resolved;
+      }
+    }
+    return resolved;
+  }
+}
+
+function assertSafeMountPath(rawPath: string, headraceHome?: string): string {
+  const resolved = path.resolve(rawPath);
+  const stat = fs.lstatSync(resolved);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`Mount path must be a non-symlink directory: ${resolved}`);
+  }
+
+  const real = fs.realpathSync(resolved);
+  const home = realpathOrResolved(os.homedir());
+  const vaultRoot = realpathOrResolved(path.join(resolveHeadraceHome(headraceHome), "vault"));
+  const forbiddenRoots = [
+    vaultRoot,
+    realpathOrResolved(path.join(home, ".ssh")),
+    realpathOrResolved(path.join(home, ".aws")),
+    realpathOrResolved(path.join(home, ".claude")),
+    realpathOrResolved(path.join(home, ".codex")),
+    realpathOrResolved(path.join(home, ".gnupg")),
+  ];
+
+  for (const forbidden of forbiddenRoots) {
+    if (
+      real === forbidden ||
+      real.startsWith(`${forbidden}${path.sep}`) ||
+      forbidden.startsWith(`${real}${path.sep}`)
+    ) {
+      throw new Error(`Refusing to mount sensitive credential directory into sandbox: ${real}`);
+    }
+  }
+  return real;
+}
+
+export function assertSafeContainerImage(image: string): string {
+  const trimmed = image.trim();
+  if (!trimmed || trimmed.startsWith("-") || /\s/.test(trimmed)) {
+    throw new Error(`Invalid container image reference: '${image}'`);
+  }
+  return trimmed;
+}
+
+/**
+ * Compiles hardened Tier 1 rootless OCI container flags enforcing:
+ * - --network=none
+ * - --read-only rootfs with bounded noexec/nosuid /tmp
+ * - --cap-drop=ALL and --security-opt=no-new-privileges
+ * - unprivileged UID/GID 65534:65534
+ * - PID, memory, and CPU cgroup limits
+ * - read-only workspace and optional read-only held-out assertions mount
+ */
+export function buildContainerArgs(options: ContainerRunOptions): string[] {
+  if (!Array.isArray(options.command) || options.command.length === 0) {
+    throw new Error("Container verification requires a non-empty command array.");
+  }
+
+  const spec = buildSandboxLaunchSpec("tier1_container", {
+    headraceHome: options.headraceHome,
+    timeoutSec: options.timeoutSec,
+  });
+
+  const image = assertSafeContainerImage(options.image);
+  const checkoutReal = assertSafeMountPath(options.checkoutDir, options.headraceHome);
+  const memMb = options.memoryLimitMb ?? spec.memoryLimitMb;
+  const cpus = options.cpuLimitCores ?? spec.cpuLimitCores;
+
+  const args = [
+    "run",
+    "--rm",
+    "--init",
+    "--network=none",
+    "--read-only",
+    "--cap-drop=ALL",
+    "--security-opt=no-new-privileges",
+    "--user",
+    "65534:65534",
+    "--pids-limit=256",
+    `--memory=${memMb}m`,
+    `--cpus=${cpus}`,
+    "--tmpfs",
+    "/tmp:rw,noexec,nosuid,size=256m",
+    "-v",
+    `${checkoutReal}:/workspace:ro`,
+    "-w",
+    "/workspace",
+  ];
+
+  if (options.heldOutDir) {
+    const heldOutReal = assertSafeMountPath(options.heldOutDir, options.headraceHome);
+    args.push("-v", `${heldOutReal}:/heldout:ro`);
+  }
+
+  args.push(image, ...options.command);
+  return args;
+}
+
+/**
+ * Executes a candidate verification command inside a hermetic Tier 1 OCI container
+ * and writes a SHA-256 signed QA Evidence Pack.
+ *
+ * Strictly separates container infrastructure failures (`infra_error`, e.g. Docker
+ * daemon stopped or exit code 125) from candidate test failures (`failed`).
+ */
+export async function runContainerVerification(
+  options: ContainerRunOptions,
+): Promise<SandboxExecutionResult> {
+  const binary = options.runtimeBinary ?? "docker";
+  const timeoutSec = options.timeoutSec ?? 600;
+  const args = buildContainerArgs(options);
+  const startedAt = Date.now();
+
+  let exitCode: number | null = null;
+  let stdout = "";
+  let stderr = "";
+  let verdict: VerificationVerdict = "infra_error";
+
+  try {
+    const proc = await spawnCliProcess({
+      binary,
+      args,
+      env: {
+        PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+        HOME: process.env.HOME ?? os.homedir(),
+        TMPDIR: process.env.TMPDIR ?? os.tmpdir(),
+        ...(process.env.DOCKER_HOST ? { DOCKER_HOST: process.env.DOCKER_HOST } : {}),
+      },
+      timeoutMs: timeoutSec * 1000,
+      signal: options.signal,
+    });
+
+    exitCode = proc.exitCode;
+    stdout = proc.stdout;
+    stderr = proc.stderr;
+
+    if (proc.timedOut) {
+      verdict = "timed_out";
+    } else if (proc.aborted) {
+      verdict = "infra_error";
+    } else if (proc.exitCode === 0) {
+      verdict = "passed";
+    } else if (
+      proc.exitCode === 125 ||
+      proc.stderr.toLowerCase().includes("cannot connect to the docker daemon") ||
+      proc.stderr.toLowerCase().includes("is the docker daemon running")
+    ) {
+      verdict = "infra_error";
+    } else {
+      verdict = "failed";
+    }
+  } catch (err) {
+    stderr = err instanceof Error ? err.message : String(err);
+    verdict = "infra_error";
+  }
+
+  const durationMs = Date.now() - startedAt;
+  const pack = writeEvidencePack({
+    headraceHome: options.headraceHome,
+    commitSha: options.commitSha,
+    sandboxTier: "tier1_container",
+    driver: "oci_rootless_container",
+    verdict,
+    exitCode,
+    durationMs,
+    command: [binary, ...args],
+    stdout,
+    stderr,
+  });
+
+  return {
+    verdict,
+    exitCode,
+    durationMs,
+    stdout,
+    stderr,
+    ...pack,
+  };
+}

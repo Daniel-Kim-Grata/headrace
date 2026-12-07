@@ -1,0 +1,39 @@
+# Changelog
+
+All notable changes to Headrace are documented in this file.
+
+## [0.2.0] - 2026-12-07
+
+### Added
+- **Isolated-Vault Subscription CLI Adapters (`@headrace/adapters`)**:
+  - `CodexCliAdapter` (`codex exec --json` + zero-burn `codex app-server` `account/rateLimits/read` quota probe) isolated in `$HEADRACE_HOME/vault/accounts/<id>/codex` (`0700`).
+  - `ClaudeCliAdapter` (`claude -p --output-format json` + zero-burn `claude auth status --json` probe) isolated in `$HEADRACE_HOME/vault/accounts/<id>/claude` (`0700`).
+  - `GeminiCliAdapter` (`gemini --output-format json`) isolated in `$HEADRACE_HOME/vault/accounts/<id>/gemini` (`0700`).
+  - Scrubbed subprocess environments that strip ambient host API keys and cloud secrets.
+- **Cross-Process Vault Locks & Active Request Pacing (`@headrace/core`)**:
+  - `acquireVaultLock` / `withVaultLock` (`O_CREAT | O_EXCL | O_NOFOLLOW` advisory lockfiles with owner-token verification and dead-PID stale reclamation), wired into `AuthBroker.refreshAccount()`.
+  - `RequestPacer` enforcing per-account `minPacingMs` across concurrent requests in both the gateway and live DAG runner.
+- **Execution & Human-Grade QA Sandboxes Package (`@headrace/sandboxes`)**:
+  - `writeEvidencePack` / `verifyEvidencePack`: SHA-256-indexed, tamper-detectable QA Evidence Packs (`manifest.json`, `console.ndjson`, custom artifacts).
+  - `runContainerVerification` / `buildContainerArgs`: Tier 1 rootless OCI container runner (`--network=none`, `--read-only`, `--cap-drop=ALL`, `no-new-privileges`, UID `65534:65534`, credential-directory mount blocking, strict `infra_error` vs `failed` classification).
+  - `runWorktreeCheck`: Tier 0 scrubbed worktree runner with isolated temporary `$HOME`.
+  - Zero-shell-interpolation QA command compilers for Tier 3 Playwright, Tier 4 Mobile Maestro (iOS/Android), and Tier 5 Creative FFmpeg sensory storyboards.
+  - `executeComposedPlan`: Live Auto-Composer DAG runner with dynamic mid-DAG `replanRemainingNodes`, SHA-256 digest-bound human approval gates, and online Bayesian benchmark recalibration.
+- **Cross-Tool Session Radar (`@headrace/core`, `@headrace/gateway`, `@headrace/cli`)**:
+  - `scanStalledSessions` + `headrace radar` + `GET /api/radar`: read-only scan of recent Claude Code & Codex session tails to detect `429` burst/weekly caps or `auth_expired` stalls and recommend expiring surplus pool handoffs.
+- **Anthropic Messages API Gateway Compatibility (`@headrace/gateway`)**:
+  - `POST /v1/messages` supporting Anthropic SDKs and Claude Code (`ANTHROPIC_BASE_URL`) alongside OpenAI `POST /v1/chat/completions`, sharing the same spillover router, failover FSM, ZDR gates, pacing, and audit ledger.
+- **New CLI Commands (`@headrace/cli`)**:
+  - `headrace pool add`, `headrace pool probe`, `headrace radar`, `headrace verify`.
+
+### Changed
+- Relicensed project to **Apache License 2.0** (with `NOTICE`) for explicit patent grant, patent retaliation protection, and trademark protection suitable for enterprise and open-source adoption.
+
+## [0.1.0] - 2026-12-06
+
+### Added
+- Initial release of `@headrace/core`, `@headrace/adapters`, `@headrace/gateway`, and `@headrace/cli`.
+- Multi-horizon reset-urgency and spillover-prevention routing engine with 4 presets, prompt-cache stickiness, ZDR/regulated trust gates, and online empirical recalibration.
+- 7-state `AuthBroker` FSM, single-flight refresh lock, typed error classifier, provider outage dampening, and mid-task Handoff Checkpoints.
+- Auto-Composer DAG planner, 6 built-in Workflow Packs, Tier 0–5 sandbox spec compiler, host capability doctor, hardened loopback OpenAI gateway, and dark-mode Reservoir Dashboard.
+- Six architectural design RFCs in `docs/`.

@@ -101,6 +101,7 @@ export class HeadraceStore {
   readonly observationsPath: string;
   readonly auditPath: string;
   readonly vaultDir: string;
+  readonly locksDir: string;
 
   constructor(headraceHome?: string) {
     this.homeDir = resolveHeadraceHome(headraceHome);
@@ -108,6 +109,7 @@ export class HeadraceStore {
     this.observationsPath = path.join(this.homeDir, "eval-overrides.json");
     this.auditPath = path.join(this.homeDir, "state", "audit.ndjson");
     this.vaultDir = path.join(this.homeDir, "vault", "accounts");
+    this.locksDir = path.join(this.homeDir, "vault", "locks");
   }
 
   initDirs(): void {
@@ -116,6 +118,7 @@ export class HeadraceStore {
     ensurePrivateDir(path.join(this.homeDir, "run"));
     ensurePrivateDir(path.join(this.homeDir, "vault"));
     ensurePrivateDir(this.vaultDir);
+    ensurePrivateDir(this.locksDir);
     ensurePrivateDir(path.join(this.homeDir, "artifacts"));
   }
 

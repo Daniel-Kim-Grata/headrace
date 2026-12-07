@@ -31,6 +31,8 @@ export type AdapterExecutionResult =
   | { ok: true; response: CompletionResponse }
   | { ok: false; error: AuthErrorSignal };
 
+export type QuotaProbeResult = { ok: true; quota: QuotaSnapshot } | { ok: false; error: string };
+
 export interface ProviderAdapter {
   readonly name: string;
   supports(account: AccountRecord): boolean;
@@ -39,4 +41,5 @@ export interface ProviderAdapter {
     request: CompletionRequest,
     signal?: AbortSignal,
   ): Promise<AdapterExecutionResult>;
+  probeQuota?(account: AccountRecord, timeoutMs?: number): Promise<QuotaProbeResult>;
 }

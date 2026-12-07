@@ -116,4 +116,61 @@ describe("headrace CLI", () => {
     expect(unknownFlag.code).toBe(1);
     expect(unknownFlag.stderr).toContain("Unknown flag");
   });
+
+  it("supports pool add and Tier 0 verify emitting a verified SHA-256 QA Evidence Pack", async () => {
+    tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-cli-v02-"));
+    const run = async (args: string[]) => {
+      const out: string[] = [];
+      const err: string[] = [];
+      const code = await runCli([...args, "--home", tmpHome], {
+        stdout: (line) => out.push(line),
+        stderr: (line) => err.push(line),
+      });
+      return { code, stdout: out.join("\n"), stderr: err.join("\n") };
+    };
+
+    const added = await run([
+      "pool",
+      "add",
+      "--id",
+      "my-codex",
+      "--provider",
+      "openai",
+      "--adapter",
+      "codex_cli",
+      "--models",
+      "gpt-5.3-codex,gpt-5.4",
+      "--json",
+    ]);
+    expect(added.code).toBe(0);
+    const addedJson = JSON.parse(added.stdout) as {
+      added: { id: string; zeroDataRetention: boolean };
+    };
+    expect(addedJson.added.id).toBe("my-codex");
+    expect(addedJson.added.zeroDataRetention).toBe(false);
+
+    const out: string[] = [];
+    const err: string[] = [];
+    const verifyCode = await runCli(
+      [
+        "verify",
+        "--tier",
+        "0",
+        "--cwd",
+        tmpHome,
+        "--home",
+        tmpHome,
+        "--json",
+        "--",
+        process.execPath,
+        "-e",
+        "console.log('evidence-ok')",
+      ],
+      { stdout: (l) => out.push(l), stderr: (l) => err.push(l) },
+    );
+    expect(verifyCode).toBe(0);
+    const verified = JSON.parse(out.join("\n")) as { verdict: string; evidenceValid: boolean };
+    expect(verified.verdict).toBe("passed");
+    expect(verified.evidenceValid).toBe(true);
+  });
 });

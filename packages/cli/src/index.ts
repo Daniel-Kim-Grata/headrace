@@ -1,6 +1,10 @@
+import { AdapterRegistry } from "@headrace/adapters";
 import {
+  type AccountBillingKind,
   type AccountRecord,
+  type AdapterKind,
   HeadraceStore,
+  type ProviderKind,
   type RoutingPreset,
   type TaskClass,
   type TaskWeight,
@@ -13,9 +17,15 @@ import {
   listWorkflowPacks,
   probeHostCapabilities,
   routeTask,
+  scanStalledSessions,
   summarizePoolSpillover,
 } from "@headrace/core";
 import { startGateway } from "@headrace/gateway";
+import {
+  runContainerVerification,
+  runWorktreeCheck,
+  verifyEvidencePack,
+} from "@headrace/sandboxes";
 
 export interface CliIo {
   stdout: (line: string) => void;
@@ -38,6 +48,19 @@ const VALUE_FLAGS = new Set([
   "port",
   "host",
   "auth-token",
+  "id",
+  "label",
+  "provider",
+  "adapter",
+  "plan",
+  "models",
+  "base-url",
+  "api-key-env",
+  "tier",
+  "image",
+  "cwd",
+  "heldout",
+  "commit",
 ]);
 
 const VALID_TASK_CLASSES = new Set<TaskClass>([
@@ -63,27 +86,41 @@ const VALID_PRESETS = new Set<RoutingPreset>([
 
 const VALID_WEIGHTS = new Set<TaskWeight>(["light", "medium", "heavy"]);
 const VALID_TRUST_TIERS = new Set<TrustTier>(["public", "private", "regulated"]);
+const VALID_PROVIDERS = new Set<ProviderKind>([
+  "openai",
+  "anthropic",
+  "google",
+  "openrouter",
+  "local",
+  "custom",
+]);
+const VALID_ADAPTERS = new Set<AdapterKind>([
+  "openai_compat",
+  "codex_cli",
+  "claude_cli",
+  "gemini_cli",
+  "mock",
+]);
 
 export interface ParsedArgs {
   positionals: string[];
+  afterDoubleDash: string[];
   flags: Record<string, string | boolean>;
   error?: string;
 }
 
 /**
  * Strict schema-aware CLI argument parser.
- * Explicitly separates boolean flags (e.g. --zero-retention, --json, --help)
- * from string value flags so boolean flags never swallow positional prompts
- * and invalid/unknown flags fail closed.
  */
 export function parseArgs(argv: string[]): ParsedArgs {
   const positionals: string[] = [];
+  const afterDoubleDash: string[] = [];
   const flags: Record<string, string | boolean> = {};
 
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i] ?? "";
     if (token === "--") {
-      positionals.push(...argv.slice(i + 1));
+      afterDoubleDash.push(...argv.slice(i + 1));
       break;
     }
     if (!token.startsWith("--")) {
@@ -97,15 +134,14 @@ export function parseArgs(argv: string[]): ParsedArgs {
     const inlineValue = eqIdx !== -1 ? stripped.slice(eqIdx + 1) : undefined;
 
     if (BOOLEAN_FLAGS.has(name)) {
-      if (inlineValue === undefined) {
-        flags[name] = true;
-      } else if (inlineValue === "true") {
+      if (inlineValue === undefined || inlineValue === "true") {
         flags[name] = true;
       } else if (inlineValue === "false") {
         flags[name] = false;
       } else {
         return {
           positionals,
+          afterDoubleDash,
           flags,
           error: `Flag '--${name}' expects a boolean ('true' or 'false'), got '${inlineValue}'.`,
         };
@@ -116,14 +152,19 @@ export function parseArgs(argv: string[]): ParsedArgs {
     if (VALUE_FLAGS.has(name)) {
       if (inlineValue !== undefined) {
         if (!inlineValue) {
-          return { positionals, flags, error: `Flag '--${name}' requires a non-empty value.` };
+          return {
+            positionals,
+            afterDoubleDash,
+            flags,
+            error: `Flag '--${name}' requires a non-empty value.`,
+          };
         }
         flags[name] = inlineValue;
         continue;
       }
       const next = argv[i + 1];
       if (!next || next.startsWith("--")) {
-        return { positionals, flags, error: `Flag '--${name}' requires a value.` };
+        return { positionals, afterDoubleDash, flags, error: `Flag '--${name}' requires a value.` };
       }
       flags[name] = next;
       i += 1;
@@ -132,12 +173,13 @@ export function parseArgs(argv: string[]): ParsedArgs {
 
     return {
       positionals,
+      afterDoubleDash,
       flags,
       error: `Unknown flag '--${name}'. Run 'headrace help' for usage.`,
     };
   }
 
-  return { positionals, flags };
+  return { positionals, afterDoubleDash, flags };
 }
 
 function validateEnumFlag<T extends string>(
@@ -179,14 +221,23 @@ function loadOrCreatePool(store: HeadraceStore, nowMs: number): AccountRecord[] 
 }
 
 function printHelp(io: CliIo): void {
-  io.stdout(`Headrace — Zero-Spillover AI Subscription Router & Auto-Composer
+  io.stdout(`Headrace v0.2.0 — Zero-Spillover AI Subscription Router, Auto-Composer & QA Sandboxes
 
 Usage:
   headrace pool demo [--home <dir>] [--json]
-      Write a realistic 5-account multi-subscription demo pool.
+      Write a realistic 5-account demo reservoir pool (synthetic mock accounts).
 
   headrace pool status [--home <dir>] [--json]
       Display connected reservoirs, reset countdowns, and spillover drain urgency.
+
+  headrace pool add --id <id> --provider <openai|anthropic|google|openrouter|local>
+                    --adapter <codex_cli|claude_cli|gemini_cli|openai_compat>
+                    --models <m1,m2> [--plan <name>] [--base-url <url>]
+                    [--api-key-env <ENV>] [--zero-retention] [--home <dir>] [--json]
+      Register a subscription CLI vault or API account into pool.json.
+
+  headrace pool probe [--home <dir>] [--json]
+      Run zero-burn CLI quota probes across configured accounts and refresh pool.json.
 
   headrace route "<task>" [--class <taskClass>] [--preset <preset>] [--weight light|medium|heavy]
                           [--trust public|private|regulated] [--zero-retention] [--json]
@@ -196,14 +247,23 @@ Usage:
                             [--zero-retention] [--json]
       Run Auto-Composer to generate a multi-model execution DAG + Tier 0-5 sandboxes.
 
+  headrace verify [--tier 0|1] [--cwd <dir>] [--image <oci-image>] [--heldout <dir>]
+                  [--commit <sha>] [--home <dir>] [--json] -- <command...>
+      Run a verification check in a Tier 0 scrubbed worktree or Tier 1 rootless OCI
+      container and emit a cryptographically verified SHA-256 QA Evidence Pack.
+
+  headrace radar [--home <dir>] [--json]
+      Scan local Claude Code & Codex sessions for rate-limit/auth stalls and generate
+      handoff recommendations onto healthy expiring surplus accounts.
+
   headrace workflows [--json]
-      List built-in Workflow Packs (Backend CI/CD, Web QA, Mobile QA, Creative Studio, Quant Lab, Ops).
+      List built-in Workflow Packs.
 
   headrace doctor [--json]
       Probe local container, MicroVM, mobile simulator, browser, media, and AI CLI runtimes.
 
   headrace serve [--port 7842] [--host 127.0.0.1] [--auth-token <token>] [--home <dir>]
-      Start the local OpenAI-compatible gateway (/v1/chat/completions) and Reservoir Dashboard.
+      Start the local OpenAI (/v1/chat/completions) + Anthropic (/v1/messages) gateway & Dashboard.
 `);
 }
 
@@ -214,7 +274,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
     return 1;
   }
 
-  const { positionals, flags } = parsed;
+  const { positionals, afterDoubleDash, flags } = parsed;
   const cmd = positionals[0];
   const asJson = flags.json === true;
   const homeOverride = typeof flags.home === "string" ? flags.home : undefined;
@@ -235,6 +295,139 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         io.stdout(JSON.stringify({ saved: store.poolPath, accounts: demo.length }, null, 2));
       } else {
         io.stdout(`Saved ${demo.length}-account demo reservoir pool to ${store.poolPath}`);
+      }
+      return 0;
+    }
+
+    if (sub === "add") {
+      const id = typeof flags.id === "string" ? flags.id.trim() : "";
+      if (!id || !/^[a-zA-Z0-9._-]+$/.test(id)) {
+        io.stderr("Flag '--id' is required and must match [a-zA-Z0-9._-]+.");
+        return 1;
+      }
+      const providerRes = validateEnumFlag(flags.provider, VALID_PROVIDERS, "provider", "openai");
+      if (!providerRes.ok) {
+        io.stderr(providerRes.error);
+        return 1;
+      }
+      const defaultAdapter: AdapterKind =
+        providerRes.value === "anthropic"
+          ? "claude_cli"
+          : providerRes.value === "google"
+            ? "gemini_cli"
+            : providerRes.value === "openai"
+              ? "codex_cli"
+              : "openai_compat";
+      const adapterRes = validateEnumFlag(flags.adapter, VALID_ADAPTERS, "adapter", defaultAdapter);
+      if (!adapterRes.ok) {
+        io.stderr(adapterRes.error);
+        return 1;
+      }
+      const modelsRaw = typeof flags.models === "string" ? flags.models : "";
+      const models = modelsRaw
+        .split(",")
+        .map((m) => m.trim())
+        .filter(Boolean);
+      if (models.length === 0) {
+        io.stderr("Flag '--models' is required (comma-separated model IDs).");
+        return 1;
+      }
+
+      const isCli =
+        adapterRes.value === "codex_cli" ||
+        adapterRes.value === "claude_cli" ||
+        adapterRes.value === "gemini_cli";
+      const billingKind: AccountBillingKind =
+        providerRes.value === "local" ? "local_free" : isCli ? "subscription" : "api_payg";
+      const zdr = flags["zero-retention"] === true;
+
+      const record: AccountRecord = {
+        id,
+        label: typeof flags.label === "string" ? flags.label : id,
+        provider: providerRes.value,
+        planName:
+          typeof flags.plan === "string"
+            ? flags.plan
+            : isCli
+              ? `${providerRes.value}-subscription`
+              : billingKind,
+        billingKind,
+        adapterKind: adapterRes.value,
+        vaultDir: isCli ? id : undefined,
+        baseUrl: typeof flags["base-url"] === "string" ? flags["base-url"] : undefined,
+        apiKeyEnvVar: typeof flags["api-key-env"] === "string" ? flags["api-key-env"] : undefined,
+        models,
+        maxConcurrency: 2,
+        activeTasks: 0,
+        minPacingMs: isCli ? 1200 : 0,
+        zeroDataRetention: zdr,
+        allowedTrustTiers: zdr ? ["public", "private", "regulated"] : ["public", "private"],
+        health: "healthy",
+        reliabilityScore: 0.98,
+        quota: {
+          capturedAt: new Date(nowMs).toISOString(),
+          source: isCli ? "cli_rpc" : "manual",
+          windows: [],
+        },
+      };
+
+      const pool = store.loadPool().filter((a) => a.id !== id);
+      pool.push(record);
+      store.savePool(pool);
+
+      if (asJson) {
+        io.stdout(JSON.stringify({ added: record, totalAccounts: pool.length }, null, 2));
+      } else {
+        io.stdout(
+          `Registered account '${record.id}' (${record.adapterKind}, models=${record.models.join(",")}, zdr=${String(record.zeroDataRetention)}) in ${store.poolPath}`,
+        );
+      }
+      return 0;
+    }
+
+    if (sub === "probe") {
+      const pool = store.loadPool();
+      if (pool.length === 0) {
+        io.stderr(
+          "No accounts configured in pool.json. Add accounts via 'headrace pool add' first.",
+        );
+        return 1;
+      }
+      const registry = new AdapterRegistry(undefined, { headraceHome: homeOverride });
+      const results: Array<{ accountId: string; ok: boolean; windows?: number; error?: string }> =
+        [];
+
+      for (const account of pool) {
+        try {
+          const probe = await registry.probeQuota(account);
+          if (probe.ok) {
+            if (probe.quota.windows.length > 0) {
+              account.quota = probe.quota;
+            }
+            results.push({ accountId: account.id, ok: true, windows: probe.quota.windows.length });
+          } else {
+            results.push({ accountId: account.id, ok: false, error: probe.error });
+          }
+        } catch (err) {
+          results.push({
+            accountId: account.id,
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+
+      store.savePool(pool);
+      if (asJson) {
+        io.stdout(JSON.stringify({ probedAt: new Date().toISOString(), results }, null, 2));
+      } else {
+        for (const r of results) {
+          io.stdout(
+            r.ok
+              ? `✓ ${r.accountId}: refreshed (${r.windows ?? 0} windows)`
+              : `· ${r.accountId}: ${r.error}`,
+          );
+        }
       }
       return 0;
     }
@@ -442,6 +635,99 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
     return 0;
   }
 
+  if (cmd === "verify") {
+    const tier = typeof flags.tier === "string" ? flags.tier : "0";
+    if (tier !== "0" && tier !== "1") {
+      io.stderr("Flag '--tier' for verify must be '0' (worktree) or '1' (rootless OCI container).");
+      return 1;
+    }
+    const checkCmd = afterDoubleDash.length > 0 ? afterDoubleDash : positionals.slice(1);
+    if (checkCmd.length === 0) {
+      io.stderr("Provide a command after '--': headrace verify --tier 0 -- npm test");
+      return 1;
+    }
+    const cwd = typeof flags.cwd === "string" ? flags.cwd : process.cwd();
+    const commitSha = typeof flags.commit === "string" ? flags.commit : undefined;
+
+    try {
+      const result =
+        tier === "1"
+          ? await runContainerVerification({
+              image: typeof flags.image === "string" ? flags.image : "node:22-alpine",
+              checkoutDir: cwd,
+              heldOutDir: typeof flags.heldout === "string" ? flags.heldout : undefined,
+              command: checkCmd,
+              commitSha,
+              headraceHome: homeOverride,
+            })
+          : await runWorktreeCheck({
+              cwd,
+              command: checkCmd,
+              commitSha,
+              headraceHome: homeOverride,
+            });
+
+      const verified = verifyEvidencePack(result.packDir);
+      if (asJson) {
+        io.stdout(
+          JSON.stringify(
+            {
+              verdict: result.verdict,
+              exitCode: result.exitCode,
+              durationMs: result.durationMs,
+              packDir: result.packDir,
+              evidenceValid: verified.valid,
+              manifest: result.manifest,
+            },
+            null,
+            2,
+          ),
+        );
+      } else {
+        io.stdout(
+          `Verification ${result.verdict.toUpperCase()} (tier=${tier}, exit=${String(result.exitCode)}, ${result.durationMs}ms)`,
+        );
+        io.stdout(
+          `  QA Evidence Pack: ${result.packDir} (SHA-256 verified=${String(verified.valid)})`,
+        );
+      }
+      return result.verdict === "passed" && verified.valid ? 0 : 1;
+    } catch (err) {
+      io.stderr(err instanceof Error ? err.message : String(err));
+      return 1;
+    }
+  }
+
+  if (cmd === "radar") {
+    const pool = loadOrCreatePool(store, nowMs);
+    const report = scanStalledSessions(pool, {
+      nowMs,
+      routerOptions: { observations: store.loadObservations() },
+    });
+
+    if (asJson) {
+      io.stdout(JSON.stringify(report, null, 2));
+      return 0;
+    }
+
+    io.stdout(
+      `HEADRACE SESSION RADAR (scanned ${report.scannedFiles} recent sessions; ${report.stalledSessions.length} stalled)`,
+    );
+    if (report.stalledSessions.length === 0) {
+      io.stdout("  No stalled Claude Code or Codex sessions detected.");
+      return 0;
+    }
+    for (const s of report.stalledSessions) {
+      io.stdout(`• [${s.tool}] ${s.sessionId} — ${s.stopReason} (${s.lastActivityAt})`);
+      if (s.cwd) io.stdout(`    Workspace: ${s.cwd}`);
+      io.stdout(`    Detail:    ${s.detail}`);
+      if (s.recommendedAccountId) {
+        io.stdout(`    Handoff:   ${s.recommendedAccountId} / ${s.recommendedModelId}`);
+      }
+    }
+    return 0;
+  }
+
   if (cmd === "workflows") {
     const packs = listWorkflowPacks();
     if (asJson) {
@@ -494,10 +780,12 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         authToken,
         headraceHome: homeOverride,
       });
-      io.stdout(`Headrace gateway listening on ${gw.url}`);
-      io.stdout(`  Dashboard:       ${gw.url}/`);
-      io.stdout(`  OpenAI Gateway:  ${gw.url}/v1/chat/completions`);
-      io.stdout(`  Pool Status API: ${gw.url}/api/pool/status`);
+      io.stdout(`Headrace gateway v0.2.0 listening on ${gw.url}`);
+      io.stdout(`  Dashboard:         ${gw.url}/`);
+      io.stdout(`  OpenAI Gateway:    ${gw.url}/v1/chat/completions`);
+      io.stdout(`  Anthropic Gateway: ${gw.url}/v1/messages`);
+      io.stdout(`  Pool Status API:   ${gw.url}/api/pool/status`);
+      io.stdout(`  Session Radar API: ${gw.url}/api/radar`);
       io.stdout("Press Ctrl+C to stop.");
 
       await new Promise<void>((resolve) => {

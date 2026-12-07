@@ -1,8 +1,8 @@
 {
   "name": "@headrace/adapters",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Provider adapters for Codex, Claude Code, Gemini, OpenAI-compatible APIs, local runtimes, and deterministic mock pools.",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -13,7 +13,7 @@
     }
   },
   "dependencies": {
-    "@headrace/core": "0.1.0"
+    "@headrace/core": "0.2.0"
   },
   "files": ["dist"]
 }

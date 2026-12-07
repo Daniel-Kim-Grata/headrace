@@ -1,19 +1,18 @@
 # Security Policy & Responsible Usage
 
-## Current v0.1 Security Controls (Implemented)
+## Current v0.2.0 Security Controls (Implemented)
 
-1. **Loopback-Only Gateway with DNS Rebinding & CSRF Guards**: `headrace serve` binds strictly to `127.0.0.1` by default, validates `Host`, `Origin`, and `Sec-Fetch-Site` headers on loopback requests, requires `Content-Type: application/json` on `POST` routes, sets strict `Content-Security-Policy` + `X-Frame-Options: DENY` headers on the dashboard, and refuses non-loopback binding unless an explicit Bearer token (`HEADRACE_GATEWAY_TOKEN` / `--auth-token`) is provided.
-2. **Hardened Local State Storage (`0700` / `0600`)**: `HeadraceStore` enforces `0700` directories and `0600` files under `$HEADRACE_HOME`, rejects symlinked paths (`O_NOFOLLOW`), uses exclusive atomic temp-file writes (`O_EXCL` + `fsync` + `rename`) with cleanup on error, and bounds `audit.ndjson` tail reads.
-3. **Fail-Closed Data Privacy & Zero-Retention Gates**: Workspaces or requests tagged `trustTier: "regulated"` or `requireZeroDataRetention: true` (`--zero-retention` / `X-Headrace-Zero-Retention: true`) refuse routing onto accounts without `zeroDataRetention: true`, and preserve those gates across mid-DAG replanning. Invalid explicit trust/privacy headers or CLI flags fail closed (`400` / exit `1`).
-4. **Upstream Transport Safety**: `OpenAICompatibleAdapter` reads API keys only from host environment variables (never inline in `pool.json`), enforces HTTPS (permitting `http://` strictly for loopback local models), rejects embedded URL credentials, disables redirects (`redirect: "error"`), and bounds upstream response reads.
-5. **Single-Flight Auth Refresh & Sandbox Planning**: `AuthBroker` serializes per-account refresh promises in-process to prevent refresh storms; `buildSandboxLaunchSpec()` compiles zero-credential Tier 0–5 specifications (`mountVaultCredentials: false`, `scrubHostEnv: true`).
+1. **Loopback-Only Gateway with DNS Rebinding & CSRF Guards**: `headrace serve` binds strictly to `127.0.0.1` by default, validates `Host`, `Origin`, and `Sec-Fetch-Site` headers on loopback requests, requires `Content-Type: application/json` on `POST` routes, sets strict `Content-Security-Policy` + `X-Frame-Options: DENY` headers on the dashboard, and refuses non-loopback binding unless an explicit auth token (`HEADRACE_GATEWAY_TOKEN` / `--auth-token`, checked via `timingSafeEqual` for both `Authorization: Bearer` and `x-api-key`) is provided.
+2. **Hardened Local State & Cross-Process Vault Locking (`0700` / `0600`)**: `HeadraceStore` enforces `0700` directories and `0600` files under `$HEADRACE_HOME`, rejects symlinked paths (`O_NOFOLLOW`), uses exclusive atomic temp-file writes (`O_EXCL` + `fsync` + `rename`) with cleanup on error, and bounds `audit.ndjson` tail reads. `AuthBroker` coordinates token refreshes across processes via `O_CREAT | O_EXCL | O_NOFOLLOW` lockfiles with owner-token verification and dead-PID stale reclamation.
+3. **Isolated CLI Vaults & Scrubbed Subprocess Environments**: `CodexCliAdapter`, `ClaudeCliAdapter`, and `GeminiCliAdapter` run each subscription account in its own `0700` vault home (`$HEADRACE_HOME/vault/accounts/<id>/{codex,claude,gemini}`), rejecting path traversal and symlinks, never modifying `~/.codex` / `~/.claude` / `~/.gemini`, and stripping host API keys and cloud secrets from subprocess environments.
+4. **Tier 0/1 Sandbox Isolation & Tamper-Evident QA Evidence Packs**: `runContainerVerification()` runs candidate checks in rootless OCI containers (`--network=none`, `--read-only`, `--cap-drop=ALL`, `no-new-privileges`, UID `65534:65534`, PID/RAM/CPU caps) and refuses to mount `$HEADRACE_HOME/vault`, `~/.ssh`, `~/.aws`, `~/.claude`, `~/.codex`, or `~/.gnupg`. `writeEvidencePack()` + `verifyEvidencePack()` SHA-256-hash every recorded artifact.
+5. **Fail-Closed Data Privacy & Zero-Retention Gates**: Workspaces or requests tagged `trustTier: "regulated"` or `requireZeroDataRetention: true` (`--zero-retention` / `X-Headrace-Zero-Retention: true`) refuse routing onto accounts without `zeroDataRetention: true`, and preserve those gates across mid-DAG replanning. Invalid explicit trust/privacy headers or CLI flags fail closed (`400` / exit `1`).
+6. **Upstream Transport Safety & Active Pacing**: `OpenAICompatibleAdapter` reads API keys only from host environment variables (never inline in `pool.json`), enforces HTTPS (permitting `http://` strictly for loopback local models), rejects embedded URL credentials, disables redirects (`redirect: "error"`), and bounds upstream response reads. `RequestPacer` enforces per-account `minPacingMs` spacing.
 
-## Planned Security Hardening (Roadmap v0.2+)
+## Planned Security Hardening (Roadmap v0.3+)
 
-- OS Keychain / SecretService envelope encryption at rest for isolated CLI credential vaults (`~/.headrace/vault/accounts/<id>`).
-- Cross-process exclusive file locks (`flock`) for multi-daemon refresh coordination.
-- Runtime execution drivers launching Firecracker/VZ MicroVMs, Browser QA VMs, and Mobile Simulator pools behind a live Unix-socket/vsock proxy.
-- Active request pacing enforcement (`minPacingMs`) and live CLI subscription daemon adapters (`codex`, `claude`, `gemini`).
+- OS Keychain / SecretService envelope encryption at rest for isolated CLI credential vaults.
+- Runtime execution drivers launching Firecracker/VZ MicroVMs (Tier 2), live Browser QA VMs (Tier 3), warm iOS Simulator / Android AVD pools (Tier 4), and GPU render workers (Tier 5) behind a live Unix-socket/vsock auth broker proxy.
 
 ## Responsible Usage & Provider Terms
 

@@ -164,7 +164,7 @@ export function renderDashboardHtml(): string {
       <h1>Headrace</h1>
       <span>Zero-Spillover AI Subscription Router &amp; Auto-Composer</span>
     </div>
-    <div class="pill" id="endpoint-pill">OpenAI Gateway: /v1/chat/completions</div>
+    <div class="pill" id="endpoint-pill">OpenAI /v1/chat/completions · Anthropic /v1/messages</div>
   </header>
 
   <main>

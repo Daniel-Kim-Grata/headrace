@@ -1,0 +1,182 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { type AccountRecord, createDemoPool } from "@headrace/core";
+import { afterEach, describe, expect, it } from "vitest";
+import { ClaudeCliAdapter, CodexCliAdapter, GeminiCliAdapter } from "../src/index.js";
+
+const NOW = Date.parse("2026-12-07T00:30:00.000Z");
+
+function writeExecutable(filePath: string, script: string): void {
+  fs.writeFileSync(filePath, `#!/usr/bin/env node\n${script}\n`, { mode: 0o755 });
+}
+
+describe("Isolated-vault Codex, Claude, and Gemini CLI adapters", () => {
+  let tmpDir = "";
+
+  afterEach(() => {
+    if (tmpDir) {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      tmpDir = "";
+    }
+    Reflect.deleteProperty(process.env, "OPENAI_API_KEY");
+    Reflect.deleteProperty(process.env, "ANTHROPIC_API_KEY");
+  });
+
+  it("runs CodexCliAdapter in an isolated 0700 CODEX_HOME, scrubs host keys, and probes quota via JSON-RPC", async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-codex-cli-"));
+    const homeDir = path.join(tmpDir, "home");
+    const fakeBin = path.join(tmpDir, "fake-codex.mjs");
+    process.env.OPENAI_API_KEY = "sk-host-secret-must-not-leak";
+
+    writeExecutable(
+      fakeBin,
+      `
+      const args = process.argv.slice(2);
+      if (args[0] === "app-server") {
+        let buf = "";
+        process.stdin.on("data", (chunk) => {
+          buf += chunk.toString("utf8");
+          const lines = buf.split("\\n");
+          buf = lines.pop() || "";
+          for (const line of lines) {
+            if (!line.trim()) continue;
+            const msg = JSON.parse(line);
+            if (msg.method === "initialize") {
+              console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { ok: true } }));
+            } else if (msg.method === "account/rateLimits/read") {
+              console.log(JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  rateLimits: {
+                    primary: { usedPercent: 15, windowDurationMins: 300, resetsAt: Math.floor((Date.now() + 3600000) / 1000) },
+                    secondary: { usedPercent: 5, windowDurationMins: 10080, resetsAt: Math.floor((Date.now() + 2 * 86400000) / 1000) }
+                  }
+                }
+              }));
+              process.exit(0);
+            }
+          }
+        });
+      } else {
+        if (process.env.OPENAI_API_KEY) {
+          console.error("SECRET LEAKED");
+          process.exit(1);
+        }
+        console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "codex_home=" + process.env.CODEX_HOME } }));
+        console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 20, output_tokens: 10 } }));
+      }
+      `,
+    );
+
+    const base = createDemoPool(NOW)[0];
+    if (!base) throw new Error("missing demo account");
+    const account: AccountRecord = {
+      ...base,
+      adapterKind: "codex_cli",
+      vaultDir: "codex-isolated",
+    };
+
+    const adapter = new CodexCliAdapter({ binary: fakeBin, headraceHome: homeDir });
+    expect(adapter.supports(account)).toBe(true);
+
+    const res = await adapter.complete(account, {
+      model: "gpt-5.3-codex",
+      messages: [{ role: "user", content: "hi" }],
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.response.content).toContain(
+        path.join("vault", "accounts", "codex-isolated", "codex"),
+      );
+      expect(res.response.usage.totalTokens).toBe(30);
+    }
+
+    const probe = await adapter.probeQuota(account);
+    expect(probe.ok).toBe(true);
+    if (probe.ok) {
+      expect(probe.quota.windows).toHaveLength(2);
+      expect(probe.quota.windows[0]?.remainingFraction).toBe(0.85);
+      expect(probe.quota.windows[1]?.remainingFraction).toBe(0.95);
+    }
+  });
+
+  it("runs ClaudeCliAdapter and GeminiCliAdapter with scrubbed envs and rejects vaultDir traversal", async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-claude-cli-"));
+    const homeDir = path.join(tmpDir, "home");
+    const fakeClaude = path.join(tmpDir, "fake-claude.mjs");
+    const fakeGemini = path.join(tmpDir, "fake-gemini.mjs");
+    process.env.ANTHROPIC_API_KEY = "sk-ant-host-secret";
+
+    writeExecutable(
+      fakeClaude,
+      `
+      const args = process.argv.slice(2);
+      if (args[0] === "auth") {
+        console.log(JSON.stringify({ loggedIn: true, five_hour: { utilization: 0.2 }, seven_day: { utilization: 0.4 } }));
+      } else {
+        if (process.env.ANTHROPIC_API_KEY) { process.exit(2); }
+        console.log(JSON.stringify({ is_error: false, result: "claude_dir=" + process.env.CLAUDE_CONFIG_DIR, usage: { input_tokens: 11, output_tokens: 7 } }));
+      }
+      `,
+    );
+
+    writeExecutable(
+      fakeGemini,
+      `console.log(JSON.stringify({ response: "gemini_home=" + process.env.GEMINI_CLI_HOME }));`,
+    );
+
+    const baseClaude = createDemoPool(NOW)[1];
+    const baseGemini = createDemoPool(NOW)[2];
+    if (!baseClaude || !baseGemini) throw new Error("missing demo accounts");
+
+    const claudeAcc: AccountRecord = {
+      ...baseClaude,
+      adapterKind: "claude_cli",
+      vaultDir: "claude-1",
+    };
+    const claudeAdapter = new ClaudeCliAdapter({ binary: fakeClaude, headraceHome: homeDir });
+    const cRes = await claudeAdapter.complete(claudeAcc, {
+      model: "claude-sonnet-4-6",
+      messages: [{ role: "user", content: "hello" }],
+    });
+    expect(cRes.ok).toBe(true);
+    if (cRes.ok) {
+      expect(cRes.response.content).toContain(path.join("vault", "accounts", "claude-1", "claude"));
+    }
+
+    const cProbe = await claudeAdapter.probeQuota(claudeAcc);
+    expect(cProbe.ok).toBe(true);
+    if (cProbe.ok) {
+      expect(cProbe.quota.windows[0]?.remainingFraction).toBe(0.8);
+    }
+
+    // Reject path traversal in vaultDir
+    const badAcc: AccountRecord = { ...claudeAcc, vaultDir: "../../etc" };
+    const badRes = await claudeAdapter.complete(badAcc, {
+      model: "claude-sonnet-4-6",
+      messages: [{ role: "user", content: "hello" }],
+    });
+    expect(badRes.ok).toBe(false);
+    if (!badRes.ok) {
+      expect(badRes.error.httpStatus).toBe(401);
+      expect(badRes.error.code).toBe("account_misconfigured");
+    }
+
+    const geminiAcc: AccountRecord = {
+      ...baseGemini,
+      adapterKind: "gemini_cli",
+      vaultDir: "gemini-1",
+    };
+    const geminiAdapter = new GeminiCliAdapter({ binary: fakeGemini, headraceHome: homeDir });
+    const gRes = await geminiAdapter.complete(geminiAcc, {
+      model: "gemini-2.5-pro",
+      messages: [{ role: "user", content: "inspect" }],
+    });
+    expect(gRes.ok).toBe(true);
+    if (gRes.ok) {
+      expect(gRes.response.content).toContain(path.join("vault", "accounts", "gemini-1", "gemini"));
+    }
+  });
+});

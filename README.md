@@ -102,28 +102,37 @@ npm run headrace -- doctor
 
 Detects Docker/Colima, KVM/Firecracker, Xcode `simctl` (iOS Simulators), Android `adb`/emulator, Playwright, FFmpeg, Blender, Codex CLI, Claude CLI, and Gemini CLI on your machine.
 
-### 5. Launch the local OpenAI-compatible Gateway + Reservoir Dashboard
+### 5. Launch the local OpenAI + Anthropic Gateway & Reservoir Dashboard
 
 ```bash
 npm run headrace -- serve --port 7842
 ```
 
 - Open **`http://127.0.0.1:7842`** for the interactive Reservoir Dashboard, Routing Simulator, and Auto-Composer DAG Visualizer.
-- Point any OpenAI-compatible tool or SDK at **`http://127.0.0.1:7842/v1`**:
-  - `GET /v1/models` — live pooled model catalog
-  - `POST /v1/chat/completions` — routes via Headrace with automatic `429`/`401`/`529` failover and `X-Headrace-*` provenance headers
+- Point any **OpenAI-compatible** client/SDK at **`http://127.0.0.1:7842/v1`** (`POST /v1/chat/completions`, `GET /v1/models`).
+- Point **Claude Code / Anthropic SDKs** at **`http://127.0.0.1:7842`** (`POST /v1/messages`) — both protocols share the same spillover router, automatic `429`/`401`/`529` failover, pacing, ZDR gates, and `X-Headrace-*` provenance headers.
+
+### 6. Run Tier 0/1 verification & Session Radar
+
+```bash
+# Run a scrubbed check and emit a SHA-256 verified QA Evidence Pack
+npm run headrace -- verify --tier 0 -- node -e "console.log('verified')"
+
+# Scan local Claude Code / Codex sessions for 429 or auth stalls + surplus handoff recommendations
+npm run headrace -- radar
+```
 
 ---
 
-## Current Status (v0.1 Foundation vs Roadmap)
+## Current Status (v0.2.0 Shipped vs Roadmap)
 
-| Layer | v0.1 (Shipped Today) | Roadmap (v0.2–v0.4) |
+| Layer | v0.2.0 (Shipped Today) | Roadmap (v0.3–v0.4) |
 |---|---|---|
-| **Spillover & Reset-Urgency Router** | Complete multi-horizon math, 4 presets, sticky cache affinity, ZDR/regulated gates, empirical Bayesian recalibration | Automated historical spillover-rescue savings ledger |
-| **Auth Reliability & Quota Parsers** | 7-state FSM, single-flight refresh lock, typed error classifier, provider outage dampening, HTTP/Codex/Claude quota parsers, Handoff Checkpoints | Live CLI daemon adapters (`codex app-server`, Claude Code, Gemini CLI), OS Keychain encryption, cross-process `flock` |
-| **Auto-Composer & Workflow Packs** | Live pool inventory, 6 built-in Workflow Packs, topological wave DAG planning, cross-family adversarial review, dynamic mid-DAG replanning | Live DAG runner with git worktree execution and held-out verification controller |
-| **Sandboxes & Human-Grade QA** | Tier 0–5 `SandboxLaunchSpec` compiler + `headrace doctor` host capability probe | Live OCI/Firecracker/VZ MicroVM, Playwright Browser VM, warm iOS `simctl`/Android AVD, and GPU render drivers |
-| **Gateway, Dashboard & CLI** | Hardened local OpenAI-compatible `/v1/chat/completions` failover proxy, Control Plane REST API, dark-mode Web Dashboard, `headrace` CLI | Anthropic `/v1/messages` & MCP proxy endpoints, live WebRTC takeover console, Tailscale home-lab worker mesh |
+| **Spillover & Reset-Urgency Router** | Multi-horizon math, 4 presets, sticky cache affinity, ZDR/regulated gates, online Bayesian recalibration | Automated historical spillover-rescue savings ledger |
+| **Auth Reliability & Live CLI Adapters** | 7-state FSM, single-flight + cross-process vault locks, active `RequestPacer`, typed error classifier, outage dampening, Handoff Checkpoints, isolated-vault `CodexCliAdapter` (with zero-burn `app-server` probe), `ClaudeCliAdapter`, `GeminiCliAdapter`, `OpenAICompatibleAdapter` | OS Keychain / SecretService vault envelope encryption, interactive `headrace auth login` terminal wizard |
+| **Auto-Composer & Live DAG Runner** | Pool inventory, 6 Workflow Packs, topological DAG planning, cross-family adversarial review, `executeComposedPlan` live runner with mid-DAG replanning & SHA-256 human approval gates | Persistent resumable DAG state across daemon restarts |
+| **Sandboxes & Human-Grade QA** | `@headrace/sandboxes`: SHA-256 QA Evidence Packs (`writeEvidencePack`/`verifyEvidencePack`), Tier 0 scrubbed worktree runner, Tier 1 rootless OCI container runner, Tier 3/4/5 QA command compilers, `headrace doctor` | Live Firecracker/VZ MicroVM (Tier 2), Browser QA VM (Tier 3), warm iOS `simctl`/Android AVD (Tier 4), and GPU render (Tier 5) daemon drivers |
+| **Gateway, Radar, Dashboard & CLI** | Hardened loopback OpenAI (`/v1/chat/completions`) + Anthropic (`/v1/messages`) failover gateway, Cross-Tool Session Radar (`headrace radar` & `/api/radar`), dark-mode Reservoir Dashboard, full `headrace` CLI | Streaming SSE passthrough, MCP proxy endpoint, live WebRTC takeover console, Tailscale home-lab worker mesh |
 
 ---
 
@@ -146,4 +155,4 @@ Headrace is local-first software for managing accounts and API budgets you legit
 
 ## License
 
-[MIT](LICENSE)
+Licensed under the [Apache License, Version 2.0](LICENSE) (see [NOTICE](NOTICE)).
