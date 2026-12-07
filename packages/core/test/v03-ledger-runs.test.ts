@@ -7,6 +7,7 @@ import {
   buildSpilloverLedgerEntry,
   composeGoal,
   createDemoPool,
+  lookupModelSpec,
   summarizeSpilloverLedger,
 } from "../src/index.js";
 
@@ -64,6 +65,11 @@ describe("Spillover-Rescue Savings Ledger & Persisted DAG Runs", () => {
     expect(summary.rescuedTokens).toBe(50_000);
     expect(summary.estimatedRescuedSpilloverUsd).toBe(rescuedEntry.estimatedAvoidedPaygUsd);
     expect(summary.byAccount[0]?.accountId).toBe("codex-pro-2");
+
+    // Prototype keys in modelId must fall back cleanly instead of returning Object.prototype functions
+    const protoSpec = lookupModelSpec("org/toString");
+    expect(Array.isArray(protoSpec.capabilities)).toBe(true);
+    expect(Number.isFinite(protoSpec.paygBlendedCostPer1M)).toBe(true);
   });
 
   it("persists and lists DAG runs atomically while rejecting path-traversal run IDs", () => {

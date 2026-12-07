@@ -256,6 +256,19 @@ describe("Gateway v0.3.0: SSE Streaming, Spillover Savings, Persisted Runs, and 
     const parseErr = (await parseErrRes.json()) as { error: { code: number } };
     expect(parseErr.error.code).toBe(-32700);
 
+    // Non-JSON Content-Type on /mcp -> HTTP 415 with JSON-RPC -32600 (not 400 -32700)
+    const wrongMedia = await fetch(`${gw.url}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "text/plain",
+        authorization: "Bearer mcp-secret",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 5, method: "ping" }),
+    });
+    expect(wrongMedia.status).toBe(415);
+    const wrongMediaJson = (await wrongMedia.json()) as { error: { code: number } };
+    expect(wrongMediaJson.error.code).toBe(-32600);
+
     // Invalid params.arguments on tools/call -> JSON-RPC -32602
     const badArgs = (await (
       await fetch(`${gw.url}/mcp`, {

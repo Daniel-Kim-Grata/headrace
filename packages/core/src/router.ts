@@ -233,7 +233,9 @@ export function computeBurstHeadroomScore(
   weight: TaskWeight = "medium",
   nowMs = Date.now(),
 ): { score: number; exhausted: boolean; burstRemaining: number } {
-  const needed = TASK_WEIGHT_BURST_NEED[weight];
+  const needed = Object.hasOwn(TASK_WEIGHT_BURST_NEED, weight)
+    ? TASK_WEIGHT_BURST_NEED[weight]
+    : undefined;
   if (needed === undefined) {
     throw new Error(`Unsupported task weight: '${String(weight)}'`);
   }
@@ -309,13 +311,13 @@ export function routeTask(
 ): RoutingDecision {
   const nowMs = options.nowMs ?? Date.now();
   const preset: RoutingPreset = request.preset ?? "balanced";
-  const baseWeights = ROUTING_PRESETS[preset];
+  const baseWeights = Object.hasOwn(ROUTING_PRESETS, preset) ? ROUTING_PRESETS[preset] : undefined;
   if (!baseWeights) {
     throw new Error(`Invalid routing preset: '${String(preset)}'`);
   }
 
   const weight: TaskWeight = request.weight ?? "medium";
-  if (!(weight in TASK_WEIGHT_BURST_NEED)) {
+  if (!Object.hasOwn(TASK_WEIGHT_BURST_NEED, weight)) {
     throw new Error(`Invalid task weight: '${String(weight)}'`);
   }
 

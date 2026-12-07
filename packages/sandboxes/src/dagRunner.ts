@@ -11,6 +11,7 @@ import {
   RequestPacer,
   UNAVAILABLE_HEALTH_STATES,
   buildSpilloverLedgerEntry,
+  computeBurstHeadroomScore,
   computeTopologicalDepths,
   effectiveHealthState,
   recordEmpiricalOutcome,
@@ -203,15 +204,16 @@ export async function executeComposedPlan(
             ? options.accounts.find((a) => a.id === selected?.accountId)
             : undefined;
 
-          const burstExhausted = account
-            ? account.quota.windows.some(
-                (w) => w.kind === "burst_5h" && w.remainingFraction <= 0.02,
-              )
-            : false;
+          const quotaExhausted =
+            account && liveNode
+              ? computeBurstHeadroomScore(account, liveNode.weight, tickNow).exhausted
+              : false;
+          const effectiveTrustTier = currentPlan.trustTier ?? "private";
+          const requireZdr =
+            currentPlan.requireZeroDataRetention === true || effectiveTrustTier === "regulated";
           const policyViolated = account
-            ? (currentPlan.requireZeroDataRetention === true && !account.zeroDataRetention) ||
-              (currentPlan.trustTier !== undefined &&
-                !account.allowedTrustTiers.includes(currentPlan.trustTier))
+            ? (requireZdr && !account.zeroDataRetention) ||
+              !account.allowedTrustTiers.includes(effectiveTrustTier)
             : false;
 
           const needsFreshPlan =
@@ -221,7 +223,7 @@ export async function executeComposedPlan(
             !account.models.includes(selected.modelId) ||
             account.unsupportedModels?.includes(selected.modelId) === true ||
             policyViolated ||
-            burstExhausted ||
+            quotaExhausted ||
             UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, tickNow)) ||
             account.activeTasks >= account.maxConcurrency;
 

@@ -38,9 +38,18 @@ describe("SSE streaming adapter & isolated vault login plans", () => {
       }
       if (callCount === 2) {
         res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+        // Top-level event: error payload (without nested .error) + data: null heartbeat
+        res.write("data: null\n\n");
         res.write(
-          `event: error\ndata: ${JSON.stringify({ error: { status: 429, message: "Upstream SSE limit" } })}\n\n`,
+          `event: error\ndata: ${JSON.stringify({ status: 429, type: "rate_limit_error", message: "Upstream SSE limit" })}\n\n`,
         );
+        res.end();
+        return;
+      }
+      if (callCount === 3) {
+        // Bare [DONE] with zero valid chunks must fail with 502
+        res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+        res.write("data: [DONE]\n\n");
         res.end();
         return;
       }
@@ -107,9 +116,28 @@ describe("SSE streaming adapter & isolated vault login plans", () => {
     expect(startedSseErr).toBe(false);
     if (!sseErrRes.ok) {
       expect(sseErrRes.error.httpStatus).toBe(429);
+      expect(sseErrRes.error.code).toBe("rate_limit_error");
     }
 
-    // Third call streams SSE deltas cleanly
+    // Third call returns bare [DONE] with zero valid chunks -> must fail with 502 before commit
+    let startedBareDone = false;
+    const bareDoneRes = await adapter.completeStream(
+      account,
+      { model: "local-qwen", messages: [{ role: "user", content: "hi" }] },
+      {
+        onStart: () => {
+          startedBareDone = true;
+        },
+        onDelta: () => {},
+      },
+    );
+    expect(bareDoneRes.ok).toBe(false);
+    expect(startedBareDone).toBe(false);
+    if (!bareDoneRes.ok) {
+      expect(bareDoneRes.error.httpStatus).toBe(502);
+    }
+
+    // Fourth call streams SSE deltas cleanly
     let startMeta: { id: string; model: string } | null = null;
     const deltas2: string[] = [];
     const okRes = await adapter.completeStream(

@@ -488,14 +488,36 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
         const payload = line.slice(5).trim();
         if (!payload) return false;
         if (payload === "[DONE]") {
-          sawValidChunk = true;
           return true;
         }
 
-        let parsed: {
+        let rawParsed: unknown;
+        try {
+          rawParsed = JSON.parse(payload);
+        } catch {
+          if (currentEvent === "error") {
+            streamError = { httpStatus: 502, message: payload.slice(0, 400) };
+            return true;
+          }
+          return false;
+        }
+
+        if (!rawParsed || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
+          if (currentEvent === "error") {
+            streamError = { httpStatus: 502, message: "Upstream SSE emitted an error event." };
+            return true;
+          }
+          return false;
+        }
+
+        const parsed = rawParsed as {
           id?: unknown;
           model?: unknown;
           error?: unknown;
+          status?: unknown;
+          code?: unknown;
+          type?: unknown;
+          message?: unknown;
           choices?: Array<{
             delta?: { content?: unknown };
             finish_reason?: unknown;
@@ -506,40 +528,31 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
             total_tokens?: unknown;
           };
         };
-        try {
-          parsed = JSON.parse(payload);
-        } catch {
-          if (currentEvent === "error") {
-            streamError = { httpStatus: 502, message: payload.slice(0, 400) };
-            return true;
-          }
-          return false;
-        }
 
-        if (currentEvent === "error" || (parsed && typeof parsed === "object" && parsed.error)) {
+        if (currentEvent === "error" || parsed.error) {
           const errObj =
-            parsed.error && typeof parsed.error === "object"
+            parsed.error && typeof parsed.error === "object" && !Array.isArray(parsed.error)
               ? (parsed.error as {
                   status?: unknown;
                   code?: unknown;
                   type?: unknown;
                   message?: unknown;
                 })
-              : undefined;
+              : parsed;
           const httpStatus =
-            typeof errObj?.status === "number"
+            typeof errObj.status === "number"
               ? errObj.status
-              : typeof errObj?.code === "number" && errObj.code >= 400 && errObj.code <= 599
+              : typeof errObj.code === "number" && errObj.code >= 400 && errObj.code <= 599
                 ? errObj.code
                 : 502;
           const code =
-            typeof errObj?.code === "string"
+            typeof errObj.code === "string"
               ? errObj.code
-              : typeof errObj?.type === "string"
+              : typeof errObj.type === "string"
                 ? errObj.type
                 : undefined;
           const message =
-            typeof errObj?.message === "string"
+            typeof errObj.message === "string"
               ? errObj.message.slice(0, 400)
               : typeof parsed.error === "string"
                 ? parsed.error.slice(0, 400)

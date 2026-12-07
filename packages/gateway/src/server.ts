@@ -1275,6 +1275,14 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             });
             return;
           }
+          if (code === 415) {
+            sendJson(res, 415, {
+              jsonrpc: "2.0",
+              id: null,
+              error: { code: -32600, message: "Content-Type must be application/json." },
+            });
+            return;
+          }
           const errMsg = parseErr instanceof Error ? parseErr.message : "";
           const isNotObject = errMsg.toLowerCase().includes("json object");
           sendJson(res, 400, {

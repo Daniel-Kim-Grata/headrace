@@ -267,10 +267,10 @@ export function lookupModelSpec(
 ): ModelSpec {
   const bareId = normalizeModelKey(modelId);
   const exact =
-    customCatalog?.[modelId] ??
-    customCatalog?.[bareId] ??
-    DEFAULT_MODEL_CATALOG[modelId] ??
-    DEFAULT_MODEL_CATALOG[bareId];
+    (customCatalog && Object.hasOwn(customCatalog, modelId) ? customCatalog[modelId] : undefined) ??
+    (customCatalog && Object.hasOwn(customCatalog, bareId) ? customCatalog[bareId] : undefined) ??
+    (Object.hasOwn(DEFAULT_MODEL_CATALOG, modelId) ? DEFAULT_MODEL_CATALOG[modelId] : undefined) ??
+    (Object.hasOwn(DEFAULT_MODEL_CATALOG, bareId) ? DEFAULT_MODEL_CATALOG[bareId] : undefined);
   if (exact) return exact;
 
   const lower = bareId.toLowerCase();
