@@ -6,8 +6,10 @@ import { type AccountRecord, resolveHeadraceHome } from "@headrace/core";
 import type { CompletionMessage } from "./types.js";
 
 const MAX_CLI_OUTPUT_BYTES = 4 * 1024 * 1024; // 4 MiB
-/** After a normal exit, settle once output has been quiet this long even if `close` is held. */
+/** After a normal exit, settle once stdout has been quiet this long even if `close` is held. */
 const POST_EXIT_QUIET_MS = 500;
+/** Upper bound on how long a normal exit may wait for stdout to drain before settling. */
+const POST_EXIT_MAX_WAIT_MS = 3_000;
 const SAFE_MODEL_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._:/@-]{0,127}$/;
 
 /**
@@ -237,7 +239,9 @@ export async function spawnCliProcess(options: {
     let stderrBytes = 0;
     let truncated = false;
     let stdoutTruncated = false;
-    let lastOutputAt = Date.now();
+    let lastStdoutAt = Date.now();
+    let exitedAt: number | null = null;
+    let exitCodeAtExit: number | null = null;
     let timedOut = false;
     let aborted = false;
     let settled = false;
@@ -278,6 +282,13 @@ export async function spawnCliProcess(options: {
     };
 
     const timer = setTimeout(() => {
+      if (exitedAt !== null && !aborted) {
+        // The CLI already exited on its own; only descendants are holding the pipes open.
+        // Report its real exit code rather than a timeout.
+        destroyStreams();
+        settleOk(exitCodeAtExit);
+        return;
+      }
       timedOut = true;
       killSafely();
     }, options.timeoutMs);
@@ -324,7 +335,7 @@ export async function spawnCliProcess(options: {
     };
 
     child.stdout.on("data", (chunk: Buffer) => {
-      lastOutputAt = Date.now();
+      lastStdoutAt = Date.now();
       if (stdoutBytes >= MAX_CLI_OUTPUT_BYTES) {
         truncated = true;
         stdoutTruncated = true;
@@ -340,7 +351,6 @@ export async function spawnCliProcess(options: {
     });
 
     child.stderr.on("data", (chunk: Buffer) => {
-      lastOutputAt = Date.now();
       if (stderrBytes >= MAX_CLI_OUTPUT_BYTES) {
         truncated = true;
         return;
@@ -359,6 +369,8 @@ export async function spawnCliProcess(options: {
     });
 
     child.once("exit", (code) => {
+      exitedAt = Date.now();
+      exitCodeAtExit = code;
       // Do NOT clear hardKillTimer on primary child exit — grandchildren in the process
       // group may still hold stdout/stderr FDs open until close fires or SIGKILL runs.
       if (timedOut || aborted) {
@@ -371,17 +383,23 @@ export async function spawnCliProcess(options: {
         return;
       }
       // Normal exit: `close` can be held back indefinitely by a background descendant that
-      // inherited stdout/stderr. Once output has been quiet for POST_EXIT_QUIET_MS after exit,
-      // settle with the real exit code (not a timeout); reapProcessGroup sweeps the rest.
+      // inherited stdout/stderr. Settle with the real exit code (never a timeout) once stdout
+      // has been quiet for POST_EXIT_QUIET_MS, or after POST_EXIT_MAX_WAIT_MS at most, so a
+      // descendant that keeps logging cannot hold the request open; reapProcessGroup then
+      // sweeps the rest of the group.
+      const exitAt = exitedAt ?? Date.now();
       const waitForQuiet = () => {
         if (settled) return;
-        const quietFor = Date.now() - lastOutputAt;
-        if (quietFor >= POST_EXIT_QUIET_MS) {
+        const now = Date.now();
+        const quietFor = now - lastStdoutAt;
+        if (quietFor >= POST_EXIT_QUIET_MS || now - exitAt >= POST_EXIT_MAX_WAIT_MS) {
           destroyStreams();
           settleOk(code);
           return;
         }
-        closeGraceTimer = setTimeout(waitForQuiet, POST_EXIT_QUIET_MS - quietFor);
+        const untilQuiet = POST_EXIT_QUIET_MS - quietFor;
+        const untilCap = POST_EXIT_MAX_WAIT_MS - (now - exitAt);
+        closeGraceTimer = setTimeout(waitForQuiet, Math.max(1, Math.min(untilQuiet, untilCap)));
       };
       closeGraceTimer = setTimeout(waitForQuiet, POST_EXIT_QUIET_MS);
     });

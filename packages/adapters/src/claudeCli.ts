@@ -199,6 +199,20 @@ export class ClaudeCliAdapter implements ProviderAdapter {
         };
       }
 
+      if (proc.exitCode === 0 && proc.stdout.trim() === "") {
+        // A clean exit with no payload is not an answer; fail so the gateway can reroute.
+        return {
+          ok: false,
+          error: {
+            accountId: account.id,
+            provider: account.provider,
+            httpStatus: 502,
+            modelId: safeModel,
+            message: "Claude CLI exited without producing a response.",
+          },
+        };
+      }
+
       const parsed = parseClaudeJsonOutput(proc.stdout);
       if (proc.exitCode !== 0 || parsed.isError) {
         const errMsg =

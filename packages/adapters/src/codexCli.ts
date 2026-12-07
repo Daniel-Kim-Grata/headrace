@@ -243,6 +243,20 @@ export class CodexCliAdapter implements ProviderAdapter {
         };
       }
 
+      if (proc.exitCode === 0 && proc.stdout.trim() === "") {
+        // A clean exit with no payload is not an answer; fail so the gateway can reroute.
+        return {
+          ok: false,
+          error: {
+            accountId: account.id,
+            provider: account.provider,
+            httpStatus: 502,
+            modelId: safeModel,
+            message: "Codex CLI exited without producing a response.",
+          },
+        };
+      }
+
       if (proc.exitCode !== 0 || parsed.errorText) {
         const errMsg =
           parsed.errorText ?? (proc.stderr.trim() || `Codex CLI exited with code ${proc.exitCode}`);

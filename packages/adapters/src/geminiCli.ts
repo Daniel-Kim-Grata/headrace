@@ -31,21 +31,55 @@ decision = "deny"
 priority = 999
 `;
 
-/** Writes the deny-all policy into the account's isolated Gemini home (0600, no symlinks). */
+/**
+ * Ensures the deny-all policy exists in the account's isolated Gemini home (0600, no
+ * symlinks). Concurrent completions share the file, so it is never truncated in place:
+ * an identical file is left alone, otherwise a private temp file is written, fsynced and
+ * atomically renamed over the target. Readers always see either the old or the new
+ * complete policy, never an empty one.
+ */
 export function writeGeminiDenyAllPolicy(geminiHome: string): string {
   const policyPath = path.join(geminiHome, "headrace-deny-all-tools.toml");
+  try {
+    const st = fs.lstatSync(policyPath);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing symlinked Gemini policy path: ${policyPath}`);
+    }
+    if (
+      st.isFile() &&
+      (st.mode & 0o777) === 0o600 &&
+      fs.readFileSync(policyPath, "utf8") === GEMINI_DENY_ALL_POLICY
+    ) {
+      return policyPath;
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+
+  const tmpPath = `${policyPath}.tmp.${process.pid}.${randomUUID()}`;
   const fd = fs.openSync(
-    policyPath,
+    tmpPath,
     fs.constants.O_WRONLY |
       fs.constants.O_CREAT |
-      fs.constants.O_TRUNC |
+      fs.constants.O_EXCL |
       (fs.constants.O_NOFOLLOW ?? 0),
     0o600,
   );
   try {
     fs.writeSync(fd, GEMINI_DENY_ALL_POLICY, 0, "utf8");
+    fs.fsyncSync(fd);
   } finally {
     fs.closeSync(fd);
+  }
+  try {
+    fs.renameSync(tmpPath, policyPath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup failure.
+    }
+    throw err;
   }
   return policyPath;
 }
@@ -188,6 +222,20 @@ export class GeminiCliAdapter implements ProviderAdapter {
             httpStatus: 502,
             modelId: safeModel,
             message: "Gemini CLI output exceeded the capture limit and was truncated.",
+          },
+        };
+      }
+
+      if (proc.exitCode === 0 && proc.stdout.trim() === "") {
+        // A clean exit with no payload is not an answer; fail so the gateway can reroute.
+        return {
+          ok: false,
+          error: {
+            accountId: account.id,
+            provider: account.provider,
+            httpStatus: 502,
+            modelId: safeModel,
+            message: "Gemini CLI exited without producing a response.",
           },
         };
       }

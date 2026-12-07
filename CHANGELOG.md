@@ -36,7 +36,8 @@ All notable changes to Headrace are documented in this file.
 - CLI subprocesses (completions and quota probes) now reap their whole process group before resolving, so SIGTERM-ignoring or background descendants cannot outlive a request, including in short-lived hosts such as `headrace pool probe`.
 - `AuthBroker.refreshAccount()` treats a cross-process lock timeout as retryable contention and keeps the account's prior health instead of marking it `auth_expired`.
 - CLI output truncated at the 4 MiB capture cap now fails with a `502`-class error instead of being returned as a successful completion (stderr-only overflow no longer fails a good response).
-- A CLI that exits successfully while a background descendant still holds its stdout no longer waits out the full timeout and gets reported as a `504`; it settles with its real exit code once output goes quiet.
+- A CLI that exits successfully while a background descendant still holds or writes to its stdio no longer waits out the full timeout and gets reported as a `504`; it settles with its real exit code once stdout is quiet (at most 3s after exit).
+- A CLI that exits `0` without producing any output now fails with a `502` so the gateway can reroute, instead of returning an empty completion.
 - `VaultLock.release()` no longer leaks a live lock for the full `staleMs` window when the reclaim guard is orphaned or contended; it falls back to an owner-verified unlink while the lock is safely inside `staleMs`.
 - The gateway now answers (retry, then `503`) when `RequestPacer.reset()` interrupts a pacing wait, instead of leaving the HTTP client hanging.
 - `CodexCliAdapter.probeQuota()` keeps its `SIGKILL` escalation armed after the app-server exits, so SIGTERM-ignoring process-group descendants cannot leak.
