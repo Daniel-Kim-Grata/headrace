@@ -26,7 +26,14 @@ All notable changes to Headrace are documented in this file.
 - **New CLI Commands (`@headrace/cli`)**:
   - `headrace pool add`, `headrace pool probe`, `headrace radar`, `headrace verify`.
 
+### Security
+- Codex gateway completions are now tool-less: `codex exec` runs with `--disable shell_tool` (plus `--ephemeral`), so prompts sent to the gateway can no longer have the model run shell commands that read host files (such as `~/.ssh` or other accounts' vault tokens) outside the empty working directory. A zero-token test renders the installed Codex CLI's model-visible tool list to verify this.
+- Documentation now states plainly that Tier 0 worktree runs are not an OS sandbox, and SECURITY.md lists known v0.2.0 limitations.
+
 ### Fixed
+- CLI subprocesses (completions and quota probes) now reap their whole process group before resolving, so SIGTERM-ignoring or background descendants cannot outlive a request, including in short-lived hosts such as `headrace pool probe`.
+- `AuthBroker.refreshAccount()` treats a cross-process lock timeout as retryable contention and keeps the account's prior health instead of marking it `auth_expired`.
+- CLI output truncated at the 4 MiB capture cap now fails with a `502`-class error instead of being returned as a successful completion.
 - `VaultLock.release()` no longer leaks a live lock for the full `staleMs` window when the reclaim guard is orphaned or contended; it falls back to an owner-verified unlink while the lock is safely inside `staleMs`.
 - The gateway now answers (retry, then `503`) when `RequestPacer.reset()` interrupts a pacing wait, instead of leaving the HTTP client hanging.
 - `CodexCliAdapter.probeQuota()` keeps its `SIGKILL` escalation armed after the app-server exits, so SIGTERM-ignoring process-group descendants cannot leak.

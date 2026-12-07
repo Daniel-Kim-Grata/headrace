@@ -11,6 +11,21 @@ export interface VaultLockOptions {
   staleMs?: number;
 }
 
+/** Thrown when another live holder keeps the account lock past `timeoutMs`. Retryable. */
+export class VaultLockTimeoutError extends Error {
+  readonly accountId: string;
+  readonly timeoutMs: number;
+
+  constructor(accountId: string, timeoutMs: number) {
+    super(
+      `Timed out waiting ${timeoutMs}ms for cross-process vault lock on account '${accountId}'.`,
+    );
+    this.name = "VaultLockTimeoutError";
+    this.accountId = accountId;
+    this.timeoutMs = timeoutMs;
+  }
+}
+
 export interface VaultLockHandle {
   lockPath: string;
   ownerToken: string;
@@ -355,9 +370,7 @@ export async function acquireVaultLock(
     }
 
     if (Date.now() >= deadline) {
-      throw new Error(
-        `Timed out waiting ${timeoutMs}ms for cross-process vault lock on account '${accountId}'.`,
-      );
+      throw new VaultLockTimeoutError(accountId, timeoutMs);
     }
 
     await new Promise((r) => setTimeout(r, pollIntervalMs));

@@ -41,7 +41,9 @@ export async function runWorktreeCheck(
     throw new Error("Missing executable binary in worktree check command.");
   }
 
-  // Private temporary HOME inside os.tmpdir so check scripts never touch real ~/.ssh or ~/.codex
+  // Private temporary HOME inside os.tmpdir so `~`-relative tooling does not pick up the real
+  // ~/.ssh or ~/.codex. This is NOT a sandbox: absolute paths on the host stay readable and
+  // writable, and the network is unrestricted. Tier 0 is for trusted commands only.
   const privateHome = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-t0-home-"));
   const startedAt = Date.now();
 

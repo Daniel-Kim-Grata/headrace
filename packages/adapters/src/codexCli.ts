@@ -7,6 +7,7 @@ import {
   ensureIsolatedAccountHome,
   formatMessagesAsPrompt,
   isolatedXdgEnv,
+  reapProcessGroup,
   spawnCliProcess,
   withEphemeralEmptyCwd,
 } from "./cliShared.js";
@@ -19,6 +20,24 @@ import type {
 } from "./types.js";
 
 const MAX_PROBE_BUFFER_BYTES = 1024 * 1024; // 1 MiB
+
+/**
+ * Codex features disabled for gateway completions. `--sandbox read-only` only blocks
+ * writes and network: with the shell tool enabled, the model could still read any file
+ * the gateway owner can read (e.g. `~/.ssh`, other accounts' vault tokens) by absolute
+ * path. Completions are plain text-in/text-out, so the shell tool is removed entirely.
+ */
+export const CODEX_COMPLETION_DISABLED_FEATURES: readonly string[] = ["shell_tool"];
+
+/** Builds the `codex exec` argv for a tool-less, non-persistent gateway completion. */
+export function buildCodexExecArgs(safeModel: string): string[] {
+  const args = ["exec", "--json", "--ephemeral", "--sandbox", "read-only", "--skip-git-repo-check"];
+  for (const feature of CODEX_COMPLETION_DISABLED_FEATURES) {
+    args.push("--disable", feature);
+  }
+  args.push("--model", safeModel, "-");
+  return args;
+}
 
 export interface CodexCliAdapterOptions {
   binary?: string;
@@ -156,16 +175,7 @@ export class CodexCliAdapter implements ProviderAdapter {
     }
 
     const prompt = formatMessagesAsPrompt(request.messages);
-    const args = [
-      "exec",
-      "--json",
-      "--sandbox",
-      "read-only",
-      "--skip-git-repo-check",
-      "--model",
-      safeModel,
-      "-",
-    ];
+    const args = buildCodexExecArgs(safeModel);
 
     try {
       const proc = await withEphemeralEmptyCwd((emptyCwd) =>
@@ -206,6 +216,20 @@ export class CodexCliAdapter implements ProviderAdapter {
             httpStatus: 504,
             modelId: safeModel,
             message: `Codex CLI timed out after ${this.timeoutMs}ms.`,
+          },
+        };
+      }
+
+      if (proc.truncated) {
+        // Output hit the capture cap; a cut-off response must never be returned as success.
+        return {
+          ok: false,
+          error: {
+            accountId: account.id,
+            provider: account.provider,
+            httpStatus: 502,
+            modelId: safeModel,
+            message: "Codex CLI output exceeded the capture limit and was truncated.",
           },
         };
       }
@@ -285,7 +309,6 @@ export class CodexCliAdapter implements ProviderAdapter {
       let buffer = "";
       let stderr = "";
       let done = false;
-      let hardKill: ReturnType<typeof setTimeout> | null = null;
 
       const signalTree = (sig: NodeJS.Signals) => {
         try {
@@ -318,9 +341,16 @@ export class CodexCliAdapter implements ProviderAdapter {
         if (!child.stdout.destroyed) child.stdout.destroy();
         if (!child.stderr.destroyed) child.stderr.destroy();
         signalTree("SIGTERM");
-        hardKill = setTimeout(() => {
-          signalTree("SIGKILL");
-        }, 1500);
+        if (useProcessGroup && child.pid) {
+          // Resolve only after the whole process group is gone (SIGTERM, bounded grace,
+          // SIGKILL) so SIGTERM-ignoring descendants cannot outlive a short-lived host.
+          void reapProcessGroup(child.pid).then(
+            () => resolve(res),
+            () => resolve(res),
+          );
+          return;
+        }
+        const hardKill = setTimeout(() => signalTree("SIGKILL"), 1500);
         hardKill.unref();
         child.unref();
         resolve(res);
@@ -329,10 +359,6 @@ export class CodexCliAdapter implements ProviderAdapter {
       const timer = setTimeout(() => {
         finish({ ok: false, error: `Codex quota probe timed out after ${timeoutMs}ms.` });
       }, timeoutMs);
-
-      // Do NOT clear `hardKill` when the primary child exits: grandchildren in the detached
-      // process group may ignore SIGTERM and outlive it. The unref'd timer still delivers
-      // SIGKILL to the whole group (ESRCH is swallowed if the group is already gone).
 
       child.once("error", (err) => {
         finish({ ok: false, error: `Codex probe spawn failed: ${err.message}` });

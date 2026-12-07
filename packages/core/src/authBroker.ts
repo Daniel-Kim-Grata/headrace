@@ -8,7 +8,7 @@ import type {
   HandoffCheckpoint,
   ProviderKind,
 } from "./types.js";
-import { withVaultLock } from "./vaultLock.js";
+import { type VaultLockOptions, VaultLockTimeoutError, withVaultLock } from "./vaultLock.js";
 
 const MIN_COOLDOWN_MS = 1_000;
 const MAX_COOLDOWN_MS = 30 * 24 * 60 * 60 * 1000;
@@ -180,6 +180,8 @@ export interface RefreshResult {
   refreshed: boolean;
   tokenExpiresAt?: string;
   errorMessage?: string;
+  /** True when refresh did not run because another process held the account lock. */
+  retryable?: boolean;
 }
 
 const PRESERVE_ON_REFRESH_STATES: ReadonlySet<AccountHealthState> = new Set([
@@ -193,6 +195,8 @@ const PRESERVE_ON_REFRESH_STATES: ReadonlySet<AccountHealthState> = new Set([
 export interface AuthBrokerOptions {
   /** Optional cross-process lock directory (e.g. ~/.headrace/vault/locks). */
   lockDir?: string;
+  /** Options for the cross-process refresh lock (timeout, polling, stale window). */
+  lockOptions?: VaultLockOptions;
 }
 
 /**
@@ -200,12 +204,14 @@ export interface AuthBrokerOptions {
  */
 export class AuthBroker {
   private readonly lockDir?: string;
+  private readonly lockOptions?: VaultLockOptions;
   private readonly inFlightRefreshes = new Map<string, Promise<RefreshResult>>();
   private readonly counters = new Map<string, AccountRuntimeCounters>();
   private readonly providerOutages = new Map<ProviderKind, ProviderOutageEvent[]>();
 
   constructor(options: AuthBrokerOptions = {}) {
     this.lockDir = options.lockDir;
+    this.lockOptions = options.lockOptions;
   }
 
   private getCounters(accountId: string): AccountRuntimeCounters {
@@ -236,7 +242,9 @@ export class AuthBroker {
 
     const promise = Promise.resolve()
       .then(() =>
-        this.lockDir ? withVaultLock(this.lockDir, account.id, () => refreshFn()) : refreshFn(),
+        this.lockDir
+          ? withVaultLock(this.lockDir, account.id, () => refreshFn(), this.lockOptions)
+          : refreshFn(),
       )
       .then((result): RefreshResult => {
         const currentState = account.health;
@@ -271,6 +279,15 @@ export class AuthBroker {
       })
       .catch((err): RefreshResult => {
         const message = err instanceof Error ? err.message : String(err);
+        if (err instanceof VaultLockTimeoutError) {
+          // Another process is still refreshing this account. That is contention, not an
+          // auth failure: keep the account's prior state instead of locking it out.
+          if (account.health === "auth_refreshing") {
+            account.health = previousState;
+          }
+          account.lastHealthMessage = `Token refresh deferred: ${message}`;
+          return { refreshed: false, errorMessage: message, retryable: true };
+        }
         account.health =
           account.health === "disabled" || previousState === "disabled"
             ? "disabled"

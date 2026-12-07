@@ -146,6 +146,52 @@ export interface SpawnCliResult {
   truncated: boolean;
 }
 
+function isProcessGroupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/**
+ * Terminates every remaining member of a detached CLI process group and resolves only
+ * once the group is gone (SIGTERM, bounded grace, then SIGKILL). Callers await this
+ * before settling so request-scoped descendants never outlive the request, even when
+ * the host is a short-lived CLI process that would otherwise exit before a timer fires.
+ */
+export async function reapProcessGroup(
+  pgid: number | undefined,
+  graceMs = 1_500,
+  pollMs = 25,
+): Promise<void> {
+  if (process.platform === "win32" || !pgid || pgid <= 0) return;
+  if (!isProcessGroupAlive(pgid)) return;
+  try {
+    process.kill(-pgid, "SIGTERM");
+  } catch {
+    // Group exited between the liveness check and the signal.
+  }
+  const deadline = Date.now() + Math.max(0, graceMs);
+  while (isProcessGroupAlive(pgid) && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+  if (isProcessGroupAlive(pgid)) {
+    try {
+      process.kill(-pgid, "SIGKILL");
+    } catch {
+      // Already gone.
+    }
+    // SIGKILL delivery and reaping of re-parented members is asynchronous; wait (bounded)
+    // until the group is actually gone so callers settle on a clean process table.
+    const killDeadline = Date.now() + 1_000;
+    while (isProcessGroupAlive(pgid) && Date.now() < killDeadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  }
+}
+
 export async function spawnCliProcess(options: {
   binary: string;
   args: string[];
@@ -251,14 +297,21 @@ export async function spawnCliProcess(options: {
       if (settled) return;
       settled = true;
       cleanup();
-      resolve({
+      const result: SpawnCliResult = {
         exitCode: code,
         stdout: Buffer.concat(stdoutChunks).toString("utf8"),
         stderr: Buffer.concat(stderrChunks).toString("utf8"),
         timedOut,
         aborted,
         truncated,
-      });
+      };
+      // Reap any surviving process-group members (e.g. SIGTERM-ignoring grandchildren or
+      // background helpers that closed stdio) before settling.
+      const pgid = useProcessGroup ? child.pid : undefined;
+      void reapProcessGroup(pgid).then(
+        () => resolve(result),
+        () => resolve(result),
+      );
     };
 
     child.stdout.on("data", (chunk: Buffer) => {

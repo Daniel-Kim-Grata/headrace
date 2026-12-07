@@ -70,13 +70,11 @@ describe("Gateway RequestPacer reset handling", () => {
     pacer.reset();
 
     const second = await secondPromise;
-    expect([200, 503]).toContain(second.status);
-    const body = (await second.json()) as { choices?: unknown[]; error?: { message: string } };
-    if (second.status === 200) {
-      expect(body.choices).toHaveLength(1);
-    } else {
-      expect(body.error?.message).toMatch(/pacing slot unavailable/i);
-    }
+    // The reset clears the pacing window, so the retried route completes on a fresh slot.
+    expect(second.status).toBe(200);
+    const body = (await second.json()) as { choices?: unknown[] };
+    expect(body.choices).toHaveLength(1);
+    expect(second.headers.get("x-headrace-attempts")).toBe("2");
     expect(account.activeTasks).toBe(0);
   });
 });

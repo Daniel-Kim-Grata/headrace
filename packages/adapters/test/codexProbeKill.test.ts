@@ -79,11 +79,9 @@ process.stdin.on("data", (chunk) => {
     grandchildPid = Number(fs.readFileSync(pidFile, "utf8"));
     expect(Number.isInteger(grandchildPid) && grandchildPid > 0).toBe(true);
 
-    // SIGTERM is ignored by the grandchild; the 1500ms SIGKILL escalation must still fire.
-    const deadline = Date.now() + 4_000;
-    while (isAlive(grandchildPid) && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 50));
-    }
+    // SIGTERM is ignored by the grandchild. The probe must not resolve until the whole
+    // process group is gone, so a short-lived host (e.g. `headrace pool probe`) that exits
+    // right after resolution cannot leave an orphan behind.
     expect(isAlive(grandchildPid)).toBe(false);
   }, 10_000);
 });

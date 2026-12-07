@@ -119,6 +119,20 @@ export class GeminiCliAdapter implements ProviderAdapter {
         };
       }
 
+      if (proc.truncated) {
+        // Output hit the capture cap; a cut-off response must never be returned as success.
+        return {
+          ok: false,
+          error: {
+            accountId: account.id,
+            provider: account.provider,
+            httpStatus: 502,
+            modelId: safeModel,
+            message: "Gemini CLI output exceeded the capture limit and was truncated.",
+          },
+        };
+      }
+
       if (proc.exitCode !== 0) {
         return {
           ok: false,

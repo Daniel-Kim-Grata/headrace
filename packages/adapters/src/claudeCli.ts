@@ -185,6 +185,20 @@ export class ClaudeCliAdapter implements ProviderAdapter {
         };
       }
 
+      if (proc.truncated) {
+        // Output hit the capture cap; a cut-off response must never be returned as success.
+        return {
+          ok: false,
+          error: {
+            accountId: account.id,
+            provider: account.provider,
+            httpStatus: 502,
+            modelId: safeModel,
+            message: "Claude CLI output exceeded the capture limit and was truncated.",
+          },
+        };
+      }
+
       const parsed = parseClaudeJsonOutput(proc.stdout);
       if (proc.exitCode !== 0 || parsed.isError) {
         const errMsg =
