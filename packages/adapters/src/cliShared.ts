@@ -125,9 +125,22 @@ export function ensurePrivateCliHome(toolHome: string): string {
     }
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-    fs.mkdirSync(home, { mode: 0o700 });
+    try {
+      fs.mkdirSync(home, { mode: 0o700 });
+    } catch (mkdirErr) {
+      // Another process created it concurrently; accept it only if it is a real directory.
+      if ((mkdirErr as NodeJS.ErrnoException).code !== "EEXIST") throw mkdirErr;
+      const st = fs.lstatSync(home);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(`Refusing non-directory or symlinked private CLI home: ${home}`);
+      }
+    }
   }
-  fs.chmodSync(home, 0o700);
+  try {
+    fs.chmodSync(home, 0o700);
+  } catch {
+    // Ignore on filesystems without POSIX permissions (matches ensureIsolatedAccountHome).
+  }
   return home;
 }
 
@@ -304,14 +317,8 @@ export async function spawnCliProcess(options: {
     const timer = setTimeout(() => {
       if (exitedAt !== null && !aborted) {
         // The CLI already exited on its own; only descendants are holding the pipes open.
-        // Report its real exit code rather than a timeout, but flag stdout as cut off if it
-        // was still streaming, so adapters never return a partial payload as success.
-        if (Date.now() - lastStdoutAt < POST_EXIT_QUIET_MS) {
-          truncated = true;
-          stdoutTruncated = true;
-        }
-        destroyStreams();
-        settleOk(exitCodeAtExit);
+        // The post-exit wait (bounded by POST_EXIT_MAX_WAIT_MS) decides when to settle and
+        // whether stdout was still streaming, so this is never reported as a timeout.
         return;
       }
       timedOut = true;

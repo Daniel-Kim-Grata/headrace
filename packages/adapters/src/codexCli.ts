@@ -197,6 +197,22 @@ export class CodexCliAdapter implements ProviderAdapter {
       };
     }
 
+    let codexEnv: NodeJS.ProcessEnv;
+    try {
+      codexEnv = buildCodexEnv(codexHome);
+    } catch (err) {
+      return {
+        ok: false,
+        error: {
+          accountId: account.id,
+          provider: account.provider,
+          httpStatus: 500,
+          code: "account_misconfigured",
+          message: err instanceof Error ? err.message : String(err),
+        },
+      };
+    }
+
     const prompt = formatMessagesAsPrompt(request.messages);
     const args = buildCodexExecArgs(safeModel);
 
@@ -206,7 +222,7 @@ export class CodexCliAdapter implements ProviderAdapter {
           binary: this.binary,
           args,
           cwd: emptyCwd,
-          env: buildCodexEnv(codexHome),
+          env: codexEnv,
           stdinText: prompt,
           timeoutMs: this.timeoutMs,
           signal,
@@ -249,7 +265,8 @@ export class CodexCliAdapter implements ProviderAdapter {
             provider: account.provider,
             httpStatus: 502,
             modelId: safeModel,
-            message: "Codex CLI output exceeded the capture limit and was truncated.",
+            message:
+              "Codex CLI output was truncated (capture limit reached or still streaming after the CLI exited).",
           },
         };
       }

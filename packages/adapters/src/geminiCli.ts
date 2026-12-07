@@ -95,9 +95,10 @@ export function writeGeminiDenyAllPolicy(geminiHome: string): string {
 }
 
 /**
- * Builds the `gemini` argv for a tool-less gateway completion. The deny-all policy is loaded
- * at admin tier and again at user tier, so it still outranks Gemini's default allow rules if
- * the admin copy were ever skipped.
+ * Builds the `gemini` argv for a tool-less gateway completion. The deny-all policy is passed
+ * via `--admin-policy` and also via `--policy` as a fallback: gemini-cli loads the shared path
+ * at admin tier, and the `--policy` copy only matters if `--admin-policy` were skipped (which
+ * Headrace refuses to run with anyway).
  */
 export function buildGeminiArgs(safeModel: string, policyPath: string): string[] {
   return [
@@ -307,7 +308,8 @@ export class GeminiCliAdapter implements ProviderAdapter {
             provider: account.provider,
             httpStatus: 502,
             modelId: safeModel,
-            message: "Gemini CLI output exceeded the capture limit and was truncated.",
+            message:
+              "Gemini CLI output was truncated (capture limit reached or still streaming after the CLI exited).",
           },
         };
       }

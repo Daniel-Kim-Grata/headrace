@@ -113,6 +113,8 @@ process.stdout.write("answer\\n", () => process.exit(3));`,
         timeoutMs: 300,
       });
       expect(res.timedOut).toBe(false);
+      // The full answer arrived before exit, so it must not be flagged as cut off.
+      expect(res.stdoutTruncated).toBe(false);
       expect(res.exitCode).toBe(3);
       expect(res.stdout).toContain("answer");
     }, 15_000);
@@ -223,7 +225,7 @@ console.log(JSON.stringify({ response: "tool-enabled answer" }));`,
       if (!res.ok) expect(res.error.code).toBe("account_misconfigured");
     });
 
-    it("replaces a stale policy by rename (new inode) and passes it at admin and user tier", () => {
+    it("replaces a stale policy by rename (new inode) and passes it via --admin-policy and --policy", () => {
       tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-final-polrename-"));
       const home = path.join(tmpDir, "home");
       fs.mkdirSync(home, { mode: 0o700 });

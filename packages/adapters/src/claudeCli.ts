@@ -194,7 +194,8 @@ export class ClaudeCliAdapter implements ProviderAdapter {
             provider: account.provider,
             httpStatus: 502,
             modelId: safeModel,
-            message: "Claude CLI output exceeded the capture limit and was truncated.",
+            message:
+              "Claude CLI output was truncated (capture limit reached or still streaming after the CLI exited).",
           },
         };
       }
