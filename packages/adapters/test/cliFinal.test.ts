@@ -106,11 +106,12 @@ spawn(process.execPath, ["-e", ${JSON.stringify(holder)}], { stdio: ["ignore", "
 process.stdout.write("answer\\n", () => process.exit(3));`,
       );
       // Timeout shorter than the 500ms post-exit quiet window, so the timer fires after exit.
+      // (400ms leaves headroom for Node start-up on a loaded machine.)
       const res = await spawnCliProcess({
         binary: bin,
         args: [],
         env: buildScrubbedCliEnv({}),
-        timeoutMs: 300,
+        timeoutMs: 400,
       });
       expect(res.timedOut).toBe(false);
       // The full answer arrived before exit, so it must not be flagged as cut off.

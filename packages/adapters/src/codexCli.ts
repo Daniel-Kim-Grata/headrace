@@ -51,8 +51,9 @@ export function buildCodexExecArgs(safeModel: string): string[] {
 
 /**
  * Scrubbed Codex environment: isolated `CODEX_HOME`, XDG dirs and a private vault-local
- * `HOME`, so host dotfiles (such as `~/.agents/skills`) and the host username never reach
- * prompts sent to a pooled account.
+ * `HOME`, so host dotfiles (such as `~/.agents/skills`) never reach prompts sent to a pooled
+ * account. Codex still renders its `CODEX_HOME` skills root, which sits under
+ * `HEADRACE_HOME` (see SECURITY.md, Known Limitations).
  */
 export function buildCodexEnv(codexHome: string): NodeJS.ProcessEnv {
   return buildScrubbedCliEnv({

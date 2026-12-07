@@ -113,8 +113,8 @@ export function isolatedXdgEnv(accountHome: string): Record<string, string> {
 
 /**
  * Creates (0700, no symlinks) and returns a private `HOME` inside an isolated tool home, so a
- * CLI never reads the host user's dotfiles (e.g. `~/.agents/skills`) or reveals the host
- * username in prompts sent to a pooled account.
+ * CLI never reads the host user's dotfiles (e.g. `~/.agents/skills`). The tool home itself
+ * may still appear in prompts (see SECURITY.md, Known Limitations).
  */
 export function ensurePrivateCliHome(toolHome: string): string {
   const home = path.join(toolHome, "home");

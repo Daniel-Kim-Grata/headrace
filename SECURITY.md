@@ -18,7 +18,7 @@
 
 - **`--auth-token` on the command line is visible in the process list** to other local users. Prefer `HEADRACE_GATEWAY_TOKEN`.
 - **The vault path is visible to Codex models.** Codex renders its skills root under `CODEX_HOME` into the prompt; with the default `HEADRACE_HOME` (`~/.headrace`) that path includes your home directory and username. Set `HEADRACE_HOME` to a neutral location if that matters for pooled accounts you do not own.
-- **Codex keyring credential storage is not supported.** Codex runs with a private `HOME`, so a vault whose Codex config opts into `cli_auth_credentials_store = "keyring"` will likely fail to authenticate; the default file-based store works.
+- **Codex keyring credential storage is not supported.** Codex runs with a private `HOME`, so a vault whose Codex config opts into `cli_auth_credentials_store = "keyring"` fails to authenticate (on macOS the private `HOME` has no default login keychain); the default file-based store works.
 - **Claude and Gemini still see the host `HOME`.** Their configuration is isolated via `CLAUDE_CONFIG_DIR` / `GEMINI_CLI_HOME`, but other host dotfiles are not hidden from those CLIs.
 - **Sub-packages are not yet set up for npm publishing**; they do not ship their own `LICENSE`/`NOTICE` files. v0.2.0 is distributed as source from GitHub.
 
