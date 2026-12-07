@@ -1,11 +1,22 @@
 import path from "node:path";
 
+const VALID_PLAYWRIGHT_PROJECTS = new Set(["chromium", "firefox", "webkit"]);
+const PROTOCOL_PREFIX_REGEX = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+
 function assertSafeArg(value: string, label: string): string {
   const trimmed = value.trim();
   if (!trimmed || trimmed.startsWith("-") || trimmed.includes("\0")) {
     throw new Error(`Unsafe ${label} argument: '${value}'`);
   }
   return trimmed;
+}
+
+function assertLocalMediaFilePath(value: string, label: string): string {
+  const safe = assertSafeArg(value, label);
+  if (PROTOCOL_PREFIX_REGEX.test(safe)) {
+    throw new Error(`Refusing protocol-prefixed media path for ${label}: '${value}'`);
+  }
+  return path.resolve(safe);
 }
 
 export interface PlaywrightQaPlan {
@@ -28,6 +39,12 @@ export function buildPlaywrightQaCommand(options: {
   const parsedUrl = new URL(options.baseUrl);
   if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
     throw new Error(`Invalid Playwright baseUrl protocol: ${parsedUrl.protocol}`);
+  }
+  if (parsedUrl.username || parsedUrl.password) {
+    throw new Error("Playwright baseUrl must not embed credentials.");
+  }
+  if (options.project !== undefined && !VALID_PLAYWRIGHT_PROJECTS.has(options.project)) {
+    throw new Error(`Invalid Playwright project: '${String(options.project)}'`);
   }
 
   const outDir = path.resolve(options.outputDir);
@@ -94,8 +111,9 @@ export function buildMobileQaCommand(options: {
 }
 
 /**
- * Compiles a Tier 5 creative media loudness + keyframe storyboard extraction command
- * for fail-closed multimodal sensory QA.
+ * Compiles a Tier 5 creative media keyframe storyboard extraction command
+ * restricted strictly to local files (`-protocol_whitelist file`) to prevent
+ * FFmpeg URL/concat/subfile SSRF or playlist file reads.
  */
 export function buildCreativeSensoryCommand(options: {
   inputVideoPath: string;
@@ -106,17 +124,22 @@ export function buildCreativeSensoryCommand(options: {
   if (!Number.isFinite(fps) || fps <= 0 || fps > 10) {
     throw new Error(`Invalid storyboard fps: ${fps}`);
   }
+  const safeInput = assertLocalMediaFilePath(options.inputVideoPath, "inputVideoPath");
+  const safeOutput = assertLocalMediaFilePath(options.storyboardOutputPath, "storyboardOutputPath");
+
   return [
     "ffmpeg",
     "-hide_banner",
     "-nostdin",
+    "-protocol_whitelist",
+    "file",
     "-i",
-    assertSafeArg(options.inputVideoPath, "inputVideoPath"),
+    safeInput,
     "-vf",
     `fps=${fps},scale=640:-1,tile=4x3`,
     "-frames:v",
     "1",
     "-y",
-    assertSafeArg(options.storyboardOutputPath, "storyboardOutputPath"),
+    safeOutput,
   ];
 }

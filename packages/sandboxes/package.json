@@ -1,7 +1,7 @@
 {
   "name": "@headrace/sandboxes",
   "version": "0.2.0",
-  "description": "Execution drivers for Tier 0 worktrees, Tier 1 rootless containers, Tier 3/4 QA flows, SHA-256 QA Evidence Packs, and live Auto-Composer DAG execution.",
+  "description": "Tier 0/1 sandbox execution drivers, Tier 3-5 QA command compilers, SHA-256 QA Evidence Packs, and live Auto-Composer DAG execution.",
   "license": "Apache-2.0",
   "type": "module",
   "main": "./dist/index.js",

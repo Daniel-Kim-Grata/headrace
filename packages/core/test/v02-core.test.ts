@@ -75,17 +75,28 @@ describe("VaultLock, RequestPacer, and Cross-Tool Session Radar", () => {
   });
 
   it("enforces per-account RequestPacer slot reservation and honors AbortSignal", async () => {
-    const pacer = new RequestPacer();
+    const pacer = new RequestPacer({ nowMs: () => 1000 });
     const acc = { id: "paced-1", minPacingMs: 150 };
 
-    expect(pacer.reserveSlot(acc, NOW)).toBe(0);
-    expect(pacer.reserveSlot(acc, NOW + 20)).toBe(130);
-    expect(pacer.getWaitMs(acc, NOW + 20)).toBe(280);
+    expect(pacer.reserveSlot(acc, 1000)).toBe(0);
+    expect(pacer.reserveSlot(acc, 1020)).toBe(130);
+    expect(pacer.getWaitMs(acc, 1020)).toBe(280);
 
     const ac = new AbortController();
-    const waitPromise = pacer.waitForSlot(acc, ac.signal, NOW + 20);
+    const waitPromise = pacer.waitForSlot(acc, ac.signal);
     ac.abort();
     await expect(waitPromise).rejects.toThrow(/aborted/i);
+
+    // Aborted queued waiter must not leak future slot delay to next caller
+    const p2 = new RequestPacer();
+    const fastAcc = { id: "no-leak", minPacingMs: 60 };
+    expect(await p2.waitForSlot(fastAcc)).toBe(0);
+    const ac2 = new AbortController();
+    const queuedAborted = p2.waitForSlot(fastAcc, ac2.signal);
+    ac2.abort();
+    await expect(queuedAborted).rejects.toThrow(/aborted/i);
+    // Remaining wait should be <= 60ms (not 120ms from leaked slot!)
+    expect(p2.getWaitMs(fastAcc)).toBeLessThanOrEqual(65);
   });
 
   it("scans stalled Claude and Codex sessions and recommends expiring surplus handoffs", () => {
@@ -101,7 +112,20 @@ describe("VaultLock, RequestPacer, and Cross-Tool Session Radar", () => {
     );
     fs.writeFileSync(
       path.join(claudeDir, "sess-claude-ok.jsonl"),
-      `${JSON.stringify({ cwd: "/tmp/my-app", type: "assistant", message: "All tests pass." })}\n`,
+      `${[
+        JSON.stringify({
+          cwd: "/tmp/my-app",
+          type: "rate_limit_event",
+          status: 429,
+          message: "transient",
+        }),
+        JSON.stringify({
+          cwd: "/tmp/my-app",
+          type: "assistant",
+          timestamp: "2026-12-07T00:00:00.429Z",
+          message: "All tests pass on line 429.",
+        }),
+      ].join("\n")}\n`,
     );
     fs.writeFileSync(
       path.join(codexDir, "sess-codex-weekly.jsonl"),

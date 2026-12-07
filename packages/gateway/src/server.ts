@@ -1,4 +1,4 @@
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
@@ -13,17 +13,20 @@ import {
   HeadraceStore,
   type HostCapabilities,
   type QuotaSnapshot,
+  type RadarReport,
   RequestPacer,
   type RoutingPreset,
   type RoutingRequest,
   type TaskClass,
   type TaskWeight,
   type TrustTier,
+  UNAVAILABLE_HEALTH_STATES,
   WORKFLOW_PACKS,
   type WorkflowPackId,
   composeGoal,
   computeAccountSpilloverUrgency,
   createDemoPool,
+  effectiveHealthState,
   listWorkflowPacks,
   probeHostCapabilities,
   routeTask,
@@ -36,6 +39,7 @@ const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
 const MAX_STICKY_SESSIONS = 1000;
 const MAX_SESSION_ID_LENGTH = 128;
 const PROBE_CACHE_TTL_MS = 30_000;
+const RADAR_CACHE_TTL_MS = 15_000;
 
 const LOOPBACK_BIND_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
 
@@ -79,7 +83,7 @@ export interface GatewayOptions {
   pacer?: RequestPacer;
   /** Optional custom Session Radar roots (useful for testing or custom tool homes). */
   radarScanRoots?: Array<{ tool: "claude" | "codex"; dir: string }>;
-  /** Optional Bearer token required when binding non-loopback or when configured. */
+  /** Optional Bearer/API token required when binding non-loopback or when configured. */
   authToken?: string;
   /** Optional deterministic clock provider for tests. */
   nowMs?: () => number;
@@ -108,16 +112,38 @@ function isLoopbackHost(host: string): boolean {
   return LOOPBACK_BIND_HOSTS.has(normalized);
 }
 
-function verifyBearerToken(headerValue: string | undefined, expectedToken: string): boolean {
-  if (!headerValue) return false;
-  let token = headerValue;
-  if (headerValue.startsWith("Bearer ")) {
-    token = headerValue.slice(7);
+function constantTimeSecretEqual(supplied: string, expected: string): boolean {
+  const a = createHash("sha256").update(supplied, "utf8").digest();
+  const b = createHash("sha256").update(expected, "utf8").digest();
+  return timingSafeEqual(a, b);
+}
+
+function verifyRequestAuthToken(req: IncomingMessage, expectedToken: string): boolean {
+  const rawAuth =
+    typeof req.headers.authorization === "string" && req.headers.authorization.trim().length > 0
+      ? req.headers.authorization.trim()
+      : undefined;
+  const rawApiKey =
+    typeof req.headers["x-api-key"] === "string" && req.headers["x-api-key"].trim().length > 0
+      ? req.headers["x-api-key"].trim()
+      : undefined;
+
+  let bearerOk: boolean | undefined;
+  if (rawAuth !== undefined) {
+    const match = /^bearer\s+(\S+)$/i.exec(rawAuth);
+    bearerOk = match?.[1] ? constantTimeSecretEqual(match[1], expectedToken) : false;
   }
-  const supplied = Buffer.from(token, "utf8");
-  const expected = Buffer.from(expectedToken, "utf8");
-  if (supplied.length !== expected.length) return false;
-  return timingSafeEqual(supplied, expected);
+
+  let apiKeyOk: boolean | undefined;
+  if (rawApiKey !== undefined) {
+    apiKeyOk = constantTimeSecretEqual(rawApiKey, expectedToken);
+  }
+
+  // If both headers are present and disagree, fail closed.
+  if (bearerOk !== undefined && apiKeyOk !== undefined) {
+    return bearerOk && apiKeyOk;
+  }
+  return bearerOk === true || apiKeyOk === true;
 }
 
 function assertLoopbackAndOriginSafety(
@@ -127,14 +153,7 @@ function assertLoopbackAndOriginSafety(
   authToken?: string,
 ): void {
   if (authToken) {
-    // Support both Authorization: Bearer <token> (OpenAI) and x-api-key: <token> (Anthropic SDKs)
-    const authHeader =
-      typeof req.headers.authorization === "string"
-        ? req.headers.authorization
-        : typeof req.headers["x-api-key"] === "string"
-          ? req.headers["x-api-key"]
-          : undefined;
-    if (!verifyBearerToken(authHeader, authToken)) {
+    if (!verifyRequestAuthToken(req, authToken)) {
       throw httpError(401, "Missing or invalid gateway authentication token.");
     }
   }
@@ -308,6 +327,17 @@ function sendJson(
   res.end(payload);
 }
 
+function mapAnthropicErrorType(statusCode: number): string {
+  if (statusCode === 401) return "authentication_error";
+  if (statusCode === 403) return "permission_error";
+  if (statusCode === 404) return "not_found_error";
+  if (statusCode === 413) return "request_too_large";
+  if (statusCode === 429) return "rate_limit_error";
+  if (statusCode === 503 || statusCode === 529) return "overloaded_error";
+  if (statusCode >= 500) return "api_error";
+  return "invalid_request_error";
+}
+
 function inferTaskClassFromMessages(messages: CompletionMessage[]): TaskClass {
   const joined = messages
     .map((m) => m.content)
@@ -365,24 +395,49 @@ function projectSafeAccount(account: AccountRecord) {
 
 function extractAnthropicTextContent(raw: unknown): string {
   if (typeof raw === "string") return raw;
-  if (Array.isArray(raw)) {
-    const parts: string[] = [];
-    for (const block of raw) {
-      if (
-        block &&
-        typeof block === "object" &&
-        (block as { type?: unknown }).type === "text" &&
-        typeof (block as { text?: unknown }).text === "string"
-      ) {
-        parts.push((block as { text: string }).text);
-      }
-    }
-    return parts.join("\n");
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw httpError(
+      400,
+      "Anthropic message content must be a string or a non-empty array of content blocks.",
+    );
   }
-  throw httpError(
-    400,
-    "Anthropic message content must be a string or array of text content blocks.",
-  );
+
+  const parts: string[] = [];
+  for (const block of raw) {
+    if (!block || typeof block !== "object" || Array.isArray(block)) {
+      throw httpError(400, "Each Anthropic content block must be an object with a 'type' field.");
+    }
+    const type = (block as { type?: unknown }).type;
+    if (type === "text") {
+      const text = (block as { text?: unknown }).text;
+      if (typeof text !== "string") {
+        throw httpError(400, "Anthropic 'text' content block must include string 'text'.");
+      }
+      parts.push(text);
+    } else if (type === "tool_result") {
+      const content = (block as { content?: unknown }).content;
+      const toolId =
+        typeof (block as { tool_use_id?: unknown }).tool_use_id === "string"
+          ? (block as { tool_use_id: string }).tool_use_id
+          : "unknown";
+      const serialized = typeof content === "string" ? content : JSON.stringify(content ?? "");
+      parts.push(`[tool_result:${toolId}] ${serialized}`);
+    } else if (type === "tool_use") {
+      const name =
+        typeof (block as { name?: unknown }).name === "string"
+          ? (block as { name: string }).name
+          : "unknown";
+      parts.push(
+        `[tool_use:${name}] ${JSON.stringify((block as { input?: unknown }).input ?? {})}`,
+      );
+    } else {
+      throw httpError(
+        400,
+        `Unsupported Anthropic content block type '${String(type)}' in v0.2.0 (supported: text, tool_use, tool_result).`,
+      );
+    }
+  }
+  return parts.join("\n");
 }
 
 function parseAnthropicMessagesBody(body: Record<string, unknown>): {
@@ -391,6 +446,10 @@ function parseAnthropicMessagesBody(body: Record<string, unknown>): {
   temperature?: number;
   maxTokens?: number;
 } {
+  if (body.stream === true) {
+    throw httpError(400, "Streaming SSE is not yet supported in v0.2.0; set stream: false.");
+  }
+
   const messages: CompletionMessage[] = [];
   if (body.system !== undefined) {
     const sysText = extractAnthropicTextContent(body.system);
@@ -404,7 +463,7 @@ function parseAnthropicMessagesBody(body: Record<string, unknown>): {
   }
 
   for (const rawMsg of body.messages) {
-    if (!rawMsg || typeof rawMsg !== "object") {
+    if (!rawMsg || typeof rawMsg !== "object" || Array.isArray(rawMsg)) {
       throw httpError(400, "Each Anthropic message must be an object.");
     }
     const role = (rawMsg as { role?: unknown }).role;
@@ -454,7 +513,13 @@ function parseAnthropicMessagesBody(body: Record<string, unknown>): {
 export async function startGateway(options: GatewayOptions = {}): Promise<RunningGateway> {
   const host = options.host ?? "127.0.0.1";
   const port = options.port ?? 7842;
-  const authToken = options.authToken ?? process.env.HEADRACE_GATEWAY_TOKEN;
+
+  if (options.authToken !== undefined && !options.authToken.trim()) {
+    throw new Error("Gateway authToken cannot be empty or whitespace-only.");
+  }
+  const envToken = process.env.HEADRACE_GATEWAY_TOKEN?.trim();
+  const authToken =
+    options.authToken?.trim() || (envToken && envToken.length > 0 ? envToken : undefined);
 
   if (!isLoopbackHost(host) && !authToken) {
     throw new Error(
@@ -475,6 +540,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
 
   let cachedProbe: { value: HostCapabilities; expiresAt: number } | null = null;
   let probeInFlight: Promise<HostCapabilities> | null = null;
+  let cachedRadar: { value: RadarReport; expiresAt: number } | null = null;
   let actualPort = port;
 
   const getCachedProbe = async (nowMs: number): Promise<HostCapabilities> => {
@@ -492,6 +558,23 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         });
     }
     return probeInFlight;
+  };
+
+  const getCachedRadar = (nowMs: number): RadarReport => {
+    if (cachedRadar && cachedRadar.expiresAt > nowMs) {
+      return cachedRadar.value;
+    }
+    authBroker.reconcileClock(accounts, nowMs);
+    const report = scanStalledSessions(accounts, {
+      nowMs,
+      scanRoots: options.radarScanRoots,
+      routerOptions: {
+        observations: store.loadObservations(),
+        providerHealthMultipliers: authBroker.getProviderHealthMultipliers(nowMs),
+      },
+    });
+    cachedRadar = { value: report, expiresAt: nowMs + RADAR_CACHE_TTL_MS };
+    return report;
   };
 
   async function executeRoutedCompletion(params: {
@@ -595,37 +678,57 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         const account = accounts.find((a) => a.id === selected.accountId);
         if (!account) break;
 
-        try {
-          await pacer.waitForSlot(account, abortController.signal, tickNow);
-        } catch {
-          return;
-        }
-
+        // Reserve concurrency slot synchronously BEFORE awaiting RequestPacer
+        // so concurrent bursts can never bypass maxConcurrency.
         account.activeTasks += 1;
-        let result: AdapterExecutionResult;
+        let result: AdapterExecutionResult | null = null;
+        let skippedAfterWake = false;
+
         try {
-          result = await adapters.complete(
-            account,
-            {
-              model: selected.modelId,
-              messages,
-              temperature,
-              maxTokens,
-            },
-            abortController.signal,
-          );
-        } catch (adapterErr) {
-          result = {
-            ok: false,
-            error: {
-              accountId: account.id,
-              provider: account.provider,
-              modelId: selected.modelId,
-              message: adapterErr instanceof Error ? adapterErr.message : String(adapterErr),
-            },
-          };
+          try {
+            await pacer.waitForSlot(account, abortController.signal);
+          } catch {
+            return;
+          }
+
+          if (abortController.signal.aborted) {
+            return;
+          }
+
+          const wakeNow = nowFn();
+          if (UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, wakeNow))) {
+            skippedAfterWake = true;
+            attemptedAccounts.push(account.id);
+          } else {
+            try {
+              result = await adapters.complete(
+                account,
+                {
+                  model: selected.modelId,
+                  messages,
+                  temperature,
+                  maxTokens,
+                },
+                abortController.signal,
+              );
+            } catch (adapterErr) {
+              result = {
+                ok: false,
+                error: {
+                  accountId: account.id,
+                  provider: account.provider,
+                  modelId: selected.modelId,
+                  message: adapterErr instanceof Error ? adapterErr.message : String(adapterErr),
+                },
+              };
+            }
+          }
         } finally {
           account.activeTasks = Math.max(0, account.activeTasks - 1);
+        }
+
+        if (skippedAfterWake || !result) {
+          continue;
         }
 
         const completedNow = nowFn();
@@ -661,6 +764,16 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           };
 
           if (protocol === "anthropic") {
+            const stopReason =
+              result.response.finishReason === "length"
+                ? "max_tokens"
+                : result.response.finishReason === "tool_calls"
+                  ? "tool_use"
+                  : "end_turn";
+            const contentBlocks =
+              result.response.content.length > 0
+                ? [{ type: "text", text: result.response.content }]
+                : [];
             sendJson(
               res,
               200,
@@ -669,8 +782,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
                 type: "message",
                 role: "assistant",
                 model: result.response.model,
-                content: [{ type: "text", text: result.response.content }],
-                stop_reason: result.response.finishReason === "length" ? "max_tokens" : "end_turn",
+                content: contentBlocks,
+                stop_reason: stopReason,
                 stop_sequence: null,
                 usage: {
                   input_tokens: result.response.usage.promptTokens,
@@ -776,17 +889,20 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       type: "error",
       error: {
         message: `Headrace exhausted all eligible accounts (${attemptedAccounts.length} accounts excluded): ${lastErrorMessage}`,
-        type: "pool_exhausted",
+        type: protocol === "anthropic" ? "overloaded_error" : "pool_exhausted",
         attempted_accounts: attemptedAccounts,
       },
     });
   }
 
   const server = http.createServer(async (req, res) => {
+    let isAnthropicPath = false;
     try {
+      const url = new URL(req.url ?? "/", `http://${formatHostForUrl(host)}:${actualPort}`);
+      isAnthropicPath = url.pathname === "/v1/messages";
+
       assertLoopbackAndOriginSafety(req, host, actualPort, authToken);
 
-      const url = new URL(req.url ?? "/", `http://${formatHostForUrl(host)}:${actualPort}`);
       const method = (req.method ?? "GET").toUpperCase();
       const nowMs = nowFn();
 
@@ -858,16 +974,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       }
 
       if (method === "GET" && url.pathname === "/api/radar") {
-        authBroker.reconcileClock(accounts, nowMs);
-        const report = scanStalledSessions(accounts, {
-          nowMs,
-          scanRoots: options.radarScanRoots,
-          routerOptions: {
-            observations: store.loadObservations(),
-            providerHealthMultipliers: authBroker.getProviderHealthMultipliers(nowMs),
-          },
-        });
-        // Project only basename of cwd over HTTP to avoid exposing full host paths
+        const report = getCachedRadar(nowMs);
         sendJson(res, 200, {
           scannedAt: report.scannedAt,
           scannedFiles: report.scannedFiles,
@@ -990,6 +1097,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
 
       if (method === "POST" && url.pathname === "/v1/chat/completions") {
         const body = await readJsonBody(req);
+        if (body.stream === true) {
+          throw httpError(400, "Streaming SSE is not yet supported in v0.2.0; set stream: false.");
+        }
         if (!Array.isArray(body.messages) || body.messages.length === 0) {
           sendJson(res, 400, {
             error: {
@@ -1083,7 +1193,18 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           : 500;
       const message =
         statusCode < 500 && err instanceof Error ? err.message : "Internal server error.";
-      sendJson(res, statusCode, { error: message });
+
+      if (isAnthropicPath) {
+        sendJson(res, statusCode, {
+          type: "error",
+          error: {
+            type: mapAnthropicErrorType(statusCode),
+            message,
+          },
+        });
+      } else {
+        sendJson(res, statusCode, { error: message });
+      }
     }
   });
 

@@ -6,6 +6,19 @@ import { type AccountRecord, resolveHeadraceHome } from "@headrace/core";
 import type { CompletionMessage } from "./types.js";
 
 const MAX_CLI_OUTPUT_BYTES = 4 * 1024 * 1024; // 4 MiB
+const SAFE_MODEL_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._:/@-]{0,127}$/;
+
+/**
+ * Validates a model ID before passing it to CLI subprocess arguments so flag
+ * injection (e.g. `--yolo` or `--dangerously-skip-permissions`) is impossible.
+ */
+export function assertSafeModelId(modelId: string): string {
+  const trimmed = modelId.trim();
+  if (!SAFE_MODEL_ID_REGEX.test(trimmed)) {
+    throw new Error(`Invalid model identifier '${modelId}'.`);
+  }
+  return trimmed;
+}
 
 function assertSafeSegment(raw: string, label: string): string {
   const trimmed = raw.trim();
@@ -69,6 +82,24 @@ export function ensureIsolatedAccountHome(
 }
 
 /**
+ * Creates a private empty 0700 temporary working directory for completion CLI
+ * runs so prompt-injected requests cannot read files from the gateway's cwd.
+ */
+export async function withEphemeralEmptyCwd<T>(fn: (cwd: string) => Promise<T>): Promise<T> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-cli-cwd-"));
+  try {
+    try {
+      fs.chmodSync(dir, 0o700);
+    } catch {
+      // Ignore on filesystems without POSIX chmod.
+    }
+    return await fn(dir);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/**
  * Builds a minimal scrubbed environment for subscription CLI subprocesses so
  * ambient host API keys (OPENAI_API_KEY, ANTHROPIC_API_KEY, AWS_*, etc.) never
  * leak into subscription sessions or accidentally override OAuth billing.
@@ -128,11 +159,17 @@ export async function spawnCliProcess(options: {
   }
 
   return new Promise<SpawnCliResult>((resolve, reject) => {
+    const useProcessGroup = process.platform !== "win32";
     const child = spawn(options.binary, options.args, {
       cwd: options.cwd,
       env: options.env,
+      detached: useProcessGroup,
       stdio: ["pipe", "pipe", "pipe"],
     });
+
+    // Always swallow asynchronous stdin EPIPE / ERR_STREAM_DESTROYED errors so an
+    // early child exit or ENOENT spawn never crashes the host Node.js process.
+    child.stdin.on("error", () => {});
 
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
@@ -142,21 +179,35 @@ export async function spawnCliProcess(options: {
     let timedOut = false;
     let aborted = false;
     let settled = false;
+    let hardKillTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const killSafely = () => {
+    const signalTree = (sig: NodeJS.Signals) => {
       try {
-        child.kill("SIGTERM");
+        if (useProcessGroup && child.pid) {
+          process.kill(-child.pid, sig);
+        } else {
+          child.kill(sig);
+        }
       } catch {
-        return;
-      }
-      const hardKill = setTimeout(() => {
         try {
-          child.kill("SIGKILL");
+          child.kill(sig);
         } catch {
           // Process already exited.
         }
-      }, 1500);
-      hardKill.unref();
+      }
+    };
+
+    const killSafely = () => {
+      signalTree("SIGTERM");
+      if (!hardKillTimer) {
+        hardKillTimer = setTimeout(() => {
+          signalTree("SIGKILL");
+          child.stdout.destroy();
+          child.stderr.destroy();
+          child.stdin.destroy();
+        }, 1500);
+        hardKillTimer.unref();
+      }
     };
 
     const timer = setTimeout(() => {
@@ -172,7 +223,25 @@ export async function spawnCliProcess(options: {
 
     const cleanup = () => {
       clearTimeout(timer);
+      if (hardKillTimer) {
+        clearTimeout(hardKillTimer);
+        hardKillTimer = null;
+      }
       options.signal?.removeEventListener("abort", onAbort);
+    };
+
+    const settleOk = (code: number | null) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve({
+        exitCode: code,
+        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+        stderr: Buffer.concat(stderrChunks).toString("utf8"),
+        timedOut,
+        aborted,
+        truncated,
+      });
     };
 
     child.stdout.on("data", (chunk: Buffer) => {
@@ -204,23 +273,31 @@ export async function spawnCliProcess(options: {
       reject(err);
     });
 
-    child.once("close", (code) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve({
-        exitCode: code,
-        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
-        stderr: Buffer.concat(stderrChunks).toString("utf8"),
-        timedOut,
-        aborted,
-        truncated,
-      });
+    child.once("exit", (code) => {
+      if (hardKillTimer) {
+        clearTimeout(hardKillTimer);
+        hardKillTimer = null;
+      }
+      // If timed out or aborted, ensure a lingering grandchild FD cannot hang close forever.
+      if (timedOut || aborted) {
+        const closeGrace = setTimeout(() => {
+          child.stdout.destroy();
+          child.stderr.destroy();
+          settleOk(code);
+        }, 150);
+        closeGrace.unref();
+      }
     });
 
-    if (options.stdinText !== undefined) {
+    child.once("close", (code) => {
+      settleOk(code);
+    });
+
+    if (options.stdinText !== undefined && child.stdin.writable) {
       child.stdin.write(options.stdinText, "utf8");
     }
-    child.stdin.end();
+    if (!child.stdin.destroyed) {
+      child.stdin.end();
+    }
   });
 }

@@ -22,7 +22,7 @@ All notable changes to Headrace are documented in this file.
 - **Cross-Tool Session Radar (`@headrace/core`, `@headrace/gateway`, `@headrace/cli`)**:
   - `scanStalledSessions` + `headrace radar` + `GET /api/radar`: read-only scan of recent Claude Code & Codex session tails to detect `429` burst/weekly caps or `auth_expired` stalls and recommend expiring surplus pool handoffs.
 - **Anthropic Messages API Gateway Compatibility (`@headrace/gateway`)**:
-  - `POST /v1/messages` supporting Anthropic SDKs and Claude Code (`ANTHROPIC_BASE_URL`) alongside OpenAI `POST /v1/chat/completions`, sharing the same spillover router, failover FSM, ZDR gates, pacing, and audit ledger.
+  - `POST /v1/messages` supporting non-streaming Anthropic Messages API payloads (`stream: false`) alongside OpenAI `POST /v1/chat/completions`, sharing the same spillover router, failover FSM, ZDR gates, pacing, and audit ledger.
 - **New CLI Commands (`@headrace/cli`)**:
   - `headrace pool add`, `headrace pool probe`, `headrace radar`, `headrace verify`.
 

@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { AccountRecord } from "@headrace/core";
 import {
+  assertSafeModelId,
   buildScrubbedCliEnv,
   ensureIsolatedAccountHome,
   formatMessagesAsPrompt,
   spawnCliProcess,
+  withEphemeralEmptyCwd,
 } from "./cliShared.js";
 import type { AdapterExecutionResult, CompletionRequest, ProviderAdapter } from "./types.js";
 
@@ -16,7 +18,8 @@ export interface GeminiCliAdapterOptions {
 
 /**
  * Isolated-vault adapter for the official Google Gemini CLI (`gemini`).
- * Runs each account with an isolated 0700 `GEMINI_CLI_HOME` inside `$HEADRACE_HOME/vault`.
+ * Runs each account with an isolated 0700 `GEMINI_CLI_HOME` inside `$HEADRACE_HOME/vault`
+ * and an ephemeral empty `0700` cwd.
  */
 export class GeminiCliAdapter implements ProviderAdapter {
   readonly name = "gemini-cli";
@@ -39,6 +42,21 @@ export class GeminiCliAdapter implements ProviderAdapter {
     request: CompletionRequest,
     signal?: AbortSignal,
   ): Promise<AdapterExecutionResult> {
+    let safeModel: string;
+    try {
+      safeModel = assertSafeModelId(request.model);
+    } catch (err) {
+      return {
+        ok: false,
+        error: {
+          accountId: account.id,
+          provider: account.provider,
+          httpStatus: 400,
+          message: err instanceof Error ? err.message : String(err),
+        },
+      };
+    }
+
     let geminiHome: string;
     try {
       geminiHome = ensureIsolatedAccountHome(account, "gemini", this.headraceHome);
@@ -56,17 +74,20 @@ export class GeminiCliAdapter implements ProviderAdapter {
     }
 
     const prompt = formatMessagesAsPrompt(request.messages);
-    const args = ["--output-format", "json", "--model", request.model];
+    const args = ["--output-format", "json", "--model", safeModel];
 
     try {
-      const proc = await spawnCliProcess({
-        binary: this.binary,
-        args,
-        env: buildScrubbedCliEnv({ GEMINI_CLI_HOME: geminiHome }),
-        stdinText: prompt,
-        timeoutMs: this.timeoutMs,
-        signal,
-      });
+      const proc = await withEphemeralEmptyCwd((emptyCwd) =>
+        spawnCliProcess({
+          binary: this.binary,
+          args,
+          cwd: emptyCwd,
+          env: buildScrubbedCliEnv({ GEMINI_CLI_HOME: geminiHome }),
+          stdinText: prompt,
+          timeoutMs: this.timeoutMs,
+          signal,
+        }),
+      );
 
       if (proc.aborted) {
         return {
@@ -74,7 +95,7 @@ export class GeminiCliAdapter implements ProviderAdapter {
           error: {
             accountId: account.id,
             provider: account.provider,
-            modelId: request.model,
+            modelId: safeModel,
             aborted: true,
             message: "Gemini CLI invocation aborted by caller.",
           },
@@ -88,7 +109,7 @@ export class GeminiCliAdapter implements ProviderAdapter {
             accountId: account.id,
             provider: account.provider,
             httpStatus: 504,
-            modelId: request.model,
+            modelId: safeModel,
             message: `Gemini CLI timed out after ${this.timeoutMs}ms.`,
           },
         };
@@ -100,7 +121,7 @@ export class GeminiCliAdapter implements ProviderAdapter {
           error: {
             accountId: account.id,
             provider: account.provider,
-            modelId: request.model,
+            modelId: safeModel,
             message: (proc.stderr.trim() || `Gemini CLI exited with code ${proc.exitCode}`).slice(
               0,
               400,
@@ -123,7 +144,7 @@ export class GeminiCliAdapter implements ProviderAdapter {
         };
         if (typeof parsed.response === "string") content = parsed.response;
         else if (typeof parsed.text === "string") content = parsed.text;
-        const modelStats = parsed.stats?.models?.[request.model]?.tokens;
+        const modelStats = parsed.stats?.models?.[safeModel]?.tokens;
         if (typeof modelStats?.prompt === "number") promptTokens = modelStats.prompt;
         if (typeof modelStats?.candidates === "number") completionTokens = modelStats.candidates;
       } catch {
@@ -134,7 +155,7 @@ export class GeminiCliAdapter implements ProviderAdapter {
         ok: true,
         response: {
           id: `chatcmpl_gemini_${randomUUID().slice(0, 10)}`,
-          model: request.model,
+          model: safeModel,
           content,
           finishReason: "stop",
           usage: {
@@ -150,7 +171,7 @@ export class GeminiCliAdapter implements ProviderAdapter {
         error: {
           accountId: account.id,
           provider: account.provider,
-          modelId: request.model,
+          modelId: safeModel,
           message: `Failed to spawn Gemini CLI '${this.binary}': ${err instanceof Error ? err.message : String(err)}`,
         },
       };

@@ -11,6 +11,8 @@ import type {
 
 const MAX_TAIL_BYTES = 64 * 1024;
 const MAX_FILES_PER_ROOT = 200;
+const MAX_DIRS_PER_ROOT = 500;
+const MAX_SCAN_DEPTH = 8;
 const DEFAULT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 export interface SessionRadarOptions {
@@ -22,6 +24,20 @@ export interface SessionRadarOptions {
   routerOptions?: RouterOptions;
 }
 
+function shellSafeSingleQuote(value: string): string {
+  const clean = value.replace(/[\r\n\0]+/g, " ").slice(0, 120);
+  return `'${clean.replace(/'/g, "'\\''")}'`;
+}
+
+function parseSafeIsoHint(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 64) return undefined;
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms)) return undefined;
+  return new Date(ms).toISOString();
+}
+
 function collectJsonlFiles(
   rootDir: string,
   maxAgeMs: number,
@@ -29,15 +45,17 @@ function collectJsonlFiles(
   maxFiles: number,
 ): Array<{ filePath: string; mtimeMs: number }> {
   const results: Array<{ filePath: string; mtimeMs: number }> = [];
-  const stack = [rootDir];
+  const stack: Array<{ dir: string; depth: number }> = [{ dir: rootDir, depth: 0 }];
+  let visitedDirs = 0;
 
-  while (stack.length > 0 && results.length < maxFiles) {
-    const dir = stack.pop();
-    if (!dir) break;
+  while (stack.length > 0 && results.length < maxFiles && visitedDirs < MAX_DIRS_PER_ROOT) {
+    const next = stack.pop();
+    if (!next || next.depth > MAX_SCAN_DEPTH) continue;
+    visitedDirs += 1;
 
     let stat: fs.Stats;
     try {
-      stat = fs.lstatSync(dir);
+      stat = fs.lstatSync(next.dir);
     } catch {
       continue;
     }
@@ -45,7 +63,7 @@ function collectJsonlFiles(
 
     let entries: fs.Dirent[];
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
+      entries = fs.readdirSync(next.dir, { withFileTypes: true });
     } catch {
       continue;
     }
@@ -53,13 +71,15 @@ function collectJsonlFiles(
     for (const entry of entries) {
       if (results.length >= maxFiles) break;
       if (entry.isSymbolicLink()) continue;
-      const fullPath = path.join(dir, entry.name);
+      const fullPath = path.join(next.dir, entry.name);
       if (entry.isDirectory()) {
-        stack.push(fullPath);
+        if (next.depth + 1 <= MAX_SCAN_DEPTH) {
+          stack.push({ dir: fullPath, depth: next.depth + 1 });
+        }
       } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
         try {
           const fstat = fs.lstatSync(fullPath);
-          if (!fstat.isSymbolicLink() && nowMs - fstat.mtimeMs <= maxAgeMs) {
+          if (!fstat.isSymbolicLink() && fstat.isFile() && nowMs - fstat.mtimeMs <= maxAgeMs) {
             results.push({ filePath: fullPath, mtimeMs: fstat.mtimeMs });
           }
         } catch {
@@ -74,10 +94,12 @@ function collectJsonlFiles(
 }
 
 function readBoundedTailUtf8(filePath: string): string {
-  const fd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  const flags =
+    fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+  const fd = fs.openSync(filePath, flags);
   try {
     const stat = fs.fstatSync(fd);
-    if (stat.size === 0) return "";
+    if (!stat.isFile() || stat.size === 0) return "";
     const bytesToRead = Math.min(stat.size, MAX_TAIL_BYTES);
     const offset = stat.size - bytesToRead;
     const buf = Buffer.alloc(bytesToRead);
@@ -93,9 +115,66 @@ function readBoundedTailUtf8(filePath: string): string {
   }
 }
 
+function extractStructuredErrorText(parsed: Record<string, unknown>): {
+  eventType: string;
+  statusCode?: number;
+  errorText: string;
+  isNormalCompletion: boolean;
+} {
+  const eventType = typeof parsed.type === "string" ? parsed.type.toLowerCase() : "";
+  const stopReasonField =
+    typeof parsed.stop_reason === "string" ? parsed.stop_reason.toLowerCase() : "";
+  const statusCode =
+    typeof parsed.status === "number"
+      ? parsed.status
+      : typeof parsed.statusCode === "number"
+        ? parsed.statusCode
+        : parsed.error && typeof (parsed.error as { status?: unknown }).status === "number"
+          ? (parsed.error as { status: number }).status
+          : undefined;
+
+  const parts: string[] = [];
+  if (eventType) parts.push(eventType);
+  if (stopReasonField) parts.push(stopReasonField);
+  if (typeof parsed.error === "string") {
+    parts.push(parsed.error);
+  } else if (parsed.error && typeof parsed.error === "object") {
+    const errObj = parsed.error as { type?: unknown; code?: unknown; message?: unknown };
+    if (typeof errObj.type === "string") parts.push(errObj.type);
+    if (typeof errObj.code === "string") parts.push(errObj.code);
+    if (typeof errObj.message === "string") parts.push(errObj.message);
+  }
+  if (
+    eventType.includes("error") ||
+    eventType.includes("rate_limit") ||
+    eventType.includes("failed") ||
+    eventType.includes("approval") ||
+    parsed.is_error === true
+  ) {
+    if (typeof parsed.message === "string") parts.push(parsed.message);
+    if (typeof parsed.reason === "string") parts.push(parsed.reason);
+  }
+
+  const isNormalCompletion =
+    parsed.is_error !== true &&
+    !parsed.error &&
+    (eventType === "assistant" ||
+      eventType === "turn.completed" ||
+      eventType === "result" ||
+      stopReasonField === "end_turn");
+
+  return {
+    eventType,
+    statusCode,
+    errorText: parts.join(" ").toLowerCase(),
+    isNormalCompletion,
+  };
+}
+
 /**
- * Inspects ONLY structural stop signals and workspace metadata from a bounded
- * JSONL session tail — never copies secrets, tokens, or raw private prompts.
+ * Inspects ONLY structured stop/error signals and workspace metadata from a bounded
+ * JSONL session tail — avoiding false positives on timestamps/UUIDs containing "429"
+ * and clearing transient errors when subsequent completion events succeed.
  */
 export function classifySessionTail(
   tool: "claude" | "codex",
@@ -109,7 +188,6 @@ export function classifySessionTail(
   let stopReason: StalledStopReason = "normal";
   let detail = "Session ended normally.";
 
-  // Inspect only the last ~25 structured records to determine why the session stopped.
   const recent = lines.slice(-25);
   for (const rawLine of recent) {
     let parsed: Record<string, unknown>;
@@ -131,47 +209,53 @@ export function classifySessionTail(
       cwd = (parsed.payload as { cwd: string }).cwd;
     }
 
-    const serialized = JSON.stringify(parsed).toLowerCase();
+    const { statusCode, errorText, isNormalCompletion } = extractStructuredErrorText(parsed);
 
     if (
-      serialized.includes("weekly limit") ||
-      serialized.includes("seven_day") ||
-      serialized.includes("spend_limit") ||
-      serialized.includes("usage_limit_reached")
+      errorText.includes("weekly limit") ||
+      errorText.includes("seven_day") ||
+      errorText.includes("spend_limit") ||
+      errorText.includes("usage_limit_reached")
     ) {
       stopReason = "rate_limit_weekly";
       detail = "Stopped on weekly/plan usage limit.";
     } else if (
-      serialized.includes("rate_limit") ||
-      serialized.includes("usage limit") ||
-      serialized.includes("hit your limit") ||
-      serialized.includes("429") ||
-      serialized.includes("too many requests")
+      statusCode === 429 ||
+      errorText.includes("rate_limit") ||
+      errorText.includes("usage limit") ||
+      errorText.includes("hit your limit") ||
+      errorText.includes("too many requests") ||
+      /\b(?:http|status|code|error)\s*[:=]?\s*429\b/.test(errorText)
     ) {
       stopReason = "rate_limit_burst";
       detail = "Stopped on rolling burst rate limit.";
     } else if (
-      serialized.includes("invalid_grant") ||
-      serialized.includes("authentication_error") ||
-      serialized.includes("please log in") ||
-      serialized.includes("session expired") ||
-      serialized.includes("unauthorized")
+      statusCode === 401 ||
+      errorText.includes("invalid_grant") ||
+      errorText.includes("authentication_error") ||
+      errorText.includes("please log in") ||
+      errorText.includes("session expired") ||
+      errorText.includes("unauthorized")
     ) {
       stopReason = "auth_expired";
       detail = "Stopped on expired authentication / sign-in required.";
     } else if (
-      serialized.includes("needs_human") ||
-      serialized.includes("approval_required") ||
-      serialized.includes("waiting for approval")
+      errorText.includes("needs_human") ||
+      errorText.includes("approval_required") ||
+      errorText.includes("waiting for approval")
     ) {
       stopReason = "needs_human";
       detail = "Paused awaiting human approval or input.";
+    } else if (isNormalCompletion) {
+      // Subsequent successful turn clears an earlier transient rate-limit/auth hiccup.
+      stopReason = "normal";
+      detail = "Session ended normally.";
+      lastResetHint = undefined;
     }
 
-    if (typeof parsed.resetsAt === "string") {
-      lastResetHint = parsed.resetsAt;
-    } else if (typeof parsed.resets_at === "string") {
-      lastResetHint = parsed.resets_at;
+    const resetCandidate = parseSafeIsoHint(parsed.resetsAt ?? parsed.resets_at);
+    if (resetCandidate) {
+      lastResetHint = resetCandidate;
     }
   }
 
@@ -228,12 +312,12 @@ export function scanStalledSessions(
           if (decision.selected) {
             record.recommendedAccountId = decision.selected.accountId;
             record.recommendedModelId = decision.selected.modelId;
-            record.handoffCommand = `headrace route "Resume ${root.tool} session ${sessionId}" --preset drain_first`;
+            record.handoffCommand = `headrace route ${shellSafeSingleQuote(`Resume ${root.tool} session ${sessionId}`)} --preset drain_first`;
           }
           stalled.push(record);
         }
       } catch {
-        // Skip unreadable or symlinked session files cleanly.
+        // Skip unreadable, non-regular, or symlinked session files cleanly.
       }
     }
   }

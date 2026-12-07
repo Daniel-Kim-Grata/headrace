@@ -56,7 +56,16 @@ function realpathOrResolved(targetPath: string): string {
   }
 }
 
+function pathContainsOrEquals(ancestor: string, target: string): boolean {
+  if (ancestor === target) return true;
+  const prefix = ancestor.endsWith(path.sep) ? ancestor : `${ancestor}${path.sep}`;
+  return target.startsWith(prefix);
+}
+
 function assertSafeMountPath(rawPath: string, headraceHome?: string): string {
+  if (!rawPath || rawPath.includes("\0")) {
+    throw new Error("Mount path cannot be empty or contain NUL bytes.");
+  }
   const resolved = path.resolve(rawPath);
   const stat = fs.lstatSync(resolved);
   if (stat.isSymbolicLink() || !stat.isDirectory()) {
@@ -64,23 +73,29 @@ function assertSafeMountPath(rawPath: string, headraceHome?: string): string {
   }
 
   const real = fs.realpathSync(resolved);
+  if (real === path.parse(real).root) {
+    throw new Error(`Refusing to mount filesystem root into sandbox: ${real}`);
+  }
+  if (real.includes(":") || real.includes("\0")) {
+    throw new Error(`Refusing mount path containing ':' or NUL characters: ${real}`);
+  }
+
   const home = realpathOrResolved(os.homedir());
-  const vaultRoot = realpathOrResolved(path.join(resolveHeadraceHome(headraceHome), "vault"));
+  const configuredVault = realpathOrResolved(path.join(resolveHeadraceHome(headraceHome), "vault"));
+  const defaultVault = realpathOrResolved(path.join(home, ".headrace", "vault"));
   const forbiddenRoots = [
-    vaultRoot,
+    configuredVault,
+    defaultVault,
     realpathOrResolved(path.join(home, ".ssh")),
     realpathOrResolved(path.join(home, ".aws")),
     realpathOrResolved(path.join(home, ".claude")),
     realpathOrResolved(path.join(home, ".codex")),
+    realpathOrResolved(path.join(home, ".gemini")),
     realpathOrResolved(path.join(home, ".gnupg")),
   ];
 
   for (const forbidden of forbiddenRoots) {
-    if (
-      real === forbidden ||
-      real.startsWith(`${forbidden}${path.sep}`) ||
-      forbidden.startsWith(`${real}${path.sep}`)
-    ) {
+    if (pathContainsOrEquals(forbidden, real) || pathContainsOrEquals(real, forbidden)) {
       throw new Error(`Refusing to mount sensitive credential directory into sandbox: ${real}`);
     }
   }
@@ -101,7 +116,7 @@ export function assertSafeContainerImage(image: string): string {
  * - --read-only rootfs with bounded noexec/nosuid /tmp
  * - --cap-drop=ALL and --security-opt=no-new-privileges
  * - unprivileged UID/GID 65534:65534
- * - PID, memory, and CPU cgroup limits
+ * - validated positive PID, memory, and CPU cgroup limits
  * - read-only workspace and optional read-only held-out assertions mount
  */
 export function buildContainerArgs(options: ContainerRunOptions): string[] {
@@ -119,6 +134,13 @@ export function buildContainerArgs(options: ContainerRunOptions): string[] {
   const memMb = options.memoryLimitMb ?? spec.memoryLimitMb;
   const cpus = options.cpuLimitCores ?? spec.cpuLimitCores;
 
+  if (!Number.isFinite(memMb) || memMb < 64) {
+    throw new Error(`Invalid container memoryLimitMb: ${memMb} (must be >= 64).`);
+  }
+  if (!Number.isFinite(cpus) || cpus <= 0) {
+    throw new Error(`Invalid container cpuLimitCores: ${cpus} (must be > 0).`);
+  }
+
   const args = [
     "run",
     "--rm",
@@ -130,7 +152,7 @@ export function buildContainerArgs(options: ContainerRunOptions): string[] {
     "--user",
     "65534:65534",
     "--pids-limit=256",
-    `--memory=${memMb}m`,
+    `--memory=${Math.floor(memMb)}m`,
     `--cpus=${cpus}`,
     "--tmpfs",
     "/tmp:rw,noexec,nosuid,size=256m",
@@ -152,9 +174,6 @@ export function buildContainerArgs(options: ContainerRunOptions): string[] {
 /**
  * Executes a candidate verification command inside a hermetic Tier 1 OCI container
  * and writes a SHA-256 signed QA Evidence Pack.
- *
- * Strictly separates container infrastructure failures (`infra_error`, e.g. Docker
- * daemon stopped or exit code 125) from candidate test failures (`failed`).
  */
 export async function runContainerVerification(
   options: ContainerRunOptions,

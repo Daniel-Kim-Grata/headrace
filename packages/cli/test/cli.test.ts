@@ -149,6 +149,40 @@ describe("headrace CLI", () => {
     expect(addedJson.added.id).toBe("my-codex");
     expect(addedJson.added.zeroDataRetention).toBe(false);
 
+    // Reject raw API key passed into --api-key-env and flag injection in --models
+    const rawKey = await run([
+      "pool",
+      "add",
+      "--id",
+      "bad-key",
+      "--provider",
+      "openrouter",
+      "--adapter",
+      "openai_compat",
+      "--base-url",
+      "https://openrouter.ai/api/v1",
+      "--api-key-env",
+      "sk-proj-raw-secret",
+      "--models",
+      "gpt-5.3-codex",
+    ]);
+    expect(rawKey.code).toBe(1);
+    expect(rawKey.stderr).toContain("environment variable name");
+
+    const badModel = await run([
+      "pool",
+      "add",
+      "--id",
+      "bad-model",
+      "--provider",
+      "anthropic",
+      "--adapter",
+      "claude_cli",
+      "--models=--yolo",
+    ]);
+    expect(badModel.code).toBe(1);
+    expect(badModel.stderr).toContain("Invalid model identifier");
+
     const out: string[] = [];
     const err: string[] = [];
     const verifyCode = await runCli(

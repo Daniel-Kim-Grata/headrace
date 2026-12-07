@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { AccountRecord, QuotaSnapshot } from "@headrace/core";
 import {
+  assertSafeModelId,
   buildScrubbedCliEnv,
   ensureIsolatedAccountHome,
   formatMessagesAsPrompt,
   spawnCliProcess,
+  withEphemeralEmptyCwd,
 } from "./cliShared.js";
 import { parseCliQuotaPayload } from "./parsers.js";
 import type {
@@ -71,8 +73,9 @@ export function parseClaudeJsonOutput(stdout: string): {
 
 /**
  * Isolated-vault adapter for the official Anthropic Claude Code CLI (`claude`).
- * Runs each account under its own 0700 `CLAUDE_CONFIG_DIR` inside `$HEADRACE_HOME/vault`
- * and never mutates the user's interactive `~/.claude` configuration.
+ * Runs each account under its own 0700 `CLAUDE_CONFIG_DIR` inside `$HEADRACE_HOME/vault`,
+ * inside an ephemeral empty `0700` cwd with built-in tools and MCP servers disabled
+ * for pure completion proxy calls.
  */
 export class ClaudeCliAdapter implements ProviderAdapter {
   readonly name = "claude-cli";
@@ -95,6 +98,21 @@ export class ClaudeCliAdapter implements ProviderAdapter {
     request: CompletionRequest,
     signal?: AbortSignal,
   ): Promise<AdapterExecutionResult> {
+    let safeModel: string;
+    try {
+      safeModel = assertSafeModelId(request.model);
+    } catch (err) {
+      return {
+        ok: false,
+        error: {
+          accountId: account.id,
+          provider: account.provider,
+          httpStatus: 400,
+          message: err instanceof Error ? err.message : String(err),
+        },
+      };
+    }
+
     let configDir: string;
     try {
       configDir = ensureIsolatedAccountHome(account, "claude", this.headraceHome);
@@ -117,19 +135,25 @@ export class ClaudeCliAdapter implements ProviderAdapter {
       "--output-format",
       "json",
       "--no-session-persistence",
+      "--tools",
+      "",
+      "--strict-mcp-config",
       "--model",
-      request.model,
+      safeModel,
     ];
 
     try {
-      const proc = await spawnCliProcess({
-        binary: this.binary,
-        args,
-        env: buildScrubbedCliEnv({ CLAUDE_CONFIG_DIR: configDir }),
-        stdinText: prompt,
-        timeoutMs: this.timeoutMs,
-        signal,
-      });
+      const proc = await withEphemeralEmptyCwd((emptyCwd) =>
+        spawnCliProcess({
+          binary: this.binary,
+          args,
+          cwd: emptyCwd,
+          env: buildScrubbedCliEnv({ CLAUDE_CONFIG_DIR: configDir }),
+          stdinText: prompt,
+          timeoutMs: this.timeoutMs,
+          signal,
+        }),
+      );
 
       if (proc.aborted) {
         return {
@@ -137,7 +161,7 @@ export class ClaudeCliAdapter implements ProviderAdapter {
           error: {
             accountId: account.id,
             provider: account.provider,
-            modelId: request.model,
+            modelId: safeModel,
             aborted: true,
             message: "Claude CLI invocation aborted by caller.",
           },
@@ -151,7 +175,7 @@ export class ClaudeCliAdapter implements ProviderAdapter {
             accountId: account.id,
             provider: account.provider,
             httpStatus: 504,
-            modelId: request.model,
+            modelId: safeModel,
             message: `Claude CLI timed out after ${this.timeoutMs}ms.`,
           },
         };
@@ -167,7 +191,7 @@ export class ClaudeCliAdapter implements ProviderAdapter {
           error: {
             accountId: account.id,
             provider: account.provider,
-            modelId: request.model,
+            modelId: safeModel,
             message: errMsg.slice(0, 400),
           },
         };
@@ -181,7 +205,7 @@ export class ClaudeCliAdapter implements ProviderAdapter {
         ok: true,
         response: {
           id: `chatcmpl_claude_${randomUUID().slice(0, 10)}`,
-          model: request.model,
+          model: safeModel,
           content,
           finishReason: "stop",
           usage: {
@@ -198,7 +222,7 @@ export class ClaudeCliAdapter implements ProviderAdapter {
         error: {
           accountId: account.id,
           provider: account.provider,
-          modelId: request.model,
+          modelId: safeModel,
           message: `Failed to spawn Claude CLI '${this.binary}': ${err instanceof Error ? err.message : String(err)}`,
         },
       };

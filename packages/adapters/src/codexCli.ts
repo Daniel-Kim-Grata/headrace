@@ -2,10 +2,12 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import type { AccountRecord, QuotaSnapshot } from "@headrace/core";
 import {
+  assertSafeModelId,
   buildScrubbedCliEnv,
   ensureIsolatedAccountHome,
   formatMessagesAsPrompt,
   spawnCliProcess,
+  withEphemeralEmptyCwd,
 } from "./cliShared.js";
 import { parseCliQuotaPayload } from "./parsers.js";
 import type {
@@ -14,6 +16,8 @@ import type {
   ProviderAdapter,
   QuotaProbeResult,
 } from "./types.js";
+
+const MAX_PROBE_BUFFER_BYTES = 1024 * 1024; // 1 MiB
 
 export interface CodexCliAdapterOptions {
   binary?: string;
@@ -88,7 +92,8 @@ export function parseCodexExecOutput(stdout: string): {
 
 /**
  * Isolated-vault adapter for the official OpenAI Codex CLI (`codex`).
- * Runs each account in its own 0700 `CODEX_HOME` directory under `$HEADRACE_HOME/vault`
+ * Runs each account in its own 0700 `CODEX_HOME` directory under `$HEADRACE_HOME/vault`,
+ * executes completion turns inside a private empty `0700` cwd with `--sandbox read-only`,
  * and supports zero-burn quota telemetry via `codex app-server` (`account/rateLimits/read`).
  */
 export class CodexCliAdapter implements ProviderAdapter {
@@ -112,6 +117,21 @@ export class CodexCliAdapter implements ProviderAdapter {
     request: CompletionRequest,
     signal?: AbortSignal,
   ): Promise<AdapterExecutionResult> {
+    let safeModel: string;
+    try {
+      safeModel = assertSafeModelId(request.model);
+    } catch (err) {
+      return {
+        ok: false,
+        error: {
+          accountId: account.id,
+          provider: account.provider,
+          httpStatus: 400,
+          message: err instanceof Error ? err.message : String(err),
+        },
+      };
+    }
+
     let codexHome: string;
     try {
       codexHome = ensureIsolatedAccountHome(account, "codex", this.headraceHome);
@@ -129,17 +149,29 @@ export class CodexCliAdapter implements ProviderAdapter {
     }
 
     const prompt = formatMessagesAsPrompt(request.messages);
-    const args = ["exec", "--json", "--skip-git-repo-check", "--model", request.model, "-"];
+    const args = [
+      "exec",
+      "--json",
+      "--sandbox",
+      "read-only",
+      "--skip-git-repo-check",
+      "--model",
+      safeModel,
+      "-",
+    ];
 
     try {
-      const proc = await spawnCliProcess({
-        binary: this.binary,
-        args,
-        env: buildScrubbedCliEnv({ CODEX_HOME: codexHome }),
-        stdinText: prompt,
-        timeoutMs: this.timeoutMs,
-        signal,
-      });
+      const proc = await withEphemeralEmptyCwd((emptyCwd) =>
+        spawnCliProcess({
+          binary: this.binary,
+          args,
+          cwd: emptyCwd,
+          env: buildScrubbedCliEnv({ CODEX_HOME: codexHome }),
+          stdinText: prompt,
+          timeoutMs: this.timeoutMs,
+          signal,
+        }),
+      );
 
       if (proc.aborted) {
         return {
@@ -147,7 +179,7 @@ export class CodexCliAdapter implements ProviderAdapter {
           error: {
             accountId: account.id,
             provider: account.provider,
-            modelId: request.model,
+            modelId: safeModel,
             aborted: true,
             message: "Codex CLI invocation aborted by caller.",
           },
@@ -162,7 +194,7 @@ export class CodexCliAdapter implements ProviderAdapter {
             accountId: account.id,
             provider: account.provider,
             httpStatus: 504,
-            modelId: request.model,
+            modelId: safeModel,
             message: `Codex CLI timed out after ${this.timeoutMs}ms.`,
           },
         };
@@ -176,7 +208,7 @@ export class CodexCliAdapter implements ProviderAdapter {
           error: {
             accountId: account.id,
             provider: account.provider,
-            modelId: request.model,
+            modelId: safeModel,
             message: errMsg.slice(0, 400),
           },
         };
@@ -190,7 +222,7 @@ export class CodexCliAdapter implements ProviderAdapter {
         ok: true,
         response: {
           id: `chatcmpl_codex_${randomUUID().slice(0, 10)}`,
-          model: request.model,
+          model: safeModel,
           content,
           finishReason: "stop",
           usage: {
@@ -206,7 +238,7 @@ export class CodexCliAdapter implements ProviderAdapter {
         error: {
           accountId: account.id,
           provider: account.provider,
-          modelId: request.model,
+          modelId: safeModel,
           message: `Failed to spawn Codex CLI '${this.binary}': ${err instanceof Error ? err.message : String(err)}`,
         },
       };
@@ -215,7 +247,8 @@ export class CodexCliAdapter implements ProviderAdapter {
 
   /**
    * Zero-burn quota probe using `codex app-server` JSON-RPC (`account/rateLimits/read`).
-   * Spends zero prompt tokens and shuts the ephemeral app-server down immediately.
+   * Spends zero prompt tokens, bounds stdout buffering, handles stdin EPIPE safely,
+   * and escalates SIGTERM -> SIGKILL cleanly so no orphan process remains.
    */
   async probeQuota(account: AccountRecord, timeoutMs = 10_000): Promise<QuotaProbeResult> {
     let codexHome: string;
@@ -231,19 +264,41 @@ export class CodexCliAdapter implements ProviderAdapter {
         stdio: ["pipe", "pipe", "pipe"],
       });
 
+      child.stdin.on("error", () => {});
+
       let buffer = "";
       let stderr = "";
       let done = false;
+      let hardKill: ReturnType<typeof setTimeout> | null = null;
+
+      const writeLine = (obj: Record<string, unknown>) => {
+        if (done || child.stdin.destroyed || !child.stdin.writable) return;
+        child.stdin.write(`${JSON.stringify(obj)}\n`);
+      };
 
       const finish = (res: QuotaProbeResult) => {
         if (done) return;
         done = true;
         clearTimeout(timer);
+        if (!child.stdin.destroyed) {
+          child.stdin.end();
+        }
+        child.stdout.destroy();
+        child.stderr.destroy();
         try {
           child.kill("SIGTERM");
         } catch {
-          // Ignore already exited.
+          // Process already exited.
         }
+        hardKill = setTimeout(() => {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Process already exited.
+          }
+        }, 1500);
+        hardKill.unref();
+        child.unref();
         resolve(res);
       };
 
@@ -251,19 +306,33 @@ export class CodexCliAdapter implements ProviderAdapter {
         finish({ ok: false, error: `Codex quota probe timed out after ${timeoutMs}ms.` });
       }, timeoutMs);
 
+      child.once("exit", () => {
+        if (hardKill) {
+          clearTimeout(hardKill);
+          hardKill = null;
+        }
+      });
+
       child.once("error", (err) => {
         finish({ ok: false, error: `Codex probe spawn failed: ${err.message}` });
       });
 
       child.stderr.on("data", (d: Buffer) => {
+        if (done) return;
         if (stderr.length < 4096) stderr += d.toString("utf8");
       });
 
       child.stdout.on("data", (d: Buffer) => {
+        if (done) return;
         buffer += d.toString("utf8");
+        if (Buffer.byteLength(buffer, "utf8") > MAX_PROBE_BUFFER_BYTES) {
+          finish({ ok: false, error: "Codex quota probe exceeded 1 MiB stdout buffer limit." });
+          return;
+        }
         const lines = buffer.split("\n");
         buffer = lines.pop() ?? "";
         for (const line of lines) {
+          if (done) return;
           const trimmed = line.trim();
           if (!trimmed) continue;
           let msg: { id?: unknown; result?: unknown; error?: { message?: string } };
@@ -282,13 +351,12 @@ export class CodexCliAdapter implements ProviderAdapter {
               finish({ ok: false, error: msg.error.message ?? "Codex initialize failed." });
               return;
             }
-            const req = JSON.stringify({
+            writeLine({
               jsonrpc: "2.0",
               id: 2,
               method: "account/rateLimits/read",
               params: {},
             });
-            child.stdin.write(`${req}\n`);
           } else if (msg.id === 2) {
             if (msg.error) {
               finish({ ok: false, error: msg.error.message ?? "rateLimits/read failed." });
@@ -312,13 +380,12 @@ export class CodexCliAdapter implements ProviderAdapter {
         });
       });
 
-      const initReq = JSON.stringify({
+      writeLine({
         jsonrpc: "2.0",
         id: 1,
         method: "initialize",
         params: { clientInfo: { name: "headrace", version: "0.2.0" } },
       });
-      child.stdin.write(`${initReq}\n`);
     });
   }
 }

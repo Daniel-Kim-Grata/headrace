@@ -1,4 +1,4 @@
-import { AdapterRegistry } from "@headrace/adapters";
+import { AdapterRegistry, assertSafeModelId, validateUpstreamBaseUrl } from "@headrace/adapters";
 import {
   type AccountBillingKind,
   type AccountRecord,
@@ -301,8 +301,10 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
 
     if (sub === "add") {
       const id = typeof flags.id === "string" ? flags.id.trim() : "";
-      if (!id || !/^[a-zA-Z0-9._-]+$/.test(id)) {
-        io.stderr("Flag '--id' is required and must match [a-zA-Z0-9._-]+.");
+      if (!id || id === "." || id === ".." || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/.test(id)) {
+        io.stderr(
+          "Flag '--id' is required and must start with an alphanumeric char and be 1-80 chars matching [a-zA-Z0-9._-].",
+        );
         return 1;
       }
       const providerRes = validateEnumFlag(flags.provider, VALID_PROVIDERS, "provider", "openai");
@@ -332,11 +334,49 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         io.stderr("Flag '--models' is required (comma-separated model IDs).");
         return 1;
       }
+      for (const modelId of models) {
+        try {
+          assertSafeModelId(modelId);
+        } catch (err) {
+          io.stderr(err instanceof Error ? err.message : `Invalid model ID '${modelId}'.`);
+          return 1;
+        }
+      }
 
       const isCli =
         adapterRes.value === "codex_cli" ||
         adapterRes.value === "claude_cli" ||
         adapterRes.value === "gemini_cli";
+      const rawBaseUrl =
+        typeof flags["base-url"] === "string" ? flags["base-url"].trim() : undefined;
+      let validatedBaseUrl: string | undefined;
+      if (adapterRes.value === "openai_compat") {
+        if (!rawBaseUrl) {
+          io.stderr("Flag '--base-url' is required when using '--adapter openai_compat'.");
+          return 1;
+        }
+        try {
+          validatedBaseUrl = validateUpstreamBaseUrl(rawBaseUrl).toString().replace(/\/+$/, "");
+        } catch (err) {
+          io.stderr(err instanceof Error ? err.message : "Invalid '--base-url'.");
+          return 1;
+        }
+      } else if (rawBaseUrl) {
+        io.stderr(
+          `Flag '--base-url' is only valid with '--adapter openai_compat' (not '${adapterRes.value}').`,
+        );
+        return 1;
+      }
+
+      const rawApiKeyEnv =
+        typeof flags["api-key-env"] === "string" ? flags["api-key-env"].trim() : undefined;
+      if (rawApiKeyEnv && !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(rawApiKeyEnv)) {
+        io.stderr(
+          "Flag '--api-key-env' must be an environment variable name matching ^[A-Za-z_][A-Za-z0-9_]*$ (never pass a raw API key).",
+        );
+        return 1;
+      }
+
       const billingKind: AccountBillingKind =
         providerRes.value === "local" ? "local_free" : isCli ? "subscription" : "api_payg";
       const zdr = flags["zero-retention"] === true;
@@ -354,8 +394,8 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         billingKind,
         adapterKind: adapterRes.value,
         vaultDir: isCli ? id : undefined,
-        baseUrl: typeof flags["base-url"] === "string" ? flags["base-url"] : undefined,
-        apiKeyEnvVar: typeof flags["api-key-env"] === "string" ? flags["api-key-env"] : undefined,
+        baseUrl: validatedBaseUrl,
+        apiKeyEnvVar: rawApiKeyEnv,
         models,
         maxConcurrency: 2,
         activeTasks: 0,

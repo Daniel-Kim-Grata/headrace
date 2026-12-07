@@ -109,8 +109,8 @@ npm run headrace -- serve --port 7842
 ```
 
 - Open **`http://127.0.0.1:7842`** for the interactive Reservoir Dashboard, Routing Simulator, and Auto-Composer DAG Visualizer.
-- Point any **OpenAI-compatible** client/SDK at **`http://127.0.0.1:7842/v1`** (`POST /v1/chat/completions`, `GET /v1/models`).
-- Point **Claude Code / Anthropic SDKs** at **`http://127.0.0.1:7842`** (`POST /v1/messages`) — both protocols share the same spillover router, automatic `429`/`401`/`529` failover, pacing, ZDR gates, and `X-Headrace-*` provenance headers.
+- Point any **OpenAI-compatible** non-streaming client/SDK at **`http://127.0.0.1:7842/v1`** (`POST /v1/chat/completions`, `GET /v1/models`).
+- Point **Anthropic Messages API** non-streaming clients (`stream: false`) at **`http://127.0.0.1:7842`** (`POST /v1/messages`) — both protocols share the same spillover router, automatic `429`/`401`/`529` failover, pacing, ZDR gates, and `X-Headrace-*` provenance headers (SSE streaming is planned for v0.3).
 
 ### 6. Run Tier 0/1 verification & Session Radar
 

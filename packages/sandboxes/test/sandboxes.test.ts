@@ -56,6 +56,28 @@ describe("@headrace/sandboxes QA Evidence Packs, Tier 0/1 runners, and DAG execu
     expect(tampered.valid).toBe(false);
     expect(tampered.errors.some((e) => e.includes("SHA-256 mismatch"))).toBe(true);
 
+    // Intermediate symlink directory inside packDir MUST be rejected by verifyEvidencePack
+    const outsideDir = path.join(tmpDir, "outside");
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.writeFileSync(path.join(outsideDir, "secret.txt"), "host-secret");
+    const symPack = writeEvidencePack({
+      runId: "run-sym-check",
+      headraceHome: tmpDir,
+      sandboxTier: "tier0_worktree",
+      driver: "git_worktree",
+      verdict: "passed",
+      exitCode: 0,
+      durationMs: 1,
+      command: ["true"],
+      stdout: "",
+      stderr: "",
+      extraFiles: [{ relativePath: "sub/secret.txt", content: "host-secret" }],
+    });
+    fs.rmSync(path.join(symPack.packDir, "sub"), { recursive: true, force: true });
+    fs.symlinkSync(outsideDir, path.join(symPack.packDir, "sub"));
+    const symCheck = verifyEvidencePack(symPack.packDir);
+    expect(symCheck.valid).toBe(false);
+
     // Path traversal in extraFiles is rejected
     expect(() =>
       writeEvidencePack({
@@ -107,6 +129,16 @@ describe("@headrace/sandboxes QA Evidence Packs, Tier 0/1 runners, and DAG execu
         headraceHome: home,
       }),
     ).toThrow(/sensitive credential directory/i);
+
+    // Refuses mounting filesystem root '/' into sandbox
+    expect(() =>
+      buildContainerArgs({
+        image: "node:22-alpine",
+        checkoutDir: path.parse(checkout).root,
+        command: ["ls"],
+        headraceHome: home,
+      }),
+    ).toThrow(/filesystem root/i);
 
     // Refuses image flag injection
     expect(() =>
@@ -177,17 +209,24 @@ describe("@headrace/sandboxes QA Evidence Packs, Tier 0/1 runners, and DAG execu
       storyboardOutputPath: "renders/storyboard.png",
     });
     expect(ff[0]).toBe("ffmpeg");
+    expect(ff).toContain("-protocol_whitelist");
+    expect(ff).toContain("file");
+    expect(() =>
+      buildCreativeSensoryCommand({
+        inputVideoPath: "concat:/etc/passwd",
+        storyboardOutputPath: "renders/out.png",
+      }),
+    ).toThrow(/protocol-prefixed/i);
   });
 
-  it("executes Auto-Composer DAG with mid-DAG failover replanning and pauses at SHA-256 human approval gates", async () => {
+  it("executes Auto-Composer DAG with mid-DAG failover replanning and deterministic resumeFrom human approval", async () => {
     const accounts = createDemoPool(NOW).map((a) => ({ ...a, minPacingMs: 0 }));
     const mock = new MockProviderAdapter();
-    // Inject a 429 burst fault on codex-pro-2 so execution must fail over + replan mid-DAG
+    // Inject a 504 outage on codex-pro-2 so execution must exclude it on that stage and fail over
     mock.injectFault("codex-pro-2", {
       provider: "openai",
-      httpStatus: 429,
-      message: "5h rolling burst cap hit",
-      retryAfterMs: 900_000,
+      httpStatus: 504,
+      message: "Upstream gateway timeout",
     });
 
     const plan = composeGoal("Produce mobile app release with StoreKit QA", accounts, {
@@ -208,14 +247,18 @@ describe("@headrace/sandboxes QA Evidence Packs, Tier 0/1 runners, and DAG execu
     expect(gate?.approvalDigest).toMatch(/^[a-f0-9]{64}$/);
     expect(paused.updatedObservations.length).toBeGreaterThan(0);
 
-    // Re-running with the exact SHA-256 approval digest completes the entire DAG
-    const completed = await executeComposedPlan(plan, {
+    // Resuming with resumeFrom skips already-completed stages and verifies exact approval digest
+    const resumeMock = new MockProviderAdapter();
+    const completed = await executeComposedPlan(paused.plan, {
       accounts: createDemoPool(NOW).map((a) => ({ ...a, minPacingMs: 0 })),
-      adapters: new AdapterRegistry([new MockProviderAdapter()]),
+      adapters: new AdapterRegistry([resumeMock]),
+      resumeFrom: { outcomes: paused.outcomes },
       approvedDigests: new Set(gate?.approvalDigest ? [gate.approvalDigest] : []),
       nowMs: () => NOW,
     });
     expect(completed.status).toBe("completed");
     expect(completed.outcomes).toHaveLength(plan.nodes.length);
+    // Only the final approval-gated stage executed on resume!
+    expect(resumeMock.callLog).toHaveLength(1);
   });
 });

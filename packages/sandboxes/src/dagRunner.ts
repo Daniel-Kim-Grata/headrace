@@ -7,7 +7,9 @@ import {
   type ComposedPlan,
   type EmpiricalObservation,
   RequestPacer,
+  UNAVAILABLE_HEALTH_STATES,
   computeTopologicalDepths,
+  effectiveHealthState,
   recordEmpiricalOutcome,
   replanRemainingNodes,
 } from "@headrace/core";
@@ -37,6 +39,8 @@ export interface ExecuteDagOptions {
   authBroker?: AuthBroker;
   pacer?: RequestPacer;
   observations?: EmpiricalObservation[];
+  /** Prior outcomes from a paused run to resume cleanly without re-executing completed stages. */
+  resumeFrom?: { outcomes: StageExecutionOutcome[] };
   /** Set of SHA-256 approval digests explicitly authorized by a human operator. */
   approvedDigests?: ReadonlySet<string>;
   /** Optional deterministic verifier callback per stage to drive empirical recalibration. */
@@ -50,14 +54,16 @@ export function computeApprovalDigest(
   node: ComposedNode,
   priorOutputs: Record<string, string>,
 ): string {
+  const sortedDeps = [...node.dependsOn].sort();
   const canonical = JSON.stringify({
     planId: plan.planId,
     packId: plan.packId,
     goal: plan.goal,
     nodeId: node.id,
-    dependsOn: node.dependsOn,
-    dependencyDigests: node.dependsOn.map((dep) => ({
+    dependsOn: sortedDeps,
+    dependencyDigests: sortedDeps.map((dep) => ({
       dep,
+      present: Object.hasOwn(priorOutputs, dep),
       hash: createHash("sha256")
         .update(priorOutputs[dep] ?? "")
         .digest("hex"),
@@ -68,12 +74,11 @@ export function computeApprovalDigest(
 
 /**
  * Executes a ComposedPlan wave-by-wave in topological order:
- * - Enforces RequestPacer spacing and AuthBroker FSM failover across accounts.
- * - Dynamically replans remaining nodes via `replanRemainingNodes` if an account
- *   throttles or expires mid-DAG (preserving trustTier, ZDR, and cross-family rules).
- * - Pauses cleanly at `requiresHumanApproval` gates unless the exact SHA-256
- *   approval digest is authorized.
- * - Updates empirical benchmark observations based on stage verification verdicts.
+ * - Enforces RequestPacer spacing, activeTasks reservation, and AuthBroker FSM failover.
+ * - Excludes failed accounts per stage and dynamically replans remaining nodes via
+ *   `replanRemainingNodes` (preserving trustTier, ZDR, capabilities, and cross-family rules).
+ * - Supports deterministic resume via `resumeFrom` so human approval gates verify the
+ *   exact dependency outputs approved by the operator without re-running upstream stages.
  */
 export async function executeComposedPlan(
   initialPlan: ComposedPlan,
@@ -89,6 +94,14 @@ export async function executeComposedPlan(
   const completedIds = new Set<string>();
   const outputsByNode: Record<string, string> = {};
 
+  for (const prev of options.resumeFrom?.outcomes ?? []) {
+    if (prev.status === "completed") {
+      completedIds.add(prev.nodeId);
+      outputsByNode[prev.nodeId] = prev.output ?? "";
+      outcomes.push({ ...prev });
+    }
+  }
+
   const depths = computeTopologicalDepths(currentPlan.nodes);
   const maxDepth = Math.max(0, ...depths.values());
 
@@ -96,6 +109,10 @@ export async function executeComposedPlan(
     const waveNodeIds = currentPlan.nodes.filter((n) => depths.get(n.id) === wave).map((n) => n.id);
 
     for (const nodeId of waveNodeIds) {
+      if (completedIds.has(nodeId)) {
+        continue;
+      }
+
       const node = currentPlan.nodes.find((n) => n.id === nodeId);
       if (!node) continue;
 
@@ -132,54 +149,116 @@ export async function executeComposedPlan(
         .join("\n");
 
       let succeeded = false;
-      let attempts = 0;
+      let dispatchAttempts = 0;
       let lastError = "No eligible account available.";
-      const maxAttempts = Math.max(1, Math.min(options.accounts.length + 2, 6));
+      const excludedAccountIds: string[] = [];
+      const totalModels = options.accounts.reduce(
+        (sum, a) => sum + Math.max(1, a.models.length),
+        0,
+      );
+      const maxLoops = Math.max(1, Math.min(totalModels + 2, 10));
 
-      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-        attempts = attempt;
+      for (let loop = 1; loop <= maxLoops; loop += 1) {
         const tickNow = nowFn();
         authBroker.reconcileClock(options.accounts, tickNow);
 
-        // Re-read the live node from currentPlan (which may have been replanned on prior failover).
-        const liveNode = currentPlan.nodes.find((n) => n.id === nodeId);
-        const selected = liveNode?.routing.selected;
-        if (!liveNode || !selected) {
+        let liveNode = currentPlan.nodes.find((n) => n.id === nodeId);
+        let selected = liveNode?.routing.selected ?? null;
+        let account = selected
+          ? options.accounts.find((a) => a.id === selected?.accountId)
+          : undefined;
+
+        const needsFreshPlan =
+          !selected ||
+          !account ||
+          excludedAccountIds.includes(account.id) ||
+          UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, tickNow)) ||
+          account.activeTasks >= account.maxConcurrency;
+
+        if (needsFreshPlan) {
+          currentPlan = replanRemainingNodes(currentPlan, completedIds, options.accounts, {
+            nowMs: tickNow,
+            observations,
+            providerHealthMultipliers: authBroker.getProviderHealthMultipliers(tickNow),
+            excludeAccountIdsByStage: { [nodeId]: excludedAccountIds },
+          });
+          liveNode = currentPlan.nodes.find((n) => n.id === nodeId);
+          selected = liveNode?.routing.selected ?? null;
+          account = selected
+            ? options.accounts.find((a) => a.id === selected?.accountId)
+            : undefined;
+        }
+
+        if (!liveNode || !selected || !account) {
           lastError = liveNode?.routing.explanation ?? "No eligible account for stage.";
           break;
         }
 
-        const account = options.accounts.find((a) => a.id === selected.accountId);
-        if (!account) {
-          lastError = `Account '${selected.accountId}' not found in pool.`;
-          break;
-        }
-
-        await pacer.waitForSlot(account, options.signal, tickNow);
-
         account.activeTasks += 1;
-        let result: AdapterExecutionResult;
+        let result: AdapterExecutionResult | null = null;
+        let abortedDuringPacing = false;
+        let skippedAfterWake = false;
+
         try {
-          result = await options.adapters.complete(
-            account,
-            {
-              model: selected.modelId,
-              messages: [{ role: "user", content: stagePrompt }],
-            },
-            options.signal,
-          );
-        } catch (err) {
-          result = {
-            ok: false as const,
-            error: {
-              accountId: account.id,
-              provider: account.provider,
-              modelId: selected.modelId,
-              message: err instanceof Error ? err.message : String(err),
-            },
-          };
+          try {
+            await pacer.waitForSlot(account, options.signal);
+          } catch (err) {
+            abortedDuringPacing = true;
+            lastError = err instanceof Error ? err.message : String(err);
+          }
+
+          if (!abortedDuringPacing) {
+            const wakeNow = nowFn();
+            if (UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, wakeNow))) {
+              skippedAfterWake = true;
+              excludedAccountIds.push(account.id);
+              lastError = `Account '${account.id}' became unavailable while waiting for pacing slot.`;
+            } else {
+              dispatchAttempts += 1;
+              try {
+                result = await options.adapters.complete(
+                  account,
+                  {
+                    model: selected.modelId,
+                    messages: [{ role: "user", content: stagePrompt }],
+                  },
+                  options.signal,
+                );
+              } catch (err) {
+                result = {
+                  ok: false,
+                  error: {
+                    accountId: account.id,
+                    provider: account.provider,
+                    modelId: selected.modelId,
+                    message: err instanceof Error ? err.message : String(err),
+                  },
+                };
+              }
+            }
+          }
         } finally {
           account.activeTasks = Math.max(0, account.activeTasks - 1);
+        }
+
+        if (abortedDuringPacing) {
+          outcomes.push({
+            nodeId,
+            status: "failed",
+            attempts: dispatchAttempts,
+            error: lastError,
+          });
+          return {
+            planId: currentPlan.planId,
+            status: "failed",
+            plan: currentPlan,
+            outcomes,
+            updatedObservations: observations,
+          };
+        }
+
+        if (skippedAfterWake || !result) {
+          continue;
         }
 
         const completedNow = nowFn();
@@ -204,7 +283,7 @@ export async function executeComposedPlan(
               status: "failed",
               accountId: account.id,
               modelId: selected.modelId,
-              attempts,
+              attempts: dispatchAttempts,
               output: result.response.content,
               error: lastError,
             });
@@ -224,11 +303,27 @@ export async function executeComposedPlan(
             status: "completed",
             accountId: account.id,
             modelId: selected.modelId,
-            attempts,
+            attempts: dispatchAttempts,
             output: result.response.content,
           });
           succeeded = true;
           break;
+        }
+
+        if (result.error.aborted || options.signal?.aborted) {
+          outcomes.push({
+            nodeId,
+            status: "failed",
+            attempts: dispatchAttempts,
+            error: result.error.message,
+          });
+          return {
+            planId: currentPlan.planId,
+            status: "failed",
+            plan: currentPlan,
+            outcomes,
+            updatedObservations: observations,
+          };
         }
 
         const failover = authBroker.recordError(
@@ -242,21 +337,23 @@ export async function executeComposedPlan(
           break;
         }
 
-        // Dynamically replan all uncompleted stages against the updated live pool!
+        if (failover.action !== "reroute_capable_model") {
+          excludedAccountIds.push(account.id);
+        }
+
         currentPlan = replanRemainingNodes(currentPlan, completedIds, options.accounts, {
           nowMs: completedNow,
           observations,
           providerHealthMultipliers: authBroker.getProviderHealthMultipliers(completedNow),
+          excludeAccountIdsByStage: { [nodeId]: excludedAccountIds },
         });
       }
 
       if (!succeeded) {
         outcomes.push({
           nodeId,
-          status: currentPlan.nodes.find((n) => n.id === nodeId)?.routing.selected
-            ? "failed"
-            : "unassigned",
-          attempts,
+          status: dispatchAttempts === 0 ? "unassigned" : "failed",
+          attempts: dispatchAttempts,
           error: lastError,
         });
         return {

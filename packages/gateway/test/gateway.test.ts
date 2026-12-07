@@ -283,7 +283,7 @@ describe("Headrace local HTTP gateway & automatic failover", () => {
       nowMs: () => NOW,
     });
 
-    // Missing token -> 401
+    // Missing token -> 401 with Anthropic error envelope
     const unauth = await fetch(`${gw.url}/v1/messages`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -294,6 +294,43 @@ describe("Headrace local HTTP gateway & automatic failover", () => {
       }),
     });
     expect(unauth.status).toBe(401);
+    const unauthBody = (await unauth.json()) as { type: string; error: { type: string } };
+    expect(unauthBody.type).toBe("error");
+    expect(unauthBody.error.type).toBe("authentication_error");
+
+    // Bare Authorization token without Bearer prefix -> 401
+    const bareAuth = await fetch(`${gw.url}/v1/messages`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "secret-gw-token",
+      },
+      body: JSON.stringify({
+        model: "auto",
+        max_tokens: 256,
+        messages: [{ role: "user", content: "hello" }],
+      }),
+    });
+    expect(bareAuth.status).toBe(401);
+
+    // stream: true explicitly rejected with 400 Anthropic error envelope
+    const streamReq = await fetch(`${gw.url}/v1/messages`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-api-key": "secret-gw-token",
+      },
+      body: JSON.stringify({
+        model: "auto",
+        max_tokens: 256,
+        stream: true,
+        messages: [{ role: "user", content: "hello" }],
+      }),
+    });
+    expect(streamReq.status).toBe(400);
+    const streamErr = (await streamReq.json()) as { type: string; error: { type: string } };
+    expect(streamErr.type).toBe("error");
+    expect(streamErr.error.type).toBe("invalid_request_error");
 
     // Valid x-api-key + Anthropic content blocks -> 200 with failover
     const ok = await fetch(`${gw.url}/v1/messages`, {

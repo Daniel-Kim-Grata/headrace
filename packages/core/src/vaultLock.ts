@@ -23,6 +23,8 @@ interface LockFileRecord {
   acquiredAtMs: number;
 }
 
+const RECLAIM_GUARD_STALE_MS = 5_000;
+
 function sanitizeAccountId(accountId: string): string {
   const safe = accountId.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 80);
   if (!safe || safe === "." || safe === "..") {
@@ -53,11 +55,16 @@ function assertNotSymlink(targetPath: string): void {
   }
 }
 
-function readLockRecord(lockPath: string): LockFileRecord | null {
+function readLockRecord(lockPath: string): {
+  record: LockFileRecord | null;
+  ino?: number;
+  mtimeMs?: number;
+} {
   try {
     assertNotSymlink(lockPath);
     const fd = fs.openSync(lockPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
     try {
+      const stat = fs.fstatSync(fd);
       const raw = fs.readFileSync(fd, "utf8");
       const parsed = JSON.parse(raw) as Partial<LockFileRecord>;
       if (
@@ -66,27 +73,144 @@ function readLockRecord(lockPath: string): LockFileRecord | null {
         typeof parsed.acquiredAtMs === "number"
       ) {
         return {
-          pid: parsed.pid,
-          ownerToken: parsed.ownerToken,
-          acquiredAtMs: parsed.acquiredAtMs,
+          record: {
+            pid: parsed.pid,
+            ownerToken: parsed.ownerToken,
+            acquiredAtMs: parsed.acquiredAtMs,
+          },
+          ino: stat.ino,
+          mtimeMs: stat.mtimeMs,
         };
       }
-      return null;
+      return { record: null, ino: stat.ino, mtimeMs: stat.mtimeMs };
     } finally {
       fs.closeSync(fd);
     }
-  } catch {
-    return null;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return { record: null };
+    }
+    try {
+      const stat = fs.lstatSync(lockPath);
+      if (stat.isSymbolicLink()) {
+        throw new Error(`Refusing to inspect symlinked lock path: ${lockPath}`);
+      }
+      return { record: null, ino: stat.ino, mtimeMs: stat.mtimeMs };
+    } catch (statErr) {
+      if ((statErr as NodeJS.ErrnoException).code === "ENOENT") {
+        return { record: null };
+      }
+      throw statErr;
+    }
   }
 }
 
 /**
- * Cross-process exclusive advisory lockfile using O_CREAT | O_EXCL | O_NOFOLLOW.
- *
- * Ensures multiple Headrace CLI processes or background daemons never execute
- * concurrent OAuth refreshes against the same account credential vault.
- * Ownership is verified via a unique random token before release so a timed-out
- * holder can never accidentally unlink a successor's lock.
+ * Acquires a short-lived exclusive guard lock around lockfile deletion so two
+ * processes cannot race on stale reclamation or release and unlink a successor's lock.
+ */
+function withReclaimGuard<T>(lockPath: string, fn: () => T): T | undefined {
+  const guardPath = `${lockPath}.guard`;
+  assertNotSymlink(guardPath);
+  const createFlags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_CREAT |
+    fs.constants.O_EXCL |
+    (fs.constants.O_NOFOLLOW ?? 0);
+
+  let acquired = false;
+  try {
+    const fd = fs.openSync(guardPath, createFlags, 0o600);
+    try {
+      fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }), 0, "utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+    acquired = true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "EEXIST") {
+      throw err;
+    }
+    // Reclaim an abandoned guard lock if older than RECLAIM_GUARD_STALE_MS
+    try {
+      const stat = fs.lstatSync(guardPath);
+      if (!stat.isSymbolicLink() && Date.now() - stat.mtimeMs >= RECLAIM_GUARD_STALE_MS) {
+        fs.unlinkSync(guardPath);
+      }
+    } catch (unlinkErr) {
+      if ((unlinkErr as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw unlinkErr;
+      }
+    }
+    return undefined;
+  }
+
+  try {
+    return fn();
+  } finally {
+    if (acquired) {
+      try {
+        fs.unlinkSync(guardPath);
+      } catch {
+        // Ignore if guard already removed.
+      }
+    }
+  }
+}
+
+/**
+ * Writes a lock record atomically via tmpfile + fsync + hard-link (`linkSync`)
+ * so readers never see a partially written or empty lockfile and ENOSPC leaves no orphan.
+ */
+function tryCreateAtomicLockFile(lockPath: string, record: LockFileRecord): boolean {
+  const tmpPath = `${lockPath}.tmp.${process.pid}.${randomUUID()}`;
+  const createFlags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_CREAT |
+    fs.constants.O_EXCL |
+    (fs.constants.O_NOFOLLOW ?? 0);
+
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(tmpPath, createFlags, 0o600);
+    try {
+      fs.fchmodSync(fd, 0o600);
+    } catch {
+      // Ignore on filesystems without POSIX fchmod.
+    }
+    fs.writeSync(fd, `${JSON.stringify(record)}\n`, 0, "utf8");
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+
+    fs.linkSync(tmpPath, lockPath);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "EEXIST") {
+      return false;
+    }
+    throw err;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error.
+      }
+    }
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup error.
+    }
+  }
+}
+
+/**
+ * Cross-process exclusive advisory lockfile using atomic link creation, O_NOFOLLOW,
+ * owner-token verification, and guarded stale-lock reclamation.
  */
 export async function acquireVaultLock(
   lockDir: string,
@@ -105,33 +229,16 @@ export async function acquireVaultLock(
   const lockPath = path.join(lockDir, `${safeId}.lock`);
   const ownerToken = randomUUID();
   const deadline = Date.now() + timeoutMs;
-  const createFlags =
-    fs.constants.O_WRONLY |
-    fs.constants.O_CREAT |
-    fs.constants.O_EXCL |
-    (fs.constants.O_NOFOLLOW ?? 0);
 
   while (true) {
     assertNotSymlink(lockPath);
-    try {
-      const fd = fs.openSync(lockPath, createFlags, 0o600);
-      try {
-        try {
-          fs.fchmodSync(fd, 0o600);
-        } catch {
-          // Ignore on filesystems without POSIX fchmod.
-        }
-        const record: LockFileRecord = {
-          pid: process.pid,
-          ownerToken,
-          acquiredAtMs: Date.now(),
-        };
-        fs.writeSync(fd, `${JSON.stringify(record)}\n`, 0, "utf8");
-        fs.fsyncSync(fd);
-      } finally {
-        fs.closeSync(fd);
-      }
+    const created = tryCreateAtomicLockFile(lockPath, {
+      pid: process.pid,
+      ownerToken,
+      acquiredAtMs: Date.now(),
+    });
 
+    if (created) {
       let released = false;
       return {
         lockPath,
@@ -139,61 +246,74 @@ export async function acquireVaultLock(
         release() {
           if (released) return;
           released = true;
-          const current = readLockRecord(lockPath);
-          if (current && current.ownerToken === ownerToken) {
-            try {
-              fs.unlinkSync(lockPath);
-            } catch {
-              // Ignore if already removed.
+          const tryReleaseOnce = () => {
+            const inspected = readLockRecord(lockPath);
+            if (inspected.record && inspected.record.ownerToken === ownerToken) {
+              try {
+                fs.unlinkSync(lockPath);
+              } catch (err) {
+                if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+                  throw err;
+                }
+              }
             }
+          };
+          // Serialize unlink behind reclaim guard so a slow holder never unlinks a successor.
+          const guarded = withReclaimGuard(lockPath, () => {
+            tryReleaseOnce();
+            return true;
+          });
+          if (!guarded) {
+            // Fallback verification if guard momentarily contended
+            tryReleaseOnce();
           }
         },
       };
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code !== "EEXIST") {
-        throw err;
-      }
-
-      // Check whether the existing lock is stale (dead holder or past staleMs).
-      const existing = readLockRecord(lockPath);
-      const now = Date.now();
-      let isStale = false;
-      if (existing) {
-        const ageMs = now - existing.acquiredAtMs;
-        if (ageMs >= staleMs || (existing.pid !== process.pid && !isPidAlive(existing.pid))) {
-          isStale = true;
-        }
-      } else {
-        // Corrupt/unreadable lockfile older than 1s can be reclaimed.
-        try {
-          const stat = fs.lstatSync(lockPath);
-          if (!stat.isSymbolicLink() && now - stat.mtimeMs >= 1_000) {
-            isStale = true;
-          }
-        } catch {
-          // Disappeared between check and lstat; retry immediately.
-          continue;
-        }
-      }
-
-      if (isStale) {
-        try {
-          fs.unlinkSync(lockPath);
-        } catch {
-          // Another contender won the reclaim race.
-        }
-        continue;
-      }
-
-      if (now >= deadline) {
-        throw new Error(
-          `Timed out waiting ${timeoutMs}ms for cross-process vault lock on account '${accountId}'.`,
-        );
-      }
-
-      await new Promise((r) => setTimeout(r, pollIntervalMs));
     }
+
+    const inspected = readLockRecord(lockPath);
+    const now = Date.now();
+    let isStale = false;
+    if (inspected.record) {
+      const ageMs = now - inspected.record.acquiredAtMs;
+      if (
+        ageMs >= staleMs ||
+        (inspected.record.pid !== process.pid && !isPidAlive(inspected.record.pid))
+      ) {
+        isStale = true;
+      }
+    } else if (inspected.mtimeMs !== undefined && now - inspected.mtimeMs >= 1_000) {
+      isStale = true;
+    }
+
+    if (isStale) {
+      const targetToken = inspected.record?.ownerToken;
+      const targetIno = inspected.ino;
+      withReclaimGuard(lockPath, () => {
+        const recheck = readLockRecord(lockPath);
+        const matchesObserved =
+          targetToken !== undefined
+            ? recheck.record?.ownerToken === targetToken
+            : recheck.record === null && targetIno !== undefined && recheck.ino === targetIno;
+        if (matchesObserved) {
+          try {
+            fs.unlinkSync(lockPath);
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+              throw err;
+            }
+          }
+        }
+      });
+    }
+
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `Timed out waiting ${timeoutMs}ms for cross-process vault lock on account '${accountId}'.`,
+      );
+    }
+
+    await new Promise((r) => setTimeout(r, pollIntervalMs));
   }
 }
 

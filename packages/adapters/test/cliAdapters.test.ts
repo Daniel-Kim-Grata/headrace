@@ -178,5 +178,25 @@ describe("Isolated-vault Codex, Claude, and Gemini CLI adapters", () => {
     if (gRes.ok) {
       expect(gRes.response.content).toContain(path.join("vault", "accounts", "gemini-1", "gemini"));
     }
+
+    // Reject CLI flag injection via model ID
+    const injected = await claudeAdapter.complete(claudeAcc, {
+      model: "--dangerously-skip-permissions",
+      messages: [{ role: "user", content: "hi" }],
+    });
+    expect(injected.ok).toBe(false);
+    if (!injected.ok) {
+      expect(injected.error.httpStatus).toBe(400);
+    }
+
+    // Early-exiting CLI with large stdin (>128 KiB) must not crash with unhandled EPIPE
+    const exitEarly = path.join(tmpDir, "exit-early.mjs");
+    writeExecutable(exitEarly, "process.exit(1);");
+    const epipeAdapter = new ClaudeCliAdapter({ binary: exitEarly, headraceHome: homeDir });
+    const bigRes = await epipeAdapter.complete(claudeAcc, {
+      model: "claude-sonnet-4-6",
+      messages: [{ role: "user", content: "x".repeat(160_000) }],
+    });
+    expect(bigRes.ok).toBe(false);
   });
 });

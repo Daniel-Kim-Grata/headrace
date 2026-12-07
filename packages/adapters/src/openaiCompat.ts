@@ -113,8 +113,10 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
   }
 
   supports(account: AccountRecord): boolean {
-    // Match every HTTP-configured account so missing credentials and invalid
-    // baseUrls always fail closed through complete() instead of falling back to mock.
+    // Match HTTP-configured accounts unless explicitly pinned to a CLI or mock adapter.
+    if (account.adapterKind && account.adapterKind !== "openai_compat") {
+      return false;
+    }
     return Boolean(account.baseUrl);
   }
 

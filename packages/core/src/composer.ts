@@ -198,6 +198,7 @@ function routeStageWithFallbacks(params: {
   requireZeroDataRetention?: boolean;
   requiredCapabilities?: ModelCapability[];
   excludeFamilies: ModelFamily[];
+  excludeAccountIds?: string[];
   simPool: AccountRecord[];
   inventory: PoolInventory;
   advisories: string[];
@@ -214,6 +215,7 @@ function routeStageWithFallbacks(params: {
     requireZeroDataRetention,
     requiredCapabilities,
     excludeFamilies,
+    excludeAccountIds,
     simPool,
     inventory,
     advisories,
@@ -231,6 +233,8 @@ function routeStageWithFallbacks(params: {
         preset,
         requiredCapabilities: caps,
         excludeFamilies: excluded && excluded.length > 0 ? excluded : undefined,
+        excludeAccountIds:
+          excludeAccountIds && excludeAccountIds.length > 0 ? excludeAccountIds : undefined,
         trustTier,
         requireZeroDataRetention,
       },
@@ -397,16 +401,21 @@ export function composeGoal(
   };
 }
 
+export interface ReplanOptions extends RouterOptions {
+  /** Per-stage excluded account IDs (e.g., already attempted/failed on this stage). */
+  excludeAccountIdsByStage?: Record<string, string[]>;
+}
+
 /**
  * Dynamic mid-DAG replanner: preserves completed nodes and their model-family provenance,
  * while re-routing all remaining uncompleted nodes in topological wave order with full
- * preservation of trustTier, requireZeroDataRetention, and requiredCapabilities.
+ * preservation of trustTier, requireZeroDataRetention, requiredCapabilities, and per-stage exclusions.
  */
 export function replanRemainingNodes(
   plan: ComposedPlan,
   completedNodeIds: Iterable<string>,
   updatedPool: AccountRecord[],
-  options: RouterOptions = {},
+  options: ReplanOptions = {},
 ): ComposedPlan {
   const completed = new Set(completedNodeIds);
   const nowMs = options.nowMs ?? Date.now();
@@ -452,6 +461,7 @@ export function replanRemainingNodes(
         requireZeroDataRetention: plan.requireZeroDataRetention,
         requiredCapabilities: node.requiredCapabilities,
         excludeFamilies,
+        excludeAccountIds: options.excludeAccountIdsByStage?.[node.id],
         simPool,
         inventory,
         advisories,

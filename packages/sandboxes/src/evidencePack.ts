@@ -83,13 +83,55 @@ function sha256Buffer(buf: Buffer): string {
   return createHash("sha256").update(buf).digest("hex");
 }
 
-function writePrivateFile(filePath: string, content: Buffer): void {
-  const parent = path.dirname(filePath);
-  fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
-  assertNotSymlink(parent);
-  assertNotSymlink(filePath);
+/**
+ * Walks every intermediate component from `packDir` down to `relativePath`'s parent,
+ * rejecting any symlink component and ensuring the realpath stays strictly within `packDir`.
+ */
+function ensureNoSymlinkSubdirs(packDir: string, relativePath: string, create: boolean): string {
+  const realPack = fs.realpathSync(packDir);
+  const parts = relativePath.split("/").filter(Boolean);
+  const dirParts = parts.slice(0, -1);
+
+  let current = packDir;
+  for (const seg of dirParts) {
+    current = path.join(current, seg);
+    assertNotSymlink(current);
+    if (create) {
+      try {
+        fs.mkdirSync(current, { mode: 0o700 });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      }
+      assertNotSymlink(current);
+      const stat = fs.lstatSync(current);
+      if (!stat.isDirectory()) {
+        throw new Error(`Expected directory component in evidence pack: ${current}`);
+      }
+      try {
+        fs.chmodSync(current, 0o700);
+      } catch {
+        // Ignore on filesystems without POSIX chmod.
+      }
+    } else {
+      const stat = fs.lstatSync(current);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) {
+        throw new Error(`Intermediate evidence component is not a real directory: ${seg}`);
+      }
+    }
+    const realCurrent = fs.realpathSync(current);
+    if (!realCurrent.startsWith(`${realPack}${path.sep}`)) {
+      throw new Error(`Evidence directory escaped pack root: ${realCurrent}`);
+    }
+  }
+
+  return path.join(current, parts[parts.length - 1] ?? "");
+}
+
+function writePrivateFile(packDir: string, relativePath: string, content: Buffer): void {
+  const dest = ensureNoSymlinkSubdirs(packDir, relativePath, true);
+  assertNotSymlink(dest);
   const fd = fs.openSync(
-    filePath,
+    dest,
     fs.constants.O_WRONLY |
       fs.constants.O_CREAT |
       fs.constants.O_TRUNC |
@@ -104,6 +146,19 @@ function writePrivateFile(filePath: string, content: Buffer): void {
     }
     fs.writeSync(fd, content, 0, content.length);
     fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function readRegularFileNoFollow(filePath: string): Buffer {
+  const fd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) {
+      throw new Error(`Target is not a regular file: ${filePath}`);
+    }
+    return fs.readFileSync(fd);
   } finally {
     fs.closeSync(fd);
   }
@@ -156,11 +211,7 @@ export function writeEvidencePack(input: WriteEvidencePackInput): {
 
   const artifacts: EvidenceArtifactEntry[] = [];
   for (const file of filesToWrite) {
-    const dest = path.resolve(packDir, file.relativePath);
-    if (!dest.startsWith(`${packDir}${path.sep}`)) {
-      throw new Error(`Artifact destination escaped packDir: ${dest}`);
-    }
-    writePrivateFile(dest, file.content);
+    writePrivateFile(packDir, file.relativePath, file.content);
     artifacts.push({
       relativePath: file.relativePath,
       sizeBytes: file.content.byteLength,
@@ -195,15 +246,21 @@ export interface EvidenceVerificationResult {
 }
 
 /**
- * Re-hashes every file declared in `manifest.json` to cryptographically prove
- * the QA Evidence Pack has not been modified, truncated, or symlink-substituted.
+ * Re-hashes every file declared in `manifest.json` using O_NOFOLLOW and
+ * component-by-component intermediate symlink verification to prove zero tampering.
  */
 export function verifyEvidencePack(packDir: string): EvidenceVerificationResult {
   const resolvedPack = path.resolve(packDir);
   const errors: string[] = [];
 
+  let realPack: string;
   try {
     assertNotSymlink(resolvedPack);
+    const stat = fs.lstatSync(resolvedPack);
+    if (!stat.isDirectory()) {
+      return { valid: false, errors: ["Evidence pack path is not a directory."] };
+    }
+    realPack = fs.realpathSync(resolvedPack);
   } catch (err) {
     return { valid: false, errors: [err instanceof Error ? err.message : String(err)] };
   }
@@ -211,8 +268,7 @@ export function verifyEvidencePack(packDir: string): EvidenceVerificationResult 
   const manifestPath = path.join(resolvedPack, "manifest.json");
   let manifest: QaEvidenceManifest;
   try {
-    assertNotSymlink(manifestPath);
-    const raw = fs.readFileSync(manifestPath, "utf8");
+    const raw = readRegularFileNoFollow(manifestPath).toString("utf8");
     manifest = JSON.parse(raw) as QaEvidenceManifest;
   } catch (err) {
     return {
@@ -234,19 +290,16 @@ export function verifyEvidencePack(packDir: string): EvidenceVerificationResult 
       continue;
     }
 
-    const target = path.resolve(resolvedPack, safeRel);
-    if (!target.startsWith(`${resolvedPack}${path.sep}`)) {
-      errors.push(`Artifact escapes pack directory: ${entry.relativePath}`);
-      continue;
-    }
-
     try {
-      const stat = fs.lstatSync(target);
-      if (stat.isSymbolicLink() || !stat.isFile()) {
-        errors.push(`Artifact is not a regular file: ${entry.relativePath}`);
+      const target = ensureNoSymlinkSubdirs(resolvedPack, safeRel, false);
+      assertNotSymlink(target);
+      const realTarget = fs.realpathSync(target);
+      if (!realTarget.startsWith(`${realPack}${path.sep}`)) {
+        errors.push(`Artifact escapes pack directory: ${entry.relativePath}`);
         continue;
       }
-      const data = fs.readFileSync(target);
+
+      const data = readRegularFileNoFollow(target);
       if (data.byteLength !== entry.sizeBytes) {
         errors.push(
           `Size mismatch for ${entry.relativePath}: expected ${entry.sizeBytes}, got ${data.byteLength}`,
@@ -260,7 +313,7 @@ export function verifyEvidencePack(packDir: string): EvidenceVerificationResult 
       }
     } catch (err) {
       errors.push(
-        `Missing or unreadable artifact ${entry.relativePath}: ${err instanceof Error ? err.message : String(err)}`,
+        `Invalid or unreadable artifact ${entry.relativePath}: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
   }
