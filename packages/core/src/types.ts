@@ -539,4 +539,6 @@ export interface PersistedDagRun {
   plan: ComposedPlan;
   outcomes: PersistedStageOutcome[];
   approvedDigests: string[];
+  /** PID of the local process executing the run while `status` is "running". */
+  ownerPid?: number;
 }

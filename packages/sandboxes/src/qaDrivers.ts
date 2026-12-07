@@ -50,6 +50,23 @@ function collectOutputArtifacts(
   return artifacts;
 }
 
+/**
+ * Playwright's installed-browser cache for the real user. The QA env swaps `HOME` for a temp
+ * dir, which would otherwise hide the cache and make every run fail "Executable doesn't exist".
+ */
+export function defaultPlaywrightBrowsersPath(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  homeDir: string = os.homedir(),
+): string {
+  if (env.PLAYWRIGHT_BROWSERS_PATH) return env.PLAYWRIGHT_BROWSERS_PATH;
+  if (platform === "darwin") return path.join(homeDir, "Library", "Caches", "ms-playwright");
+  if (platform === "win32") {
+    return path.join(env.LOCALAPPDATA ?? path.join(homeDir, "AppData", "Local"), "ms-playwright");
+  }
+  return path.join(env.XDG_CACHE_HOME ?? path.join(homeDir, ".cache"), "ms-playwright");
+}
+
 function buildIsolatedQaEnv(tempHome: string, extra: Record<string, string>): NodeJS.ProcessEnv {
   return {
     PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
@@ -58,6 +75,7 @@ function buildIsolatedQaEnv(tempHome: string, extra: Record<string, string>): No
     HOME: tempHome,
     TMPDIR: tempHome,
     CI: "true",
+    PLAYWRIGHT_BROWSERS_PATH: defaultPlaywrightBrowsersPath(),
     ...extra,
   };
 }
@@ -171,8 +189,8 @@ export function buildMobileQaCommand(options: {
 
 /**
  * Compiles a Tier 5 creative media keyframe storyboard extraction command
- * restricted strictly to local files (`-protocol_whitelist file`) to prevent
- * FFmpeg URL/concat/subfile SSRF or playlist file reads.
+ * restricted to local files (`-protocol_whitelist file`), which blocks network URLs (SSRF).
+ * A local HLS/concat playlist can still reference other local media files.
  */
 export function buildCreativeSensoryCommand(options: {
   inputVideoPath: string;

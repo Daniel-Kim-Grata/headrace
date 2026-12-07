@@ -919,7 +919,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
                   `event: message_delta\ndata: ${JSON.stringify({
                     type: "message_delta",
                     delta: { stop_reason: stopReason, stop_sequence: null },
-                    usage: { output_tokens: result.response.usage.completionTokens },
+                    // input_tokens is only known after the upstream finishes, so it is
+                    // reported here rather than in message_start.
+                    usage: {
+                      input_tokens: result.response.usage.promptTokens,
+                      output_tokens: result.response.usage.completionTokens,
+                    },
                   })}\n\n`,
                 );
                 res.write(`event: message_stop\ndata: {"type":"message_stop"}\n\n`);
@@ -1224,8 +1229,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       }
 
       if (method === "GET" && url.pathname === "/api/savings") {
-        const entries = store.readLedgerEntries(2000);
-        sendJson(res, 200, summarizeSpilloverLedger(entries, nowMs));
+        sendJson(res, 200, summarizeSpilloverLedger(store.iterateLedgerEntries(), nowMs));
         return;
       }
 
@@ -1265,6 +1269,17 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         sendJson(res, 200, {
           ...run,
           plan: projectSafeComposedPlan(run.plan),
+        });
+        return;
+      }
+
+      if ((method === "GET" || method === "DELETE") && url.pathname === "/mcp") {
+        // Streamable HTTP: no server-initiated SSE stream or session teardown is offered.
+        res.setHeader("allow", "POST");
+        sendJson(res, 405, {
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32000, message: "Method not allowed; use POST for MCP requests." },
         });
         return;
       }

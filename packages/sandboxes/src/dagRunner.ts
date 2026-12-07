@@ -57,6 +57,8 @@ export interface ExecuteDagOptions {
   verifyStage?: (node: ComposedNode, output: string) => Promise<boolean>;
   nowMs?: () => number;
   signal?: AbortSignal;
+  /** Original creation time to keep when resuming a persisted run. */
+  createdAt?: string;
 }
 
 export function computeApprovalDigest(
@@ -98,7 +100,7 @@ export async function executeComposedPlan(
   const pacer = options.pacer ?? new RequestPacer();
   const nowFn = options.nowMs ?? (() => Date.now());
   const runId = options.runId ?? `dag-${randomUUID().slice(0, 10)}`;
-  const createdAt = new Date(nowFn()).toISOString();
+  const createdAt = options.createdAt ?? new Date(nowFn()).toISOString();
 
   let currentPlan = initialPlan;
   let observations = [...(options.observations ?? options.store?.loadObservations() ?? [])];
@@ -119,6 +121,7 @@ export async function executeComposedPlan(
       plan: currentPlan,
       outcomes: outcomes.map((o) => ({ ...o })),
       approvedDigests: approvedList,
+      ...(status === "running" ? { ownerPid: process.pid } : {}),
     });
   };
 
@@ -327,16 +330,20 @@ export async function executeComposedPlan(
           if (result.ok) {
             authBroker.recordSuccess(account, completedNow);
             if (options.store) {
-              options.store.appendLedgerEntry(
-                buildSpilloverLedgerEntry({
-                  account,
-                  modelId: selected.modelId,
-                  taskClass: liveNode.taskClass,
-                  promptTokens: result.response.usage.promptTokens,
-                  completionTokens: result.response.usage.completionTokens,
-                  nowMs: completedNow,
-                }),
-              );
+              try {
+                options.store.appendLedgerEntry(
+                  buildSpilloverLedgerEntry({
+                    account,
+                    modelId: selected.modelId,
+                    taskClass: liveNode.taskClass,
+                    promptTokens: result.response.usage.promptTokens,
+                    completionTokens: result.response.usage.completionTokens,
+                    nowMs: completedNow,
+                  }),
+                );
+              } catch {
+                // A ledger write failure must not fail a stage that already completed.
+              }
             }
             const verified = options.verifyStage
               ? await options.verifyStage(liveNode, result.response.content)
@@ -506,7 +513,7 @@ export async function approveAndResumeDagRun(
     }
     if (pending.approvalDigest !== approvalDigest.trim()) {
       throw new Error(
-        `Approval digest mismatch for run '${runId}' stage '${pending.nodeId}': expected '${pending.approvalDigest}'.`,
+        `Approval digest mismatch for run '${runId}' stage '${pending.nodeId}'. Check it with 'headrace runs show ${runId}'.`,
       );
     }
 
@@ -515,8 +522,80 @@ export async function approveAndResumeDagRun(
       ...options,
       runId: existing.runId,
       store,
+      createdAt: existing.createdAt,
       resumeFrom: { outcomes: existing.outcomes },
       approvedDigests: approvedSet,
+    });
+  });
+}
+
+function isLocalPidAlive(pid: number | undefined): boolean {
+  if (!pid || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/**
+ * Starts a new persisted DAG run while holding its run lock, so a concurrent `resumeDagRun`
+ * or `approveAndResumeDagRun` on the same run cannot execute it twice.
+ */
+export async function startPersistedDagRun(
+  store: HeadraceStore,
+  plan: ComposedPlan,
+  options: Omit<ExecuteDagOptions, "runId" | "store" | "resumeFrom" | "createdAt">,
+): Promise<DagExecutionReport> {
+  const runId = `dag-${randomUUID().slice(0, 10)}`;
+  return withVaultLock(store.locksDir, `dag-run-${runId}`, () =>
+    executeComposedPlan(plan, { ...options, runId, store }),
+  );
+}
+
+/**
+ * Resumes a persisted run that failed, or that was left "running" by a process that is no
+ * longer alive (crash, kill, Ctrl-C), reusing every completed stage and every digest that was
+ * already approved. Runs waiting for approval use `approveAndResumeDagRun` instead.
+ */
+export async function resumeDagRun(
+  store: HeadraceStore,
+  runId: string,
+  options: Omit<
+    ExecuteDagOptions,
+    "runId" | "store" | "resumeFrom" | "approvedDigests" | "createdAt"
+  >,
+): Promise<DagExecutionReport> {
+  return withVaultLock(store.locksDir, `dag-run-${runId}`, async () => {
+    const existing = store.loadDagRun(runId);
+    if (!existing) {
+      throw new Error(`Persisted DAG run '${runId}' not found.`);
+    }
+    if (existing.status === "completed") {
+      throw new Error(`DAG run '${runId}' already completed.`);
+    }
+    if (existing.status === "paused_for_approval") {
+      throw new Error(
+        `DAG run '${runId}' is waiting for approval; use 'headrace runs approve ${runId} --digest <sha256>'.`,
+      );
+    }
+    if (
+      existing.status === "running" &&
+      existing.ownerPid !== process.pid &&
+      isLocalPidAlive(existing.ownerPid)
+    ) {
+      throw new Error(
+        `DAG run '${runId}' is still running in process ${existing.ownerPid}; not resuming it twice.`,
+      );
+    }
+    return executeComposedPlan(existing.plan, {
+      ...options,
+      runId: existing.runId,
+      store,
+      createdAt: existing.createdAt,
+      resumeFrom: { outcomes: existing.outcomes },
+      approvedDigests: new Set(existing.approvedDigests),
     });
   });
 }

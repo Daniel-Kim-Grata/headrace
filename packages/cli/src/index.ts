@@ -32,13 +32,14 @@ import { startGateway } from "@headrace/gateway";
 import {
   type MicroVmRuntime,
   approveAndResumeDagRun,
-  executeComposedPlan,
+  resumeDagRun,
   runContainerVerification,
   runCreativeSensoryCheck,
   runMicroVmVerification,
   runMobileQa,
   runPlaywrightQa,
   runWorktreeCheck,
+  startPersistedDagRun,
   verifyEvidencePack,
 } from "@headrace/sandboxes";
 
@@ -79,6 +80,21 @@ export function readGatewayTokenFile(filePath: string): string {
     return token;
   } finally {
     fs.closeSync(fd);
+  }
+}
+
+/**
+ * Runs a DAG operation with Ctrl-C wired to an AbortSignal, so an interrupted run is persisted
+ * as failed (and resumable with `headrace runs resume`) instead of being abandoned mid-write.
+ */
+async function withSigintAbort<T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController();
+  const onSigint = () => controller.abort();
+  process.once("SIGINT", onSigint);
+  try {
+    return await fn(controller.signal);
+  } finally {
+    process.removeListener("SIGINT", onSigint);
   }
 }
 
@@ -708,11 +724,13 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
 
     if (flags.run === true) {
       const adapters = new AdapterRegistry(undefined, { headraceHome: homeOverride });
-      const report = await executeComposedPlan(plan, {
-        store,
-        accounts: pool,
-        adapters,
-      });
+      const report = await withSigintAbort((signal) =>
+        startPersistedDagRun(store, plan, {
+          accounts: pool,
+          adapters,
+          signal,
+        }),
+      );
       if (asJson) {
         io.stdout(JSON.stringify(report, null, 2));
         return report.status === "failed" ? 1 : 0;
@@ -942,10 +960,13 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       const pool = loadOrCreatePool(store, nowMs);
       const adapters = new AdapterRegistry(undefined, { headraceHome: homeOverride });
       try {
-        const report = await approveAndResumeDagRun(store, runId, digest, {
-          accounts: pool,
-          adapters,
-        });
+        const report = await withSigintAbort((signal) =>
+          approveAndResumeDagRun(store, runId, digest, {
+            accounts: pool,
+            adapters,
+            signal,
+          }),
+        );
         if (asJson) {
           io.stdout(JSON.stringify(report, null, 2));
         } else {
@@ -963,12 +984,46 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       }
     }
 
-    io.stderr(`Unknown runs subcommand '${sub}'. Use list, show, or approve.`);
+    if (sub === "resume") {
+      const runId = positionals[2] ?? "";
+      if (!runId) {
+        io.stderr("Usage: headrace runs resume <runId>");
+        return 1;
+      }
+      const pool = loadOrCreatePool(store, nowMs);
+      const adapters = new AdapterRegistry(undefined, { headraceHome: homeOverride });
+      try {
+        const report = await withSigintAbort((signal) =>
+          resumeDagRun(store, runId, { accounts: pool, adapters, signal }),
+        );
+        if (asJson) {
+          io.stdout(JSON.stringify(report, null, 2));
+        } else {
+          io.stdout(`Resumed DAG RUN ${report.runId} — status: ${report.status.toUpperCase()}`);
+          for (const o of report.outcomes) {
+            io.stdout(
+              `  • ${o.nodeId}: ${o.status}${o.accountId ? ` (${o.accountId}/${o.modelId})` : ""}`,
+            );
+            if (o.approvalDigest) {
+              io.stdout(
+                `    Approve & resume: headrace runs approve ${report.runId} --digest ${o.approvalDigest}`,
+              );
+            }
+          }
+        }
+        return report.status === "failed" ? 1 : 0;
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+    }
+
+    io.stderr(`Unknown runs subcommand '${sub}'. Use list, show, approve, or resume.`);
     return 1;
   }
 
   if (cmd === "savings") {
-    const summary = summarizeSpilloverLedger(store.readLedgerEntries(2000), nowMs);
+    const summary = summarizeSpilloverLedger(store.iterateLedgerEntries(), nowMs);
     if (asJson) {
       io.stdout(JSON.stringify(summary, null, 2));
       return 0;

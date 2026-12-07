@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import net from "node:net";
 import path from "node:path";
 import type { AdapterRegistry, CompletionMessage } from "@headrace/adapters";
 import {
@@ -158,28 +159,55 @@ export async function startSandboxBrokerProxy(
 
   const socketParent = path.dirname(socketPath);
   assertNotSymlink(socketParent);
+  const parentExisted = fs.existsSync(socketParent);
   fs.mkdirSync(socketParent, { recursive: true, mode: 0o700 });
   assertNotSymlink(socketParent);
-  try {
-    fs.chmodSync(socketParent, 0o700);
-  } catch {
-    // Ignore on filesystems without POSIX chmod.
+  if (!parentExisted || socketParent === runDir) {
+    // Only tighten directories Headrace owns; never silently chmod a caller's directory.
+    try {
+      fs.chmodSync(socketParent, 0o700);
+    } catch {
+      // Ignore on filesystems without POSIX chmod.
+    }
   }
 
+  let existingSocket = false;
   try {
     const existing = fs.lstatSync(socketPath);
     if (existing.isSymbolicLink() || !existing.isSocket()) {
       throw new Error(`Refusing to overwrite non-socket file at '${socketPath}'.`);
     }
-    fs.unlinkSync(socketPath);
+    existingSocket = true;
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
       throw err;
     }
   }
+  if (existingSocket) {
+    // Only replace a stale socket; never steal one that a live broker is still serving.
+    const live = await new Promise<boolean>((resolve) => {
+      const probe = net.connect(socketPath);
+      probe.once("connect", () => {
+        probe.destroy();
+        resolve(true);
+      });
+      probe.once("error", () => resolve(false));
+    });
+    if (live) {
+      throw new Error(`Broker socket '${socketPath}' is already in use by a running broker.`);
+    }
+    fs.unlinkSync(socketPath);
+  }
 
   const sandboxToken = randomBytes(24).toString("hex");
-  const maxRequests = Math.max(1, Math.floor(options.maxRequests ?? 50));
+  const maxRequests = options.maxRequests ?? 50;
+  if (!Number.isInteger(maxRequests) || maxRequests < 1) {
+    // A non-integer (e.g. NaN from Number("abc")) would make every budget check false and
+    // silently remove the limit, so reject it instead of clamping.
+    throw new Error(
+      `Invalid broker maxRequests: ${String(options.maxRequests)} (must be a positive integer).`,
+    );
+  }
   const authBroker = options.authBroker ?? new AuthBroker();
   const pacer = options.pacer ?? new RequestPacer();
   const nowFn = options.nowMs ?? (() => Date.now());
@@ -328,7 +356,8 @@ export async function startSandboxBrokerProxy(
           );
 
           if (!decision.selected) {
-            lastError = decision.explanation;
+            // Router explanations name pooled accounts; sandboxes only learn that none fit.
+            lastError = "No eligible account available for this request.";
             break;
           }
 
@@ -380,16 +409,20 @@ export async function startSandboxBrokerProxy(
           if (result.ok) {
             authBroker.recordSuccess(account, doneNow);
             if (options.store) {
-              options.store.appendLedgerEntry(
-                buildSpilloverLedgerEntry({
-                  account,
-                  modelId: selected.modelId,
-                  taskClass,
-                  promptTokens: result.response.usage.promptTokens,
-                  completionTokens: result.response.usage.completionTokens,
-                  nowMs: doneNow,
-                }),
-              );
+              try {
+                options.store.appendLedgerEntry(
+                  buildSpilloverLedgerEntry({
+                    account,
+                    modelId: selected.modelId,
+                    taskClass,
+                    promptTokens: result.response.usage.promptTokens,
+                    completionTokens: result.response.usage.completionTokens,
+                    nowMs: doneNow,
+                  }),
+                );
+              } catch {
+                // A ledger write failure must not turn a paid, successful completion into an error.
+              }
             }
             sendJson(res, 200, {
               id: result.response.id,
@@ -418,7 +451,8 @@ export async function startSandboxBrokerProxy(
             { ...result.error, modelId: result.error.modelId ?? selected.modelId },
             doneNow,
           );
-          lastError = failover.summary;
+          // Sandboxes get the error class only, never pooled account labels or ids.
+          lastError = `Upstream ${failover.errorClass} on attempt ${attempt}.`;
           if (failover.action === "compact_or_fail_fast") {
             sendJson(res, 400, { error: { type: "invalid_request_error", message: lastError } });
             return;

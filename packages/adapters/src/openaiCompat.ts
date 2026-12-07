@@ -14,7 +14,12 @@ const MAX_ERROR_BODY_BYTES = 16 * 1024; // 16 KiB
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 
 export interface OpenAICompatOptions {
+  /** Non-streaming request deadline, and the time allowed for a stream's response headers. */
   timeoutMs?: number;
+  /** Streaming: maximum silence between upstream chunks before the stream is aborted. */
+  streamIdleTimeoutMs?: number;
+  /** Streaming: absolute cap on a single stream's total duration. */
+  maxStreamDurationMs?: number;
   fetchImpl?: typeof fetch;
 }
 
@@ -110,10 +115,14 @@ function extractUpstreamErrorDetails(rawBody: string): { code?: string; message:
 export class OpenAICompatibleAdapter implements ProviderAdapter {
   readonly name = "openai-compat";
   private readonly timeoutMs: number;
+  private readonly streamIdleTimeoutMs: number;
+  private readonly maxStreamDurationMs: number;
   private readonly fetchImpl: typeof fetch;
 
   constructor(options: OpenAICompatOptions = {}) {
     this.timeoutMs = options.timeoutMs ?? 60_000;
+    this.streamIdleTimeoutMs = options.streamIdleTimeoutMs ?? options.timeoutMs ?? 60_000;
+    this.maxStreamDurationMs = options.maxStreamDurationMs ?? 30 * 60_000;
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
 
@@ -370,7 +379,22 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
     const safeLogUrl = targetUrl;
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    // Phase 1: deadline for the response headers. Phase 2 (once streaming): an idle timeout
+    // re-armed on every chunk, under an absolute duration cap. A long but live stream is never
+    // cut off by the request deadline.
+    let timeoutReason: string | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+      timeoutReason = `no response within ${this.timeoutMs}ms`;
+      controller.abort();
+    }, this.timeoutMs);
+    let durationTimer: ReturnType<typeof setTimeout> | null = null;
+    const armIdleTimer = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timeoutReason = `stream idle for ${this.streamIdleTimeoutMs}ms`;
+        controller.abort();
+      }, this.streamIdleTimeoutMs);
+    };
     const onExternalAbort = () => controller.abort();
     externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
 
@@ -453,6 +477,13 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
 
       const reader = res.body.getReader();
       const decoder = new TextDecoder("utf8");
+      armIdleTimer();
+      durationTimer = setTimeout(() => {
+        timeoutReason = `stream exceeded the ${this.maxStreamDurationMs}ms duration cap`;
+        controller.abort();
+      }, this.maxStreamDurationMs);
+      let sawDone = false;
+      let sawFinishReason = false;
       let totalBytes = 0;
       let lineBuf = "";
       let responseId = `chatcmpl_${randomUUID().slice(0, 12)}`;
@@ -488,6 +519,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
         const payload = line.slice(5).trim();
         if (!payload) return false;
         if (payload === "[DONE]") {
+          sawDone = true;
           return true;
         }
 
@@ -574,6 +606,9 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
           contentParts.push(choice.delta.content);
           callbacks.onDelta(choice.delta.content);
         }
+        if (typeof choice?.finish_reason === "string" && choice.finish_reason) {
+          sawFinishReason = true;
+        }
         if (choice?.finish_reason === "length") {
           finishReason = "length";
         } else if (choice?.finish_reason === "tool_calls") {
@@ -599,6 +634,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
         while (!doneSignal) {
           const { done, value } = await reader.read();
           if (done) break;
+          armIdleTimer();
           if (value) {
             totalBytes += value.byteLength;
             if (totalBytes > MAX_RESPONSE_BYTES) {
@@ -655,6 +691,21 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
         };
       }
 
+      if (!sawDone && !sawFinishReason) {
+        // The upstream closed the stream without [DONE] or a finish_reason: the answer may be
+        // cut off, so never report it as a complete success.
+        return {
+          ok: false,
+          error: {
+            accountId: account.id,
+            provider: account.provider,
+            httpStatus: 502,
+            modelId: request.model,
+            message: "Upstream SSE stream ended prematurely (no [DONE] or finish_reason).",
+          },
+        };
+      }
+
       const content = contentParts.join("");
       ensureStarted();
       const finalPrompt =
@@ -690,6 +741,18 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
           },
         };
       }
+      if (timeoutReason) {
+        return {
+          ok: false,
+          error: {
+            accountId: account.id,
+            provider: account.provider,
+            httpStatus: 504,
+            modelId: request.model,
+            message: `Upstream stream timed out from ${safeLogUrl}: ${timeoutReason}.`,
+          },
+        };
+      }
       const message = err instanceof Error ? err.message : String(err);
       return {
         ok: false,
@@ -701,7 +764,8 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
         },
       };
     } finally {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
+      if (durationTimer) clearTimeout(durationTimer);
       externalSignal?.removeEventListener("abort", onExternalAbort);
     }
   }

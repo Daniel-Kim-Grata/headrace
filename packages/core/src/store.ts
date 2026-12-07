@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import type {
   AccountRecord,
   AuditEntry,
@@ -93,6 +94,25 @@ function readBoundedNdjsonTail<T>(
   } finally {
     fs.closeSync(fd);
   }
+}
+
+function parseLedgerLine(line: string): SpilloverLedgerEntry | null {
+  const trimmed = line.trim();
+  if (!trimmed) return null;
+  try {
+    const item = JSON.parse(trimmed) as SpilloverLedgerEntry;
+    if (
+      item &&
+      typeof item === "object" &&
+      typeof item.accountId === "string" &&
+      typeof item.totalTokens === "number"
+    ) {
+      return item;
+    }
+  } catch {
+    // Ignore corrupted/partial lines.
+  }
+  return null;
 }
 
 export function resolveHeadraceHome(override?: string): string {
@@ -254,6 +274,46 @@ export class HeadraceStore {
   appendLedgerEntry(entry: SpilloverLedgerEntry): void {
     this.initDirs();
     appendNdjsonPrivate(this.ledgerPath, entry);
+  }
+
+  /**
+   * Streams every valid ledger entry from the start of the file in bounded chunks (constant
+   * memory), for whole-history aggregation such as savings totals.
+   */
+  *iterateLedgerEntries(): Generator<SpilloverLedgerEntry> {
+    assertNotSymlink(this.ledgerPath);
+    let fd: number;
+    try {
+      fd = fs.openSync(this.ledgerPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw err;
+    }
+    try {
+      if (!fs.fstatSync(fd).isFile()) return;
+      const chunk = Buffer.alloc(64 * 1024);
+      // StringDecoder keeps multi-byte UTF-8 sequences split across chunk boundaries intact.
+      const decoder = new StringDecoder("utf8");
+      let carry = "";
+      let position = 0;
+      while (true) {
+        const bytesRead = fs.readSync(fd, chunk, 0, chunk.length, position);
+        if (bytesRead <= 0) break;
+        position += bytesRead;
+        carry += decoder.write(chunk.subarray(0, bytesRead));
+        const lines = carry.split("\n");
+        carry = lines.pop() ?? "";
+        for (const line of lines) {
+          const entry = parseLedgerLine(line);
+          if (entry) yield entry;
+        }
+      }
+      carry += decoder.end();
+      const tail = parseLedgerLine(carry);
+      if (tail) yield tail;
+    } finally {
+      fs.closeSync(fd);
+    }
   }
 
   readLedgerEntries(limit = 500): SpilloverLedgerEntry[] {

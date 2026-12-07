@@ -182,6 +182,13 @@ export function projectSafeComposedPlan(plan: ComposedPlan): ComposedPlan {
   };
 }
 
+/** MCP protocol revisions this server speaks, newest first. */
+export const SUPPORTED_MCP_PROTOCOL_VERSIONS: readonly string[] = [
+  "2025-06-18",
+  "2025-03-26",
+  "2024-11-05",
+];
+
 /**
  * Handles a single JSON-RPC 2.0 Streamable-HTTP MCP request (`initialize`,
  * notifications, `ping`, `tools/list`, `tools/call`).
@@ -191,8 +198,31 @@ export function handleMcpJsonRpcRequest(
   ctx: McpContext,
 ): { statusCode: number; response: Record<string, unknown> | null } {
   const hasId = Object.hasOwn(body, "id");
-  const id = hasId ? body.id : undefined;
+  const rawId = hasId ? body.id : undefined;
   const method = body.method;
+
+  // JSON-RPC 2.0 §4: an id is a string, a number, or null; never an object or array.
+  if (
+    hasId &&
+    rawId !== null &&
+    typeof rawId !== "string" &&
+    !(typeof rawId === "number" && Number.isFinite(rawId))
+  ) {
+    return {
+      statusCode: 400,
+      response: jsonRpcError(null, -32600, "Invalid JSON-RPC 2.0 request id."),
+    };
+  }
+  const id = rawId;
+
+  // A client's JSON-RPC *response* (result/error, no method) is accepted without a reply.
+  if (
+    body.jsonrpc === "2.0" &&
+    method === undefined &&
+    (Object.hasOwn(body, "result") || Object.hasOwn(body, "error"))
+  ) {
+    return { statusCode: 202, response: null };
+  }
 
   if (body.jsonrpc !== "2.0" || typeof method !== "string" || !method.trim()) {
     return {
@@ -212,10 +242,20 @@ export function handleMcpJsonRpcRequest(
   }
 
   if (method === "initialize") {
+    const params =
+      body.params && typeof body.params === "object" && !Array.isArray(body.params)
+        ? (body.params as { protocolVersion?: unknown })
+        : {};
+    // Echo the client's version when we support it, otherwise offer our latest (MCP lifecycle).
+    const protocolVersion =
+      typeof params.protocolVersion === "string" &&
+      SUPPORTED_MCP_PROTOCOL_VERSIONS.includes(params.protocolVersion)
+        ? params.protocolVersion
+        : SUPPORTED_MCP_PROTOCOL_VERSIONS[0];
     return {
       statusCode: 200,
       response: jsonRpcResult(id, {
-        protocolVersion: "2024-11-05",
+        protocolVersion,
         capabilities: {
           tools: {},
         },
@@ -380,7 +420,7 @@ export function handleMcpJsonRpcRequest(
           })),
         };
       } else if (toolName === "headrace_spillover_savings") {
-        payload = summarizeSpilloverLedger(ctx.store.readLedgerEntries(2000), ctx.nowMs);
+        payload = summarizeSpilloverLedger(ctx.store.iterateLedgerEntries(), ctx.nowMs);
       } else {
         return {
           statusCode: 200,

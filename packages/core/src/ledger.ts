@@ -86,10 +86,16 @@ export function buildSpilloverLedgerEntry(params: {
  * Aggregates historical spillover-rescue savings entries into per-account and
  * pool-wide totals.
  */
+/**
+ * Aggregates ledger entries. Accepts any iterable, so callers can stream the full ledger file
+ * (`HeadraceStore.iterateLedgerEntries()`) rather than a bounded tail. Sums are kept unrounded
+ * and rounded once at the end, so per-account figures add up to the pool totals.
+ */
 export function summarizeSpilloverLedger(
-  entries: SpilloverLedgerEntry[],
+  entries: Iterable<SpilloverLedgerEntry>,
   nowMs = Date.now(),
 ): SpilloverLedgerSummary {
+  let entryCount = 0;
   const byAccountMap = new Map<string, SpilloverAccountSavings>();
   let rescuedRequestCount = 0;
   let totalTokens = 0;
@@ -98,6 +104,7 @@ export function summarizeSpilloverLedger(
   let estimatedRescuedSpilloverUsd = 0;
 
   for (const entry of entries) {
+    entryCount += 1;
     const tokens = clampNonNegativeInt(entry.totalTokens);
     const avoided = Number.isFinite(entry.estimatedAvoidedPaygUsd)
       ? Math.max(0, entry.estimatedAvoidedPaygUsd)
@@ -131,24 +138,30 @@ export function summarizeSpilloverLedger(
 
     acc.requests += 1;
     acc.totalTokens += tokens;
-    acc.estimatedAvoidedPaygUsd = round4(acc.estimatedAvoidedPaygUsd + avoided);
+    acc.estimatedAvoidedPaygUsd += avoided;
     if (entry.rescuedSpillover) {
       acc.rescuedRequests += 1;
       acc.rescuedTokens += tokens;
-      acc.estimatedRescuedSpilloverUsd = round4(acc.estimatedRescuedSpilloverUsd + rescuedUsd);
+      acc.estimatedRescuedSpilloverUsd += rescuedUsd;
     }
   }
 
-  const byAccount = [...byAccountMap.values()].sort(
-    (a, b) =>
-      b.estimatedRescuedSpilloverUsd - a.estimatedRescuedSpilloverUsd ||
-      b.estimatedAvoidedPaygUsd - a.estimatedAvoidedPaygUsd ||
-      b.totalTokens - a.totalTokens,
-  );
+  const byAccount = [...byAccountMap.values()]
+    .map((acc) => ({
+      ...acc,
+      estimatedAvoidedPaygUsd: round4(acc.estimatedAvoidedPaygUsd),
+      estimatedRescuedSpilloverUsd: round4(acc.estimatedRescuedSpilloverUsd),
+    }))
+    .sort(
+      (a, b) =>
+        b.estimatedRescuedSpilloverUsd - a.estimatedRescuedSpilloverUsd ||
+        b.estimatedAvoidedPaygUsd - a.estimatedAvoidedPaygUsd ||
+        b.totalTokens - a.totalTokens,
+    );
 
   return {
     capturedAt: new Date(nowMs).toISOString(),
-    entryCount: entries.length,
+    entryCount,
     rescuedRequestCount,
     totalTokens,
     rescuedTokens,
