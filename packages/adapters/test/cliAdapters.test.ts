@@ -64,7 +64,7 @@ describe("Isolated-vault Codex, Claude, and Gemini CLI adapters", () => {
           console.error("SECRET LEAKED");
           process.exit(1);
         }
-        console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "codex_home=" + process.env.CODEX_HOME } }));
+        console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "codex_home=" + process.env.CODEX_HOME + " xdg=" + process.env.XDG_CONFIG_HOME } }));
         console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 20, output_tokens: 10 } }));
       }
       `,
@@ -89,6 +89,9 @@ describe("Isolated-vault Codex, Claude, and Gemini CLI adapters", () => {
     if (res.ok) {
       expect(res.response.content).toContain(
         path.join("vault", "accounts", "codex-isolated", "codex"),
+      );
+      expect(res.response.content).toContain(
+        path.join("vault", "accounts", "codex-isolated", "codex", ".config"),
       );
       expect(res.response.usage.totalTokens).toBe(30);
     }

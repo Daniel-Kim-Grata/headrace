@@ -97,6 +97,14 @@ describe("VaultLock, RequestPacer, and Cross-Tool Session Radar", () => {
     await expect(queuedAborted).rejects.toThrow(/aborted/i);
     // Remaining wait should be <= 60ms (not 120ms from leaked slot!)
     expect(p2.getWaitMs(fastAcc)).toBeLessThanOrEqual(65);
+
+    // reset() must cleanly reject queued waiters instead of hanging forever
+    const p3 = new RequestPacer();
+    const slowAcc = { id: "reset-me", minPacingMs: 5000 };
+    expect(await p3.waitForSlot(slowAcc)).toBe(0);
+    const pendingReset = p3.waitForSlot(slowAcc);
+    p3.reset("reset-me");
+    await expect(pendingReset).rejects.toThrow(/reset/i);
   });
 
   it("scans stalled Claude and Codex sessions and recommends expiring surplus handoffs", () => {
@@ -128,6 +136,10 @@ describe("VaultLock, RequestPacer, and Cross-Tool Session Radar", () => {
       ].join("\n")}\n`,
     );
     fs.writeFileSync(
+      path.join(claudeDir, "sess-claude-result-err.jsonl"),
+      `${JSON.stringify({ cwd: "/tmp/app", type: "result", is_error: true, result: "You hit your limit (429)" })}\n`,
+    );
+    fs.writeFileSync(
       path.join(codexDir, "sess-codex-weekly.jsonl"),
       `${JSON.stringify({ payload: { cwd: "/tmp/backend" }, error: "weekly limit reached" })}\n`,
     );
@@ -141,11 +153,15 @@ describe("VaultLock, RequestPacer, and Cross-Tool Session Radar", () => {
       routerOptions: { nowMs: NOW },
     });
 
-    expect(report.scannedFiles).toBe(3);
-    expect(report.stalledSessions).toHaveLength(2);
+    expect(report.scannedFiles).toBe(4);
+    expect(report.stalledSessions).toHaveLength(3);
     const claudeStall = report.stalledSessions.find((s) => s.sessionId === "sess-claude-429");
+    const claudeResultErr = report.stalledSessions.find(
+      (s) => s.sessionId === "sess-claude-result-err",
+    );
     const codexStall = report.stalledSessions.find((s) => s.sessionId === "sess-codex-weekly");
     expect(claudeStall?.stopReason).toBe("rate_limit_burst");
+    expect(claudeResultErr?.stopReason).toBe("rate_limit_burst");
     expect(claudeStall?.recommendedAccountId).toBe("codex-pro-2");
     expect(codexStall?.stopReason).toBe("rate_limit_weekly");
   });

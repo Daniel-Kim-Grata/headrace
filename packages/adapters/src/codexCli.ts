@@ -6,6 +6,7 @@ import {
   buildScrubbedCliEnv,
   ensureIsolatedAccountHome,
   formatMessagesAsPrompt,
+  isolatedXdgEnv,
   spawnCliProcess,
   withEphemeralEmptyCwd,
 } from "./cliShared.js";
@@ -72,13 +73,19 @@ export function parseCodexExecOutput(stdout: string): {
       textParts.push(event.text);
     }
 
-    if (type === "turn.completed" && event.usage && typeof event.usage === "object") {
-      const usage = event.usage as {
-        input_tokens?: unknown;
-        output_tokens?: unknown;
-      };
-      if (typeof usage.input_tokens === "number") promptTokens += usage.input_tokens;
-      if (typeof usage.output_tokens === "number") completionTokens += usage.output_tokens;
+    if (type === "turn.completed") {
+      if (event.usage && typeof event.usage === "object") {
+        const usage = event.usage as {
+          input_tokens?: unknown;
+          output_tokens?: unknown;
+        };
+        if (typeof usage.input_tokens === "number") promptTokens += usage.input_tokens;
+        if (typeof usage.output_tokens === "number") completionTokens += usage.output_tokens;
+      }
+      // Clear any earlier transient error once a subsequent turn completes cleanly with output.
+      if (textParts.length > 0) {
+        errorText = undefined;
+      }
     }
   }
 
@@ -166,7 +173,10 @@ export class CodexCliAdapter implements ProviderAdapter {
           binary: this.binary,
           args,
           cwd: emptyCwd,
-          env: buildScrubbedCliEnv({ CODEX_HOME: codexHome }),
+          env: buildScrubbedCliEnv({
+            ...isolatedXdgEnv(codexHome),
+            CODEX_HOME: codexHome,
+          }),
           stdinText: prompt,
           timeoutMs: this.timeoutMs,
           signal,
@@ -259,8 +269,14 @@ export class CodexCliAdapter implements ProviderAdapter {
     }
 
     return new Promise<QuotaProbeResult>((resolve) => {
+      const useProcessGroup = process.platform !== "win32";
       const child = spawn(this.binary, ["app-server"], {
-        env: buildScrubbedCliEnv({ CODEX_HOME: codexHome }),
+        cwd: codexHome,
+        detached: useProcessGroup,
+        env: buildScrubbedCliEnv({
+          ...isolatedXdgEnv(codexHome),
+          CODEX_HOME: codexHome,
+        }),
         stdio: ["pipe", "pipe", "pipe"],
       });
 
@@ -270,6 +286,22 @@ export class CodexCliAdapter implements ProviderAdapter {
       let stderr = "";
       let done = false;
       let hardKill: ReturnType<typeof setTimeout> | null = null;
+
+      const signalTree = (sig: NodeJS.Signals) => {
+        try {
+          if (useProcessGroup && child.pid) {
+            process.kill(-child.pid, sig);
+          } else {
+            child.kill(sig);
+          }
+        } catch {
+          try {
+            child.kill(sig);
+          } catch {
+            // Process already exited.
+          }
+        }
+      };
 
       const writeLine = (obj: Record<string, unknown>) => {
         if (done || child.stdin.destroyed || !child.stdin.writable) return;
@@ -283,19 +315,11 @@ export class CodexCliAdapter implements ProviderAdapter {
         if (!child.stdin.destroyed) {
           child.stdin.end();
         }
-        child.stdout.destroy();
-        child.stderr.destroy();
-        try {
-          child.kill("SIGTERM");
-        } catch {
-          // Process already exited.
-        }
+        if (!child.stdout.destroyed) child.stdout.destroy();
+        if (!child.stderr.destroyed) child.stderr.destroy();
+        signalTree("SIGTERM");
         hardKill = setTimeout(() => {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // Process already exited.
-          }
+          signalTree("SIGKILL");
         }, 1500);
         hardKill.unref();
         child.unref();

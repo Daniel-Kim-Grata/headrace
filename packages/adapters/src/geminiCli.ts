@@ -5,6 +5,7 @@ import {
   buildScrubbedCliEnv,
   ensureIsolatedAccountHome,
   formatMessagesAsPrompt,
+  isolatedXdgEnv,
   spawnCliProcess,
   withEphemeralEmptyCwd,
 } from "./cliShared.js";
@@ -82,7 +83,10 @@ export class GeminiCliAdapter implements ProviderAdapter {
           binary: this.binary,
           args,
           cwd: emptyCwd,
-          env: buildScrubbedCliEnv({ GEMINI_CLI_HOME: geminiHome }),
+          env: buildScrubbedCliEnv({
+            ...isolatedXdgEnv(geminiHome),
+            GEMINI_CLI_HOME: geminiHome,
+          }),
           stdinText: prompt,
           timeoutMs: this.timeoutMs,
           signal,

@@ -99,6 +99,14 @@ export async function withEphemeralEmptyCwd<T>(fn: (cwd: string) => Promise<T>):
   }
 }
 
+export function isolatedXdgEnv(accountHome: string): Record<string, string> {
+  return {
+    XDG_CONFIG_HOME: path.join(accountHome, ".config"),
+    XDG_CACHE_HOME: path.join(accountHome, ".cache"),
+    XDG_DATA_HOME: path.join(accountHome, ".local", "share"),
+  };
+}
+
 /**
  * Builds a minimal scrubbed environment for subscription CLI subprocesses so
  * ambient host API keys (OPENAI_API_KEY, ANTHROPIC_API_KEY, AWS_*, etc.) never
@@ -180,6 +188,13 @@ export async function spawnCliProcess(options: {
     let aborted = false;
     let settled = false;
     let hardKillTimer: ReturnType<typeof setTimeout> | null = null;
+    let closeGraceTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const destroyStreams = () => {
+      if (!child.stdout.destroyed) child.stdout.destroy();
+      if (!child.stderr.destroyed) child.stderr.destroy();
+      if (!child.stdin.destroyed) child.stdin.destroy();
+    };
 
     const signalTree = (sig: NodeJS.Signals) => {
       try {
@@ -202,9 +217,7 @@ export async function spawnCliProcess(options: {
       if (!hardKillTimer) {
         hardKillTimer = setTimeout(() => {
           signalTree("SIGKILL");
-          child.stdout.destroy();
-          child.stderr.destroy();
-          child.stdin.destroy();
+          destroyStreams();
         }, 1500);
         hardKillTimer.unref();
       }
@@ -226,6 +239,10 @@ export async function spawnCliProcess(options: {
       if (hardKillTimer) {
         clearTimeout(hardKillTimer);
         hardKillTimer = null;
+      }
+      if (closeGraceTimer) {
+        clearTimeout(closeGraceTimer);
+        closeGraceTimer = null;
       }
       options.signal?.removeEventListener("abort", onAbort);
     };
@@ -274,18 +291,15 @@ export async function spawnCliProcess(options: {
     });
 
     child.once("exit", (code) => {
-      if (hardKillTimer) {
-        clearTimeout(hardKillTimer);
-        hardKillTimer = null;
-      }
-      // If timed out or aborted, ensure a lingering grandchild FD cannot hang close forever.
+      // Do NOT clear hardKillTimer on primary child exit — grandchildren in the process
+      // group may still hold stdout/stderr FDs open until close fires or SIGKILL runs.
       if (timedOut || aborted) {
-        const closeGrace = setTimeout(() => {
-          child.stdout.destroy();
-          child.stderr.destroy();
+        closeGraceTimer = setTimeout(() => {
+          signalTree("SIGKILL");
+          destroyStreams();
           settleOk(code);
         }, 150);
-        closeGrace.unref();
+        closeGraceTimer.unref();
       }
     });
 

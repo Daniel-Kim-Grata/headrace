@@ -103,8 +103,8 @@ function readBoundedTailUtf8(filePath: string): string {
     const bytesToRead = Math.min(stat.size, MAX_TAIL_BYTES);
     const offset = stat.size - bytesToRead;
     const buf = Buffer.alloc(bytesToRead);
-    fs.readSync(fd, buf, 0, bytesToRead, offset);
-    let text = buf.toString("utf8");
+    const bytesRead = fs.readSync(fd, buf, 0, bytesToRead, offset);
+    let text = buf.subarray(0, bytesRead).toString("utf8");
     if (offset > 0) {
       const nl = text.indexOf("\n");
       text = nl >= 0 ? text.slice(nl + 1) : "";
@@ -153,6 +153,7 @@ function extractStructuredErrorText(parsed: Record<string, unknown>): {
   ) {
     if (typeof parsed.message === "string") parts.push(parsed.message);
     if (typeof parsed.reason === "string") parts.push(parsed.reason);
+    if (typeof parsed.result === "string") parts.push(parsed.result);
   }
 
   const isNormalCompletion =
@@ -204,9 +205,10 @@ export function classifySessionTail(
     } else if (
       parsed.payload &&
       typeof parsed.payload === "object" &&
-      typeof (parsed.payload as { cwd?: unknown }).cwd === "string"
+      typeof (parsed.payload as { cwd?: unknown }).cwd === "string" &&
+      (parsed.payload as { cwd: string }).cwd.trim()
     ) {
-      cwd = (parsed.payload as { cwd: string }).cwd;
+      cwd = (parsed.payload as { cwd: string }).cwd.trim();
     }
 
     const { statusCode, errorText, isNormalCompletion } = extractStructuredErrorText(parsed);

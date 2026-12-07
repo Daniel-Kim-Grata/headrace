@@ -5,6 +5,7 @@ import {
   buildScrubbedCliEnv,
   ensureIsolatedAccountHome,
   formatMessagesAsPrompt,
+  isolatedXdgEnv,
   spawnCliProcess,
   withEphemeralEmptyCwd,
 } from "./cliShared.js";
@@ -148,7 +149,10 @@ export class ClaudeCliAdapter implements ProviderAdapter {
           binary: this.binary,
           args,
           cwd: emptyCwd,
-          env: buildScrubbedCliEnv({ CLAUDE_CONFIG_DIR: configDir }),
+          env: buildScrubbedCliEnv({
+            ...isolatedXdgEnv(configDir),
+            CLAUDE_CONFIG_DIR: configDir,
+          }),
           stdinText: prompt,
           timeoutMs: this.timeoutMs,
           signal,
@@ -244,7 +248,11 @@ export class ClaudeCliAdapter implements ProviderAdapter {
       const proc = await spawnCliProcess({
         binary: this.binary,
         args: ["auth", "status", "--json"],
-        env: buildScrubbedCliEnv({ CLAUDE_CONFIG_DIR: configDir }),
+        cwd: configDir,
+        env: buildScrubbedCliEnv({
+          ...isolatedXdgEnv(configDir),
+          CLAUDE_CONFIG_DIR: configDir,
+        }),
         timeoutMs,
       });
 

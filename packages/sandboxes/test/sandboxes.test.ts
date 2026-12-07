@@ -120,7 +120,7 @@ describe("@headrace/sandboxes QA Evidence Packs, Tier 0/1 runners, and DAG execu
     expect(args.some((a) => a.endsWith(":/workspace:ro"))).toBe(true);
     expect(args.some((a) => a.endsWith(":/heldout:ro"))).toBe(true);
 
-    // Refuses mounting vault credentials into sandbox
+    // Refuses mounting vault credentials into sandbox (including mixed-case on macOS/Windows)
     expect(() =>
       buildContainerArgs({
         image: "node:22-alpine",
@@ -129,6 +129,17 @@ describe("@headrace/sandboxes QA Evidence Packs, Tier 0/1 runners, and DAG execu
         headraceHome: home,
       }),
     ).toThrow(/sensitive credential directory/i);
+
+    if (process.platform === "darwin" || process.platform === "win32") {
+      expect(() =>
+        buildContainerArgs({
+          image: "node:22-alpine",
+          checkoutDir: path.join(home, "VAULT"),
+          command: ["ls"],
+          headraceHome: home,
+        }),
+      ).toThrow(/sensitive credential directory/i);
+    }
 
     // Refuses mounting filesystem root '/' into sandbox
     expect(() =>

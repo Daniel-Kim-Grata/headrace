@@ -1209,13 +1209,18 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
   });
 
   await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(port, host, () => resolve());
+    const onError = (err: Error) => reject(err);
+    server.once("error", onError);
+    server.listen(port, host, () => {
+      server.off("error", onError);
+      resolve();
+    });
   });
 
   const addr = server.address() as AddressInfo;
   actualPort = addr.port;
   const baseUrl = `http://${formatHostForUrl(host)}:${actualPort}`;
+  let closePromise: Promise<void> | null = null;
 
   return {
     server,
@@ -1225,11 +1230,15 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     accounts,
     authBroker,
     async close() {
-      server.closeIdleConnections();
-      await new Promise<void>((resolve, reject) => {
-        server.close((err) => (err ? reject(err) : resolve()));
-        server.closeAllConnections();
-      });
+      if (closePromise) return closePromise;
+      closePromise = (async () => {
+        server.closeIdleConnections();
+        await new Promise<void>((resolve, reject) => {
+          server.close((err) => (err ? reject(err) : resolve()));
+          server.closeAllConnections();
+        });
+      })();
+      return closePromise;
     },
   };
 }

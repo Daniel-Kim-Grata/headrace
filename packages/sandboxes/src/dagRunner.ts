@@ -172,6 +172,7 @@ export async function executeComposedPlan(
           !selected ||
           !account ||
           excludedAccountIds.includes(account.id) ||
+          account.unsupportedModels?.includes(selected.modelId) === true ||
           UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, tickNow)) ||
           account.activeTasks >= account.maxConcurrency;
 

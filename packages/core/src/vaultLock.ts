@@ -24,6 +24,15 @@ interface LockFileRecord {
 }
 
 const RECLAIM_GUARD_STALE_MS = 5_000;
+const SYNC_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSyncMs(ms: number): void {
+  try {
+    Atomics.wait(SYNC_SLEEP_BUF, 0, 0, ms);
+  } catch {
+    // Fallback if Atomics.wait is disallowed on this thread.
+  }
+}
 
 function sanitizeAccountId(accountId: string): string {
   const safe = accountId.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 80);
@@ -106,10 +115,14 @@ function readLockRecord(lockPath: string): {
 }
 
 /**
- * Acquires a short-lived exclusive guard lock around lockfile deletion so two
+ * Acquires a short-lived exclusive 0-byte guard lock around lockfile deletion so two
  * processes cannot race on stale reclamation or release and unlink a successor's lock.
+ * Tracks the created guard inode so a slow holder can never unlink a successor's guard.
  */
-function withReclaimGuard<T>(lockPath: string, fn: () => T): T | undefined {
+function withReclaimGuard<T>(
+  lockPath: string,
+  fn: () => T,
+): { acquired: true; value: T } | { acquired: false; enospc?: boolean } {
   const guardPath = `${lockPath}.guard`;
   assertNotSymlink(guardPath);
   const createFlags =
@@ -118,40 +131,48 @@ function withReclaimGuard<T>(lockPath: string, fn: () => T): T | undefined {
     fs.constants.O_EXCL |
     (fs.constants.O_NOFOLLOW ?? 0);
 
-  let acquired = false;
+  let guardIno: number | undefined;
   try {
     const fd = fs.openSync(guardPath, createFlags, 0o600);
     try {
-      fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }), 0, "utf8");
+      guardIno = fs.fstatSync(fd).ino;
     } finally {
       fs.closeSync(fd);
     }
-    acquired = true;
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOSPC" || code === "EROFS") {
+      return { acquired: false, enospc: true };
+    }
     if (code !== "EEXIST") {
       throw err;
     }
-    // Reclaim an abandoned guard lock if older than RECLAIM_GUARD_STALE_MS
+    // Reclaim an abandoned guard lock only if its observed inode is older than RECLAIM_GUARD_STALE_MS
     try {
       const stat = fs.lstatSync(guardPath);
       if (!stat.isSymbolicLink() && Date.now() - stat.mtimeMs >= RECLAIM_GUARD_STALE_MS) {
-        fs.unlinkSync(guardPath);
+        const recheck = fs.lstatSync(guardPath);
+        if (!recheck.isSymbolicLink() && recheck.ino === stat.ino) {
+          fs.unlinkSync(guardPath);
+        }
       }
     } catch (unlinkErr) {
       if ((unlinkErr as NodeJS.ErrnoException).code !== "ENOENT") {
         throw unlinkErr;
       }
     }
-    return undefined;
+    return { acquired: false };
   }
 
   try {
-    return fn();
+    return { acquired: true, value: fn() };
   } finally {
-    if (acquired) {
+    if (guardIno !== undefined) {
       try {
-        fs.unlinkSync(guardPath);
+        const current = fs.lstatSync(guardPath);
+        if (!current.isSymbolicLink() && current.ino === guardIno) {
+          fs.unlinkSync(guardPath);
+        }
       } catch {
         // Ignore if guard already removed.
       }
@@ -258,14 +279,27 @@ export async function acquireVaultLock(
               }
             }
           };
-          // Serialize unlink behind reclaim guard so a slow holder never unlinks a successor.
-          const guarded = withReclaimGuard(lockPath, () => {
-            tryReleaseOnce();
-            return true;
-          });
-          if (!guarded) {
-            // Fallback verification if guard momentarily contended
-            tryReleaseOnce();
+          // Serialize unlink behind reclaim guard with brief contention retries so a slow
+          // holder never races a reclaimer and unlinks a successor's lock.
+          for (let attempt = 0; attempt < 15; attempt += 1) {
+            const guarded = withReclaimGuard(lockPath, () => {
+              tryReleaseOnce();
+              return true;
+            });
+            if (guarded.acquired) {
+              return;
+            }
+            if (guarded.enospc) {
+              // Disk full / read-only FS: fall back to direct owner-verified unlink so lock isn't leaked.
+              tryReleaseOnce();
+              return;
+            }
+            // If our lock is already gone or replaced, stop retrying.
+            const check = readLockRecord(lockPath);
+            if (!check.record || check.record.ownerToken !== ownerToken) {
+              return;
+            }
+            sleepSyncMs(5);
           }
         },
       };

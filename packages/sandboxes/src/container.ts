@@ -41,25 +41,34 @@ export interface SandboxExecutionResult {
 
 function realpathOrResolved(targetPath: string): string {
   const resolved = path.resolve(targetPath);
-  try {
-    return fs.realpathSync(resolved);
-  } catch {
-    const parent = path.dirname(resolved);
-    if (parent !== resolved) {
-      try {
-        return path.join(fs.realpathSync(parent), path.basename(resolved));
-      } catch {
+  const trailing: string[] = [];
+  let current = resolved;
+
+  while (true) {
+    try {
+      const canonical = fs.realpathSync.native(current);
+      return trailing.length > 0 ? path.join(canonical, ...trailing.reverse()) : canonical;
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) {
         return resolved;
       }
+      trailing.push(path.basename(current));
+      current = parent;
     }
-    return resolved;
   }
 }
 
+function normalizeForComparison(p: string): string {
+  return process.platform === "darwin" || process.platform === "win32" ? p.toLowerCase() : p;
+}
+
 function pathContainsOrEquals(ancestor: string, target: string): boolean {
-  if (ancestor === target) return true;
-  const prefix = ancestor.endsWith(path.sep) ? ancestor : `${ancestor}${path.sep}`;
-  return target.startsWith(prefix);
+  const normAncestor = normalizeForComparison(ancestor);
+  const normTarget = normalizeForComparison(target);
+  if (normAncestor === normTarget) return true;
+  const prefix = normAncestor.endsWith(path.sep) ? normAncestor : `${normAncestor}${path.sep}`;
+  return normTarget.startsWith(prefix);
 }
 
 function assertSafeMountPath(rawPath: string, headraceHome?: string): string {
@@ -72,7 +81,7 @@ function assertSafeMountPath(rawPath: string, headraceHome?: string): string {
     throw new Error(`Mount path must be a non-symlink directory: ${resolved}`);
   }
 
-  const real = fs.realpathSync(resolved);
+  const real = fs.realpathSync.native(resolved);
   if (real === path.parse(real).root) {
     throw new Error(`Refusing to mount filesystem root into sandbox: ${real}`);
   }

@@ -82,7 +82,7 @@ export class RequestPacer {
     const q = this.queues.get(account.id);
     if (!q) return 0;
     const queuedDelay = q.waiters.reduce((sum, w) => sum + w.pacingMs, 0);
-    return Math.max(0, Math.ceil(q.nextAllowedAt - nowMs + queuedDelay));
+    return Math.ceil(Math.max(0, q.nextAllowedAt - nowMs) + queuedDelay);
   }
 
   /**
@@ -148,16 +148,33 @@ export class RequestPacer {
     });
   }
 
+  private clearQueue(q: AccountPacerQueue): void {
+    if (q.timer !== null) {
+      clearTimeout(q.timer);
+      q.timer = null;
+    }
+    const pending = q.waiters.splice(0);
+    for (const waiter of pending) {
+      if (waiter.signal && waiter.onAbort) {
+        waiter.signal.removeEventListener("abort", waiter.onAbort);
+      }
+      waiter.reject(new Error("RequestPacer reset while waiting for pacing slot."));
+    }
+  }
+
   reset(accountId?: string): void {
     if (accountId) {
       const q = this.queues.get(accountId);
-      if (q?.timer) clearTimeout(q.timer);
-      this.queues.delete(accountId);
+      if (q) {
+        this.queues.delete(accountId);
+        this.clearQueue(q);
+      }
       return;
     }
-    for (const q of this.queues.values()) {
-      if (q.timer) clearTimeout(q.timer);
-    }
+    const all = [...this.queues.values()];
     this.queues.clear();
+    for (const q of all) {
+      this.clearQueue(q);
+    }
   }
 }
