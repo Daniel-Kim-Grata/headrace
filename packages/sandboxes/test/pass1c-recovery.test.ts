@@ -5,12 +5,15 @@ import path from "node:path";
 import { AdapterRegistry, MockProviderAdapter } from "@headrace/adapters";
 import {
   HeadraceStore,
+  acquireVaultLock,
   buildSpilloverLedgerEntry,
   composeGoal,
   createDemoPool,
+  reclaimVaultLockIf,
   summarizeStoreLedger,
 } from "@headrace/core";
 import { afterEach, describe, expect, it } from "vitest";
+import { parsePsElapsedSeconds } from "../src/dagRunner.js";
 import {
   resolveSandboxTimeoutMs,
   resumeDagRun,
@@ -32,7 +35,11 @@ describe("Recovery paths", () => {
     }
   });
 
-  async function setupCrashedRun(holderPid: number, lockAcquiredAtMs: number) {
+  async function setupCrashedRun(
+    holderPid: number,
+    lockAcquiredAtMs: number,
+    opts: { writeLock?: boolean } = {},
+  ) {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-force-"));
     const store = new HeadraceStore(tmpDir);
     const accounts = createDemoPool(NOW).map((a) => ({ ...a, minPacingMs: 0 }));
@@ -55,6 +62,7 @@ describe("Recovery paths", () => {
       outcomes: persisted.outcomes.slice(0, 1),
     });
     fs.mkdirSync(store.locksDir, { recursive: true });
+    if (opts.writeLock === false) return { store, accounts, runId: first.runId };
     fs.writeFileSync(
       path.join(store.locksDir, `dag-run-${first.runId}.lock`),
       `${JSON.stringify({ pid: holderPid, ownerToken: "crashed", acquiredAtMs: lockAcquiredAtMs })}\n`,
@@ -63,20 +71,37 @@ describe("Recovery paths", () => {
     return { store, accounts, runId: first.runId };
   }
 
-  function startIdleProcess(): ChildProcess {
-    return spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  /** An idle child that exits on its own after 60s even if cleanup never runs. */
+  function startIdleProcess(): ChildProcess & { pid: number } {
+    const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60_000)"], {
+      stdio: "ignore",
+    });
+    children.push(child);
+    if (typeof child.pid !== "number" || child.pid <= 0) throw new Error("spawn failed");
+    return child as ChildProcess & { pid: number };
   }
+
+  /** Runs `fn` with `process.env.TZ` set to `tz`, restoring it afterwards. */
+  async function withTimeZone<T>(tz: string, fn: () => Promise<T>): Promise<T> {
+    const previous = process.env.TZ;
+    process.env.TZ = tz;
+    try {
+      return await fn();
+    } finally {
+      if (previous === undefined) Reflect.deleteProperty(process.env, "TZ");
+      else process.env.TZ = previous;
+    }
+  }
+
+  const lockPathOf = (store: HeadraceStore, runId: string) =>
+    path.join(store.locksDir, `dag-run-${runId}.lock`);
 
   it.skipIf(process.platform === "win32")(
     "lets --force take over a run whose owner PID was reused by a process started after the lock",
     async () => {
       // The lock was taken 30s ago; the process now holding that PID started just now.
       const reused = startIdleProcess();
-      children.push(reused);
-      const { store, accounts, runId } = await setupCrashedRun(
-        reused.pid ?? 0,
-        Date.now() - 30_000,
-      );
+      const { store, accounts, runId } = await setupCrashedRun(reused.pid, Date.now() - 30_000);
       const started = Date.now();
       const resumed = await resumeDagRun(store, runId, {
         accounts,
@@ -86,18 +111,63 @@ describe("Recovery paths", () => {
       });
       expect(Date.now() - started).toBeLessThan(8_000);
       expect(resumed.status).toBe("completed");
+      // The lock taken over for the resumed run is released normally afterwards.
+      expect(fs.existsSync(lockPathOf(store, runId))).toBe(false);
+    },
+    20_000,
+  );
+
+  for (const tz of [undefined, "Pacific/Honolulu", "Asia/Tokyo"]) {
+    it.skipIf(process.platform === "win32")(
+      `refuses --force while the original owner process is still alive (TZ=${tz ?? "unset"})`,
+      async () => {
+        // The holder started before the lock was taken, i.e. it is the genuine owner.
+        const owner = startIdleProcess();
+        await new Promise((r) => setTimeout(r, 2_500));
+        const { store, accounts, runId } = await setupCrashedRun(owner.pid, Date.now());
+        const adapter = new MockProviderAdapter();
+        const attempt = () =>
+          resumeDagRun(store, runId, {
+            accounts,
+            adapters: new AdapterRegistry([adapter]),
+            nowMs: () => NOW,
+            force: true,
+          });
+        await expect(tz ? withTimeZone(tz, attempt) : attempt()).rejects.toThrow(/live process/);
+        expect(adapter.callLog).toHaveLength(0);
+        // The genuine owner's lock is left in place.
+        expect(fs.existsSync(lockPathOf(store, runId))).toBe(true);
+      },
+      20_000,
+    );
+  }
+
+  it.skipIf(process.platform === "win32")(
+    "lets --force take over a reused PID regardless of TZ",
+    async () => {
+      const reused = startIdleProcess();
+      const { store, accounts, runId } = await setupCrashedRun(reused.pid, Date.now() - 30_000);
+      const resumed = await withTimeZone("UTC", () =>
+        resumeDagRun(store, runId, {
+          accounts,
+          adapters: new AdapterRegistry([new MockProviderAdapter()]),
+          nowMs: () => NOW,
+          force: true,
+        }),
+      );
+      expect(resumed.status).toBe("completed");
     },
     20_000,
   );
 
   it.skipIf(process.platform === "win32")(
-    "refuses --force while the original owner process is still alive",
+    "refuses --force on a lock-free live owner recorded on the run itself",
     async () => {
-      // The holder started before the lock was taken, i.e. it is the genuine owner.
       const owner = startIdleProcess();
-      children.push(owner);
       await new Promise((r) => setTimeout(r, 2_500));
-      const { store, accounts, runId } = await setupCrashedRun(owner.pid ?? 0, Date.now());
+      const { store, accounts, runId } = await setupCrashedRun(owner.pid, Date.now(), {
+        writeLock: false,
+      });
       const adapter = new MockProviderAdapter();
       await expect(
         resumeDagRun(store, runId, {
@@ -108,11 +178,64 @@ describe("Recovery paths", () => {
         }),
       ).rejects.toThrow(/live process/);
       expect(adapter.callLog).toHaveLength(0);
-      // The genuine owner's lock is left in place.
-      expect(fs.existsSync(path.join(store.locksDir, `dag-run-${runId}.lock`))).toBe(true);
     },
     20_000,
   );
+
+  it("lets --force recover a run whose lock file is unreadable, like a plain resume", async () => {
+    const { store, accounts, runId } = await setupCrashedRun(999_999_999, Date.now() - 30_000);
+    const lockPath = lockPathOf(store, runId);
+    fs.writeFileSync(lockPath, "");
+    const old = new Date(Date.now() - 60_000);
+    fs.utimesSync(lockPath, old, old);
+    const resumed = await resumeDagRun(store, runId, {
+      accounts,
+      adapters: new AdapterRegistry([new MockProviderAdapter()]),
+      nowMs: () => NOW,
+      force: true,
+    });
+    expect(resumed.status).toBe("completed");
+  });
+
+  it("parses ps elapsed times", () => {
+    expect(parsePsElapsedSeconds("00:05")).toBe(5);
+    expect(parsePsElapsedSeconds(" 12:34\n")).toBe(754);
+    expect(parsePsElapsedSeconds("01:02:03")).toBe(3723);
+    expect(parsePsElapsedSeconds("2-01:02:03")).toBe(2 * 86_400 + 3723);
+    expect(parsePsElapsedSeconds("")).toBeNull();
+    expect(parsePsElapsedSeconds("Mon Dec  7 10:00:00 2026")).toBeNull();
+  });
+
+  it("reclaimVaultLockIf only removes the exact lock that was approved", async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hr-reclaim-"));
+    const lockDir = path.join(tmpDir, "locks");
+    expect(reclaimVaultLockIf(lockDir, "x", () => true)).toBe("absent");
+
+    const first = await acquireVaultLock(lockDir, "x");
+    expect(reclaimVaultLockIf(lockDir, "x", () => false)).toBe("kept");
+    expect(fs.existsSync(first.lockPath)).toBe(true);
+
+    // The approved holder is replaced while the predicate runs: the successor survives.
+    let successorPath = "";
+    const result = reclaimVaultLockIf(lockDir, "x", () => {
+      fs.unlinkSync(first.lockPath);
+      fs.writeFileSync(
+        first.lockPath,
+        `${JSON.stringify({ pid: process.pid, ownerToken: "successor", acquiredAtMs: Date.now() })}\n`,
+      );
+      successorPath = first.lockPath;
+      return true;
+    });
+    expect(result).toBe("replaced");
+    expect(JSON.parse(fs.readFileSync(successorPath, "utf8")).ownerToken).toBe("successor");
+
+    expect(reclaimVaultLockIf(lockDir, "x", () => true)).toBe("reclaimed");
+    expect(fs.existsSync(successorPath)).toBe(false);
+
+    fs.writeFileSync(successorPath, "");
+    expect(reclaimVaultLockIf(lockDir, "x", () => true)).toBe("unreadable");
+    expect(fs.existsSync(successorPath)).toBe(true);
+  });
 
   it("releases the broker start lock when it refuses a non-socket file, so a retry works", async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hr-brk-retry-"));

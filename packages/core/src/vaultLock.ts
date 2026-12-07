@@ -32,11 +32,14 @@ export interface VaultLockHandle {
   release(): void;
 }
 
-interface LockFileRecord {
+/** The contents of a held lock file. */
+export interface VaultLockRecord {
   pid: number;
   ownerToken: string;
   acquiredAtMs: number;
 }
+
+type LockFileRecord = VaultLockRecord;
 
 const RECLAIM_GUARD_STALE_MS = 5_000;
 /** Safety margin below `staleMs` within which release may bypass a contended guard. */
@@ -389,4 +392,60 @@ export async function withVaultLock<T>(
   } finally {
     handle.release();
   }
+}
+
+/** Outcome of {@link reclaimVaultLockIf}. */
+export type VaultLockReclaimResult = "absent" | "unreadable" | "kept" | "reclaimed" | "replaced";
+
+/**
+ * Removes an existing lock only if `shouldReclaim` approves its current record, for callers that
+ * can prove the holder is gone by means vaultLock does not know about. `shouldReclaim` runs
+ * outside the reclaim guard (it may be slow); the unlink itself happens under the same guard
+ * that stale reclamation and release use, and only if the lock still carries the exact owner
+ * token that was approved, so a successor's lock is never removed.
+ *
+ * - `absent`: there was no lock.
+ * - `unreadable`: the lock file has no parseable record; it is left for the normal stale
+ *   reclamation in {@link acquireVaultLock} (which removes such files once they are 1s old).
+ * - `kept`: `shouldReclaim` declined; the lock is untouched.
+ * - `reclaimed`: the approved lock was removed.
+ * - `replaced`: the approved lock was already gone or replaced by another holder; untouched.
+ *
+ * Throws if the lock path is a symlink or the guard stays contended.
+ */
+export function reclaimVaultLockIf(
+  lockDir: string,
+  accountId: string,
+  shouldReclaim: (record: VaultLockRecord) => boolean,
+): VaultLockReclaimResult {
+  const lockPath = path.join(lockDir, `${sanitizeAccountId(accountId)}.lock`);
+  assertNotSymlink(lockDir);
+  const inspected = readLockRecord(lockPath);
+  if (!inspected.record) {
+    return inspected.ino === undefined ? "absent" : "unreadable";
+  }
+  const approved = inspected.record;
+  if (!shouldReclaim(approved)) return "kept";
+
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    const guarded = withReclaimGuard(lockPath, (): VaultLockReclaimResult => {
+      const recheck = readLockRecord(lockPath);
+      if (recheck.record?.ownerToken !== approved.ownerToken || recheck.ino !== inspected.ino) {
+        return "replaced";
+      }
+      try {
+        fs.unlinkSync(lockPath);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return "replaced";
+        throw err;
+      }
+      return "reclaimed";
+    });
+    if (guarded.acquired) return guarded.value;
+    if (guarded.enospc) {
+      throw new Error(`Cannot take the reclaim guard for ${lockPath} (disk full or read-only).`);
+    }
+    sleepSyncMs(10);
+  }
+  throw new Error(`The reclaim guard for ${lockPath} stayed contended; try again.`);
 }

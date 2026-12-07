@@ -18,6 +18,7 @@ import {
   computeBurstHeadroomScore,
   computeTopologicalDepths,
   effectiveHealthState,
+  reclaimVaultLockIf,
   recordEmpiricalOutcome,
   replanRemainingNodes,
   withVaultLock,
@@ -545,68 +546,100 @@ const activeRunIds = new Set<string>();
  */
 const RUN_LOCK_OPTIONS = { staleMs: 7 * 24 * 60 * 60 * 1000 };
 
-/**
- * Start time of a local process in epoch ms, or null if it cannot be determined. Used only to
- * prove that a PID was reused (its current process started after the recorded event).
- */
-function processStartTimeMs(pid: number): number | null {
-  if (process.platform === "win32" || !Number.isInteger(pid) || pid <= 0) return null;
-  const res = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], {
-    encoding: "utf8",
-    env: { PATH: process.env.PATH ?? "/usr/bin:/bin", LC_ALL: "C", LANG: "C" },
-    timeout: 5_000,
-  });
-  const text = res.status === 0 ? res.stdout.trim() : "";
-  if (!text) return null;
-  const ms = Date.parse(text);
-  return Number.isFinite(ms) ? ms : null;
+/** Margin a PID's start time must exceed the recorded event by to count as reused. */
+const PID_REUSE_MARGIN_MS = 2_000;
+
+/** Parses `ps -o etime=` output (`[[dd-]hh:]mm:ss`) into whole seconds. */
+export function parsePsElapsedSeconds(text: string): number | null {
+  const match = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/.exec(text.trim());
+  if (!match) return null;
+  const [, days, hours, minutes, seconds] = match;
+  const total =
+    Number(days ?? 0) * 86_400 +
+    Number(hours ?? 0) * 3_600 +
+    Number(minutes) * 60 +
+    Number(seconds);
+  return Number.isFinite(total) ? total : null;
 }
 
 /**
- * True only when `pid` provably no longer belongs to the process that recorded it at
- * `recordedAtMs`: it is dead, it is this process (a restarted container reusing the PID while
- * this process is not running the run), or its current process started after the record.
- * Unknown start times are treated as "not proven", so `--force` fails closed.
+ * Start time of a local process in epoch ms, or null if it cannot be determined. Used only to
+ * prove that a PID was reused (its current process started after the recorded event).
+ *
+ * Derived from the process's elapsed run time (`ps -o etime=`) rather than its printed start
+ * date, so no time-zone or locale interpretation is involved. `now` is read before `ps` runs and
+ * `etime` truncates to whole seconds, so the result is never earlier than the true start minus
+ * the spawn latency and never more than 1s later than it.
  */
-function pidProvablyReusedSince(pid: number | undefined, recordedAtMs: number): boolean {
-  if (!pid || !Number.isInteger(pid) || pid <= 0) return true;
-  if (pid === process.pid) return true;
-  if (!isLocalPidAlive(pid)) return true;
+function processStartTimeMs(pid: number): number | null {
+  if (process.platform === "win32" || !Number.isInteger(pid) || pid <= 0) return null;
+  const nowMs = Date.now();
+  const res = spawnSync(
+    fs.existsSync("/bin/ps") ? "/bin/ps" : "ps",
+    ["-o", "etime=", "-p", String(pid)],
+    {
+      encoding: "utf8",
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin", LC_ALL: "C", LANG: "C" },
+      timeout: 5_000,
+    },
+  );
+  if (res.status !== 0 || typeof res.stdout !== "string") return null;
+  const elapsedSec = parsePsElapsedSeconds(res.stdout);
+  return elapsedSec === null ? null : nowMs - elapsedSec * 1_000;
+}
+
+type PidReuseVerdict = { reused: true } | { reused: false; reason: string };
+
+/**
+ * Whether `pid` provably no longer belongs to the process that recorded it at `recordedAtMs`:
+ * it is dead, it is this process (a restarted container reusing the PID while this process is
+ * not running the run), or its current process started after the record. An unknown start time
+ * is "not proven", so `--force` fails closed.
+ */
+function pidReuseVerdict(pid: number | undefined, recordedAtMs: number): PidReuseVerdict {
+  if (!pid || !Number.isInteger(pid) || pid <= 0) return { reused: true };
+  if (pid === process.pid) return { reused: true };
+  if (!isLocalPidAlive(pid)) return { reused: true };
+  if (!Number.isFinite(recordedAtMs)) {
+    return { reused: false, reason: `process ${pid} is alive and the record has no usable time` };
+  }
   const startedAt = processStartTimeMs(pid);
-  return startedAt !== null && Number.isFinite(recordedAtMs) && startedAt > recordedAtMs + 1_000;
+  if (startedAt === null) {
+    return {
+      reused: false,
+      reason: `process ${pid} is alive and its start time could not be determined`,
+    };
+  }
+  if (startedAt > recordedAtMs + PID_REUSE_MARGIN_MS) return { reused: true };
+  return {
+    reused: false,
+    reason: `process ${pid} is alive and has been running since before the lock was taken`,
+  };
 }
 
 /**
  * For `--force`: removes the run's lock file only if its holder PID was provably reused since
- * the lock was taken, then lets the normal lock acquisition proceed. A lock held by a live
- * process that really owns it is never taken over.
+ * the lock was taken, then lets the normal lock acquisition proceed. The removal goes through
+ * vaultLock's guarded compare-and-unlink, so a live holder, or a holder that replaced the
+ * inspected lock in the meantime, is never removed.
  */
 function takeOverReusedRunLock(store: HeadraceStore, runId: string): void {
-  const lockPath = path.join(store.locksDir, `dag-run-${runId}.lock`);
-  let record: { pid?: unknown; ownerToken?: unknown; acquiredAtMs?: unknown };
+  let refusal: string | undefined;
   try {
-    record = JSON.parse(fs.readFileSync(lockPath, "utf8")) as typeof record;
+    reclaimVaultLockIf(store.locksDir, `dag-run-${runId}`, (record) => {
+      const verdict = pidReuseVerdict(record.pid, record.acquiredAtMs);
+      if (!verdict.reused) refusal = verdict.reason;
+      return verdict.reused;
+    });
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
     throw new Error(
-      `Cannot inspect the lock for DAG run '${runId}' (${lockPath}); remove it manually only if no Headrace process is running this run.`,
+      `Cannot inspect the lock for DAG run '${runId}': ${(err as Error).message} Remove it manually only if no Headrace process is running this run.`,
     );
   }
-  const pid = typeof record.pid === "number" ? record.pid : undefined;
-  const acquiredAtMs = typeof record.acquiredAtMs === "number" ? record.acquiredAtMs : Number.NaN;
-  if (!pidProvablyReusedSince(pid, acquiredAtMs)) {
+  if (refusal) {
     throw new Error(
-      `DAG run '${runId}' is held by live process ${String(pid)}, which has been running since before the lock was taken; refusing --force. Stop that process first.`,
+      `DAG run '${runId}' is held by a live process (${refusal}); refusing --force. Stop that process first.`,
     );
-  }
-  // Unlink only the exact lock we inspected, so a fresh holder is never removed.
-  try {
-    const recheck = JSON.parse(fs.readFileSync(lockPath, "utf8")) as { ownerToken?: unknown };
-    if (recheck.ownerToken === record.ownerToken) {
-      fs.unlinkSync(lockPath);
-    }
-  } catch {
-    // Already gone or replaced; the normal acquisition below decides.
   }
 }
 
@@ -701,7 +734,7 @@ export async function resumeDagRun(
         existing.status === "running" &&
         existing.ownerPid !== process.pid &&
         isLocalPidAlive(existing.ownerPid) &&
-        !(force && pidProvablyReusedSince(existing.ownerPid, Date.parse(existing.updatedAt)))
+        !(force && pidReuseVerdict(existing.ownerPid, Date.parse(existing.updatedAt)).reused)
       ) {
         throw new Error(
           force
