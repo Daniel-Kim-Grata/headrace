@@ -124,14 +124,21 @@ describe("Recovery without ps", () => {
     afterEach(() => {
       Object.defineProperty(process, "platform", { value: realPlatform, configurable: true });
     });
-    const pretendFreeBsd = () =>
+    /**
+     * Pretends to run on FreeBSD and returns a freshly loaded dagRunner, so no start time cached
+     * by earlier tests (e.g. from /proc/self on Linux) or platform-derived constant carries over.
+     */
+    const pretendFreeBsd = async () => {
       Object.defineProperty(process, "platform", { value: "freebsd", configurable: true });
+      vi.resetModules();
+      return import("../src/dagRunner.js");
+    };
 
     it("refuses a restarted container's run because this process's start is unknown", async () => {
       const { store, accounts, runId } = await crashedRunWithOwnPid(beforeThisProcess(), false);
-      pretendFreeBsd();
+      const fresh = await pretendFreeBsd();
       await expect(
-        resumeDagRun(store, runId, {
+        fresh.resumeDagRun(store, runId, {
           accounts,
           adapters: new AdapterRegistry([new MockProviderAdapter()]),
           nowMs: () => NOW,
@@ -142,9 +149,9 @@ describe("Recovery without ps", () => {
 
     it("does not promise --force when the run lock carries this PID", async () => {
       const { store, accounts, runId } = await crashedRunWithOwnPid(beforeThisProcess(), true);
-      pretendFreeBsd();
+      const fresh = await pretendFreeBsd();
       await expect(
-        resumeDagRun(store, runId, {
+        fresh.resumeDagRun(store, runId, {
           accounts,
           adapters: new AdapterRegistry([new MockProviderAdapter()]),
           nowMs: () => NOW,

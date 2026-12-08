@@ -644,6 +644,10 @@ function linuxProcStartMs(pid: number | "self"): number | null {
 
 let cachedOwnStartMs: number | undefined;
 
+/** Where this process's own start time comes from on this platform, for error messages. */
+const OWN_START_SOURCE_HINT =
+  process.platform === "linux" ? "is /proc/self readable?" : "is `ps` available?";
+
 /**
  * This process's start time, measured like any other PID's (/proc on Linux, else `ps -o
  * etime=`; both keep counting across system suspend). On macOS it falls back to
@@ -683,7 +687,7 @@ function pidReuseVerdict(
     if (ownStartMs === null) {
       return {
         reused: false,
-        reason: `the record carries this process's PID (${pid}) and this process's start time could not be determined (is /proc or \`ps\` available?)`,
+        reason: `the record carries this process's PID (${pid}) and this process's start time could not be determined (${OWN_START_SOURCE_HINT})`,
       };
     }
     if (Number.isFinite(recordedAtMs) && recordedAtMs < ownStartMs - PID_REUSE_MARGIN_MS) {
@@ -749,8 +753,7 @@ function runLockHolderPid(store: HeadraceStore, runId: string): number | undefin
   const lockPath = path.join(store.locksDir, `dag-run-${runId}.lock`);
   let fd: number | undefined;
   try {
-    // Same precautions as vaultLock: never follow a symlink or block on a FIFO, and only read
-    // a small regular file.
+    // Never follow a symlink or block on a FIFO, and only read a small regular file.
     fd = fs.openSync(
       lockPath,
       fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
@@ -786,7 +789,7 @@ async function withRunLock<T>(
       if (runLockHolderPid(store, runId) === process.pid) {
         const remedy =
           ownProcessStartMs() === null
-            ? "This process's start time cannot be determined (is /proc or `ps` available?), so --force cannot prove the latter either."
+            ? `This process's start time cannot be determined (${OWN_START_SOURCE_HINT}), so --force cannot prove the latter either.`
             : `In the latter case 'headrace runs resume ${runId} --force' can take the run over (it refuses if this process may be running it).`;
         throw new Error(
           `DAG run '${runId}' is locked under this process's own PID: either another thread or module copy of this process is running it, or a crashed process before a container restart had the same PID. ${remedy}`,

@@ -42,6 +42,8 @@ export interface VaultLockRecord {
 type LockFileRecord = VaultLockRecord;
 
 const RECLAIM_GUARD_STALE_MS = 5_000;
+/** Lock records are one short JSON line; anything larger is not a lock record. */
+const MAX_LOCK_FILE_BYTES = 4_096;
 /** Safety margin below `staleMs` within which release may bypass a contended guard. */
 const RELEASE_FALLBACK_MARGIN_MS = 5_000;
 const SYNC_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
@@ -91,9 +93,17 @@ function readLockRecord(lockPath: string): {
 } {
   try {
     assertNotSymlink(lockPath);
-    const fd = fs.openSync(lockPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    // O_NONBLOCK so a FIFO planted at the lock path cannot hang the caller; anything that is
+    // not a small regular file has no readable record and is left to stale reclamation.
+    const fd = fs.openSync(
+      lockPath,
+      fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
+    );
     try {
       const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.size > MAX_LOCK_FILE_BYTES) {
+        return { record: null, ino: stat.ino, mtimeMs: stat.mtimeMs };
+      }
       const raw = fs.readFileSync(fd, "utf8");
       const parsed = JSON.parse(raw) as Partial<LockFileRecord>;
       if (
