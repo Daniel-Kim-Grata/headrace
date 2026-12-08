@@ -547,4 +547,9 @@ export interface PersistedDagRun {
   approvedDigests: string[];
   /** PID of the local process executing the run while `status` is "running". */
   ownerPid?: number;
+  /**
+   * Wall-clock epoch ms at which `ownerPid` took the run (real clock, independent of any
+   * injected `nowMs`), used to prove a recorded PID was later reused.
+   */
+  ownerSinceMs?: number;
 }

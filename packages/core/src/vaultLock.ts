@@ -402,7 +402,8 @@ export type VaultLockReclaimResult = "absent" | "unreadable" | "kept" | "reclaim
  * can prove the holder is gone by means vaultLock does not know about. `shouldReclaim` runs
  * outside the reclaim guard (it may be slow); the unlink itself happens under the same guard
  * that stale reclamation and release use, and only if the lock still carries the exact owner
- * token that was approved, so a successor's lock is never removed.
+ * token that was approved, so a successor's lock is not removed (as with stale reclamation,
+ * this assumes no guard holder stalls past the guard's 5s staleness).
  *
  * - `absent`: there was no lock.
  * - `unreadable`: the lock file has no parseable record; it is left for the normal stale
@@ -427,7 +428,10 @@ export function reclaimVaultLockIf(
   const approved = inspected.record;
   if (!shouldReclaim(approved)) return "kept";
 
-  for (let attempt = 0; attempt < 200; attempt += 1) {
+  // Wait out a guard abandoned by a crashed process: guards older than RECLAIM_GUARD_STALE_MS
+  // are reclaimed by withReclaimGuard itself.
+  const deadline = Date.now() + RECLAIM_GUARD_STALE_MS + 2_000;
+  while (Date.now() < deadline) {
     const guarded = withReclaimGuard(lockPath, (): VaultLockReclaimResult => {
       const recheck = readLockRecord(lockPath);
       if (recheck.record?.ownerToken !== approved.ownerToken || recheck.ino !== inspected.ino) {

@@ -108,6 +108,9 @@ export async function executeComposedPlan(
   const nowFn = options.nowMs ?? (() => Date.now());
   const runId = options.runId ?? `dag-${randomUUID().slice(0, 10)}`;
   const createdAt = options.createdAt ?? new Date(nowFn()).toISOString();
+  // Real wall clock, deliberately not `nowFn`: `resumeDagRun --force` compares it with the
+  // start time of whatever process holds `ownerPid` later on.
+  const ownerSinceMs = Date.now();
 
   let currentPlan = initialPlan;
   let observations = [...(options.observations ?? options.store?.loadObservations() ?? [])];
@@ -128,7 +131,7 @@ export async function executeComposedPlan(
       plan: currentPlan,
       outcomes: outcomes.map((o) => ({ ...o })),
       approvedDigests: approvedList,
-      ...(status === "running" ? { ownerPid: process.pid } : {}),
+      ...(status === "running" ? { ownerPid: process.pid, ownerSinceMs } : {}),
     });
   };
 
@@ -598,7 +601,19 @@ type PidReuseVerdict = { reused: true } | { reused: false; reason: string };
  */
 function pidReuseVerdict(pid: number | undefined, recordedAtMs: number): PidReuseVerdict {
   if (!pid || !Number.isInteger(pid) || pid <= 0) return { reused: true };
-  if (pid === process.pid) return { reused: true };
+  if (pid === process.pid) {
+    // A restarted container can hand this process the PID of a crashed one; that record was
+    // written before this process started. A record written after this process started came
+    // from inside this process (another worker thread or module copy) and may be live.
+    const ownStartMs = Date.now() - process.uptime() * 1_000;
+    if (Number.isFinite(recordedAtMs) && recordedAtMs < ownStartMs - PID_REUSE_MARGIN_MS) {
+      return { reused: true };
+    }
+    return {
+      reused: false,
+      reason: `the record was written by this process (${pid}) since it started, possibly from another thread`,
+    };
+  }
   if (!isLocalPidAlive(pid)) return { reused: true };
   if (!Number.isFinite(recordedAtMs)) {
     return { reused: false, reason: `process ${pid} is alive and the record has no usable time` };
@@ -734,7 +749,13 @@ export async function resumeDagRun(
         existing.status === "running" &&
         existing.ownerPid !== process.pid &&
         isLocalPidAlive(existing.ownerPid) &&
-        !(force && pidReuseVerdict(existing.ownerPid, Date.parse(existing.updatedAt)).reused)
+        !(
+          force &&
+          pidReuseVerdict(
+            existing.ownerPid,
+            existing.ownerSinceMs ?? Date.parse(existing.updatedAt),
+          ).reused
+        )
       ) {
         throw new Error(
           force
