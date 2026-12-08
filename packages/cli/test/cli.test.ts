@@ -289,14 +289,34 @@ describe("headrace CLI", () => {
     expect(savingsJson.entryCount).toBeGreaterThan(0);
     expect(savingsJson.totalTokens).toBeGreaterThan(0);
 
-    // Validate verify --cpus and --memory bounds and tier restrictions
+    // Validate verify --cpus and --memory bounds and tier/runtime restrictions
     const badTierCpus = await run(["verify", "--tier", "0", "--cpus", "2", "--", "true"]);
     expect(badTierCpus.code).toBe(1);
     expect(badTierCpus.stderr).toMatch(/only supported for '--tier 1' and '--tier 2'/i);
 
-    const badCpusVal = await run(["verify", "--tier", "1", "--cpus", "0", "--", "true"]);
-    expect(badCpusVal.code).toBe(1);
-    expect(badCpusVal.stderr).toMatch(/Invalid '--cpus'/i);
+    const badTierMem = await run(["verify", "--tier", "0", "--memory", "512", "--", "true"]);
+    expect(badTierMem.code).toBe(1);
+    expect(badTierMem.stderr).toMatch(/only supported for '--tier 1' and '--tier 2'/i);
+
+    const badTartCpus = await run([
+      "verify",
+      "--tier",
+      "2",
+      "--runtime",
+      "tart",
+      "--cpus",
+      "2",
+      "--",
+      "true",
+    ]);
+    expect(badTartCpus.code).toBe(1);
+    expect(badTartCpus.stderr).toMatch(/tart/i);
+
+    for (const badCpu of ["0", "0.001", "0x2", "1e-100", "NaN", "Infinity"]) {
+      const res = await run(["verify", "--tier", "1", "--cpus", badCpu, "--", "true"]);
+      expect(res.code).toBe(1);
+      expect(res.stderr).toMatch(/Invalid '--cpus'/i);
+    }
 
     const badMemVal = await run(["verify", "--tier", "2", "--memory", "128", "--", "true"]);
     expect(badMemVal.code).toBe(1);

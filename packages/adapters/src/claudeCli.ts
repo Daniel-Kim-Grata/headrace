@@ -306,6 +306,9 @@ export class ClaudeCliAdapter implements ProviderAdapter {
       if (proc.timedOut) {
         return { ok: false, error: `Claude auth status probe timed out after ${timeoutMs}ms.` };
       }
+      if (proc.stdoutTruncated) {
+        return { ok: false, error: "Claude auth status probe output was truncated." };
+      }
 
       const trimmedStdout = proc.stdout.trim();
       let parsed: Record<string, unknown> | null = null;
@@ -326,14 +329,21 @@ export class ClaudeCliAdapter implements ProviderAdapter {
       }
 
       if (proc.exitCode !== 0) {
+        const stderrMsg = proc.stderr.trim().slice(0, 400);
         return {
           ok: false,
-          error: proc.stderr.trim() || `Claude auth status exited with code ${proc.exitCode}`,
+          error: stderrMsg || `Claude auth status exited with code ${proc.exitCode}`,
         };
       }
 
-      const payload = parsed ?? (JSON.parse(trimmedStdout || "{}") as Record<string, unknown>);
-      const quota = parseCliQuotaPayload("anthropic", payload);
+      if (!parsed) {
+        return {
+          ok: false,
+          error: "Claude auth status returned empty or non-object JSON.",
+        };
+      }
+
+      const quota = parseCliQuotaPayload("anthropic", parsed);
       return { ok: true, quota };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };

@@ -200,11 +200,27 @@ export function writeEvidencePack(input: WriteEvidencePackInput): {
     },
   ];
 
+  const seenFileKeys = new Set<string>(["console.ndjson", "manifest.json"]);
+  const seenDirKeys = new Set<string>();
+
   for (const extra of input.extraFiles ?? []) {
     const safeRel = assertSafeRelativePath(extra.relativePath);
-    if (safeRel === "manifest.json" || safeRel === "console.ndjson") {
+    const normKey = safeRel.toLowerCase();
+    if (normKey === "manifest.json" || normKey === "console.ndjson") {
       throw new Error(`Reserved evidence artifact path: '${safeRel}'`);
     }
+    if (seenFileKeys.has(normKey) || seenDirKeys.has(normKey)) {
+      throw new Error(`Duplicate or colliding evidence artifact path: '${safeRel}'`);
+    }
+    const parts = normKey.split("/");
+    for (let i = 1; i < parts.length; i += 1) {
+      const prefix = parts.slice(0, i).join("/");
+      if (seenFileKeys.has(prefix)) {
+        throw new Error(`Evidence artifact directory collides with existing file: '${safeRel}'`);
+      }
+      seenDirKeys.add(prefix);
+    }
+    seenFileKeys.add(normKey);
     const buf = Buffer.isBuffer(extra.content) ? extra.content : Buffer.from(extra.content, "utf8");
     filesToWrite.push({ relativePath: safeRel, content: buf });
   }

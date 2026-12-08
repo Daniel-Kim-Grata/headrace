@@ -184,6 +184,11 @@ export function buildMicroVmArgs(
         "Tier 2 'tart' runtime does not support direct Unix broker socket bind-mounts.",
       );
     }
+    if (options.cpuLimitCores !== undefined || options.memoryLimitMb !== undefined) {
+      throw new Error(
+        "Tier 2 'tart' runtime does not support per-run --cpus or --memory flags; configure VM limits with 'tart set <vm> --cpu <n> --memory <mb>'.",
+      );
+    }
     const binary = options.runtimeBinary ?? "tart";
     const vmName = assertSafeVmName(options.imageOrVm);
     const args = [
@@ -253,11 +258,20 @@ export async function runMicroVmVerification(
     ...(process.env.DOCKER_HOST ? { DOCKER_HOST: process.env.DOCKER_HOST } : {}),
   };
 
+  const startedAt = Date.now();
+
   if (
+    !options.signal?.aborted &&
     options.runtime === "gvisor" &&
     (options.cpuLimitCores === undefined || options.memoryLimitMb === undefined)
   ) {
-    const daemonLimits = await probeContainerDaemonLimits(compiled.binary, env, options.signal);
+    const probeTimeoutMs = Math.min(2500, Math.max(0, timeoutMs900 - (Date.now() - startedAt)));
+    const daemonLimits = await probeContainerDaemonLimits(
+      compiled.binary,
+      env,
+      options.signal,
+      probeTimeoutMs,
+    );
     if (daemonLimits) {
       const spec = buildSandboxLaunchSpec("tier2_microvm", {
         headraceHome: options.headraceHome,
@@ -270,57 +284,62 @@ export async function runMicroVmVerification(
     }
   }
 
-  const startedAt = Date.now();
-
   let exitCode: number | null = null;
   let stdout = "";
   let stderr = "";
   let verdict: VerificationVerdict = "infra_error";
 
-  try {
-    const proc = await spawnCliProcess({
-      binary: compiled.binary,
-      args: compiled.args,
-      env,
-      timeoutMs: timeoutMs900,
-      signal: options.signal,
-    });
-
-    if ((proc.timedOut || proc.aborted) && compiled.stopCommand) {
-      await spawnCliProcess({
-        binary: compiled.stopCommand.binary,
-        args: compiled.stopCommand.args,
-        env,
-        timeoutMs: 10_000,
-      }).catch(() => {});
-    }
-
-    exitCode = proc.exitCode;
-    stdout = proc.stdout;
-    stderr = proc.stderr;
-    const lowerErr = stderr.toLowerCase();
-
-    if (proc.timedOut) {
-      verdict = "timed_out";
-    } else if (proc.aborted) {
-      verdict = "infra_error";
-    } else if (proc.exitCode === 0) {
-      verdict = "passed";
-    } else if (
-      proc.exitCode === 125 ||
-      lowerErr.includes("unknown runtime") ||
-      lowerErr.includes("cannot connect to the docker daemon") ||
-      lowerErr.includes("kvm") ||
-      lowerErr.includes("no such vm") ||
-      lowerErr.includes("enoent")
-    ) {
-      verdict = "infra_error";
-    } else {
-      verdict = "failed";
-    }
-  } catch (err) {
-    stderr = err instanceof Error ? err.message : String(err);
+  const remainingMs = timeoutMs900 - (Date.now() - startedAt);
+  if (options.signal?.aborted) {
     verdict = "infra_error";
+  } else if (remainingMs <= 0) {
+    verdict = "timed_out";
+  } else {
+    try {
+      const proc = await spawnCliProcess({
+        binary: compiled.binary,
+        args: compiled.args,
+        env,
+        timeoutMs: remainingMs,
+        signal: options.signal,
+      });
+
+      if ((proc.timedOut || proc.aborted) && compiled.stopCommand) {
+        await spawnCliProcess({
+          binary: compiled.stopCommand.binary,
+          args: compiled.stopCommand.args,
+          env,
+          timeoutMs: 10_000,
+        }).catch(() => {});
+      }
+
+      exitCode = proc.exitCode;
+      stdout = proc.stdout;
+      stderr = proc.stderr;
+      const lowerErr = stderr.toLowerCase();
+
+      if (proc.timedOut) {
+        verdict = "timed_out";
+      } else if (proc.aborted) {
+        verdict = "infra_error";
+      } else if (proc.exitCode === 0) {
+        verdict = "passed";
+      } else if (
+        proc.exitCode === 125 ||
+        lowerErr.includes("unknown runtime") ||
+        lowerErr.includes("cannot connect to the docker daemon") ||
+        lowerErr.includes("kvm") ||
+        lowerErr.includes("no such vm") ||
+        lowerErr.includes("enoent")
+      ) {
+        verdict = "infra_error";
+      } else {
+        verdict = "failed";
+      }
+    } catch (err) {
+      stderr = err instanceof Error ? err.message : String(err);
+      verdict = "infra_error";
+    }
   }
 
   const durationMs = Date.now() - startedAt;

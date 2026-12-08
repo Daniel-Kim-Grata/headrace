@@ -1089,9 +1089,12 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         io.stderr("Flag '--cpus' is only supported for '--tier 1' and '--tier 2'.");
         return 1;
       }
-      const parsedCpus = Number(flags.cpus);
-      if (!Number.isFinite(parsedCpus) || parsedCpus <= 0) {
-        io.stderr(`Invalid '--cpus' value '${String(flags.cpus)}': expected a positive number.`);
+      const rawCpus = typeof flags.cpus === "string" ? flags.cpus.trim() : "";
+      const parsedCpus = /^\d+(?:\.\d+)?$/.test(rawCpus) ? Number(rawCpus) : Number.NaN;
+      if (!Number.isFinite(parsedCpus) || parsedCpus < 0.01 || parsedCpus > 1024) {
+        io.stderr(
+          `Invalid '--cpus' value '${String(flags.cpus)}': expected a decimal number between 0.01 and 1024.`,
+        );
         return 1;
       }
       cpuLimitCores = parsedCpus;
@@ -1104,10 +1107,11 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         return 1;
       }
       const minMem = tier === "2" ? 256 : 64;
-      const parsedMem = Number(flags.memory);
-      if (!Number.isFinite(parsedMem) || parsedMem < minMem) {
+      const rawMem = typeof flags.memory === "string" ? flags.memory.trim() : "";
+      const parsedMem = /^\d+(?:\.\d+)?$/.test(rawMem) ? Number(rawMem) : Number.NaN;
+      if (!Number.isFinite(parsedMem) || parsedMem < minMem || parsedMem > 1_048_576) {
         io.stderr(
-          `Invalid '--memory' value '${String(flags.memory)}': expected a number >= ${minMem} (MiB).`,
+          `Invalid '--memory' value '${String(flags.memory)}': expected a decimal number between ${minMem} and 1048576 (MiB).`,
         );
         return 1;
       }
@@ -1138,6 +1142,12 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         const rawRuntime = typeof flags.runtime === "string" ? flags.runtime : "gvisor";
         if (rawRuntime !== "gvisor" && rawRuntime !== "tart" && rawRuntime !== "firecracker") {
           io.stderr("Flag '--runtime' for Tier 2 must be 'gvisor', 'tart', or 'firecracker'.");
+          return 1;
+        }
+        if (rawRuntime === "tart" && (cpuLimitCores !== undefined || memoryLimitMb !== undefined)) {
+          io.stderr(
+            "Flags '--cpus' and '--memory' are not supported for Tier 2 '--runtime tart'; configure VM resources with 'tart set <vm> --cpu <n> --memory <mb>'.",
+          );
           return 1;
         }
         result = await runMicroVmVerification({

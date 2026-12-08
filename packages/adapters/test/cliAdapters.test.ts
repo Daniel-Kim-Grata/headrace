@@ -217,5 +217,20 @@ describe("Isolated-vault Codex, Claude, and Gemini CLI adapters", () => {
     if (!signedOutProbe.ok) {
       expect(signedOutProbe.error).toMatch(/signed out/i);
     }
+
+    // Exit 0 with empty or non-object JSON must fail closed (never mark account healthy or throw TypeError).
+    for (const badStdout of ["", "null", "[]", "false", '"err"', "not-json"]) {
+      const badProbeBin = path.join(
+        tmpDir,
+        `bad-claude-${Math.random().toString(36).slice(2, 8)}.mjs`,
+      );
+      writeExecutable(badProbeBin, `process.stdout.write(${JSON.stringify(badStdout)});`);
+      const badProbeAdapter = new ClaudeCliAdapter({ binary: badProbeBin, headraceHome: homeDir });
+      const res = await badProbeAdapter.probeQuota(claudeAcc);
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.error).toMatch(/empty or non-object JSON/i);
+      }
+    }
   });
 });

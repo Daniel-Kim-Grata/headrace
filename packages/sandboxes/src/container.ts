@@ -192,21 +192,26 @@ export interface ContainerDaemonLimits {
   memoryLimitMb?: number;
 }
 
+const DAEMON_LIMITS_REGEX = /^\s*(\d+(?:\.\d+)?)\s+(\d+)\s*$/;
+
 /**
  * Parses `docker info --format '{{.NCPU}} {{.MemTotal}}'` (or Podman equivalent)
- * into positive CPU core and MiB memory limits.
+ * into positive CPU core and MiB memory limits. Fails closed on malformed output.
  */
 export function parseContainerDaemonLimits(stdout: string): ContainerDaemonLimits | null {
-  const parts = stdout.trim().split(/\s+/);
-  if (parts.length < 2) return null;
-  const ncpu = Number(parts[0]);
-  const memBytes = Number(parts[1]);
+  const match = DAEMON_LIMITS_REGEX.exec(stdout);
+  if (!match) return null;
+  const ncpu = Number(match[1]);
+  const memBytes = Number(match[2]);
   const result: ContainerDaemonLimits = {};
   if (Number.isFinite(ncpu) && ncpu > 0) {
     result.cpuLimitCores = ncpu;
   }
   if (Number.isFinite(memBytes) && memBytes > 0) {
-    result.memoryLimitMb = Math.floor(memBytes / (1024 * 1024));
+    const memMb = Math.floor(memBytes / (1024 * 1024));
+    if (memMb > 0) {
+      result.memoryLimitMb = memMb;
+    }
   }
   return result.cpuLimitCores !== undefined || result.memoryLimitMb !== undefined ? result : null;
 }
@@ -218,17 +223,29 @@ export function clampDefaultContainerLimits(
   minMemoryMb = 64,
 ): { cpuLimitCores?: number; memoryLimitMb?: number } {
   const overrides: { cpuLimitCores?: number; memoryLimitMb?: number } = {};
-  if (explicit.cpuLimitCores === undefined && daemon.cpuLimitCores !== undefined) {
+  if (
+    explicit.cpuLimitCores === undefined &&
+    daemon.cpuLimitCores !== undefined &&
+    Number.isFinite(daemon.cpuLimitCores) &&
+    daemon.cpuLimitCores > 0
+  ) {
     const clampedCpu =
       Math.floor(Math.min(defaults.cpuLimitCores, daemon.cpuLimitCores) * 100) / 100;
-    if (clampedCpu >= 0.01) {
+    if (clampedCpu >= 0.01 && clampedCpu < defaults.cpuLimitCores) {
       overrides.cpuLimitCores = clampedCpu;
     }
   }
-  if (explicit.memoryLimitMb === undefined && daemon.memoryLimitMb !== undefined) {
+  if (
+    explicit.memoryLimitMb === undefined &&
+    daemon.memoryLimitMb !== undefined &&
+    Number.isFinite(daemon.memoryLimitMb) &&
+    daemon.memoryLimitMb > 0
+  ) {
     const headroomMb = Math.floor(daemon.memoryLimitMb * 0.85);
     const clampedMem = Math.min(defaults.memoryLimitMb, Math.max(minMemoryMb, headroomMb));
-    overrides.memoryLimitMb = clampedMem;
+    if (clampedMem < defaults.memoryLimitMb) {
+      overrides.memoryLimitMb = clampedMem;
+    }
   }
   return overrides;
 }
@@ -252,9 +269,10 @@ export async function probeContainerDaemonLimits(
   binary: string,
   env: NodeJS.ProcessEnv,
   signal?: AbortSignal,
+  timeoutMs = 2500,
 ): Promise<ContainerDaemonLimits | null> {
   const runtimeKind = detectStandardContainerRuntime(binary);
-  if (!runtimeKind || signal?.aborted) return null;
+  if (!runtimeKind || signal?.aborted || timeoutMs <= 0) return null;
   const format =
     runtimeKind === "podman" ? "{{.Host.CPUs}} {{.Host.MemTotal}}" : "{{.NCPU}} {{.MemTotal}}";
   try {
@@ -262,7 +280,7 @@ export async function probeContainerDaemonLimits(
       binary,
       args: ["info", "--format", format],
       env,
-      timeoutMs: 2500,
+      timeoutMs,
       signal,
     });
     if (proc.exitCode !== 0 || proc.timedOut || proc.aborted) return null;
@@ -290,8 +308,19 @@ export async function runContainerVerification(
     ...(process.env.DOCKER_HOST ? { DOCKER_HOST: process.env.DOCKER_HOST } : {}),
   };
 
-  if (options.cpuLimitCores === undefined || options.memoryLimitMb === undefined) {
-    const daemonLimits = await probeContainerDaemonLimits(binary, runtimeEnv, options.signal);
+  const startedAt = Date.now();
+
+  if (
+    !options.signal?.aborted &&
+    (options.cpuLimitCores === undefined || options.memoryLimitMb === undefined)
+  ) {
+    const probeTimeoutMs = Math.min(2500, Math.max(0, timeoutMs - (Date.now() - startedAt)));
+    const daemonLimits = await probeContainerDaemonLimits(
+      binary,
+      runtimeEnv,
+      options.signal,
+      probeTimeoutMs,
+    );
     if (daemonLimits) {
       const spec = buildSandboxLaunchSpec("tier1_container", {
         headraceHome: options.headraceHome,
@@ -304,59 +333,64 @@ export async function runContainerVerification(
     }
   }
 
-  const startedAt = Date.now();
-
   let exitCode: number | null = null;
   let stdout = "";
   let stderr = "";
   let verdict: VerificationVerdict = "infra_error";
 
-  try {
-    const proc = await spawnCliProcess({
-      binary,
-      args,
-      env: runtimeEnv,
-      timeoutMs,
-      signal: options.signal,
-    });
-
-    exitCode = proc.exitCode;
-    stdout = proc.stdout;
-    stderr = proc.stderr;
-
-    if (proc.timedOut || proc.aborted) {
-      // Killing the `docker run` client does not stop a container whose process ignores the
-      // forwarded SIGTERM; stop it explicitly (best effort, `--rm` then removes it).
-      try {
-        await spawnCliProcess({
-          binary,
-          args: ["kill", containerName],
-          env: runtimeEnv,
-          timeoutMs: 15_000,
-        });
-      } catch {
-        // Runtime unavailable; nothing further to stop.
-      }
-    }
-
-    if (proc.timedOut) {
-      verdict = "timed_out";
-    } else if (proc.aborted) {
-      verdict = "infra_error";
-    } else if (proc.exitCode === 0) {
-      verdict = "passed";
-    } else if (
-      proc.exitCode === 125 ||
-      proc.stderr.toLowerCase().includes("cannot connect to the docker daemon") ||
-      proc.stderr.toLowerCase().includes("is the docker daemon running")
-    ) {
-      verdict = "infra_error";
-    } else {
-      verdict = "failed";
-    }
-  } catch (err) {
-    stderr = err instanceof Error ? err.message : String(err);
+  const remainingMs = timeoutMs - (Date.now() - startedAt);
+  if (options.signal?.aborted) {
     verdict = "infra_error";
+  } else if (remainingMs <= 0) {
+    verdict = "timed_out";
+  } else {
+    try {
+      const proc = await spawnCliProcess({
+        binary,
+        args,
+        env: runtimeEnv,
+        timeoutMs: remainingMs,
+        signal: options.signal,
+      });
+
+      exitCode = proc.exitCode;
+      stdout = proc.stdout;
+      stderr = proc.stderr;
+
+      if (proc.timedOut || proc.aborted) {
+        // Killing the `docker run` client does not stop a container whose process ignores the
+        // forwarded SIGTERM; stop it explicitly (best effort, `--rm` then removes it).
+        try {
+          await spawnCliProcess({
+            binary,
+            args: ["kill", containerName],
+            env: runtimeEnv,
+            timeoutMs: 15_000,
+          });
+        } catch {
+          // Runtime unavailable; nothing further to stop.
+        }
+      }
+
+      if (proc.timedOut) {
+        verdict = "timed_out";
+      } else if (proc.aborted) {
+        verdict = "infra_error";
+      } else if (proc.exitCode === 0) {
+        verdict = "passed";
+      } else if (
+        proc.exitCode === 125 ||
+        proc.stderr.toLowerCase().includes("cannot connect to the docker daemon") ||
+        proc.stderr.toLowerCase().includes("is the docker daemon running")
+      ) {
+        verdict = "infra_error";
+      } else {
+        verdict = "failed";
+      }
+    } catch (err) {
+      stderr = err instanceof Error ? err.message : String(err);
+      verdict = "infra_error";
+    }
   }
 
   const durationMs = Date.now() - startedAt;
