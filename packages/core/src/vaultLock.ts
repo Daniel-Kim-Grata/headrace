@@ -42,6 +42,17 @@ export interface VaultLockRecord {
 type LockFileRecord = VaultLockRecord;
 
 const RECLAIM_GUARD_STALE_MS = 5_000;
+/** Open errors on a regular lock file that say nothing about whether its holder is alive. */
+const TRANSIENT_OPEN_ERRORS = new Set([
+  "EAGAIN",
+  "EWOULDBLOCK",
+  "EINTR",
+  "EBUSY",
+  "EMFILE",
+  "ENFILE",
+  "EIO",
+  "ETIMEDOUT",
+]);
 /** Lock records are one short JSON line; anything larger is not a lock record. */
 const MAX_LOCK_FILE_BYTES = 4_096;
 /** Safety margin below `staleMs` within which release may bypass a contended guard. */
@@ -126,13 +137,20 @@ function readLockRecord(lockPath: string): {
       fs.closeSync(fd);
     }
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") {
       return { record: null };
     }
     try {
       const stat = fs.lstatSync(lockPath);
       if (stat.isSymbolicLink()) {
         throw new Error(`Refusing to inspect symlinked lock path: ${lockPath}`);
+      }
+      if (stat.isFile() && code !== undefined && TRANSIENT_OPEN_ERRORS.has(code)) {
+        // A regular lock file that cannot be opened right now (e.g. EAGAIN from the
+        // non-blocking open while another process holds a lease on it, or fd exhaustion) may
+        // belong to a live holder: report it without mtime so it is never reclaimed as stale.
+        return { record: null, ino: stat.ino };
       }
       return { record: null, ino: stat.ino, mtimeMs: stat.mtimeMs };
     } catch (statErr) {

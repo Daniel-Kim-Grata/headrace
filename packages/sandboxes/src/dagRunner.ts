@@ -646,7 +646,11 @@ let cachedOwnStartMs: number | undefined;
 
 /** Where this process's own start time comes from on this platform, for error messages. */
 const OWN_START_SOURCE_HINT =
-  process.platform === "linux" ? "is /proc/self readable?" : "is `ps` available?";
+  process.platform === "linux"
+    ? "is /proc/self readable?"
+    : process.platform === "win32"
+      ? "process start times are not supported on Windows"
+      : "is `ps` available?";
 
 /**
  * This process's start time, measured like any other PID's (/proc on Linux, else `ps -o
