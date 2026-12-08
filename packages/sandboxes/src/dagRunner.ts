@@ -663,7 +663,7 @@ function takeOverReusedRunLock(store: HeadraceStore, runId: string): void {
     });
   } catch (err) {
     throw new Error(
-      `Cannot inspect the lock for DAG run '${runId}': ${(err as Error).message} Remove it manually only if no Headrace process is running this run.`,
+      `Cannot inspect the lock for DAG run '${runId}': ${(err as Error).message.replace(/\.$/, "")}. Remove it manually only if no Headrace process is running this run.`,
     );
   }
   if (refusal) {

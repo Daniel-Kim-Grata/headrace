@@ -126,7 +126,8 @@ describe("Recovery paths", () => {
     it.skipIf(process.platform === "win32")(
       `refuses --force while the original owner process is still alive (TZ=${tz ?? "unset"})`,
       async () => {
-        // The holder started before the lock was taken, i.e. it is the genuine owner.
+        // The holder started before the lock was taken, i.e. it is the genuine owner. The TZ
+        // variants guard against reintroducing a time-zone-dependent start-time calculation.
         const owner = startIdleProcess();
         await new Promise((r) => setTimeout(r, 2_500));
         const { store, accounts, runId } = await setupCrashedRun(owner.pid, Date.now());
@@ -212,7 +213,7 @@ describe("Recovery paths", () => {
     20_000,
   );
 
-  it("refuses --force on a lock this process wrote since it started (another thread)", async () => {
+  it("refuses --force on a lock carrying this PID written since this process started", async () => {
     const { store, accounts, runId } = await setupCrashedRun(process.pid, Date.now());
     const adapter = new MockProviderAdapter();
     await expect(
