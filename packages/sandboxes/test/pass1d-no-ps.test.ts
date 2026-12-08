@@ -21,7 +21,7 @@ vi.mock("node:child_process", async (importOriginal) => {
   };
 });
 
-const { parseProcStartMs, resumeDagRun, startPersistedDagRun } = await import(
+const { parseProcStartMs, plausibleStartMs, resumeDagRun, startPersistedDagRun } = await import(
   "../src/dagRunner.js"
 );
 
@@ -73,30 +73,39 @@ describe("Recovery without ps", () => {
 
   const beforeThisProcess = () => Date.now() - process.uptime() * 1_000 - 10 * 60_000;
 
-  it("resumes a restarted container's run (this PID, recorded before this process) without --force", async () => {
-    const { store, accounts, runId } = await crashedRunWithOwnPid(beforeThisProcess(), false);
-    const resumed = await resumeDagRun(store, runId, {
-      accounts,
-      adapters: new AdapterRegistry([new MockProviderAdapter()]),
-      nowMs: () => NOW,
-    });
-    expect(resumed.status).toBe("completed");
-  });
+  // Without ps, this process's own start comes from /proc (Linux) or process.uptime() (macOS).
+  const ownStartKnownWithoutPs = process.platform === "linux" || process.platform === "darwin";
 
-  it("takes over a restarted container's lock with --force", async () => {
-    const { store, accounts, runId, lockPath } = await crashedRunWithOwnPid(
-      beforeThisProcess(),
-      true,
-    );
-    const resumed = await resumeDagRun(store, runId, {
-      accounts,
-      adapters: new AdapterRegistry([new MockProviderAdapter()]),
-      nowMs: () => NOW,
-      force: true,
-    });
-    expect(resumed.status).toBe("completed");
-    expect(fs.existsSync(lockPath)).toBe(false);
-  });
+  it.runIf(ownStartKnownWithoutPs)(
+    "resumes a restarted container's run (this PID, recorded before this process) without --force",
+    async () => {
+      const { store, accounts, runId } = await crashedRunWithOwnPid(beforeThisProcess(), false);
+      const resumed = await resumeDagRun(store, runId, {
+        accounts,
+        adapters: new AdapterRegistry([new MockProviderAdapter()]),
+        nowMs: () => NOW,
+      });
+      expect(resumed.status).toBe("completed");
+    },
+  );
+
+  it.runIf(ownStartKnownWithoutPs)(
+    "takes over a restarted container's lock with --force",
+    async () => {
+      const { store, accounts, runId, lockPath } = await crashedRunWithOwnPid(
+        beforeThisProcess(),
+        true,
+      );
+      const resumed = await resumeDagRun(store, runId, {
+        accounts,
+        adapters: new AdapterRegistry([new MockProviderAdapter()]),
+        nowMs: () => NOW,
+        force: true,
+      });
+      expect(resumed.status).toBe("completed");
+      expect(fs.existsSync(lockPath)).toBe(false);
+    },
+  );
 
   it("still refuses a run this process may be executing", async () => {
     const { store, accounts, runId } = await crashedRunWithOwnPid(Date.now(), false);
@@ -108,6 +117,46 @@ describe("Recovery without ps", () => {
         force: true,
       }),
     ).rejects.toThrow(/this process/);
+  });
+
+  describe("on a platform with neither /proc nor ps", () => {
+    const realPlatform = process.platform;
+    afterEach(() => {
+      Object.defineProperty(process, "platform", { value: realPlatform, configurable: true });
+    });
+    const pretendFreeBsd = () =>
+      Object.defineProperty(process, "platform", { value: "freebsd", configurable: true });
+
+    it("refuses a restarted container's run because this process's start is unknown", async () => {
+      const { store, accounts, runId } = await crashedRunWithOwnPid(beforeThisProcess(), false);
+      pretendFreeBsd();
+      await expect(
+        resumeDagRun(store, runId, {
+          accounts,
+          adapters: new AdapterRegistry([new MockProviderAdapter()]),
+          nowMs: () => NOW,
+          force: true,
+        }),
+      ).rejects.toThrow(/could not be determined/);
+    });
+
+    it("does not promise --force when the run lock carries this PID", async () => {
+      const { store, accounts, runId } = await crashedRunWithOwnPid(beforeThisProcess(), true);
+      pretendFreeBsd();
+      await expect(
+        resumeDagRun(store, runId, {
+          accounts,
+          adapters: new AdapterRegistry([new MockProviderAdapter()]),
+          nowMs: () => NOW,
+        }),
+      ).rejects.toThrow(/own PID.*cannot be determined/s);
+    }, 20_000);
+  });
+
+  it("rejects /proc start times in the future", () => {
+    expect(plausibleStartMs(1_000, 2_000)).toBe(1_000);
+    expect(plausibleStartMs(3_000, 2_000)).toBeNull();
+    expect(plausibleStartMs(null, 2_000)).toBeNull();
   });
 
   it("parses Linux /proc start times", () => {

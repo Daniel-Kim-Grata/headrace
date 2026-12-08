@@ -581,7 +581,9 @@ function processStartTimeMs(pid: number, opts: { self?: boolean } = {}): number 
   if (process.platform === "win32" || !Number.isInteger(pid) || pid <= 0) return null;
   if (process.platform === "linux") {
     const fromProc = linuxProcStartMs(opts.self ? "self" : pid);
-    if (fromProc !== null) return fromProc;
+    // For this process, a missing /proc/self means /proc is not ours (e.g. another PID
+    // namespace's); `ps` would read the same /proc by number and could time another process.
+    if (fromProc !== null || opts.self) return fromProc;
   }
   const nowMs = Date.now();
   const res = spawnSync(
@@ -619,6 +621,14 @@ export function parseProcStartMs(pidStatText: string, procStatText: string): num
   return btimeSec * 1_000 + startTicks * 10;
 }
 
+/**
+ * Rejects a computed start time that lies in the future: the inputs do not match (e.g. a
+ * different USER_HZ or a virtualised btime), so refuse rather than report a late start.
+ */
+export function plausibleStartMs(startMs: number | null, nowMs: number): number | null {
+  return startMs !== null && startMs <= nowMs ? startMs : null;
+}
+
 /** Linux only: start time from /proc, so recovery works in images without `ps`. */
 function linuxProcStartMs(pid: number | "self"): number | null {
   try {
@@ -626,9 +636,7 @@ function linuxProcStartMs(pid: number | "self"): number | null {
       fs.readFileSync(`/proc/${pid}/stat`, "utf8"),
       fs.readFileSync("/proc/stat", "utf8"),
     );
-    // A start in the future means the inputs do not match (e.g. a different USER_HZ or a
-    // virtualised btime); refuse rather than report a late start.
-    return startMs !== null && startMs <= Date.now() ? startMs : null;
+    return plausibleStartMs(startMs, Date.now());
   } catch {
     return null;
   }
@@ -738,13 +746,23 @@ function takeOverReusedRunLock(store: HeadraceStore, runId: string): void {
 
 /** PID recorded in a run's lock file, if it can be read. */
 function runLockHolderPid(store: HeadraceStore, runId: string): number | undefined {
+  const lockPath = path.join(store.locksDir, `dag-run-${runId}.lock`);
+  let fd: number | undefined;
   try {
-    const record = JSON.parse(
-      fs.readFileSync(path.join(store.locksDir, `dag-run-${runId}.lock`), "utf8"),
-    ) as { pid?: unknown } | null;
+    // Same precautions as vaultLock: never follow a symlink or block on a FIFO, and only read
+    // a small regular file.
+    fd = fs.openSync(
+      lockPath,
+      fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
+    );
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size > 4_096) return undefined;
+    const record = JSON.parse(fs.readFileSync(fd, "utf8")) as { pid?: unknown } | null;
     return typeof record?.pid === "number" ? record.pid : undefined;
   } catch {
     return undefined;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
   }
 }
 
@@ -766,8 +784,12 @@ async function withRunLock<T>(
   } catch (err) {
     if (err instanceof VaultLockTimeoutError) {
       if (runLockHolderPid(store, runId) === process.pid) {
+        const remedy =
+          ownProcessStartMs() === null
+            ? "This process's start time cannot be determined (is /proc or `ps` available?), so --force cannot prove the latter either."
+            : `In the latter case 'headrace runs resume ${runId} --force' can take the run over (it refuses if this process may be running it).`;
         throw new Error(
-          `DAG run '${runId}' is locked under this process's own PID: either another thread or module copy of this process is running it, or a crashed process before a container restart had the same PID. In the latter case 'headrace runs resume ${runId} --force' can take the run over (it refuses if this process may be running it).`,
+          `DAG run '${runId}' is locked under this process's own PID: either another thread or module copy of this process is running it, or a crashed process before a container restart had the same PID. ${remedy}`,
         );
       }
       throw new Error(

@@ -228,18 +228,36 @@ describe("Recovery paths", () => {
     expect(fs.existsSync(lockPathOf(store, runId))).toBe(true);
   });
 
-  it("lets --force take over a lock with this PID written before this process started", async () => {
-    const beforeStart = Date.now() - process.uptime() * 1_000 - 60_000;
-    const { store, accounts, runId } = await setupCrashedRun(process.pid, beforeStart);
-    const resumed = await resumeDagRun(store, runId, {
-      accounts,
-      adapters: new AdapterRegistry([new MockProviderAdapter()]),
-      nowMs: () => NOW,
-      force: true,
-    });
-    expect(resumed.status).toBe("completed");
-    expect(fs.existsSync(lockPathOf(store, runId))).toBe(false);
-  });
+  it.skipIf(process.platform === "win32")(
+    "explains a run-lock timeout under this process's own PID and points to --force",
+    async () => {
+      const { store, accounts, runId } = await setupCrashedRun(process.pid, Date.now());
+      await expect(
+        resumeDagRun(store, runId, {
+          accounts,
+          adapters: new AdapterRegistry([new MockProviderAdapter()]),
+          nowMs: () => NOW,
+        }),
+      ).rejects.toThrow(/own PID.*--force/s);
+    },
+    20_000,
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "lets --force take over a lock with this PID written before this process started",
+    async () => {
+      const beforeStart = Date.now() - process.uptime() * 1_000 - 60_000;
+      const { store, accounts, runId } = await setupCrashedRun(process.pid, beforeStart);
+      const resumed = await resumeDagRun(store, runId, {
+        accounts,
+        adapters: new AdapterRegistry([new MockProviderAdapter()]),
+        nowMs: () => NOW,
+        force: true,
+      });
+      expect(resumed.status).toBe("completed");
+      expect(fs.existsSync(lockPathOf(store, runId))).toBe(false);
+    },
+  );
 
   it("lets --force take over a lock whose holder PID is dead", async () => {
     const { store, accounts, runId } = await setupCrashedRun(999_999_999, Date.now());
