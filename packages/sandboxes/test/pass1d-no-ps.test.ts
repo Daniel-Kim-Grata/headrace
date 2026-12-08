@@ -6,13 +6,27 @@ import { HeadraceStore, composeGoal, createDemoPool } from "@headrace/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 // Simulate an image without a working `ps` (Debian slim without procps, BusyBox ps without -p):
-// every `ps` invocation fails as if the binary were missing. Other spawns are untouched.
+// every `ps` invocation fails as if the binary were missing, unless a test sets `psEtime` to a
+// canned `ps -o etime=` answer. Other spawns are untouched.
+const psControl = vi.hoisted(() => ({ psEtime: undefined as string | undefined, psCalls: 0 }));
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:child_process")>();
   return {
     ...actual,
     spawnSync: ((command: string, ...rest: unknown[]) => {
       if (typeof command === "string" && /(^|\/)ps$/.test(command)) {
+        psControl.psCalls += 1;
+        if (psControl.psEtime !== undefined) {
+          const stdout = `${psControl.psEtime}\n`;
+          return {
+            pid: 1,
+            output: [null, stdout, ""],
+            stdout,
+            stderr: "",
+            status: 0,
+            signal: null,
+          };
+        }
         const error = Object.assign(new Error(`spawnSync ${command} ENOENT`), { code: "ENOENT" });
         return { pid: 0, output: [], stdout: "", stderr: "", status: null, signal: null, error };
       }
@@ -123,6 +137,34 @@ describe("Recovery without ps", () => {
     const realPlatform = process.platform;
     afterEach(() => {
       Object.defineProperty(process, "platform", { value: realPlatform, configurable: true });
+      psControl.psEtime = undefined;
+      vi.restoreAllMocks();
+    });
+
+    it("on Linux, never times this process through ps when /proc/self is unreadable", async () => {
+      // ps would claim this process started 1s ago, which would make a 10-minute-old record
+      // look like a restarted container's. Only /proc/self may be trusted for this process.
+      const { store, accounts, runId } = await crashedRunWithOwnPid(beforeThisProcess(), false);
+      Object.defineProperty(process, "platform", { value: "linux", configurable: true });
+      const realReadFileSync = fs.readFileSync;
+      vi.spyOn(fs, "readFileSync").mockImplementation(((file: unknown, ...rest: unknown[]) => {
+        if (typeof file === "string" && file.startsWith("/proc/")) {
+          throw Object.assign(new Error(`ENOENT: ${file}`), { code: "ENOENT" });
+        }
+        return (realReadFileSync as (...args: unknown[]) => unknown)(file, ...rest);
+      }) as typeof fs.readFileSync);
+      psControl.psEtime = "00:01";
+      psControl.psCalls = 0;
+      vi.resetModules();
+      const fresh = await import("../src/dagRunner.js");
+      await expect(
+        fresh.resumeDagRun(store, runId, {
+          accounts,
+          adapters: new AdapterRegistry([new MockProviderAdapter()]),
+          nowMs: () => NOW,
+        }),
+      ).rejects.toThrow(/could not be determined \(is \/proc\/self readable\?\)/);
+      expect(psControl.psCalls).toBe(0);
     });
     /**
      * Pretends to run on FreeBSD and returns a freshly loaded dagRunner, so no start time cached
