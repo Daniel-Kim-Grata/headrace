@@ -100,4 +100,27 @@ describe("vault lock files that are not regular files", () => {
     holder.release();
     expect(fs.existsSync(holder.lockPath)).toBe(false);
   });
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "never reclaims a held lock it has no permission to read, and names the file on timeout",
+    async () => {
+      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hr-lock-odd-"));
+      const lockDir = path.join(tmpDir, "locks");
+      const holder = await acquireVaultLock(lockDir, "acct");
+      // Stands in for a lock owned by another OS user: this process cannot open it.
+      fs.chmodSync(holder.lockPath, 0o000);
+      const old = new Date(Date.now() - 60_000);
+      fs.utimesSync(holder.lockPath, old, old);
+      try {
+        await expect(acquireVaultLock(lockDir, "acct", { timeoutMs: 300 })).rejects.toThrow(
+          /cannot be opened \(EACCES\)/,
+        );
+        expect(fs.existsSync(holder.lockPath)).toBe(true);
+      } finally {
+        fs.chmodSync(holder.lockPath, 0o600);
+      }
+      holder.release();
+      expect(fs.existsSync(holder.lockPath)).toBe(false);
+    },
+  );
 });

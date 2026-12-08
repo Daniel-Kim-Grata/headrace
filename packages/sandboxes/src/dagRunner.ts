@@ -581,6 +581,9 @@ export function parsePsElapsedSeconds(text: string): number | null {
 function processStartTimeMs(pid: number, opts: { self?: boolean } = {}): number | null {
   if (process.platform === "win32" || !Number.isInteger(pid) || pid <= 0) return null;
   if (process.platform === "linux") {
+    // Without /proc/self, the mounted /proc is not this PID namespace's: neither /proc/<pid>
+    // nor `ps` (which reads it) can be trusted for any PID.
+    if (!opts.self && linuxProcStartMs("self") === null) return null;
     const fromProc = linuxProcStartMs(opts.self ? "self" : pid);
     // For this process, /proc/self is the only trusted source: if it is missing, /proc is not
     // ours (e.g. another PID namespace's) and `ps` would read the same /proc by number and could

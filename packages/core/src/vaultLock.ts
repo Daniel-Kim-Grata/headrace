@@ -16,9 +16,9 @@ export class VaultLockTimeoutError extends Error {
   readonly accountId: string;
   readonly timeoutMs: number;
 
-  constructor(accountId: string, timeoutMs: number) {
+  constructor(accountId: string, timeoutMs: number, detail?: string) {
     super(
-      `Timed out waiting ${timeoutMs}ms for cross-process vault lock on account '${accountId}'.`,
+      `Timed out waiting ${timeoutMs}ms for cross-process vault lock on account '${accountId}'.${detail ? ` ${detail}` : ""}`,
     );
     this.name = "VaultLockTimeoutError";
     this.accountId = accountId;
@@ -42,8 +42,14 @@ export interface VaultLockRecord {
 type LockFileRecord = VaultLockRecord;
 
 const RECLAIM_GUARD_STALE_MS = 5_000;
-/** Open errors on a regular lock file that say nothing about whether its holder is alive. */
-const TRANSIENT_OPEN_ERRORS = new Set([
+/**
+ * Open errors on a regular lock file that say nothing about whether its holder is alive:
+ * transient ones, and permission errors (e.g. a lock taken by another OS user on the same
+ * home), which must never be mistaken for an abandoned lock.
+ */
+const NON_RECLAIMABLE_OPEN_ERRORS = new Set([
+  "EACCES",
+  "EPERM",
   "EAGAIN",
   "EWOULDBLOCK",
   "EINTR",
@@ -101,6 +107,8 @@ function readLockRecord(lockPath: string): {
   record: LockFileRecord | null;
   ino?: number;
   mtimeMs?: number;
+  /** Set when a regular lock file could not be opened and is therefore never reclaimed. */
+  openError?: string;
 } {
   try {
     assertNotSymlink(lockPath);
@@ -146,11 +154,11 @@ function readLockRecord(lockPath: string): {
       if (stat.isSymbolicLink()) {
         throw new Error(`Refusing to inspect symlinked lock path: ${lockPath}`);
       }
-      if (stat.isFile() && code !== undefined && TRANSIENT_OPEN_ERRORS.has(code)) {
-        // A regular lock file that cannot be opened right now (e.g. EAGAIN from the
-        // non-blocking open while another process holds a lease on it, or fd exhaustion) may
-        // belong to a live holder: report it without mtime so it is never reclaimed as stale.
-        return { record: null, ino: stat.ino };
+      if (stat.isFile() && code !== undefined && NON_RECLAIMABLE_OPEN_ERRORS.has(code)) {
+        // A regular lock file that cannot be opened (EAGAIN from the non-blocking open while
+        // another process holds a lease on it, fd exhaustion, or a lock owned by another user)
+        // may belong to a live holder: report it without mtime so it is never reclaimed.
+        return { record: null, ino: stat.ino, openError: code };
       }
       return { record: null, ino: stat.ino, mtimeMs: stat.mtimeMs };
     } catch (statErr) {
@@ -387,7 +395,11 @@ export async function acquireVaultLock(
         const matchesObserved =
           targetToken !== undefined
             ? recheck.record?.ownerToken === targetToken
-            : recheck.record === null && targetIno !== undefined && recheck.ino === targetIno;
+            : recheck.record === null &&
+              targetIno !== undefined &&
+              recheck.ino === targetIno &&
+              recheck.mtimeMs !== undefined &&
+              recheck.mtimeMs === inspected.mtimeMs;
         if (matchesObserved) {
           try {
             fs.unlinkSync(lockPath);
@@ -414,7 +426,13 @@ export async function acquireVaultLock(
     }
 
     if (Date.now() >= deadline) {
-      throw new VaultLockTimeoutError(accountId, timeoutMs);
+      throw new VaultLockTimeoutError(
+        accountId,
+        timeoutMs,
+        inspected.openError
+          ? `The lock file ${lockPath} exists but cannot be opened (${inspected.openError}); if no process holds it (for example it belongs to another OS user or a removed mount), remove it by hand.`
+          : undefined,
+      );
     }
 
     await new Promise((r) => setTimeout(r, pollIntervalMs));
