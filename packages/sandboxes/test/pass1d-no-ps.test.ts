@@ -1,0 +1,121 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { AdapterRegistry, MockProviderAdapter } from "@headrace/adapters";
+import { HeadraceStore, composeGoal, createDemoPool } from "@headrace/core";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+// Simulate an image without a working `ps` (Debian slim without procps, BusyBox ps without -p):
+// every `ps` invocation fails as if the binary were missing. Other spawns are untouched.
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return {
+    ...actual,
+    spawnSync: ((command: string, ...rest: unknown[]) => {
+      if (typeof command === "string" && /(^|\/)ps$/.test(command)) {
+        const error = Object.assign(new Error(`spawnSync ${command} ENOENT`), { code: "ENOENT" });
+        return { pid: 0, output: [], stdout: "", stderr: "", status: null, signal: null, error };
+      }
+      return (actual.spawnSync as (...args: unknown[]) => unknown)(command, ...rest);
+    }) as typeof actual.spawnSync,
+  };
+});
+
+const { parseProcStartMs, resumeDagRun, startPersistedDagRun } = await import(
+  "../src/dagRunner.js"
+);
+
+const NOW = Date.parse("2026-12-08T00:00:00.000Z");
+
+describe("Recovery without ps", () => {
+  let tmpDir = "";
+
+  afterEach(() => {
+    if (tmpDir) {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      tmpDir = "";
+    }
+  });
+
+  async function crashedRunWithOwnPid(sinceMs: number, writeLock: boolean) {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-nops-"));
+    const store = new HeadraceStore(tmpDir);
+    const accounts = createDemoPool(NOW).map((a) => ({ ...a, minPacingMs: 0 }));
+    const plan = composeGoal("Refactor the billing service", accounts, {
+      nowMs: NOW,
+      packId: "backend-cicd",
+    });
+    const first = await startPersistedDagRun(store, plan, {
+      accounts,
+      adapters: new AdapterRegistry([new MockProviderAdapter()]),
+      nowMs: () => NOW,
+    });
+    const persisted = store.loadDagRun(first.runId);
+    if (!persisted) throw new Error("missing run");
+    store.saveDagRun({
+      ...persisted,
+      status: "running",
+      ownerPid: process.pid,
+      ownerSinceMs: sinceMs,
+      outcomes: persisted.outcomes.slice(0, 1),
+    });
+    const lockPath = path.join(store.locksDir, `dag-run-${first.runId}.lock`);
+    if (writeLock) {
+      fs.mkdirSync(store.locksDir, { recursive: true });
+      fs.writeFileSync(
+        lockPath,
+        `${JSON.stringify({ pid: process.pid, ownerToken: "crashed", acquiredAtMs: sinceMs })}\n`,
+        { mode: 0o600 },
+      );
+    }
+    return { store, accounts, runId: first.runId, lockPath };
+  }
+
+  const beforeThisProcess = () => Date.now() - process.uptime() * 1_000 - 10 * 60_000;
+
+  it("resumes a restarted container's run (this PID, recorded before this process) without --force", async () => {
+    const { store, accounts, runId } = await crashedRunWithOwnPid(beforeThisProcess(), false);
+    const resumed = await resumeDagRun(store, runId, {
+      accounts,
+      adapters: new AdapterRegistry([new MockProviderAdapter()]),
+      nowMs: () => NOW,
+    });
+    expect(resumed.status).toBe("completed");
+  });
+
+  it("takes over a restarted container's lock with --force", async () => {
+    const { store, accounts, runId, lockPath } = await crashedRunWithOwnPid(
+      beforeThisProcess(),
+      true,
+    );
+    const resumed = await resumeDagRun(store, runId, {
+      accounts,
+      adapters: new AdapterRegistry([new MockProviderAdapter()]),
+      nowMs: () => NOW,
+      force: true,
+    });
+    expect(resumed.status).toBe("completed");
+    expect(fs.existsSync(lockPath)).toBe(false);
+  });
+
+  it("still refuses a run this process may be executing", async () => {
+    const { store, accounts, runId } = await crashedRunWithOwnPid(Date.now(), false);
+    await expect(
+      resumeDagRun(store, runId, {
+        accounts,
+        adapters: new AdapterRegistry([new MockProviderAdapter()]),
+        nowMs: () => NOW,
+        force: true,
+      }),
+    ).rejects.toThrow(/this process/);
+  });
+
+  it("parses Linux /proc start times", () => {
+    const pidStat =
+      "1234 (node (worker) x) S 1 1234 1234 0 -1 4194560 100 0 0 0 5 2 0 0 20 0 11 0 4321 1000 50";
+    const procStat = "cpu  1 2 3\nbtime 1765000000\nprocesses 99\n";
+    expect(parseProcStartMs(pidStat, procStat)).toBe(1_765_000_000_000 + 43_210);
+    expect(parseProcStartMs("garbage", procStat)).toBeNull();
+    expect(parseProcStartMs(pidStat, "cpu 1\n")).toBeNull();
+  });
+});

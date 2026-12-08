@@ -576,6 +576,10 @@ export function parsePsElapsedSeconds(text: string): number | null {
  */
 function processStartTimeMs(pid: number): number | null {
   if (process.platform === "win32" || !Number.isInteger(pid) || pid <= 0) return null;
+  if (process.platform === "linux") {
+    const fromProc = linuxProcStartMs(pid);
+    if (fromProc !== null) return fromProc;
+  }
   const nowMs = Date.now();
   const res = spawnSync(
     fs.existsSync("/bin/ps") ? "/bin/ps" : "ps",
@@ -591,14 +595,50 @@ function processStartTimeMs(pid: number): number | null {
   return elapsedSec === null ? null : nowMs - elapsedSec * 1_000;
 }
 
-let cachedOwnStartMs: number | null | undefined;
+/**
+ * Computes a Linux process's start time from `/proc/<pid>/stat` (field 22, clock ticks since
+ * boot; USER_HZ is 100 on Linux) and the boot time in `/proc/stat` (`btime`, whole seconds,
+ * truncated, so the result is at most 1s early and never late). Null if unparseable.
+ */
+export function parseProcStartMs(pidStatText: string, procStatText: string): number | null {
+  const close = pidStatText.lastIndexOf(")");
+  if (close < 0) return null;
+  // Fields after "(comm)" start at field 3 (state); starttime is field 22.
+  const fields = pidStatText
+    .slice(close + 2)
+    .trim()
+    .split(/\s+/);
+  const startTicks = Number(fields[19]);
+  const btimeLine = procStatText.split("\n").find((line) => line.startsWith("btime "));
+  const btimeSec = Number(btimeLine?.slice("btime ".length).trim());
+  if (!Number.isSafeInteger(startTicks) || startTicks < 0) return null;
+  if (!Number.isSafeInteger(btimeSec) || btimeSec <= 0) return null;
+  return btimeSec * 1_000 + startTicks * 10;
+}
+
+/** Linux only: start time from /proc, so recovery works in images without `ps`. */
+function linuxProcStartMs(pid: number): number | null {
+  try {
+    return parseProcStartMs(
+      fs.readFileSync(`/proc/${pid}/stat`, "utf8"),
+      fs.readFileSync("/proc/stat", "utf8"),
+    );
+  } catch {
+    return null;
+  }
+}
+
+let cachedOwnStartMs: number | undefined;
 
 /**
- * This process's start time, measured like any other PID's (`ps -o etime=`, whose clock keeps
- * counting across system suspend, unlike `process.uptime()` on Linux). Null if unknown.
+ * This process's start time, measured like any other PID's (/proc on Linux, else `ps -o
+ * etime=`, both of which keep counting across system suspend), falling back to
+ * `process.uptime()` (process-wide, also in worker threads) when neither is available.
  */
-function ownProcessStartMs(): number | null {
-  if (cachedOwnStartMs === undefined) cachedOwnStartMs = processStartTimeMs(process.pid);
+function ownProcessStartMs(): number {
+  if (cachedOwnStartMs === undefined) {
+    cachedOwnStartMs = processStartTimeMs(process.pid) ?? Date.now() - process.uptime() * 1_000;
+  }
   return cachedOwnStartMs;
 }
 
@@ -621,12 +661,6 @@ function pidReuseVerdict(
     // written before this process started. A record written after this process started came
     // from inside this process (another worker thread or module copy) and may be live.
     const ownStartMs = ownProcessStartMs();
-    if (ownStartMs === null) {
-      return {
-        reused: false,
-        reason: `the record carries this process's PID (${pid}) and this process's start time could not be determined (is \`ps\` installed?)`,
-      };
-    }
     if (Number.isFinite(recordedAtMs) && recordedAtMs < ownStartMs - PID_REUSE_MARGIN_MS) {
       return { reused: true };
     }
@@ -661,10 +695,14 @@ function pidReuseVerdict(
  */
 function takeOverReusedRunLock(store: HeadraceStore, runId: string): void {
   let refusal: string | undefined;
+  let heldHere = false;
   try {
     reclaimVaultLockIf(store.locksDir, `dag-run-${runId}`, (record) => {
       const verdict = pidReuseVerdict(record.pid, record.acquiredAtMs);
-      if (!verdict.reused) refusal = verdict.reason;
+      if (!verdict.reused) {
+        refusal = verdict.reason;
+        heldHere = record.pid === process.pid;
+      }
       return verdict.reused;
     });
   } catch (err) {
@@ -674,7 +712,9 @@ function takeOverReusedRunLock(store: HeadraceStore, runId: string): void {
   }
   if (refusal) {
     throw new Error(
-      `DAG run '${runId}' is held by a live process (${refusal}); refusing --force. Stop that process first.`,
+      heldHere
+        ? `DAG run '${runId}' may still be executing in this process (${refusal}); refusing --force.`
+        : `DAG run '${runId}' is held by a live process (${refusal}); refusing --force. Stop that process first.`,
     );
   }
 }
