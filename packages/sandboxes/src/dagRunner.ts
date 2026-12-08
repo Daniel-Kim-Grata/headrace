@@ -610,18 +610,24 @@ type PidReuseVerdict = { reused: true } | { reused: false; reason: string };
  * not running the run), or its current process started after the record. An unknown start time
  * is "not proven", so `--force` fails closed.
  */
-function pidReuseVerdict(pid: number | undefined, recordedAtMs: number): PidReuseVerdict {
+function pidReuseVerdict(
+  pid: number | undefined,
+  recordedAtMs: number,
+  recordedEvent = "the lock was taken",
+): PidReuseVerdict {
   if (!pid || !Number.isInteger(pid) || pid <= 0) return { reused: true };
   if (pid === process.pid) {
     // A restarted container can hand this process the PID of a crashed one; that record was
     // written before this process started. A record written after this process started came
     // from inside this process (another worker thread or module copy) and may be live.
     const ownStartMs = ownProcessStartMs();
-    if (
-      ownStartMs !== null &&
-      Number.isFinite(recordedAtMs) &&
-      recordedAtMs < ownStartMs - PID_REUSE_MARGIN_MS
-    ) {
+    if (ownStartMs === null) {
+      return {
+        reused: false,
+        reason: `the record carries this process's PID (${pid}) and this process's start time could not be determined (is \`ps\` installed?)`,
+      };
+    }
+    if (Number.isFinite(recordedAtMs) && recordedAtMs < ownStartMs - PID_REUSE_MARGIN_MS) {
       return { reused: true };
     }
     return {
@@ -643,7 +649,7 @@ function pidReuseVerdict(pid: number | undefined, recordedAtMs: number): PidReus
   if (startedAt > recordedAtMs + PID_REUSE_MARGIN_MS) return { reused: true };
   return {
     reused: false,
-    reason: `process ${pid} is alive and has been running since before the lock was taken`,
+    reason: `process ${pid} is alive and has been running since before ${recordedEvent}`,
   };
 }
 
@@ -768,7 +774,7 @@ export async function resumeDagRun(
         if (ownerPid === process.pid) {
           // Same PID as this process: either a restarted container inherited it (the record
           // predates this process) or another thread / module copy here is running it now.
-          const verdict = pidReuseVerdict(ownerPid, ownerSinceMs);
+          const verdict = pidReuseVerdict(ownerPid, ownerSinceMs, "it took the run");
           if (!verdict.reused) {
             throw new Error(
               `DAG run '${runId}' may still be executing in this process (${verdict.reason}); not resuming it twice.`,
@@ -780,7 +786,7 @@ export async function resumeDagRun(
               `DAG run '${runId}' is still running in process ${ownerPid}; not resuming it twice. If that process is gone and its PID was reused, pass --force.`,
             );
           }
-          const verdict = pidReuseVerdict(ownerPid, ownerSinceMs);
+          const verdict = pidReuseVerdict(ownerPid, ownerSinceMs, "it took the run");
           if (!verdict.reused) {
             throw new Error(
               `DAG run '${runId}' is still being executed by a live process (${verdict.reason}); refusing --force.`,
