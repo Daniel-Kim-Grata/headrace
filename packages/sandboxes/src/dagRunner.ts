@@ -569,15 +569,17 @@ export function parsePsElapsedSeconds(text: string): number | null {
  * Start time of a local process in epoch ms, or null if it cannot be determined. Used only to
  * prove that a PID was reused (its current process started after the recorded event).
  *
- * Derived from the process's elapsed run time (`ps -o etime=`) rather than its printed start
+ * On Linux it is read from /proc (see {@link parseProcStartMs}; `self` reads /proc/self, which
+ * is right even when /proc belongs to another PID namespace). Otherwise, or if /proc fails, it
+ * is derived from the process's elapsed run time (`ps -o etime=`) rather than its printed start
  * date, so no time-zone or locale interpretation is involved. `now` is read before `ps` runs and
  * `etime` truncates to whole seconds, so the result is never earlier than the true start minus
  * the spawn latency and never more than 1s later than it.
  */
-function processStartTimeMs(pid: number): number | null {
+function processStartTimeMs(pid: number, opts: { self?: boolean } = {}): number | null {
   if (process.platform === "win32" || !Number.isInteger(pid) || pid <= 0) return null;
   if (process.platform === "linux") {
-    const fromProc = linuxProcStartMs(pid);
+    const fromProc = linuxProcStartMs(opts.self ? "self" : pid);
     if (fromProc !== null) return fromProc;
   }
   const nowMs = Date.now();
@@ -617,12 +619,15 @@ export function parseProcStartMs(pidStatText: string, procStatText: string): num
 }
 
 /** Linux only: start time from /proc, so recovery works in images without `ps`. */
-function linuxProcStartMs(pid: number): number | null {
+function linuxProcStartMs(pid: number | "self"): number | null {
   try {
-    return parseProcStartMs(
+    const startMs = parseProcStartMs(
       fs.readFileSync(`/proc/${pid}/stat`, "utf8"),
       fs.readFileSync("/proc/stat", "utf8"),
     );
+    // A start in the future means the inputs do not match (e.g. a different USER_HZ or a
+    // virtualised btime); refuse rather than report a late start.
+    return startMs !== null && startMs <= Date.now() ? startMs : null;
   } catch {
     return null;
   }
@@ -632,14 +637,19 @@ let cachedOwnStartMs: number | undefined;
 
 /**
  * This process's start time, measured like any other PID's (/proc on Linux, else `ps -o
- * etime=`, both of which keep counting across system suspend), falling back to
- * `process.uptime()` (process-wide, also in worker threads) when neither is available.
+ * etime=`; both keep counting across system suspend). On macOS it falls back to
+ * `process.uptime()`, which is process-wide (also in worker threads) and counts sleep there;
+ * on Linux that clock excludes suspend, so there is no fallback and an unknown start is null.
+ * Only measured values are cached.
  */
-function ownProcessStartMs(): number {
-  if (cachedOwnStartMs === undefined) {
-    cachedOwnStartMs = processStartTimeMs(process.pid) ?? Date.now() - process.uptime() * 1_000;
+function ownProcessStartMs(): number | null {
+  if (cachedOwnStartMs !== undefined) return cachedOwnStartMs;
+  const measured = processStartTimeMs(process.pid, { self: true });
+  if (measured !== null) {
+    cachedOwnStartMs = measured;
+    return measured;
   }
-  return cachedOwnStartMs;
+  return process.platform === "darwin" ? Date.now() - process.uptime() * 1_000 : null;
 }
 
 type PidReuseVerdict = { reused: true } | { reused: false; reason: string };
@@ -661,6 +671,12 @@ function pidReuseVerdict(
     // written before this process started. A record written after this process started came
     // from inside this process (another worker thread or module copy) and may be live.
     const ownStartMs = ownProcessStartMs();
+    if (ownStartMs === null) {
+      return {
+        reused: false,
+        reason: `the record carries this process's PID (${pid}) and this process's start time could not be determined (is /proc or \`ps\` available?)`,
+      };
+    }
     if (Number.isFinite(recordedAtMs) && recordedAtMs < ownStartMs - PID_REUSE_MARGIN_MS) {
       return { reused: true };
     }
