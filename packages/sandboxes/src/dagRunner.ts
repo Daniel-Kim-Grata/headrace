@@ -573,8 +573,9 @@ export function parsePsElapsedSeconds(text: string): number | null {
  * is right even when /proc belongs to another PID namespace). Otherwise, or if /proc fails, it
  * is derived from the process's elapsed run time (`ps -o etime=`) rather than its printed start
  * date, so no time-zone or locale interpretation is involved. `now` is read before `ps` runs and
- * `etime` truncates to whole seconds, so the result is never earlier than the true start minus
- * the spawn latency and never more than 1s later than it.
+ * `etime` truncates to whole seconds, so the `ps` result is never earlier than the true start
+ * minus the spawn latency and never more than 1s later than it; the /proc result is up to 1s
+ * early and never late. Both errors stay inside the 2s reuse margin.
  */
 function processStartTimeMs(pid: number, opts: { self?: boolean } = {}): number | null {
   if (process.platform === "win32" || !Number.isInteger(pid) || pid <= 0) return null;
@@ -735,6 +736,18 @@ function takeOverReusedRunLock(store: HeadraceStore, runId: string): void {
   }
 }
 
+/** PID recorded in a run's lock file, if it can be read. */
+function runLockHolderPid(store: HeadraceStore, runId: string): number | undefined {
+  try {
+    const record = JSON.parse(
+      fs.readFileSync(path.join(store.locksDir, `dag-run-${runId}.lock`), "utf8"),
+    ) as { pid?: unknown } | null;
+    return typeof record?.pid === "number" ? record.pid : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 async function withRunLock<T>(
   store: HeadraceStore,
   runId: string,
@@ -752,6 +765,11 @@ async function withRunLock<T>(
     return await withVaultLock(store.locksDir, `dag-run-${runId}`, fn, RUN_LOCK_OPTIONS);
   } catch (err) {
     if (err instanceof VaultLockTimeoutError) {
+      if (runLockHolderPid(store, runId) === process.pid) {
+        throw new Error(
+          `DAG run '${runId}' is locked under this process's own PID: either another thread or module copy of this process is running it, or a crashed process before a container restart had the same PID. In the latter case 'headrace runs resume ${runId} --force' can take the run over (it refuses if this process may be running it).`,
+        );
+      }
       throw new Error(
         `DAG run '${runId}' is locked by another Headrace process. If that process crashed and its PID now belongs to an unrelated process, 'headrace runs resume ${runId} --force' can take the run over (it refuses while the original process is alive).`,
       );
