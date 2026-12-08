@@ -268,7 +268,7 @@ export async function probeHostCapabilities(): Promise<HostCapabilities> {
     ollama,
   ] = await Promise.all([
     hasBinary("docker"),
-    hasBinary("colima", ["version"]),
+    hasBinary("colima", ["--version"]),
     hasBinary("podman"),
     hasBinary("firecracker"),
     hasBinary("tart"),

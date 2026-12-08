@@ -8,6 +8,8 @@ import {
   type SandboxExecutionResult,
   assertSafeContainerImage,
   assertSafeMountPath,
+  clampDefaultContainerLimits,
+  probeContainerDaemonLimits,
 } from "./container.js";
 import { type VerificationVerdict, writeEvidencePack } from "./evidencePack.js";
 import { resolveSandboxTimeoutMs } from "./timeouts.js";
@@ -242,16 +244,33 @@ export async function runMicroVmVerification(
 ): Promise<SandboxExecutionResult> {
   // Validate before any work so a bad timeout throws consistently across all runners.
   const timeoutMs900 = resolveSandboxTimeoutMs(options.timeoutSec, 900);
-  const timeoutSec = options.timeoutSec ?? 900;
   const instanceName = `headrace-vm-${randomUUID().slice(0, 12)}`;
-  const compiled = buildMicroVmArgs(options, instanceName);
-  const startedAt = Date.now();
+  let compiled = buildMicroVmArgs(options, instanceName);
   const env: NodeJS.ProcessEnv = {
     PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
     HOME: process.env.HOME ?? os.homedir(),
     TMPDIR: process.env.TMPDIR ?? os.tmpdir(),
     ...(process.env.DOCKER_HOST ? { DOCKER_HOST: process.env.DOCKER_HOST } : {}),
   };
+
+  if (
+    options.runtime === "gvisor" &&
+    (options.cpuLimitCores === undefined || options.memoryLimitMb === undefined)
+  ) {
+    const daemonLimits = await probeContainerDaemonLimits(compiled.binary, env, options.signal);
+    if (daemonLimits) {
+      const spec = buildSandboxLaunchSpec("tier2_microvm", {
+        headraceHome: options.headraceHome,
+        timeoutSec: options.timeoutSec,
+      });
+      const clamped = clampDefaultContainerLimits(spec, options, daemonLimits, 256);
+      if (clamped.cpuLimitCores !== undefined || clamped.memoryLimitMb !== undefined) {
+        compiled = buildMicroVmArgs({ ...options, ...clamped }, instanceName);
+      }
+    }
+  }
+
+  const startedAt = Date.now();
 
   let exitCode: number | null = null;
   let stdout = "";

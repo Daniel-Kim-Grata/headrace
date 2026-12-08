@@ -300,6 +300,31 @@ export class ClaudeCliAdapter implements ProviderAdapter {
         timeoutMs,
       });
 
+      if (proc.aborted) {
+        return { ok: false, error: "Claude auth status probe aborted." };
+      }
+      if (proc.timedOut) {
+        return { ok: false, error: `Claude auth status probe timed out after ${timeoutMs}ms.` };
+      }
+
+      const trimmedStdout = proc.stdout.trim();
+      let parsed: Record<string, unknown> | null = null;
+      if (trimmedStdout) {
+        try {
+          const obj = JSON.parse(trimmedStdout);
+          if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+            parsed = obj as Record<string, unknown>;
+          }
+        } catch {
+          // Non-JSON stdout is handled below based on exit code.
+        }
+      }
+
+      // Real `claude auth status --json` exits with code 1 while emitting `{"loggedIn": false}` on stdout.
+      if (parsed && parsed.loggedIn === false) {
+        return { ok: false, error: "Claude account is signed out; run login for this vault." };
+      }
+
       if (proc.exitCode !== 0) {
         return {
           ok: false,
@@ -307,12 +332,8 @@ export class ClaudeCliAdapter implements ProviderAdapter {
         };
       }
 
-      const parsed = JSON.parse(proc.stdout.trim() || "{}") as Record<string, unknown>;
-      if (parsed.loggedIn === false) {
-        return { ok: false, error: "Claude account is signed out; run login for this vault." };
-      }
-
-      const quota = parseCliQuotaPayload("anthropic", parsed);
+      const payload = parsed ?? (JSON.parse(trimmedStdout || "{}") as Record<string, unknown>);
+      const quota = parseCliQuotaPayload("anthropic", payload);
       return { ok: true, quota };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };

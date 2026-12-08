@@ -201,5 +201,21 @@ describe("Isolated-vault Codex, Claude, and Gemini CLI adapters", () => {
       messages: [{ role: "user", content: "x".repeat(160_000) }],
     });
     expect(bigRes.ok).toBe(false);
+
+    // Real `claude auth status --json` exits with code 1 while emitting {"loggedIn": false} on stdout.
+    const signedOutClaude = path.join(tmpDir, "signed-out-claude.mjs");
+    writeExecutable(
+      signedOutClaude,
+      'console.log(JSON.stringify({ loggedIn: false, authMethod: "none" })); process.exit(1);',
+    );
+    const signedOutAdapter = new ClaudeCliAdapter({
+      binary: signedOutClaude,
+      headraceHome: homeDir,
+    });
+    const signedOutProbe = await signedOutAdapter.probeQuota(claudeAcc);
+    expect(signedOutProbe.ok).toBe(false);
+    if (!signedOutProbe.ok) {
+      expect(signedOutProbe.error).toMatch(/signed out/i);
+    }
   });
 });

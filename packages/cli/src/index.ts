@@ -125,6 +125,8 @@ const VALUE_FLAGS = new Set([
   "tier",
   "image",
   "runtime",
+  "cpus",
+  "memory",
   "cwd",
   "heldout",
   "commit",
@@ -333,8 +335,8 @@ Usage:
       Inspect persisted DAG runs and resume runs paused at SHA-256 human approval gates.
 
   headrace verify [--tier 0|1|2|3|4|5] [--cwd <dir>] [--image <oci-image>] [--runtime gvisor|tart|firecracker]
-                  [--heldout <dir>] [--base-url <url>] [--platform ios|android] [--device <id>]
-                  [--flow <path>] [--video <path>] [--fps <n>] [--commit <sha>] [--home <dir>] [--json] -- <command...>
+                  [--cpus <n>] [--memory <mb>] [--heldout <dir>] [--base-url <url>] [--platform ios|android]
+                  [--device <id>] [--flow <path>] [--video <path>] [--fps <n>] [--commit <sha>] [--home <dir>] [--json] -- <command...>
       Run a Tier 0-5 verification check and emit a SHA-256 verified QA Evidence Pack.
 
   headrace savings [--home <dir>] [--json]
@@ -1081,6 +1083,37 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       return 1;
     }
 
+    let cpuLimitCores: number | undefined;
+    if (flags.cpus !== undefined) {
+      if (tier !== "1" && tier !== "2") {
+        io.stderr("Flag '--cpus' is only supported for '--tier 1' and '--tier 2'.");
+        return 1;
+      }
+      const parsedCpus = Number(flags.cpus);
+      if (!Number.isFinite(parsedCpus) || parsedCpus <= 0) {
+        io.stderr(`Invalid '--cpus' value '${String(flags.cpus)}': expected a positive number.`);
+        return 1;
+      }
+      cpuLimitCores = parsedCpus;
+    }
+
+    let memoryLimitMb: number | undefined;
+    if (flags.memory !== undefined) {
+      if (tier !== "1" && tier !== "2") {
+        io.stderr("Flag '--memory' is only supported for '--tier 1' and '--tier 2'.");
+        return 1;
+      }
+      const minMem = tier === "2" ? 256 : 64;
+      const parsedMem = Number(flags.memory);
+      if (!Number.isFinite(parsedMem) || parsedMem < minMem) {
+        io.stderr(
+          `Invalid '--memory' value '${String(flags.memory)}': expected a number >= ${minMem} (MiB).`,
+        );
+        return 1;
+      }
+      memoryLimitMb = parsedMem;
+    }
+
     try {
       let result: Awaited<ReturnType<typeof runWorktreeCheck>>;
       if (tier === "0") {
@@ -1096,6 +1129,8 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           checkoutDir: cwd,
           heldOutDir: typeof flags.heldout === "string" ? flags.heldout : undefined,
           command: checkCmd,
+          cpuLimitCores,
+          memoryLimitMb,
           commitSha,
           headraceHome: homeOverride,
         });
@@ -1111,6 +1146,8 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           checkoutDir: cwd,
           heldOutDir: typeof flags.heldout === "string" ? flags.heldout : undefined,
           command: checkCmd,
+          cpuLimitCores,
+          memoryLimitMb,
           commitSha,
           headraceHome: homeOverride,
         });

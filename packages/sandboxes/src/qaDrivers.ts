@@ -8,46 +8,265 @@ import { resolveSandboxTimeoutMs } from "./timeouts.js";
 
 const VALID_PLAYWRIGHT_PROJECTS = new Set(["chromium", "firefox", "webkit"]);
 const PROTOCOL_PREFIX_REGEX = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
-const MAX_COLLECTED_ARTIFACTS = 12;
+const MAX_COLLECTED_ARTIFACTS = 16;
 const MAX_ARTIFACT_FILE_BYTES = 8 * 1024 * 1024; // 8 MiB per artifact
+const MAX_TOTAL_ARTIFACT_BYTES = 32 * 1024 * 1024; // 32 MiB total per Evidence Pack
+const MAX_ARTIFACT_DEPTH = 4;
+const MAX_VISITED_DIRS = 64;
+
+function normalizePathForCompare(p: string): string {
+  return process.platform === "darwin" || process.platform === "win32" ? p.toLowerCase() : p;
+}
+
+function isStrictChildPath(parentDir: string, targetPath: string): boolean {
+  const normParent = normalizePathForCompare(parentDir);
+  const normTarget = normalizePathForCompare(targetPath);
+  const prefix = normParent.endsWith(path.sep) ? normParent : `${normParent}${path.sep}`;
+  return normTarget.startsWith(prefix);
+}
+
+/**
+ * Resolves a project-local `node_modules/.bin/playwright` executable by walking up from `cwd`
+ * (bounded to 16 parent directories, never traversing above `$HOME` unless `cwd === $HOME` and
+ * never checking `/node_modules`). Verifies the resolved realpath stays inside that directory's
+ * `node_modules` tree so npm/yarn/pnpm symlinks work while symlink escapes are rejected.
+ */
+export function resolveLocalPlaywrightBinary(
+  cwd?: string,
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
+  const startDir = path.resolve(cwd ?? process.cwd());
+  const homeDir = path.resolve(os.homedir());
+  const normStart = normalizePathForCompare(startDir);
+  const normHome = normalizePathForCompare(homeDir);
+  const binName = platform === "win32" ? "playwright.cmd" : "playwright";
+
+  let current = startDir;
+  for (let depth = 0; depth < 16; depth += 1) {
+    const root = path.parse(current).root;
+    if (current === root) break;
+    const normCurrent = normalizePathForCompare(current);
+    if (normCurrent === normHome && normCurrent !== normStart) break;
+
+    const nodeModulesDir = path.join(current, "node_modules");
+    const candidate = path.join(nodeModulesDir, ".bin", binName);
+    try {
+      const st = fs.statSync(candidate);
+      const executable = platform === "win32" || (st.mode & 0o111) !== 0;
+      if (st.isFile() && executable) {
+        const realNodeModules = fs.realpathSync.native(nodeModulesDir);
+        const realCandidate = fs.realpathSync.native(candidate);
+        if (isStrictChildPath(realNodeModules, realCandidate)) {
+          return candidate;
+        }
+      }
+    } catch {
+      // Missing or inaccessible candidate; continue walking up.
+    }
+
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+
+  return undefined;
+}
+
+function isSafeArtifactSegment(name: string): boolean {
+  return (
+    name.length > 0 &&
+    name !== "." &&
+    name !== ".." &&
+    !name.includes("/") &&
+    !name.includes("\\") &&
+    !name.includes("\0")
+  );
+}
+
+function entryPriority(entry: fs.Dirent): number {
+  const hidden = entry.name.startsWith(".");
+  if (!hidden && entry.isFile()) return 0;
+  if (!hidden && entry.isDirectory()) return 1;
+  return 2;
+}
 
 function collectOutputArtifacts(
   outputDir: string,
 ): Array<{ relativePath: string; content: Buffer }> {
   const artifacts: Array<{ relativePath: string; content: Buffer }> = [];
-  let entries: fs.Dirent[];
+  const seenRelPaths = new Set<string>();
+  let totalBytes = 0;
+  let visitedDirs = 0;
+
+  const visitDir = (dirPath: string, relSegments: string[], depth: number): void => {
+    if (
+      artifacts.length >= MAX_COLLECTED_ARTIFACTS ||
+      depth > MAX_ARTIFACT_DEPTH ||
+      visitedDirs >= MAX_VISITED_DIRS
+    ) {
+      return;
+    }
+
+    let entries: fs.Dirent[];
+    try {
+      const dirStat = fs.lstatSync(dirPath);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return;
+      visitedDirs += 1;
+      entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    entries.sort((a, b) => {
+      const pDiff = entryPriority(a) - entryPriority(b);
+      return pDiff !== 0 ? pDiff : a.name.localeCompare(b.name);
+    });
+
+    for (const entry of entries) {
+      if (artifacts.length >= MAX_COLLECTED_ARTIFACTS) break;
+      if (entry.isSymbolicLink() || !isSafeArtifactSegment(entry.name)) continue;
+
+      const full = path.join(dirPath, entry.name);
+      if (entry.isDirectory()) {
+        visitDir(full, [...relSegments, entry.name], depth + 1);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+
+      try {
+        const fd = fs.openSync(full, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+        try {
+          const st = fs.fstatSync(fd);
+          if (
+            !st.isFile() ||
+            st.size === 0 ||
+            st.size > MAX_ARTIFACT_FILE_BYTES ||
+            totalBytes + st.size > MAX_TOTAL_ARTIFACT_BYTES
+          ) {
+            continue;
+          }
+          const buf = Buffer.alloc(st.size);
+          const bytesRead = fs.readSync(fd, buf, 0, st.size, 0);
+          if (bytesRead <= 0) continue;
+          const relPath =
+            relSegments.length === 0 &&
+            (entry.name === "manifest.json" || entry.name === "console.ndjson")
+              ? `artifacts/${entry.name}`
+              : [...relSegments, entry.name].join("/");
+          if (seenRelPaths.has(relPath)) continue;
+          seenRelPaths.add(relPath);
+          totalBytes += bytesRead;
+          artifacts.push({ relativePath: relPath, content: buf.subarray(0, bytesRead) });
+        } finally {
+          fs.closeSync(fd);
+        }
+      } catch {
+        // Skip unreadable artifacts cleanly.
+      }
+    }
+  };
+
+  visitDir(outputDir, [], 0);
+  return artifacts;
+}
+
+const PLAYWRIGHT_INFRA_PATTERNS = [
+  "executable doesn't exist",
+  "browsertype.launch",
+  "unknown command 'test'",
+  "cannot find package '@playwright/test'",
+  "cannot find module '@playwright/test'",
+  "cannot find package 'playwright/test'",
+  "cannot find module 'playwright/test'",
+];
+
+function extractPlaywrightJsonErrorMessages(stdout: string): string[] {
+  const trimmed = stdout.trimStart();
+  if (!trimmed.startsWith("{")) return [];
+  let parsed: unknown;
   try {
-    const dirStat = fs.lstatSync(outputDir);
-    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return [];
-    entries = fs.readdirSync(outputDir, { withFileTypes: true });
+    parsed = JSON.parse(trimmed);
   } catch {
     return [];
   }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return [];
 
-  for (const entry of entries) {
-    if (artifacts.length >= MAX_COLLECTED_ARTIFACTS) break;
-    if (entry.isSymbolicLink() || !entry.isFile()) continue;
-    const full = path.join(outputDir, entry.name);
-    try {
-      const fd = fs.openSync(full, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
-      try {
-        const st = fs.fstatSync(fd);
-        if (!st.isFile() || st.size === 0 || st.size > MAX_ARTIFACT_FILE_BYTES) continue;
-        const buf = Buffer.alloc(st.size);
-        const bytesRead = fs.readSync(fd, buf, 0, st.size, 0);
-        const relPath =
-          entry.name === "manifest.json" || entry.name === "console.ndjson"
-            ? `artifacts/${entry.name}`
-            : entry.name;
-        artifacts.push({ relativePath: relPath, content: buf.subarray(0, bytesRead) });
-      } finally {
-        fs.closeSync(fd);
+  const messages: string[] = [];
+  const root = parsed as Record<string, unknown>;
+  if (Array.isArray(root.errors)) {
+    for (const err of root.errors) {
+      if (
+        err &&
+        typeof err === "object" &&
+        typeof (err as { message?: unknown }).message === "string"
+      ) {
+        messages.push((err as { message: string }).message);
       }
-    } catch {
-      // Skip unreadable artifacts cleanly.
     }
   }
-  return artifacts;
+
+  const visitSuites = (suites: unknown, depth: number): void => {
+    if (!Array.isArray(suites) || depth > 16 || messages.length >= 64) return;
+    for (const suite of suites) {
+      if (!suite || typeof suite !== "object") continue;
+      const s = suite as Record<string, unknown>;
+      if (Array.isArray(s.specs)) {
+        for (const spec of s.specs) {
+          if (!spec || typeof spec !== "object") continue;
+          const tests = (spec as Record<string, unknown>).tests;
+          if (!Array.isArray(tests)) continue;
+          for (const test of tests) {
+            if (!test || typeof test !== "object") continue;
+            const results = (test as Record<string, unknown>).results;
+            if (!Array.isArray(results)) continue;
+            for (const res of results) {
+              if (!res || typeof res !== "object") continue;
+              const r = res as Record<string, unknown>;
+              const err = r.error as { message?: unknown } | undefined;
+              if (err && typeof err.message === "string") {
+                messages.push(err.message);
+              }
+              if (Array.isArray(r.errors)) {
+                for (const item of r.errors) {
+                  if (
+                    item &&
+                    typeof item === "object" &&
+                    typeof (item as { message?: unknown }).message === "string"
+                  ) {
+                    messages.push((item as { message: string }).message);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      if (Array.isArray(s.suites)) {
+        visitSuites(s.suites, depth + 1);
+      }
+    }
+  };
+
+  visitSuites(root.suites, 0);
+  return messages;
+}
+
+export function isPlaywrightInfraError(stderr: string, stdout: string): boolean {
+  const lowerStderr = stderr.toLowerCase();
+  if (
+    lowerStderr.includes("enoent") ||
+    PLAYWRIGHT_INFRA_PATTERNS.some((pattern) => lowerStderr.includes(pattern))
+  ) {
+    return true;
+  }
+  const jsonErrors = extractPlaywrightJsonErrorMessages(stdout);
+  for (const msg of jsonErrors) {
+    const lower = msg.toLowerCase();
+    if (PLAYWRIGHT_INFRA_PATTERNS.some((pattern) => lower.includes(pattern))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -258,7 +477,8 @@ export async function runPlaywrightQa(
     persona: options.persona,
     project: options.project,
   });
-  const binary = options.binary ?? plan.command[0] ?? "playwright";
+  const binary =
+    options.binary ?? resolveLocalPlaywrightBinary(options.cwd) ?? plan.command[0] ?? "playwright";
   const args = plan.command.slice(1);
   const startedAt = Date.now();
   let exitCode: number | null = null;
@@ -279,15 +499,10 @@ export async function runPlaywrightQa(
       exitCode = proc.exitCode;
       stdout = proc.stdout;
       stderr = proc.stderr;
-      const lower = stderr.toLowerCase();
       if (proc.timedOut) verdict = "timed_out";
       else if (proc.aborted) verdict = "infra_error";
       else if (proc.exitCode === 0) verdict = "passed";
-      else if (
-        lower.includes("executable doesn't exist") ||
-        lower.includes("enoent") ||
-        lower.includes("browsertype.launch")
-      ) {
+      else if (isPlaywrightInfraError(stderr, stdout)) {
         verdict = "infra_error";
       } else {
         verdict = "failed";
