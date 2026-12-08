@@ -82,10 +82,11 @@ describe("Recovery paths", () => {
     return child as ChildProcess & { pid: number };
   }
 
-  /** Runs `fn` with `process.env.TZ` set to `tz`, restoring it afterwards. */
-  async function withTimeZone<T>(tz: string, fn: () => Promise<T>): Promise<T> {
+  /** Runs `fn` with `process.env.TZ` set to `tz` (unset when undefined), restoring it after. */
+  async function withTimeZone<T>(tz: string | undefined, fn: () => Promise<T>): Promise<T> {
     const previous = process.env.TZ;
-    process.env.TZ = tz;
+    if (tz === undefined) Reflect.deleteProperty(process.env, "TZ");
+    else process.env.TZ = tz;
     try {
       return await fn();
     } finally {
@@ -134,7 +135,7 @@ describe("Recovery paths", () => {
             nowMs: () => NOW,
             force: true,
           });
-        await expect(tz ? withTimeZone(tz, attempt) : attempt()).rejects.toThrow(/live process/);
+        await expect(withTimeZone(tz, attempt)).rejects.toThrow(/live process/);
         expect(adapter.callLog).toHaveLength(0);
         // The genuine owner's lock is left in place.
         expect(fs.existsSync(lockPathOf(store, runId))).toBe(true);
@@ -226,6 +227,18 @@ describe("Recovery paths", () => {
   it("lets --force take over a lock with this PID written before this process started", async () => {
     const beforeStart = Date.now() - process.uptime() * 1_000 - 60_000;
     const { store, accounts, runId } = await setupCrashedRun(process.pid, beforeStart);
+    const resumed = await resumeDagRun(store, runId, {
+      accounts,
+      adapters: new AdapterRegistry([new MockProviderAdapter()]),
+      nowMs: () => NOW,
+      force: true,
+    });
+    expect(resumed.status).toBe("completed");
+    expect(fs.existsSync(lockPathOf(store, runId))).toBe(false);
+  });
+
+  it("lets --force take over a lock whose holder PID is dead", async () => {
+    const { store, accounts, runId } = await setupCrashedRun(999_999_999, Date.now());
     const resumed = await resumeDagRun(store, runId, {
       accounts,
       adapters: new AdapterRegistry([new MockProviderAdapter()]),
