@@ -15,6 +15,8 @@ export interface VaultLockOptions {
 export class VaultLockTimeoutError extends Error {
   readonly accountId: string;
   readonly timeoutMs: number;
+  /** Why the lock could not be taken, when that is known beyond "someone holds it". */
+  readonly detail?: string;
 
   constructor(accountId: string, timeoutMs: number, detail?: string) {
     super(
@@ -23,6 +25,7 @@ export class VaultLockTimeoutError extends Error {
     this.name = "VaultLockTimeoutError";
     this.accountId = accountId;
     this.timeoutMs = timeoutMs;
+    if (detail) this.detail = detail;
   }
 }
 
@@ -208,6 +211,11 @@ function withReclaimGuard<T>(
       const stat = fs.lstatSync(guardPath);
       if (!stat.isSymbolicLink() && Date.now() - stat.mtimeMs >= RECLAIM_GUARD_STALE_MS) {
         const recheck = fs.lstatSync(guardPath);
+        if (recheck.isDirectory()) {
+          throw new Error(
+            `Lock guard path ${guardPath} is a directory, not a guard file; remove it and retry.`,
+          );
+        }
         if (!recheck.isSymbolicLink() && recheck.ino === stat.ino) {
           fs.unlinkSync(guardPath);
         }

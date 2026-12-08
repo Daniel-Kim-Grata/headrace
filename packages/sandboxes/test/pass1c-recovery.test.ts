@@ -309,6 +309,27 @@ describe("Recovery paths", () => {
     20_000,
   );
 
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "says when a run lock exists but cannot be opened, instead of suggesting --force",
+    async () => {
+      const { store, accounts, runId } = await setupCrashedRun(999_999_999, Date.now());
+      const lockPath = lockPathOf(store, runId);
+      fs.chmodSync(lockPath, 0o000);
+      try {
+        await expect(
+          resumeDagRun(store, runId, {
+            accounts,
+            adapters: new AdapterRegistry([new MockProviderAdapter()]),
+            nowMs: () => NOW,
+          }),
+        ).rejects.toThrow(/cannot take its run lock: .*cannot be opened \(EACCES\)/);
+      } finally {
+        fs.chmodSync(lockPath, 0o600);
+      }
+    },
+    20_000,
+  );
+
   it("lets --force recover a run whose lock file is unreadable, like a plain resume", async () => {
     const { store, accounts, runId } = await setupCrashedRun(999_999_999, Date.now() - 30_000);
     const lockPath = lockPathOf(store, runId);

@@ -780,6 +780,10 @@ async function withRunLock<T>(
     return await withVaultLock(store.locksDir, `dag-run-${runId}`, fn, RUN_LOCK_OPTIONS);
   } catch (err) {
     if (err instanceof VaultLockTimeoutError) {
+      if (err.detail) {
+        // The lock file exists but cannot be read; neither waiting nor --force can help.
+        throw new Error(`DAG run '${runId}' cannot take its run lock: ${err.detail}`);
+      }
       if (runLockHolderPid(store, runId) === process.pid) {
         const remedy =
           ownProcessStartMs() === null

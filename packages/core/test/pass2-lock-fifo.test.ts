@@ -40,7 +40,12 @@ describe("vault lock files that are not regular files", () => {
       // timeout can interrupt, so exercise the lock in a child process with a hard timeout.
       const script = `
         const { reclaimVaultLockIf, withVaultLock } = await import(${JSON.stringify(
-          new URL("../dist/vaultLock.js", import.meta.url).href,
+          // vaultLock.ts only imports Node builtins, so run the source itself where Node can
+          // strip types; otherwise fall back to the build output (npm run build first).
+          new URL(
+            process.features.typescript ? "../src/vaultLock.ts" : "../dist/vaultLock.js",
+            import.meta.url,
+          ).href,
         )});
         const dir = ${JSON.stringify(lockDir)};
         if (reclaimVaultLockIf(dir, "acct", () => true) !== "unreadable") process.exit(2);
@@ -123,4 +128,17 @@ describe("vault lock files that are not regular files", () => {
       expect(fs.existsSync(holder.lockPath)).toBe(false);
     },
   );
+
+  it("names a directory at the guard path instead of failing with a raw unlink error", async () => {
+    const lockDir = lockDirWith((lockPath) => {
+      const record = { pid: 999_999_999, ownerToken: "dead", acquiredAtMs: Date.now() - 60_000 };
+      fs.writeFileSync(lockPath, `${JSON.stringify(record)}\n`);
+      fs.mkdirSync(`${lockPath}.guard`);
+      const old = new Date(Date.now() - 60_000);
+      fs.utimesSync(`${lockPath}.guard`, old, old);
+    });
+    await expect(
+      withVaultLock(lockDir, "acct", async () => "ran", { timeoutMs: 2_000 }),
+    ).rejects.toThrow(/guard path .* is a directory/);
+  });
 });
