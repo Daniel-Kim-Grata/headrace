@@ -81,7 +81,9 @@ function assertNotSymlink(targetPath: string): void {
   try {
     const stat = fs.lstatSync(targetPath);
     if (stat.isSymbolicLink()) {
-      throw new Error(`Refusing to acquire lock through symlinked path: ${targetPath}`);
+      throw new Error(
+        `Refusing to acquire lock through symlinked path: ${targetPath}; remove the symlink and retry.`,
+      );
     }
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
@@ -462,8 +464,8 @@ export function peekVaultLockRecord(
   lockDir: string,
   accountId: string,
 ): VaultLockRecord | undefined {
-  const lockPath = path.join(lockDir, `${sanitizeAccountId(accountId)}.lock`);
   try {
+    const lockPath = path.join(lockDir, `${sanitizeAccountId(accountId)}.lock`);
     return readLockRecord(lockPath).record ?? undefined;
   } catch {
     return undefined;
