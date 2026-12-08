@@ -591,6 +591,17 @@ function processStartTimeMs(pid: number): number | null {
   return elapsedSec === null ? null : nowMs - elapsedSec * 1_000;
 }
 
+let cachedOwnStartMs: number | null | undefined;
+
+/**
+ * This process's start time, measured like any other PID's (`ps -o etime=`, whose clock keeps
+ * counting across system suspend, unlike `process.uptime()` on Linux). Null if unknown.
+ */
+function ownProcessStartMs(): number | null {
+  if (cachedOwnStartMs === undefined) cachedOwnStartMs = processStartTimeMs(process.pid);
+  return cachedOwnStartMs;
+}
+
 type PidReuseVerdict = { reused: true } | { reused: false; reason: string };
 
 /**
@@ -605,8 +616,12 @@ function pidReuseVerdict(pid: number | undefined, recordedAtMs: number): PidReus
     // A restarted container can hand this process the PID of a crashed one; that record was
     // written before this process started. A record written after this process started came
     // from inside this process (another worker thread or module copy) and may be live.
-    const ownStartMs = Date.now() - process.uptime() * 1_000;
-    if (Number.isFinite(recordedAtMs) && recordedAtMs < ownStartMs - PID_REUSE_MARGIN_MS) {
+    const ownStartMs = ownProcessStartMs();
+    if (
+      ownStartMs !== null &&
+      Number.isFinite(recordedAtMs) &&
+      recordedAtMs < ownStartMs - PID_REUSE_MARGIN_MS
+    ) {
       return { reused: true };
     }
     return {
@@ -745,23 +760,33 @@ export async function resumeDagRun(
           `DAG run '${runId}' is waiting for approval; use 'headrace runs approve ${runId} --digest <sha256>'.`,
         );
       }
-      if (
-        existing.status === "running" &&
-        existing.ownerPid !== process.pid &&
-        isLocalPidAlive(existing.ownerPid) &&
-        !(
-          force &&
-          pidReuseVerdict(
-            existing.ownerPid,
-            existing.ownerSinceMs ?? Date.parse(existing.updatedAt),
-          ).reused
-        )
-      ) {
-        throw new Error(
-          force
-            ? `DAG run '${runId}' is still being executed by live process ${existing.ownerPid}; refusing --force.`
-            : `DAG run '${runId}' is still running in process ${existing.ownerPid}; not resuming it twice. If that process is gone and its PID was reused, pass --force.`,
-        );
+      if (existing.status === "running" && existing.ownerPid) {
+        const ownerPid = existing.ownerPid;
+        // `ownerSinceMs` is real wall-clock time; records without it (written by development
+        // builds before it existed) only count as abandoned when their PID is dead.
+        const ownerSinceMs = existing.ownerSinceMs ?? Number.NaN;
+        if (ownerPid === process.pid) {
+          // Same PID as this process: either a restarted container inherited it (the record
+          // predates this process) or another thread / module copy here is running it now.
+          const verdict = pidReuseVerdict(ownerPid, ownerSinceMs);
+          if (!verdict.reused) {
+            throw new Error(
+              `DAG run '${runId}' may still be executing in this process (${verdict.reason}); not resuming it twice.`,
+            );
+          }
+        } else if (isLocalPidAlive(ownerPid)) {
+          if (!force) {
+            throw new Error(
+              `DAG run '${runId}' is still running in process ${ownerPid}; not resuming it twice. If that process is gone and its PID was reused, pass --force.`,
+            );
+          }
+          const verdict = pidReuseVerdict(ownerPid, ownerSinceMs);
+          if (!verdict.reused) {
+            throw new Error(
+              `DAG run '${runId}' is still being executed by a live process (${verdict.reason}); refusing --force.`,
+            );
+          }
+        }
       }
       return executeComposedPlan(existing.plan, {
         ...execOptions,

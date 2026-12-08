@@ -38,7 +38,7 @@ describe("Recovery paths", () => {
   async function setupCrashedRun(
     holderPid: number,
     lockAcquiredAtMs: number,
-    opts: { writeLock?: boolean; updatedAtMs?: number; ownerSinceMs?: number } = {},
+    opts: { writeLock?: boolean; updatedAtMs?: number; ownerSinceMs?: number | null } = {},
   ) {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-force-"));
     const store = new HeadraceStore(tmpDir);
@@ -58,7 +58,10 @@ describe("Recovery paths", () => {
       ...persisted,
       status: "running",
       ownerPid: holderPid,
-      ...(opts.ownerSinceMs !== undefined ? { ownerSinceMs: opts.ownerSinceMs } : {}),
+      // null models a record written before ownerSinceMs existed.
+      ...(opts.ownerSinceMs === null
+        ? {}
+        : { ownerSinceMs: opts.ownerSinceMs ?? lockAcquiredAtMs }),
       updatedAt: new Date(opts.updatedAtMs ?? lockAcquiredAtMs).toISOString(),
       outcomes: persisted.outcomes.slice(0, 1),
     });
@@ -248,6 +251,44 @@ describe("Recovery paths", () => {
     expect(resumed.status).toBe("completed");
     expect(fs.existsSync(lockPathOf(store, runId))).toBe(false);
   });
+
+  it("refuses to resume a lock-free run this process is executing, with or without --force", async () => {
+    const { store, accounts, runId } = await setupCrashedRun(process.pid, Date.now(), {
+      writeLock: false,
+    });
+    for (const force of [false, true]) {
+      const adapter = new MockProviderAdapter();
+      await expect(
+        resumeDagRun(store, runId, {
+          accounts,
+          adapters: new AdapterRegistry([adapter]),
+          nowMs: () => NOW,
+          force,
+        }),
+      ).rejects.toThrow(/this process/);
+      expect(adapter.callLog).toHaveLength(0);
+    }
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "refuses --force on a live PID when the record predates ownerSinceMs",
+    async () => {
+      const reused = startIdleProcess();
+      const { store, accounts, runId } = await setupCrashedRun(reused.pid, Date.now() - 30_000, {
+        writeLock: false,
+        ownerSinceMs: null,
+      });
+      await expect(
+        resumeDagRun(store, runId, {
+          accounts,
+          adapters: new AdapterRegistry([new MockProviderAdapter()]),
+          nowMs: () => NOW,
+          force: true,
+        }),
+      ).rejects.toThrow(/no usable time/);
+    },
+    20_000,
+  );
 
   it("lets --force recover a run whose lock file is unreadable, like a plain resume", async () => {
     const { store, accounts, runId } = await setupCrashedRun(999_999_999, Date.now() - 30_000);
