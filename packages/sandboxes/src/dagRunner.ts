@@ -119,6 +119,7 @@ export async function executeComposedPlan(
   const completedIds = new Set<string>();
   const outputsByNode: Record<string, string> = {};
   const approvedList = [...(options.approvedDigests ?? [])];
+  let observationsPersistFailed = false;
 
   const persistRun = (status: PersistedDagRun["status"]) => {
     if (!options.store) return;
@@ -367,21 +368,33 @@ export async function executeComposedPlan(
               verified,
               obsNowIso,
             );
-            if (options.store) {
+            if (options.store && !observationsPersistFailed) {
               // Merge into fresh on-disk observations under lock so concurrent DAG runs
               // or callers passing empty initial observations never wipe persisted history.
+              // Best effort, like the ledger write: a stage that already completed (and was paid
+              // for) must not fail because the observations lock or file is unavailable.
               const storeRef = options.store;
-              await withVaultLock(storeRef.locksDir, "eval-observations", async () => {
-                const merged = recordEmpiricalOutcome(
-                  storeRef.loadObservations(),
-                  selected.modelId,
-                  liveNode.taskClass,
-                  verified,
-                  obsNowIso,
+              try {
+                await withVaultLock(storeRef.locksDir, "eval-observations", async () => {
+                  const merged = recordEmpiricalOutcome(
+                    storeRef.loadObservations(),
+                    selected.modelId,
+                    liveNode.taskClass,
+                    verified,
+                    obsNowIso,
+                  );
+                  storeRef.saveObservations(merged);
+                  observations = merged;
+                });
+              } catch (err) {
+                // Stop trying for the rest of this run so later stages do not each wait out the
+                // lock timeout again.
+                observationsPersistFailed = true;
+                process.emitWarning(
+                  `Could not persist evaluation observations from stage '${nodeId}' on; this run keeps them in memory only: ${(err as Error).message}`,
+                  { code: "HEADRACE_OBSERVATIONS_NOT_SAVED" },
                 );
-                storeRef.saveObservations(merged);
-                observations = merged;
-              });
+              }
             }
 
             if (!verified) {
@@ -570,9 +583,11 @@ export function parsePsElapsedSeconds(text: string): number | null {
  * Start time of a local process in epoch ms, or null if it cannot be determined. Used only to
  * prove that a PID was reused (its current process started after the recorded event).
  *
- * On Linux it is read from /proc (see {@link parseProcStartMs}; `self` reads /proc/self, which
- * is right even when /proc belongs to another PID namespace). Otherwise, or if /proc fails, it
- * is derived from the process's elapsed run time (`ps -o etime=`) rather than its printed start
+ * On Linux it is read from /proc (see {@link parseProcStartMs}). `self` reads /proc/self, which
+ * is always this process even when /proc belongs to another PID namespace; other PIDs are read
+ * only when /proc is this namespace's, else the result is null (no `ps`, which reads the same
+ * /proc). On other platforms it is derived from the process's elapsed run time (`ps -o etime=`)
+ * rather than its printed start
  * date, so no time-zone or locale interpretation is involved. `now` is read before `ps` runs and
  * `etime` truncates to whole seconds, so the `ps` result is never earlier than the true start
  * minus the spawn latency and never more than 1s later than it; the /proc result is up to 1s
@@ -581,11 +596,11 @@ export function parsePsElapsedSeconds(text: string): number | null {
 function processStartTimeMs(pid: number, opts: { self?: boolean } = {}): number | null {
   if (process.platform === "win32" || !Number.isInteger(pid) || pid <= 0) return null;
   if (process.platform === "linux") {
-    // /proc is trusted only if it is this PID namespace's: /proc/self must resolve to this
-    // process's own PID. A parent namespace's procfs still shows this process, under another
-    // number, and /proc/<pid> there is an unrelated process. `ps` reads the same /proc, so
-    // there is no fallback either.
-    if (!procIsThisPidNamespace()) return null;
+    // /proc/<pid> is trusted only if /proc is this PID namespace's (/proc/self resolves to this
+    // process's own PID): a parent namespace's procfs shows this process under another number,
+    // and /proc/<pid> there is an unrelated process. `ps` reads the same /proc, so there is no
+    // fallback either. /proc/self itself is always this process, so it needs no such check.
+    if (!opts.self && !procIsThisPidNamespace()) return null;
     const fromProc = linuxProcStartMs(opts.self ? "self" : pid);
     // For this process, an unusable /proc/self entry (unparseable, or a start in the future)
     // is not second-guessed with `ps`, which reads the same kernel data: fail closed.
@@ -788,7 +803,9 @@ async function withRunLock<T>(
     }
     return await withVaultLock(store.locksDir, `dag-run-${runId}`, fn, RUN_LOCK_OPTIONS);
   } catch (err) {
-    if (err instanceof VaultLockTimeoutError) {
+    // Only the run's own lock gets run-lock advice; other lock failures (e.g. a stage's
+    // observations lock) pass through unchanged.
+    if (err instanceof VaultLockTimeoutError && err.accountId === `dag-run-${runId}`) {
       if (err.detail) {
         // The lock file exists but cannot be read; neither waiting nor --force can help.
         throw new Error(`DAG run '${runId}' cannot take its run lock: ${err.detail}`);

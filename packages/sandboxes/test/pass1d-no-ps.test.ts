@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -182,17 +183,55 @@ describe("Recovery without ps", () => {
       expect(resumed.status).toBe("completed");
     });
 
-    it("on Linux, distrusts a /proc from another PID namespace (/proc/self is another PID)", async () => {
+    it("on Linux, still reads this process's own start from /proc/self under a foreign /proc", async () => {
+      // /proc/self is always this process, even when /proc is another PID namespace's.
       const { store, accounts, runId } = await crashedRunWithOwnPid(beforeThisProcess(), false);
       const fresh = await pretendLinuxProc(String(process.pid + 1));
-      await expect(
-        fresh.resumeDagRun(store, runId, {
-          accounts,
-          adapters: new AdapterRegistry([new MockProviderAdapter()]),
-          nowMs: () => NOW,
-        }),
-      ).rejects.toThrow(/could not be determined/);
+      const resumed = await fresh.resumeDagRun(store, runId, {
+        accounts,
+        adapters: new AdapterRegistry([new MockProviderAdapter()]),
+        nowMs: () => NOW,
+      });
+      expect(resumed.status).toBe("completed");
     });
+
+    it.skipIf(process.platform === "win32")(
+      "on Linux, never trusts /proc/<pid> from another PID namespace to approve --force",
+      async () => {
+        // A live owner holds the run lock taken 10 minutes ago. The foreign /proc says the
+        // process with that number started 1s ago, which would look like PID reuse if trusted.
+        const owner = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60_000)"], {
+          stdio: "ignore",
+        });
+        try {
+          if (typeof owner.pid !== "number") throw new Error("spawn failed");
+          const { store, accounts, runId, lockPath } = await crashedRunWithOwnPid(
+            Date.now() - 10 * 60_000,
+            true,
+          );
+          const record = store.loadDagRun(runId);
+          if (!record) throw new Error("missing run");
+          store.saveDagRun({ ...record, ownerPid: owner.pid });
+          fs.writeFileSync(
+            lockPath,
+            `${JSON.stringify({ pid: owner.pid, ownerToken: "live", acquiredAtMs: Date.now() - 10 * 60_000 })}\n`,
+            { mode: 0o600 },
+          );
+          const fresh = await pretendLinuxProc(String(process.pid + 1));
+          await expect(
+            fresh.resumeDagRun(store, runId, {
+              accounts,
+              adapters: new AdapterRegistry([new MockProviderAdapter()]),
+              nowMs: () => NOW,
+              force: true,
+            }),
+          ).rejects.toThrow(/start time could not be determined/);
+          expect(fs.existsSync(lockPath)).toBe(true);
+        } finally {
+          owner.kill("SIGKILL");
+        }
+      },
+    );
 
     it("on Linux, never times this process through ps when /proc/self is unreadable", async () => {
       // ps would claim this process started 1s ago, which would make a 10-minute-old record

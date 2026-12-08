@@ -330,6 +330,45 @@ describe("Recovery paths", () => {
     20_000,
   );
 
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "keeps a completed stage when the observations lock cannot be taken",
+    async () => {
+      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-obs-"));
+      const store = new HeadraceStore(tmpDir);
+      fs.mkdirSync(store.locksDir, { recursive: true, mode: 0o700 });
+      const obsLock = path.join(store.locksDir, "eval-observations.lock");
+      fs.writeFileSync(
+        obsLock,
+        `${JSON.stringify({ pid: 999_999_999, ownerToken: "other-user", acquiredAtMs: 0 })}\n`,
+      );
+      fs.chmodSync(obsLock, 0o000);
+      const warnings: string[] = [];
+      const onWarning = (w: Error) => warnings.push(w.message);
+      process.on("warning", onWarning);
+      try {
+        const accounts = createDemoPool(NOW).map((a) => ({ ...a, minPacingMs: 0 }));
+        const plan = composeGoal("Refactor the billing service", accounts, {
+          nowMs: NOW,
+          packId: "backend-cicd",
+        });
+        const report = await startPersistedDagRun(store, plan, {
+          accounts,
+          adapters: new AdapterRegistry([new MockProviderAdapter()]),
+          nowMs: () => NOW,
+        });
+        expect(report.status).toBe("completed");
+        await new Promise((r) => setImmediate(r));
+        expect(warnings.some((w) => /Could not persist evaluation observations/.test(w))).toBe(
+          true,
+        );
+      } finally {
+        process.off("warning", onWarning);
+        fs.chmodSync(obsLock, 0o600);
+      }
+    },
+    30_000,
+  );
+
   it("lets --force recover a run whose lock file is unreadable, like a plain resume", async () => {
     const { store, accounts, runId } = await setupCrashedRun(999_999_999, Date.now() - 30_000);
     const lockPath = lockPathOf(store, runId);
