@@ -162,9 +162,9 @@ export function renderDashboardHtml(): string {
   <header>
     <div class="brand">
       <h1>Headrace</h1>
-      <span>Zero-Spillover AI Subscription Router &amp; Auto-Composer</span>
+      <span>Zero-Spillover AI Subscription Router, Auto-Composer &amp; Hive Memory</span>
     </div>
-    <div class="pill" id="endpoint-pill">OpenAI + Anthropic SSE · MCP /mcp</div>
+    <div class="pill" id="endpoint-pill">v0.4.0 · OpenAI + Anthropic SSE · MCP /mcp · Hive /v1/hive</div>
   </header>
 
   <main>
@@ -252,6 +252,7 @@ export function renderDashboardHtml(): string {
         ["Healthy", String(data.summary.healthyAccounts)],
         ["Urgent Drain Risk", String(data.summary.urgentDrainAccounts.length)],
         ["Throttled / Auth Alert", String(data.summary.throttledAccounts + data.summary.authExpiredAccounts)],
+        ["Hive Blackboard / Mem", data.hive ? data.hive.activeBlackboardCount + " / " + data.hive.activeMemoryCount : "0 / 0"],
         ["Rescued Spillover", savings ? "$" + Number(savings.estimatedRescuedSpilloverUsd || 0).toFixed(2) : "$0.00"],
         ["Est. Avoided PAYG", savings ? "$" + Number(savings.estimatedAvoidedPaygUsd || 0).toFixed(2) : "$0.00"],
       ];

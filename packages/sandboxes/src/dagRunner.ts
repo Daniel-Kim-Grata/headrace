@@ -6,24 +6,51 @@ import type { AdapterExecutionResult, AdapterRegistry } from "@headrace/adapters
 import {
   type AccountRecord,
   AuthBroker,
+  type CompiledContextPacket,
   type ComposedNode,
   type ComposedPlan,
+  type ConsolidationReport,
   type EmpiricalObservation,
+  type HandoffCapsule,
   type HeadraceStore,
+  HiveMemoryStore,
+  type HiveSearchHit,
+  type ModelFamily,
   type PersistedDagRun,
   RequestPacer,
   UNAVAILABLE_HEALTH_STATES,
   VaultLockTimeoutError,
+  assertSafeWorkspaceId,
+  buildHandoffCapsule,
   buildSpilloverLedgerEntry,
+  compileStageContext,
   computeBurstHeadroomScore,
   computeTopologicalDepths,
+  consolidateHiveMemory,
   effectiveHealthState,
+  isIsolatedFromAdversarialReview,
+  lookupModelSpec,
   peekVaultLockRecord,
   reclaimVaultLockIf,
   recordEmpiricalOutcome,
+  redactPotentialSecrets,
   replanRemainingNodes,
+  resolveWorkspaceId,
   withVaultLock,
 } from "@headrace/core";
+
+export type StageCompiledContextMeta = Pick<
+  CompiledContextPacket,
+  | "estimatedTokens"
+  | "tokenBudget"
+  | "includedRecordIds"
+  | "compactedDependencies"
+  | "excludedForIsolationCount"
+  | "excludedForTrustTierCount"
+  | "adversarialIsolationActive"
+> & {
+  zdrTainted?: boolean;
+};
 
 export interface StageExecutionOutcome {
   nodeId: string;
@@ -34,20 +61,38 @@ export interface StageExecutionOutcome {
   output?: string;
   error?: string;
   approvalDigest?: string;
+  compiledContext?: StageCompiledContextMeta;
 }
 
 export interface DagExecutionReport {
   runId: string;
   planId: string;
+  workspaceId?: string;
   status: "completed" | "paused_for_approval" | "failed";
   plan: ComposedPlan;
   outcomes: StageExecutionOutcome[];
   updatedObservations: EmpiricalObservation[];
+  handoffCapsule?: HandoffCapsule;
+  consolidation?: ConsolidationReport;
 }
 
 export interface ExecuteDagOptions {
   /** Optional persistent run ID (defaults to `dag-<random>`). */
   runId?: string;
+  /** Optional repo-scoped Hive workspace ID (derived from `cwd` when omitted). */
+  workspaceId?: string;
+  /** Optional repository directory used to derive `workspaceId` and git staleness checks. */
+  cwd?: string;
+  /** Optional HiveMemoryStore for ContextCompiler retrieval and automatic blackboard capture. */
+  hiveStore?: HiveMemoryStore;
+  /** Override per-stage ContextCompiler token budget. */
+  contextTokenBudget?: number;
+  /** Automatically post stage completions and `failed_attempt` diagnostics to Hive Blackboard (default true when hiveStore/workspaceId is active). */
+  captureToBlackboard?: boolean;
+  /** Generate a structured HandoffCapsule when a stage fails (default true when hiveStore/workspaceId is active). */
+  captureHandoffOnFailure?: boolean;
+  /** Optional post-DAG Hive Memory Consolidation hook ("local" | "spillover" | "auto" | boolean). */
+  consolidateOnComplete?: boolean | "local" | "spillover" | "auto";
   /** Optional HeadraceStore for crash-safe stage-by-stage persistence and ledger recording. */
   store?: HeadraceStore;
   accounts: AccountRecord[];
@@ -113,13 +158,28 @@ export async function executeComposedPlan(
   // start time of whatever process holds `ownerPid` later on.
   const ownerSinceMs = Date.now();
 
+  const resolvedWorkspaceId = options.workspaceId
+    ? assertSafeWorkspaceId(options.workspaceId)
+    : options.cwd
+      ? resolveWorkspaceId(options.cwd)
+      : options.hiveStore
+        ? "default-workspace"
+        : undefined;
+  const hiveStore =
+    options.hiveStore ??
+    (options.store && resolvedWorkspaceId ? new HiveMemoryStore(options.store) : undefined);
+  const captureToBlackboard = options.captureToBlackboard !== false && Boolean(hiveStore);
+  const captureHandoffOnFailure = options.captureHandoffOnFailure !== false && Boolean(hiveStore);
+
   let currentPlan = initialPlan;
   let observations = [...(options.observations ?? options.store?.loadObservations() ?? [])];
   const outcomes: StageExecutionOutcome[] = [];
   const completedIds = new Set<string>();
-  const outputsByNode: Record<string, string> = {};
+  const outputsByNode: Record<string, string> = Object.create(null);
+  const zdrTaintedNodes = new Set<string>();
   const approvedList = [...(options.approvedDigests ?? [])];
   let observationsPersistFailed = false;
+  let hivePersistFailed = false;
 
   const persistRun = (status: PersistedDagRun["status"]) => {
     if (!options.store) return;
@@ -127,6 +187,7 @@ export async function executeComposedPlan(
       schemaVersion: 1,
       runId,
       planId: currentPlan.planId,
+      ...(resolvedWorkspaceId ? { workspaceId: resolvedWorkspaceId } : {}),
       createdAt,
       updatedAt: new Date(nowFn()).toISOString(),
       status,
@@ -137,10 +198,75 @@ export async function executeComposedPlan(
     });
   };
 
+  const recordStageFailureToHive = async (params: {
+    node: ComposedNode;
+    error: string;
+    accountId?: string;
+    modelId?: string;
+    requireZdr?: boolean;
+    atMs: number;
+  }): Promise<HandoffCapsule | undefined> => {
+    if (!hiveStore || !resolvedWorkspaceId) return undefined;
+    const effectiveTrustTier = currentPlan.trustTier ?? "private";
+    const planRequireZdr =
+      params.requireZdr === true ||
+      currentPlan.requireZeroDataRetention === true ||
+      effectiveTrustTier === "regulated";
+    if (captureToBlackboard && !hivePersistFailed) {
+      try {
+        await hiveStore.post(
+          {
+            workspaceId: resolvedWorkspaceId,
+            scope: "blackboard",
+            kind: "failed_attempt",
+            title: `Stage '${params.node.id}' failed (${runId})`.slice(0, 140),
+            summary: redactPotentialSecrets(params.error).slice(0, 1200),
+            tags: ["dag", "failed-stage", params.node.id, params.node.taskClass],
+            trustTier: effectiveTrustTier,
+            requireZeroDataRetention: planRequireZdr,
+            verificationStatus: "verified",
+            provenance: {
+              origin: "dag",
+              runId,
+              stageId: params.node.id,
+              accountId: params.accountId,
+              modelId: params.modelId,
+              modelFamily: params.modelId ? lookupModelSpec(params.modelId).family : undefined,
+            },
+          },
+          params.atMs,
+        );
+      } catch {
+        hivePersistFailed = true;
+      }
+    }
+    if (!captureHandoffOnFailure) return undefined;
+    try {
+      return await buildHandoffCapsule({
+        workspaceId: resolvedWorkspaceId,
+        cwd: options.cwd,
+        fromTool: "dag",
+        sessionId: runId,
+        goalOverride: `${currentPlan.goal} — failed at stage '${params.node.id}': ${redactPotentialSecrets(params.error).slice(0, 140)}`,
+        pool: options.accounts,
+        hiveStore,
+        maxTrustTier: effectiveTrustTier,
+        requireZeroDataRetention: planRequireZdr,
+        recordOnBlackboard: captureToBlackboard && !hivePersistFailed,
+        nowMs: params.atMs,
+      });
+    } catch {
+      return undefined;
+    }
+  };
+
   for (const prev of options.resumeFrom?.outcomes ?? []) {
     if (prev.status === "completed") {
       completedIds.add(prev.nodeId);
       outputsByNode[prev.nodeId] = prev.output ?? "";
+      if (prev.compiledContext?.zdrTainted) {
+        zdrTaintedNodes.add(prev.nodeId);
+      }
       outcomes.push({ ...prev });
     }
   }
@@ -178,6 +304,7 @@ export async function executeComposedPlan(
             return {
               runId,
               planId: currentPlan.planId,
+              ...(resolvedWorkspaceId ? { workspaceId: resolvedWorkspaceId } : {}),
               status: "paused_for_approval",
               plan: currentPlan,
               outcomes,
@@ -186,23 +313,15 @@ export async function executeComposedPlan(
           }
         }
 
-        const depContext = node.dependsOn
-          .map((dep) => `## Output of ${dep}\n${outputsByNode[dep] ?? "(empty)"}`)
-          .join("\n\n");
-
-        const stagePrompt = [
-          `Goal: ${currentPlan.goal}`,
-          `Stage (${node.id}): ${node.title}`,
-          node.description,
-          depContext ? `\nContext from prior stages:\n${depContext}` : "",
-        ]
-          .filter(Boolean)
-          .join("\n");
-
         let succeeded = false;
         let dispatchAttempts = 0;
         let lastError = "No eligible account available.";
+        let lastCompiledMeta: StageCompiledContextMeta | undefined;
+        let lastStageZdrTainted = false;
+        let lastAccountId: string | undefined;
+        let lastModelId: string | undefined;
         const excludedAccountIds: string[] = [];
+        const upstreamZdrTainted = node.dependsOn.some((dep) => zdrTaintedNodes.has(dep));
         const totalModels = options.accounts.reduce(
           (sum, a) => sum + Math.max(1, a.models.length),
           0,
@@ -225,7 +344,9 @@ export async function executeComposedPlan(
               : false;
           const effectiveTrustTier = currentPlan.trustTier ?? "private";
           const requireZdr =
-            currentPlan.requireZeroDataRetention === true || effectiveTrustTier === "regulated";
+            currentPlan.requireZeroDataRetention === true ||
+            effectiveTrustTier === "regulated" ||
+            upstreamZdrTainted;
           const policyViolated = account
             ? (requireZdr && !account.zeroDataRetention) ||
               !account.allowedTrustTiers.includes(effectiveTrustTier)
@@ -243,7 +364,11 @@ export async function executeComposedPlan(
             account.activeTasks >= account.maxConcurrency;
 
           if (needsFreshPlan) {
-            currentPlan = replanRemainingNodes(currentPlan, completedIds, options.accounts, {
+            const planForReplan =
+              requireZdr && !currentPlan.requireZeroDataRetention
+                ? { ...currentPlan, requireZeroDataRetention: true }
+                : currentPlan;
+            currentPlan = replanRemainingNodes(planForReplan, completedIds, options.accounts, {
               nowMs: tickNow,
               observations,
               providerHealthMultipliers: authBroker.getProviderHealthMultipliers(tickNow),
@@ -260,6 +385,116 @@ export async function executeComposedPlan(
             lastError = liveNode?.routing.explanation ?? "No eligible account for stage.";
             break;
           }
+
+          lastAccountId = account.id;
+          lastModelId = selected.modelId;
+
+          let reviewedAuthorFamily: ModelFamily | undefined;
+          let reviewedAuthorAccountId: string | undefined;
+          if (liveNode.crossFamilyReviewOf) {
+            const reviewedOutcome = outcomes.find(
+              (o) => o.nodeId === liveNode.crossFamilyReviewOf && o.status === "completed",
+            );
+            const reviewedPlanNode = currentPlan.nodes.find(
+              (n) => n.id === liveNode?.crossFamilyReviewOf,
+            );
+            reviewedAuthorAccountId =
+              reviewedOutcome?.accountId ?? reviewedPlanNode?.routing.selected?.accountId;
+            if (reviewedOutcome?.modelId) {
+              reviewedAuthorFamily = lookupModelSpec(reviewedOutcome.modelId).family;
+            } else if (reviewedPlanNode?.routing.selected?.family) {
+              reviewedAuthorFamily = reviewedPlanNode.routing.selected.family;
+            }
+          }
+
+          const reviewerFamily = lookupModelSpec(selected.modelId).family;
+          // Sticky ZDR Hive records may ONLY enter a DAG stage when the stage/plan enforces ZDR
+          // end-to-end AND the selected account is ZDR-capable, preventing ZDR taint laundering
+          // into downstream non-ZDR stages or non-ZDR blackboard captures.
+          const allowZdrHiveRecords = requireZdr && account.zeroDataRetention;
+          let hiveHits: HiveSearchHit[] | undefined;
+          let preFilteredIsolationCount = 0;
+          let preFilteredTrustCount = 0;
+          if (hiveStore && resolvedWorkspaceId) {
+            try {
+              const stageRef = liveNode;
+              const reviewerAccId = account.id;
+              hiveHits = hiveStore.query({
+                workspaceId: resolvedWorkspaceId,
+                query: `${currentPlan.goal} ${liveNode.title} ${liveNode.description}`,
+                maxTrustTier: effectiveTrustTier,
+                includeStale: true,
+                includeQuarantined: false,
+                filter: (rec) => {
+                  if (!allowZdrHiveRecords && rec.requireZeroDataRetention === true) {
+                    preFilteredTrustCount += 1;
+                    return false;
+                  }
+                  if (
+                    stageRef.crossFamilyReviewOf &&
+                    isIsolatedFromAdversarialReview(
+                      rec,
+                      stageRef,
+                      runId,
+                      reviewedAuthorFamily,
+                      reviewedAuthorAccountId,
+                      reviewerFamily,
+                      reviewerAccId,
+                    )
+                  ) {
+                    preFilteredIsolationCount += 1;
+                    return false;
+                  }
+                  return true;
+                },
+                limit: 16,
+                nowMs: tickNow,
+              });
+            } catch {
+              hiveHits = undefined;
+            }
+          }
+
+          const compiled = compileStageContext({
+            goal: currentPlan.goal,
+            runId,
+            stage: liveNode,
+            targetModelId: selected.modelId,
+            reviewerAccountId: account.id,
+            trustTier: effectiveTrustTier,
+            accountZeroDataRetention: allowZdrHiveRecords,
+            dependencies: liveNode.dependsOn.map((dep) => {
+              const depOutcome = outcomes.find((o) => o.nodeId === dep && o.status === "completed");
+              return {
+                nodeId: dep,
+                output: Object.hasOwn(outputsByNode, dep)
+                  ? (outputsByNode[dep] ?? "(empty)")
+                  : "(empty)",
+                authorModelId: depOutcome?.modelId,
+                authorFamily: depOutcome?.modelId
+                  ? lookupModelSpec(depOutcome.modelId).family
+                  : undefined,
+              };
+            }),
+            hiveHits,
+            reviewedAuthorFamily,
+            reviewedAuthorAccountId,
+            tokenBudget: options.contextTokenBudget,
+          });
+          const stagePrompt = compiled.prompt;
+          const stageZdrTainted = requireZdr || compiled.includedZeroDataRetentionRecord === true;
+          lastStageZdrTainted = stageZdrTainted;
+          lastCompiledMeta = {
+            estimatedTokens: compiled.estimatedTokens,
+            tokenBudget: compiled.tokenBudget,
+            includedRecordIds: compiled.includedRecordIds,
+            compactedDependencies: compiled.compactedDependencies,
+            excludedForIsolationCount:
+              compiled.excludedForIsolationCount + preFilteredIsolationCount,
+            excludedForTrustTierCount: compiled.excludedForTrustTierCount + preFilteredTrustCount,
+            adversarialIsolationActive: compiled.adversarialIsolationActive,
+            ...(stageZdrTainted ? { zdrTainted: true } : {}),
+          };
 
           account.activeTasks += 1;
           let result: AdapterExecutionResult | null = null;
@@ -321,11 +556,13 @@ export async function executeComposedPlan(
               status: "failed",
               attempts: dispatchAttempts,
               error: lastError,
+              ...(lastCompiledMeta ? { compiledContext: lastCompiledMeta } : {}),
             });
             persistRun("failed");
             return {
               runId,
               planId: currentPlan.planId,
+              ...(resolvedWorkspaceId ? { workspaceId: resolvedWorkspaceId } : {}),
               status: "failed",
               plan: currentPlan,
               outcomes,
@@ -407,19 +644,33 @@ export async function executeComposedPlan(
                 attempts: dispatchAttempts,
                 output: result.response.content,
                 error: lastError,
+                ...(lastCompiledMeta ? { compiledContext: lastCompiledMeta } : {}),
               });
               persistRun("failed");
+              const handoffCapsule = await recordStageFailureToHive({
+                node: liveNode,
+                error: lastError,
+                accountId: account.id,
+                modelId: selected.modelId,
+                requireZdr: stageZdrTainted,
+                atMs: completedNow,
+              });
               return {
                 runId,
                 planId: currentPlan.planId,
+                ...(resolvedWorkspaceId ? { workspaceId: resolvedWorkspaceId } : {}),
                 status: "failed",
                 plan: currentPlan,
                 outcomes,
                 updatedObservations: observations,
+                ...(handoffCapsule ? { handoffCapsule } : {}),
               };
             }
 
             outputsByNode[nodeId] = result.response.content;
+            if (stageZdrTainted) {
+              zdrTaintedNodes.add(nodeId);
+            }
             completedIds.add(nodeId);
             outcomes.push({
               nodeId,
@@ -428,8 +679,41 @@ export async function executeComposedPlan(
               modelId: selected.modelId,
               attempts: dispatchAttempts,
               output: result.response.content,
+              ...(lastCompiledMeta ? { compiledContext: lastCompiledMeta } : {}),
             });
             persistRun("running");
+
+            if (hiveStore && resolvedWorkspaceId && captureToBlackboard && !hivePersistFailed) {
+              try {
+                const recordKind =
+                  liveNode.taskClass === "architecture_planning" ? "interface_contract" : "fact";
+                await hiveStore.post(
+                  {
+                    workspaceId: resolvedWorkspaceId,
+                    scope: "blackboard",
+                    kind: recordKind,
+                    title: `Stage '${liveNode.id}' (${liveNode.title})`.slice(0, 140),
+                    summary: redactPotentialSecrets(result.response.content).slice(0, 1200),
+                    tags: ["dag", liveNode.id, liveNode.taskClass],
+                    trustTier: effectiveTrustTier,
+                    requireZeroDataRetention: stageZdrTainted,
+                    verificationStatus: options.verifyStage ? "verified" : "unverified",
+                    provenance: {
+                      origin: "dag",
+                      runId,
+                      stageId: liveNode.id,
+                      accountId: account.id,
+                      modelId: selected.modelId,
+                      modelFamily: lookupModelSpec(selected.modelId).family,
+                    },
+                  },
+                  completedNow,
+                );
+              } catch {
+                hivePersistFailed = true;
+              }
+            }
+
             succeeded = true;
             break;
           }
@@ -440,11 +724,13 @@ export async function executeComposedPlan(
               status: "failed",
               attempts: dispatchAttempts,
               error: result.error.message,
+              ...(lastCompiledMeta ? { compiledContext: lastCompiledMeta } : {}),
             });
             persistRun("failed");
             return {
               runId,
               planId: currentPlan.planId,
+              ...(resolvedWorkspaceId ? { workspaceId: resolvedWorkspaceId } : {}),
               status: "failed",
               plan: currentPlan,
               outcomes,
@@ -467,7 +753,11 @@ export async function executeComposedPlan(
             excludedAccountIds.push(account.id);
           }
 
-          currentPlan = replanRemainingNodes(currentPlan, completedIds, options.accounts, {
+          const planForErrorReplan =
+            (requireZdr || stageZdrTainted) && !currentPlan.requireZeroDataRetention
+              ? { ...currentPlan, requireZeroDataRetention: true }
+              : currentPlan;
+          currentPlan = replanRemainingNodes(planForErrorReplan, completedIds, options.accounts, {
             nowMs: completedNow,
             observations,
             providerHealthMultipliers: authBroker.getProviderHealthMultipliers(completedNow),
@@ -481,15 +771,26 @@ export async function executeComposedPlan(
             status: dispatchAttempts === 0 ? "unassigned" : "failed",
             attempts: dispatchAttempts,
             error: lastError,
+            ...(lastCompiledMeta ? { compiledContext: lastCompiledMeta } : {}),
           });
           persistRun("failed");
+          const handoffCapsule = await recordStageFailureToHive({
+            node,
+            error: lastError,
+            accountId: lastAccountId,
+            modelId: lastModelId,
+            requireZdr: lastStageZdrTainted || upstreamZdrTainted,
+            atMs: nowFn(),
+          });
           return {
             runId,
             planId: currentPlan.planId,
+            ...(resolvedWorkspaceId ? { workspaceId: resolvedWorkspaceId } : {}),
             status: "failed",
             plan: currentPlan,
             outcomes,
             updatedObservations: observations,
+            ...(handoffCapsule ? { handoffCapsule } : {}),
           };
         }
       }
@@ -500,13 +801,74 @@ export async function executeComposedPlan(
   }
 
   persistRun("completed");
+
+  let consolidation: ConsolidationReport | undefined;
+  if (options.consolidateOnComplete && hiveStore && resolvedWorkspaceId && !hivePersistFailed) {
+    const mode =
+      typeof options.consolidateOnComplete === "string" ? options.consolidateOnComplete : "auto";
+    const finalTrustTier = currentPlan.trustTier ?? "private";
+    const finalRequireZdr =
+      currentPlan.requireZeroDataRetention === true ||
+      finalTrustTier === "regulated" ||
+      zdrTaintedNodes.size > 0;
+    try {
+      consolidation = await consolidateHiveMemory({
+        workspaceId: resolvedWorkspaceId,
+        hiveStore,
+        store: options.store,
+        repoDir: options.cwd,
+        mode,
+        requireZeroDataRetention: finalRequireZdr,
+        accounts: options.accounts,
+        authBroker,
+        nowMs: nowFn(),
+        signal: options.signal,
+        completer: async (accountId, modelId, messages, sig) => {
+          const acc = options.accounts.find((a) => a.id === accountId);
+          if (!acc) return { ok: false, error: `Account '${accountId}' not found.` };
+          if (acc.activeTasks >= acc.maxConcurrency) {
+            return { ok: false, error: `Account '${accountId}' is at concurrency capacity.` };
+          }
+          acc.activeTasks += 1;
+          try {
+            await pacer.waitForSlot(acc, sig);
+            if (UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(acc, nowFn()))) {
+              return { ok: false, error: `Account '${accountId}' became unavailable.` };
+            }
+            const res = await options.adapters.complete(acc, { model: modelId, messages }, sig);
+            const doneMs = nowFn();
+            if (res.ok) {
+              authBroker.recordSuccess(acc, doneMs);
+              return {
+                ok: true,
+                content: res.response.content,
+                promptTokens: res.response.usage.promptTokens,
+                completionTokens: res.response.usage.completionTokens,
+              };
+            }
+            authBroker.recordError(acc, { ...res.error, modelId }, doneMs);
+            return { ok: false, error: res.error.message };
+          } catch (e) {
+            return { ok: false, error: e instanceof Error ? e.message : String(e) };
+          } finally {
+            acc.activeTasks = Math.max(0, acc.activeTasks - 1);
+          }
+        },
+      });
+    } catch {
+      // Post-DAG consolidation is best-effort and must never fail a completed DAG run.
+    }
+  }
+
   return {
     runId,
     planId: currentPlan.planId,
+    ...(resolvedWorkspaceId ? { workspaceId: resolvedWorkspaceId } : {}),
     status: "completed",
     plan: currentPlan,
     outcomes,
     updatedObservations: observations,
+    ...(consolidation ? { consolidation } : {}),
   };
 }
 
@@ -544,6 +906,7 @@ export async function approveAndResumeDagRun(
     const approvedSet = new Set<string>([...existing.approvedDigests, pending.approvalDigest]);
     return executeComposedPlan(existing.plan, {
       ...options,
+      workspaceId: options.workspaceId ?? existing.workspaceId,
       runId: existing.runId,
       store,
       createdAt: existing.createdAt,
@@ -919,6 +1282,7 @@ export async function resumeDagRun(
       }
       return executeComposedPlan(existing.plan, {
         ...execOptions,
+        workspaceId: execOptions.workspaceId ?? existing.workspaceId,
         runId: existing.runId,
         store,
         createdAt: existing.createdAt,

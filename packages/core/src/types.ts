@@ -533,12 +533,24 @@ export interface PersistedStageOutcome {
   output?: string;
   error?: string;
   approvalDigest?: string;
+  compiledContext?: {
+    estimatedTokens: number;
+    tokenBudget: number;
+    includedRecordIds: string[];
+    compactedDependencies: string[];
+    excludedForIsolationCount: number;
+    excludedForTrustTierCount: number;
+    adversarialIsolationActive: boolean;
+    zdrTainted?: boolean;
+  };
 }
 
 export interface PersistedDagRun {
   schemaVersion: 1;
   runId: string;
   planId: string;
+  /** Optional workspace identifier linking this DAG run to a Hive Blackboard & Memory namespace. */
+  workspaceId?: string;
   createdAt: string;
   updatedAt: string;
   status: "running" | "paused_for_approval" | "completed" | "failed";
@@ -553,3 +565,5 @@ export interface PersistedDagRun {
    */
   ownerSinceMs?: number;
 }
+
+export * from "./hiveTypes.js";

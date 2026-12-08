@@ -2,9 +2,24 @@
 
 All notable changes to Headrace are documented in this file.
 
-## [Unreleased]
+## [0.4.0] - 2026-12-08
 
 ### Added
+- **Hive Blackboard & Consolidated Memory (`@headrace/core`)**:
+  - `HiveMemoryStore` storing crash-safe `0600` (`O_NOFOLLOW`, cross-process `withVaultLock`) repo-scoped snapshots under `$HEADRACE_HOME/state/hive/<workspaceId>.json`, anchored via `resolveWorkspaceId()` (`git rev-parse --git-common-dir`) so parallel git worktrees share one repository memory.
+  - Typed working-memory blackboard records (`fact`, `decision`, `interface_contract`, `failed_attempt`, `open_question`, `artifact_ref`, `handoff_note`) and consolidated long-term memories (`architecture_invariant`, `build_test_quirk`, `known_pitfall`, `verified_pattern`, `domain_rule`) with `repoId`, `commitSha`, `file:line` anchors, `evidencePackId` provenance, and `trustTier` (`public` / `private` / `regulated`) isolation.
+  - Code-aware Okapi BM25 + `file:line` focus-file overlap + exponential freshness decay + confirmation boost search (`HiveMemoryStore.query()`), automatic secret redaction (`redactPotentialSecrets()`), `git diff` / `git status -z` auto-staleness detection (`reconcileGitStaleness()`), and unconditional sandbox write quarantine (`promote()` / `reject()`).
+- **Budget-Aware Context Compiler & Cross-Family Adversarial Isolation (`@headrace/core`, `@headrace/sandboxes`)**:
+  - `compileStageContext()` upgrades `executeComposedPlan()` DAG stage handoffs from raw string concatenation to token-budgeted packets with deterministic dependency compaction (`compactTextToCharBudget()` with `run:<runId>/<stageId>` artifact pointers), stale-file warnings, and automatic stage blackboard capture (`failed_attempt` on failure, `interface_contract`/`fact` on completion).
+  - Strict adversarial isolation (`isIsolatedFromAdversarialReview()`): cross-family review stages (`crossFamilyReviewOf`) automatically withhold author `decision`, `handoff_note`, `open_question`, unverified claims, and reviewed-stage/author-family blackboard narratives (allowing only objective verified constraints and SHA-256 `evidencePackId`-backed `artifact_ref` pointers) so shared memory never induces groupthink.
+  - `startSandboxBrokerProxy()` now optionally exposes trust-clamped `/v1/hive/query` (with account-ID scrubbing and adversarial isolation) and quarantined `/v1/hive/post` over its `0600` Unix domain socket.
+- **Failover Handoff Capsules & Spillover-Powered Memory Consolidation (`@headrace/core`)**:
+  - `buildHandoffCapsule()` distills stalled Claude Code / Codex transcripts, working-tree git state, Hive pitfalls/contracts, and `drain_first` expiring-surplus replacement recommendations into a bounded resume prompt (`allowTranscriptCwd: false` over untrusted HTTP/MCP).
+  - `consolidateHiveMemory()` runs Phase 1 zero-token TTL pruning, git-staleness checks, failed-DAG ingestion, and multi-confirmed auto-promotion, plus Phase 2 LLM distillation routed exclusively onto urgent expiring subscription surplus (`paceRatio >= 1.15x`) with ZDR/regulated account filtering, supremum trust-tier taint tracking, and Spillover Savings Ledger accounting.
+- **Hive MCP Tools, Gateway REST API, Dashboard KPIs & CLI (`@headrace/gateway`, `@headrace/cli`)**:
+  - 5 new MCP JSON-RPC tools on `POST /mcp`: `headrace_memory_query`, `headrace_blackboard_post`, `headrace_blackboard_read`, `headrace_handoff_capsule`, and `headrace_memory_consolidate`.
+  - Hardened REST endpoints: `GET`/`POST /v1/hive/blackboard`, `POST /v1/hive/blackboard/promote`, `POST /v1/hive/blackboard/reject`, `GET`/`POST /v1/hive/memory/query`, `POST /v1/hive/handoff`, `POST /v1/hive/consolidate`, `GET /api/hive/status`, plus Reservoir Dashboard Hive KPIs.
+  - Composable CLI subcommands: `headrace hive <blackboard|query|post|promote|reject|handoff|consolidate>` and `headrace version` with `--json` support.
 - `headrace serve --auth-token-file <path>` reads the gateway token from a private (`0600`) regular file, so it no longer has to appear in the process list; `--auth-token` now prints a warning.
 - Each package now ships `LICENSE` and `NOTICE` in its published files.
 

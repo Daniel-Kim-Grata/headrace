@@ -1,6 +1,6 @@
 {
   "name": "@headrace/cli",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "CLI for inspecting AI subscription pools, simulating reset-urgency routing, running Auto-Composer, and launching the Headrace gateway.",
   "license": "Apache-2.0",
   "type": "module",
@@ -16,10 +16,10 @@
     }
   },
   "dependencies": {
-    "@headrace/core": "0.3.0",
-    "@headrace/adapters": "0.3.0",
-    "@headrace/sandboxes": "0.3.0",
-    "@headrace/gateway": "0.3.0"
+    "@headrace/core": "0.4.0",
+    "@headrace/adapters": "0.4.0",
+    "@headrace/sandboxes": "0.4.0",
+    "@headrace/gateway": "0.4.0"
   },
   "files": ["dist", "LICENSE", "NOTICE"]
 }

@@ -120,7 +120,7 @@ export function resolveHeadraceHome(override?: string): string {
   return override ?? process.env.HEADRACE_HOME ?? path.join(os.homedir(), ".headrace");
 }
 
-function assertNotSymlink(targetPath: string): void {
+export function assertNotSymlink(targetPath: string): void {
   try {
     const stat = fs.lstatSync(targetPath);
     if (stat.isSymbolicLink()) {
@@ -134,7 +134,7 @@ function assertNotSymlink(targetPath: string): void {
   }
 }
 
-function ensurePrivateDir(dirPath: string): void {
+export function ensurePrivateDir(dirPath: string): void {
   assertNotSymlink(dirPath);
   fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
   assertNotSymlink(dirPath);
@@ -210,6 +210,7 @@ export class HeadraceStore {
   readonly auditPath: string;
   readonly ledgerPath: string;
   readonly runsDir: string;
+  readonly hiveDir: string;
   readonly vaultDir: string;
   readonly locksDir: string;
 
@@ -220,6 +221,7 @@ export class HeadraceStore {
     this.auditPath = path.join(this.homeDir, "state", "audit.ndjson");
     this.ledgerPath = path.join(this.homeDir, "state", "spillover-ledger.ndjson");
     this.runsDir = path.join(this.homeDir, "state", "runs");
+    this.hiveDir = path.join(this.homeDir, "state", "hive");
     this.vaultDir = path.join(this.homeDir, "vault", "accounts");
     this.locksDir = path.join(this.homeDir, "vault", "locks");
   }
@@ -228,6 +230,7 @@ export class HeadraceStore {
     ensurePrivateDir(this.homeDir);
     ensurePrivateDir(path.join(this.homeDir, "state"));
     ensurePrivateDir(this.runsDir);
+    ensurePrivateDir(this.hiveDir);
     ensurePrivateDir(path.join(this.homeDir, "run"));
     ensurePrivateDir(path.join(this.homeDir, "vault"));
     ensurePrivateDir(this.vaultDir);

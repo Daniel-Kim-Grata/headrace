@@ -1,6 +1,6 @@
 {
   "name": "@headrace/sandboxes",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Tier 0-5 sandbox execution drivers, scoped Unix-socket broker proxy, SHA-256 QA Evidence Packs, and persistent resumable Auto-Composer DAG execution.",
   "license": "Apache-2.0",
   "type": "module",
@@ -13,8 +13,8 @@
     }
   },
   "dependencies": {
-    "@headrace/core": "0.3.0",
-    "@headrace/adapters": "0.3.0"
+    "@headrace/core": "0.4.0",
+    "@headrace/adapters": "0.4.0"
   },
   "files": ["dist", "LICENSE", "NOTICE"]
 }

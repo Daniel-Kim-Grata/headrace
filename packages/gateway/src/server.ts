@@ -10,8 +10,22 @@ import {
 import {
   type AccountRecord,
   AuthBroker,
+  type ConsolidationCompleter,
+  HIVE_MEMORY_KINDS,
+  HIVE_RECORD_KINDS,
+  HandoffSessionNotFoundError,
   HeadraceStore,
+  type HiveMemoryKind,
+  HiveMemoryStore,
+  HiveNotFoundError,
+  type HiveRecordKind,
+  type HiveScope,
+  type HiveSourceOrigin,
+  HiveValidationError,
+  type HiveVerificationStatus,
+  type HiveWorkspaceSummary,
   type HostCapabilities,
+  type ModelFamily,
   type QuotaSnapshot,
   type RadarReport,
   RequestPacer,
@@ -21,14 +35,20 @@ import {
   type TaskWeight,
   type TrustTier,
   UNAVAILABLE_HEALTH_STATES,
+  VaultLockTimeoutError,
   WORKFLOW_PACKS,
   type WorkflowPackId,
+  assertSafeRecordId,
+  assertSafeWorkspaceId,
+  buildHandoffCapsule,
   buildSpilloverLedgerEntry,
   composeGoal,
   computeAccountSpilloverUrgency,
+  consolidateHiveMemory,
   createDemoPool,
   effectiveHealthState,
   listWorkflowPacks,
+  lookupModelSpec,
   probeHostCapabilities,
   routeTask,
   scanStalledSessions,
@@ -71,6 +91,31 @@ const VALID_PRESETS = new Set<RoutingPreset>([
 
 const VALID_WEIGHTS = new Set<TaskWeight>(["light", "medium", "heavy"]);
 const VALID_TRUST_TIERS = new Set<TrustTier>(["public", "private", "regulated"]);
+const VALID_HIVE_SCOPES = new Set<HiveScope | "all">(["all", "blackboard", "memory"]);
+const VALID_HIVE_POST_SCOPES = new Set<HiveScope>(["blackboard", "memory"]);
+const VALID_HIVE_VERIFICATION = new Set<HiveVerificationStatus>([
+  "verified",
+  "unverified",
+  "quarantined",
+]);
+const VALID_HIVE_ORIGINS = new Set<HiveSourceOrigin>(["agent", "sandbox", "radar"]);
+const VALID_MODEL_FAMILIES = new Set<ModelFamily>([
+  "openai",
+  "anthropic",
+  "google",
+  "open_weights",
+]);
+const VALID_HANDOFF_TOOLS = new Set<"claude" | "codex" | "dag" | "manual">([
+  "claude",
+  "codex",
+  "dag",
+  "manual",
+]);
+const VALID_CONSOLIDATE_MODES = new Set<"auto" | "local" | "spillover">([
+  "auto",
+  "local",
+  "spillover",
+]);
 const VALID_MESSAGE_ROLES = new Set<CompletionMessage["role"]>([
   "system",
   "user",
@@ -101,6 +146,7 @@ export interface RunningGateway {
   host: string;
   accounts: AccountRecord[];
   authBroker: AuthBroker;
+  hiveStore: HiveMemoryStore;
   close(): Promise<void>;
 }
 
@@ -263,12 +309,84 @@ function parseStrictOptionalBoolHeader(
   throw httpError(400, `Invalid header '${headerName}': expected 'true' or 'false'.`);
 }
 
-function parseStrictOptionalBoolField(raw: unknown, fieldName: string): boolean {
-  if (raw === undefined) return false;
+function parseStrictOptionalBoolField(raw: unknown, fieldName: string, fallback = false): boolean {
+  if (raw === undefined) return fallback;
   if (typeof raw !== "boolean") {
     throw httpError(400, `Field '${fieldName}' must be a boolean.`);
   }
   return raw;
+}
+
+function parseStrictQueryBool(raw: string | null, paramName: string, fallback: boolean): boolean {
+  if (raw === null) return fallback;
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "true") return true;
+  if (normalized === "false") return false;
+  throw httpError(400, `Query parameter '${paramName}' must be 'true' or 'false'.`);
+}
+
+function parseSafeHttpWorkspaceField(raw: unknown, fieldName: string): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "string") {
+    throw httpError(400, `Field '${fieldName}' must be a string.`);
+  }
+  try {
+    return assertSafeWorkspaceId(raw);
+  } catch (err) {
+    throw httpError(400, err instanceof Error ? err.message : `Invalid '${fieldName}'.`);
+  }
+}
+
+function parseSafeHttpWorkspaceAndRepo(body: {
+  workspaceId?: unknown;
+  repoId?: unknown;
+}): { workspaceId: string; repoId: string } {
+  const ws = parseSafeHttpWorkspaceField(body.workspaceId, "workspaceId");
+  const repo = parseSafeHttpWorkspaceField(body.repoId, "repoId");
+  const workspaceId = ws ?? repo ?? "default-workspace";
+  return { workspaceId, repoId: repo ?? workspaceId };
+}
+
+function parseStrictOptionalStringField(
+  raw: unknown,
+  fieldName: string,
+  maxLen: number,
+): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "string") {
+    throw httpError(400, `Field '${fieldName}' must be a string.`);
+  }
+  const trimmed = raw.trim();
+  return trimmed ? trimmed.slice(0, maxLen) : undefined;
+}
+
+function parseStrictStringArrayField(
+  raw: unknown,
+  fieldName: string,
+  maxItems = 32,
+): string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.some((item) => typeof item !== "string")) {
+    throw httpError(400, `Field '${fieldName}' must be an array of strings.`);
+  }
+  return (raw as string[]).slice(0, maxItems);
+}
+
+function parseStrictKindsField(raw: unknown, fieldName = "kinds"): HiveRecordKind[] | undefined {
+  const list = parseStrictStringArrayField(raw, fieldName, 20);
+  if (!list) return undefined;
+  for (const k of list) {
+    if (!HIVE_RECORD_KINDS.has(k as HiveRecordKind)) {
+      throw httpError(400, `Invalid Hive record kind '${k}' in '${fieldName}'.`);
+    }
+  }
+  return list as HiveRecordKind[];
+}
+
+function assertNoHostPathFields(body: Record<string, unknown>): void {
+  if (Object.hasOwn(body, "cwd") || Object.hasOwn(body, "repoDir")) {
+    throw httpError(400, "Host filesystem paths ('cwd' / 'repoDir') are not accepted over HTTP.");
+  }
 }
 
 function parseStrictHeaderEnum<T extends string>(
@@ -447,7 +565,7 @@ function extractAnthropicTextContent(raw: unknown): string {
     } else {
       throw httpError(
         400,
-        `Unsupported Anthropic content block type '${String(type)}' in v0.3.0 (supported: text, tool_use, tool_result).`,
+        `Unsupported Anthropic content block type '${String(type)}' in v0.4.0 (supported: text, tool_use, tool_result).`,
       );
     }
   }
@@ -544,6 +662,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
   }
 
   const store = new HeadraceStore(options.headraceHome);
+  const hiveStore = new HiveMemoryStore(store);
   const nowFn = options.nowMs ?? (() => Date.now());
   const authBroker = options.authBroker ?? new AuthBroker({ lockDir: store.locksDir });
   const adapters =
@@ -553,6 +672,72 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
   const loaded = options.accounts ?? store.loadPool();
   const accounts: AccountRecord[] = loaded.length > 0 ? loaded : createDemoPool(nowFn());
   const stickySessions = new Map<string, string>();
+
+  const summarizeHiveStatus = (atMs: number) => {
+    const ids = hiveStore.listWorkspaces(50);
+    const workspaces: HiveWorkspaceSummary[] = ids.map((id) => hiveStore.summarize(id, atMs));
+    let activeBlackboardCount = 0;
+    let activeMemoryCount = 0;
+    let quarantinedCount = 0;
+    for (const w of workspaces) {
+      activeBlackboardCount += w.activeBlackboardCount;
+      activeMemoryCount += w.activeMemoryCount;
+      quarantinedCount += w.quarantinedCount;
+    }
+    return {
+      totalWorkspaces: workspaces.length,
+      activeBlackboardCount,
+      activeMemoryCount,
+      quarantinedCount,
+      workspaces,
+    };
+  };
+
+  const consolidationCompleter: ConsolidationCompleter = async (
+    accountId,
+    modelId,
+    messages,
+    signal,
+  ) => {
+    const account = accounts.find((a) => a.id === accountId);
+    if (!account) {
+      return { ok: false, error: `Account '${accountId}' not found.` };
+    }
+    if (account.activeTasks >= account.maxConcurrency) {
+      return { ok: false, error: `Account '${accountId}' is at concurrency capacity.` };
+    }
+    account.activeTasks += 1;
+    try {
+      await pacer.waitForSlot(account, signal);
+      if (UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, nowFn()))) {
+        return { ok: false, error: `Account '${accountId}' became unavailable.` };
+      }
+      const res = await adapters.complete(account, { model: modelId, messages }, signal);
+      const doneMs = nowFn();
+      if (res.ok) {
+        authBroker.recordSuccess(account, doneMs);
+        if (res.response.updatedQuota) {
+          account.quota = mergeQuotaSnapshot(account.quota, res.response.updatedQuota);
+        }
+        return {
+          ok: true,
+          content: res.response.content,
+          promptTokens: res.response.usage.promptTokens,
+          completionTokens: res.response.usage.completionTokens,
+        };
+      }
+      authBroker.recordError(
+        account,
+        { ...res.error, modelId: res.error.modelId ?? modelId },
+        doneMs,
+      );
+      return { ok: false, error: res.error.message };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    } finally {
+      account.activeTasks = Math.max(0, account.activeTasks - 1);
+    }
+  };
 
   let cachedProbe: { value: HostCapabilities; expiresAt: number } | null = null;
   let probeInFlight: Promise<HostCapabilities> | null = null;
@@ -1150,8 +1335,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         sendJson(res, 200, {
           status: "ok",
           service: "headrace-gateway",
-          version: "0.3.0",
+          version: "0.4.0",
           accounts: accounts.length,
+          hiveWorkspaces: hiveStore.listWorkspaces(50).length,
           summary: summarizePoolSpillover(accounts, nowMs),
         });
         return;
@@ -1192,7 +1378,13 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           summary: summarizePoolSpillover(accounts, nowMs),
           providerHealthMultipliers: authBroker.getProviderHealthMultipliers(nowMs),
           accounts: enriched,
+          hive: summarizeHiveStatus(nowMs),
         });
+        return;
+      }
+
+      if (method === "GET" && url.pathname === "/api/hive/status") {
+        sendJson(res, 200, summarizeHiveStatus(nowMs));
         return;
       }
 
@@ -1323,10 +1515,13 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           });
           return;
         }
-        const mcpRes = handleMcpJsonRpcRequest(body, {
+        const mcpRes = await handleMcpJsonRpcRequest(body, {
           accounts,
           authBroker,
           store,
+          hiveStore,
+          consolidationCompleter,
+          radarScanRoots: options.radarScanRoots,
           headraceHome: options.headraceHome,
           nowMs,
           getCachedRadar,
@@ -1428,6 +1623,533 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           providerHealthMultipliers: authBroker.getProviderHealthMultipliers(nowMs),
         });
         sendJson(res, 200, projectSafeComposedPlan(plan));
+        return;
+      }
+
+      if (method === "GET" && url.pathname === "/v1/hive/blackboard") {
+        const { workspaceId } = parseSafeHttpWorkspaceAndRepo({
+          workspaceId: url.searchParams.get("workspaceId"),
+          repoId: url.searchParams.get("repoId"),
+        });
+        const maxTrustTier = parseStrictEnum(
+          url.searchParams.get("maxTrustTier") ?? undefined,
+          VALID_TRUST_TIERS,
+          "maxTrustTier",
+          "private",
+        );
+        const rawKinds = url.searchParams.get("kinds") ?? url.searchParams.get("kind");
+        const kinds = rawKinds
+          ? parseStrictKindsField(
+              rawKinds
+                .split(",")
+                .map((s) => s.trim())
+                .filter(Boolean),
+              "kinds",
+            )
+          : undefined;
+        const rawFiles = url.searchParams.get("focusFiles");
+        const focusFiles = rawFiles
+          ? rawFiles
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined;
+        const includeStale = parseStrictQueryBool(
+          url.searchParams.get("includeStale"),
+          "includeStale",
+          true,
+        );
+        const includeQuarantined = parseStrictQueryBool(
+          url.searchParams.get("includeQuarantined"),
+          "includeQuarantined",
+          false,
+        );
+        const rawLimit = url.searchParams.get("limit");
+        let limit = 30;
+        if (rawLimit !== null) {
+          const parsedLimit = Number(rawLimit);
+          if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 100) {
+            throw httpError(400, "Query parameter 'limit' must be an integer between 1 and 100.");
+          }
+          limit = parsedLimit;
+        }
+        const runId = url.searchParams.get("runId")?.trim() || undefined;
+        const hits = hiveStore.query({
+          workspaceId,
+          scope: "blackboard",
+          kinds,
+          focusFiles,
+          maxTrustTier,
+          includeStale,
+          includeQuarantined,
+          runId,
+          limit,
+          nowMs,
+        });
+        sendJson(res, 200, {
+          workspaceId,
+          summary: hiveStore.summarize(workspaceId, nowMs),
+          records: hits.map((h) => h.record),
+          hits,
+        });
+        return;
+      }
+
+      if (method === "POST" && url.pathname === "/v1/hive/blackboard") {
+        const body = await readJsonBody(req);
+        assertNoHostPathFields(body);
+        const { workspaceId, repoId } = parseSafeHttpWorkspaceAndRepo(body);
+        if (typeof body.kind !== "string" || !HIVE_RECORD_KINDS.has(body.kind as HiveRecordKind)) {
+          throw httpError(400, "Field 'kind' is required and must be a valid Hive record kind.");
+        }
+        const kind = body.kind as HiveRecordKind;
+        const title = typeof body.title === "string" ? body.title.trim() : "";
+        const summary = typeof body.summary === "string" ? body.summary.trim() : "";
+        if (!title || !summary) {
+          throw httpError(400, "Fields 'title' and 'summary' must be non-empty strings.");
+        }
+        if (body.details !== undefined && typeof body.details !== "string") {
+          throw httpError(400, "Field 'details' must be a string.");
+        }
+        // Validate optional `scope` enum if provided, then clamp external HTTP posts to "blackboard"
+        // so durable `scope: "memory"` requires explicit `/v1/hive/blackboard/promote` or consolidation.
+        parseStrictEnum(body.scope, VALID_HIVE_POST_SCOPES, "scope", "blackboard");
+        const scope: HiveScope = "blackboard";
+        const trustTier = parseStrictEnum(
+          body.trustTier,
+          VALID_TRUST_TIERS,
+          "trustTier",
+          "private",
+        );
+        const requireZeroDataRetention = parseStrictOptionalBoolField(
+          body.requireZeroDataRetention,
+          "requireZeroDataRetention",
+          false,
+        );
+        const origin = parseStrictEnum(body.origin, VALID_HIVE_ORIGINS, "origin", "agent");
+        parseStrictEnum(
+          body.verificationStatus,
+          VALID_HIVE_VERIFICATION,
+          "verificationStatus",
+          "unverified",
+        );
+        const agentId = parseStrictOptionalStringField(body.agentId, "agentId", 80);
+        const accountId = parseStrictOptionalStringField(body.accountId, "accountId", 80);
+        const modelId = parseStrictOptionalStringField(body.modelId, "modelId", 80);
+        const explicitFamily =
+          body.modelFamily !== undefined
+            ? parseStrictEnum(body.modelFamily, VALID_MODEL_FAMILIES, "modelFamily", "openai")
+            : undefined;
+        const modelFamily =
+          explicitFamily ?? (modelId ? lookupModelSpec(modelId).family : undefined);
+        const runId = parseStrictOptionalStringField(body.runId, "runId", 80);
+        const stageId = parseStrictOptionalStringField(body.stageId, "stageId", 80);
+        const commitSha = parseStrictOptionalStringField(body.commitSha, "commitSha", 40);
+        const relatedFiles = parseStrictStringArrayField(body.relatedFiles, "relatedFiles", 32);
+        const tags = parseStrictStringArrayField(body.tags, "tags", 20);
+
+        let supersedesId: string | undefined;
+        if (body.supersedesId !== undefined) {
+          if (typeof body.supersedesId !== "string") {
+            throw httpError(400, "Field 'supersedesId' must be a string.");
+          }
+          supersedesId = assertSafeRecordId(body.supersedesId);
+        }
+        if (body.evidencePackId !== undefined) {
+          if (typeof body.evidencePackId !== "string") {
+            throw httpError(400, "Field 'evidencePackId' must be a string.");
+          }
+          assertSafeRecordId(body.evidencePackId);
+        }
+        let ttlMs: number | undefined;
+        if (body.ttlMs !== undefined) {
+          if (
+            typeof body.ttlMs !== "number" ||
+            !Number.isInteger(body.ttlMs) ||
+            body.ttlMs < 60_000 ||
+            body.ttlMs > 365 * 24 * 60 * 60 * 1000
+          ) {
+            throw httpError(400, "Field 'ttlMs' must be an integer >= 60000.");
+          }
+          ttlMs = body.ttlMs;
+        }
+
+        // External HTTP callers may only post as "agent", "sandbox", or "radar" (never "human"/"dag")
+        // and cannot self-attest "verified" at post time — promotion requires `/v1/hive/blackboard/promote`.
+        const effectiveVerification: HiveVerificationStatus =
+          origin === "sandbox" ? "quarantined" : "unverified";
+
+        const posted = await hiveStore.post(
+          {
+            workspaceId,
+            repoId,
+            scope,
+            kind,
+            title,
+            summary,
+            details: body.details as string | undefined,
+            relatedFiles,
+            tags,
+            trustTier,
+            requireZeroDataRetention,
+            verificationStatus: effectiveVerification,
+            supersedesId,
+            ttlMs,
+            provenance: {
+              origin,
+              agentId,
+              accountId,
+              modelId,
+              modelFamily,
+              runId,
+              stageId,
+              commitSha,
+            },
+          },
+          nowMs,
+        );
+        sendJson(res, posted.deduplicated ? 200 : 201, posted);
+        return;
+      }
+
+      if (method === "POST" && url.pathname === "/v1/hive/blackboard/promote") {
+        const body = await readJsonBody(req);
+        assertNoHostPathFields(body);
+        const { workspaceId } = parseSafeHttpWorkspaceAndRepo(body);
+        if (typeof body.recordId !== "string" || !body.recordId.trim()) {
+          throw httpError(400, "Field 'recordId' is required.");
+        }
+        const recordId = assertSafeRecordId(body.recordId);
+        const maxTrustTier = parseStrictEnum(
+          body.maxTrustTier,
+          VALID_TRUST_TIERS,
+          "maxTrustTier",
+          "private",
+        );
+        const targetScope =
+          body.targetScope !== undefined
+            ? parseStrictEnum(body.targetScope, VALID_HIVE_POST_SCOPES, "targetScope", "blackboard")
+            : undefined;
+        let targetKind: HiveMemoryKind | undefined;
+        if (body.targetKind !== undefined) {
+          if (
+            typeof body.targetKind !== "string" ||
+            !HIVE_MEMORY_KINDS.has(body.targetKind as HiveMemoryKind)
+          ) {
+            throw httpError(400, "Field 'targetKind' must be a valid Hive memory kind.");
+          }
+          targetKind = body.targetKind as HiveMemoryKind;
+        }
+        let evidencePackId: string | undefined;
+        if (body.evidencePackId !== undefined) {
+          if (typeof body.evidencePackId !== "string") {
+            throw httpError(400, "Field 'evidencePackId' must be a string.");
+          }
+          evidencePackId = assertSafeRecordId(body.evidencePackId);
+        }
+        const verifierId = parseStrictOptionalStringField(body.verifierId, "verifierId", 80);
+        const record = await hiveStore.promote({
+          workspaceId,
+          recordId,
+          targetScope,
+          targetKind,
+          evidencePackId,
+          verifierId,
+          maxTrustTier,
+          nowMs,
+        });
+        sendJson(res, 200, { record });
+        return;
+      }
+
+      if (method === "POST" && url.pathname === "/v1/hive/blackboard/reject") {
+        const body = await readJsonBody(req);
+        assertNoHostPathFields(body);
+        const { workspaceId } = parseSafeHttpWorkspaceAndRepo(body);
+        if (typeof body.recordId !== "string" || !body.recordId.trim()) {
+          throw httpError(400, "Field 'recordId' is required.");
+        }
+        const recordId = assertSafeRecordId(body.recordId);
+        const maxTrustTier = parseStrictEnum(
+          body.maxTrustTier,
+          VALID_TRUST_TIERS,
+          "maxTrustTier",
+          "private",
+        );
+        if (body.reason !== undefined && typeof body.reason !== "string") {
+          throw httpError(400, "Field 'reason' must be a string.");
+        }
+        const verifierId = parseStrictOptionalStringField(body.verifierId, "verifierId", 80);
+        const record = await hiveStore.reject({
+          workspaceId,
+          recordId,
+          reason: body.reason as string | undefined,
+          verifierId,
+          maxTrustTier,
+          nowMs,
+        });
+        sendJson(res, 200, { record });
+        return;
+      }
+
+      if ((method === "GET" || method === "POST") && url.pathname === "/v1/hive/memory/query") {
+        if (method === "GET") {
+          const { workspaceId } = parseSafeHttpWorkspaceAndRepo({
+            workspaceId: url.searchParams.get("workspaceId"),
+            repoId: url.searchParams.get("repoId"),
+          });
+          const query = url.searchParams.get("query") ?? url.searchParams.get("q") ?? undefined;
+          const scope = parseStrictEnum(
+            url.searchParams.get("scope") ?? undefined,
+            VALID_HIVE_SCOPES,
+            "scope",
+            "all",
+          );
+          const maxTrustTier = parseStrictEnum(
+            url.searchParams.get("maxTrustTier") ?? undefined,
+            VALID_TRUST_TIERS,
+            "maxTrustTier",
+            "private",
+          );
+          const rawKinds = url.searchParams.get("kinds") ?? url.searchParams.get("kind");
+          const kinds = rawKinds
+            ? parseStrictKindsField(
+                rawKinds
+                  .split(",")
+                  .map((s) => s.trim())
+                  .filter(Boolean),
+                "kinds",
+              )
+            : undefined;
+          const rawFiles = url.searchParams.get("focusFiles");
+          const focusFiles = rawFiles
+            ? rawFiles
+                .split(",")
+                .map((s) => s.trim())
+                .filter(Boolean)
+            : undefined;
+          const includeStale = parseStrictQueryBool(
+            url.searchParams.get("includeStale"),
+            "includeStale",
+            true,
+          );
+          const includeQuarantined = parseStrictQueryBool(
+            url.searchParams.get("includeQuarantined"),
+            "includeQuarantined",
+            false,
+          );
+          const rawLimit = url.searchParams.get("limit");
+          let limit = 15;
+          if (rawLimit !== null) {
+            const parsedLimit = Number(rawLimit);
+            if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 100) {
+              throw httpError(400, "Query parameter 'limit' must be an integer between 1 and 100.");
+            }
+            limit = parsedLimit;
+          }
+          const hits = hiveStore.query({
+            workspaceId,
+            query,
+            scope,
+            kinds,
+            focusFiles,
+            maxTrustTier,
+            includeStale,
+            includeQuarantined,
+            limit,
+            nowMs,
+          });
+          sendJson(res, 200, {
+            workspaceId,
+            summary: hiveStore.summarize(workspaceId, nowMs),
+            hits,
+          });
+          return;
+        }
+
+        const body = await readJsonBody(req);
+        assertNoHostPathFields(body);
+        const { workspaceId } = parseSafeHttpWorkspaceAndRepo(body);
+        if (body.query !== undefined && typeof body.query !== "string") {
+          throw httpError(400, "Field 'query' must be a string.");
+        }
+        const scope = parseStrictEnum(body.scope, VALID_HIVE_SCOPES, "scope", "all");
+        const kinds = parseStrictKindsField(body.kinds, "kinds");
+        const focusFiles = parseStrictStringArrayField(body.focusFiles, "focusFiles", 32);
+        const maxTrustTier = parseStrictEnum(
+          body.maxTrustTier,
+          VALID_TRUST_TIERS,
+          "maxTrustTier",
+          "private",
+        );
+        const includeStale = parseStrictOptionalBoolField(body.includeStale, "includeStale", true);
+        const includeQuarantined = parseStrictOptionalBoolField(
+          body.includeQuarantined,
+          "includeQuarantined",
+          false,
+        );
+        let limit = 15;
+        if (body.limit !== undefined) {
+          if (
+            typeof body.limit !== "number" ||
+            !Number.isInteger(body.limit) ||
+            body.limit < 1 ||
+            body.limit > 100
+          ) {
+            throw httpError(400, "Field 'limit' must be an integer between 1 and 100.");
+          }
+          limit = body.limit;
+        }
+        const hits = hiveStore.query({
+          workspaceId,
+          query: body.query as string | undefined,
+          scope,
+          kinds,
+          focusFiles,
+          maxTrustTier,
+          includeStale,
+          includeQuarantined,
+          limit,
+          nowMs,
+        });
+        sendJson(res, 200, {
+          workspaceId,
+          summary: hiveStore.summarize(workspaceId, nowMs),
+          hits,
+        });
+        return;
+      }
+
+      if (method === "POST" && url.pathname === "/v1/hive/handoff") {
+        const body = await readJsonBody(req);
+        assertNoHostPathFields(body);
+        const ws = parseSafeHttpWorkspaceField(body.workspaceId, "workspaceId");
+        const repo = parseSafeHttpWorkspaceField(body.repoId, "repoId");
+        const workspaceId = ws ?? repo;
+        if (body.sessionId !== undefined && typeof body.sessionId !== "string") {
+          throw httpError(400, "Field 'sessionId' must be a string.");
+        }
+        if (body.transcriptText !== undefined && typeof body.transcriptText !== "string") {
+          throw httpError(400, "Field 'transcriptText' must be a string.");
+        }
+        if (body.goal !== undefined && typeof body.goal !== "string") {
+          throw httpError(400, "Field 'goal' must be a string.");
+        }
+        const fromTool = parseStrictEnum(body.fromTool, VALID_HANDOFF_TOOLS, "fromTool", "manual");
+        const maxTrustTier = parseStrictEnum(
+          body.maxTrustTier,
+          VALID_TRUST_TIERS,
+          "maxTrustTier",
+          "private",
+        );
+        const requireZeroDataRetention = parseStrictOptionalBoolField(
+          body.requireZeroDataRetention,
+          "requireZeroDataRetention",
+          false,
+        );
+        let tokenBudget: number | undefined;
+        if (body.tokenBudget !== undefined) {
+          if (
+            typeof body.tokenBudget !== "number" ||
+            !Number.isInteger(body.tokenBudget) ||
+            body.tokenBudget < 400 ||
+            body.tokenBudget > 6000
+          ) {
+            throw httpError(400, "Field 'tokenBudget' must be an integer between 400 and 6000.");
+          }
+          tokenBudget = body.tokenBudget;
+        }
+        const recordOnBlackboard = parseStrictOptionalBoolField(
+          body.recordOnBlackboard,
+          "recordOnBlackboard",
+          false,
+        );
+        const sessionId =
+          typeof body.sessionId === "string" && body.sessionId.trim()
+            ? body.sessionId.trim()
+            : undefined;
+        const goalOverride =
+          typeof body.goal === "string" && body.goal.trim() ? body.goal.trim() : undefined;
+
+        authBroker.reconcileClock(accounts, nowMs);
+        const capsule = await buildHandoffCapsule({
+          workspaceId,
+          sessionId,
+          transcriptText: body.transcriptText as string | undefined,
+          fromTool,
+          goalOverride,
+          pool: accounts,
+          hiveStore,
+          maxTrustTier,
+          requireZeroDataRetention,
+          tokenBudget,
+          scanRoots: options.radarScanRoots,
+          routerOptions: {
+            observations: store.loadObservations(),
+            providerHealthMultipliers: authBroker.getProviderHealthMultipliers(nowMs),
+          },
+          recordOnBlackboard,
+          requireSession: Boolean(sessionId && body.transcriptText === undefined && !goalOverride),
+          allowTranscriptCwd: false,
+          nowMs,
+        });
+        sendJson(res, 200, capsule);
+        return;
+      }
+
+      if (method === "POST" && url.pathname === "/v1/hive/consolidate") {
+        const body = await readJsonBody(req);
+        assertNoHostPathFields(body);
+        const { workspaceId } = parseSafeHttpWorkspaceAndRepo(body);
+        const mode = parseStrictEnum(body.mode, VALID_CONSOLIDATE_MODES, "mode", "auto");
+        const dryRun = parseStrictOptionalBoolField(body.dryRun, "dryRun", false);
+        const allowPayg = parseStrictOptionalBoolField(body.allowPayg, "allowPayg", false);
+        const requireZeroDataRetention = parseStrictOptionalBoolField(
+          body.requireZeroDataRetention,
+          "requireZeroDataRetention",
+          false,
+        );
+        let minSpilloverPaceRatio: number | undefined;
+        if (body.minSpilloverPaceRatio !== undefined) {
+          if (
+            typeof body.minSpilloverPaceRatio !== "number" ||
+            !Number.isFinite(body.minSpilloverPaceRatio) ||
+            body.minSpilloverPaceRatio < 0.1 ||
+            body.minSpilloverPaceRatio > 10
+          ) {
+            throw httpError(400, "Field 'minSpilloverPaceRatio' must be a number in [0.1, 10].");
+          }
+          minSpilloverPaceRatio = body.minSpilloverPaceRatio;
+        }
+        let minRecordsForLlm: number | undefined;
+        if (body.minRecordsForLlm !== undefined) {
+          if (
+            typeof body.minRecordsForLlm !== "number" ||
+            !Number.isInteger(body.minRecordsForLlm) ||
+            body.minRecordsForLlm < 1 ||
+            body.minRecordsForLlm > 50
+          ) {
+            throw httpError(400, "Field 'minRecordsForLlm' must be an integer between 1 and 50.");
+          }
+          minRecordsForLlm = body.minRecordsForLlm;
+        }
+
+        const report = await consolidateHiveMemory({
+          workspaceId,
+          hiveStore,
+          store,
+          mode,
+          dryRun,
+          accounts,
+          authBroker,
+          completer: consolidationCompleter,
+          minSpilloverPaceRatio,
+          minRecordsForLlm,
+          allowPayg,
+          requireZeroDataRetention,
+          nowMs,
+        });
+        sendJson(res, 200, report);
         return;
       }
 
@@ -1551,12 +2273,23 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         }
         return;
       }
-      const statusCode =
+      let statusCode =
         typeof (err as { statusCode?: unknown }).statusCode === "number"
           ? (err as { statusCode: number }).statusCode
           : 500;
-      const message =
+      let message =
         statusCode < 500 && err instanceof Error ? err.message : "Internal server error.";
+
+      if (err instanceof HiveNotFoundError || err instanceof HandoffSessionNotFoundError) {
+        statusCode = 404;
+        message = err.message;
+      } else if (err instanceof HiveValidationError) {
+        statusCode = 400;
+        message = err.message;
+      } else if (err instanceof VaultLockTimeoutError) {
+        statusCode = 503;
+        message = "Hive workspace is temporarily busy; retry shortly.";
+      }
 
       if (isAnthropicPath) {
         sendJson(res, statusCode, {
@@ -1598,6 +2331,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     host,
     accounts,
     authBroker,
+    hiveStore,
     async close() {
       if (closePromise) return closePromise;
       closePromise = (async () => {

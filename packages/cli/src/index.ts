@@ -10,23 +10,40 @@ import {
   type AccountBillingKind,
   type AccountRecord,
   type AdapterKind,
+  AuthBroker,
+  HIVE_MEMORY_KINDS,
+  HIVE_RECORD_KINDS,
   HeadraceStore,
+  type HiveMemoryKind,
+  HiveMemoryStore,
+  type HiveRecordKind,
+  type HiveScope,
+  type HiveSourceOrigin,
   type ProviderKind,
+  RequestPacer,
   type RoutingPreset,
   type TaskClass,
   type TaskWeight,
   type TrustTier,
+  UNAVAILABLE_HEALTH_STATES,
   WORKFLOW_PACKS,
   type WorkflowPackId,
+  assertSafeRecordId,
+  assertSafeWorkspaceId,
+  buildHandoffCapsule,
   composeGoal,
   computeAccountSpilloverUrgency,
+  consolidateHiveMemory,
   createDemoPool,
+  effectiveHealthState,
   listWorkflowPacks,
   probeHostCapabilities,
+  resolveWorkspaceId,
   routeTask,
   scanStalledSessions,
   summarizePoolSpillover,
   summarizeStoreLedger,
+  withVaultLock,
 } from "@headrace/core";
 import { startGateway } from "@headrace/gateway";
 import {
@@ -53,7 +70,20 @@ const DEFAULT_IO: CliIo = {
   stderr: (line) => console.error(line),
 };
 
-const BOOLEAN_FLAGS = new Set(["json", "help", "zero-retention", "run", "dry-run", "force"]);
+const BOOLEAN_FLAGS = new Set([
+  "json",
+  "help",
+  "version",
+  "zero-retention",
+  "run",
+  "dry-run",
+  "force",
+  "verified",
+  "include-quarantined",
+  "to-memory",
+  "record",
+  "allow-payg",
+]);
 /**
  * Reads a gateway token from a file (first line, trimmed). Refuses symlinks, non-regular
  * files, empty tokens, and files readable by group/other on POSIX systems.
@@ -139,6 +169,24 @@ const VALUE_FLAGS = new Set([
   "persona",
   "project",
   "test-file",
+  "workspace",
+  "scope",
+  "kind",
+  "title",
+  "summary",
+  "details",
+  "files",
+  "tags",
+  "origin",
+  "evidence",
+  "supersedes",
+  "session",
+  "goal",
+  "budget",
+  "mode",
+  "memory-kind",
+  "reason",
+  "limit",
 ]);
 
 const VALID_TASK_CLASSES = new Set<TaskClass>([
@@ -298,8 +346,16 @@ function loadOrCreatePool(store: HeadraceStore, nowMs: number): AccountRecord[] 
   return createDemoPool(nowMs);
 }
 
+function resolveCliWorkspace(flags: Record<string, string | boolean>): string {
+  if (typeof flags.workspace === "string") {
+    return assertSafeWorkspaceId(flags.workspace);
+  }
+  const dir = typeof flags.cwd === "string" ? flags.cwd : process.cwd();
+  return resolveWorkspaceId(dir);
+}
+
 function printHelp(io: CliIo): void {
-  io.stdout(`Headrace v0.3.0 — Zero-Spillover AI Subscription Router, Auto-Composer & QA Sandboxes
+  io.stdout(`Headrace v0.4.0 — Zero-Spillover AI Subscription Router, Auto-Composer, Hive Memory & QA Sandboxes
 
 Usage:
   headrace pool demo [--home <dir>] [--json]
@@ -328,11 +384,19 @@ Usage:
       Explain the optimal (account, model) routing choice and score breakdown.
 
   headrace compose "<goal>" [--pack <packId>] [--preset <preset>] [--trust <tier>]
-                            [--zero-retention] [--run] [--json]
+                            [--workspace <id>] [--cwd <dir>] [--zero-retention] [--run] [--json]
       Run Auto-Composer to generate (or with --run, execute & persist) a multi-model DAG.
 
   headrace runs <list|show <runId>|approve <runId> --digest <sha256>|resume <runId> [--force]> [--home <dir>] [--json]
       Inspect persisted DAG runs and resume runs paused at SHA-256 human approval gates.
+
+  headrace hive blackboard [--workspace <id>] [--cwd <dir>] [--kind <k1,k2>] [--trust <tier>] [--include-quarantined] [--json]
+  headrace hive query "<query>" [--workspace <id>] [--cwd <dir>] [--scope all|blackboard|memory] [--files <f1,f2>] [--trust <tier>] [--json]
+  headrace hive post --kind <kind> --title "<title>" --summary "<summary>" [--files <f1:line,f2>] [--tags <t1,t2>] [--trust <tier>] [--origin <origin>] [--verified] [--evidence <packId>] [--commit <sha>] [--json]
+  headrace hive <promote|reject> <recordId> [--workspace <id>] [--to-memory] [--memory-kind <kind>] [--evidence <packId>] [--reason "<why>"] [--json]
+  headrace hive handoff [--session <sessionId>] [--goal "<goal>"] [--workspace <id>] [--cwd <dir>] [--trust <tier>] [--budget <tokens>] [--record] [--json]
+  headrace hive consolidate [--workspace <id>] [--cwd <dir>] [--mode auto|local|spillover] [--dry-run] [--allow-payg] [--json]
+      Repo-scoped Hive Blackboard, BM25 memory retrieval, Failover Handoff Capsules, and spillover memory consolidation.
 
   headrace verify [--tier 0|1|2|3|4|5] [--cwd <dir>] [--image <oci-image>] [--runtime gvisor|tart|firecracker]
                   [--cpus <n>] [--memory <mb>] [--heldout <dir>] [--base-url <url>] [--platform ios|android]
@@ -353,7 +417,7 @@ Usage:
       Probe local container, MicroVM, mobile simulator, browser, media, and AI CLI runtimes.
 
   headrace serve [--port 7842] [--host 127.0.0.1] [--auth-token-file <path> | --auth-token <token>] [--home <dir>]
-      Start the local OpenAI + Anthropic SSE gateway, MCP endpoint (/mcp), & Reservoir Dashboard.
+      Start the local OpenAI + Anthropic SSE gateway, MCP endpoint (/mcp), Hive API (/v1/hive/*), & Reservoir Dashboard.
 `);
 }
 
@@ -370,6 +434,15 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
   const homeOverride = typeof flags.home === "string" ? flags.home : undefined;
   const store = new HeadraceStore(homeOverride);
   const nowMs = Date.now();
+
+  if (cmd === "version" || flags.version === true) {
+    if (asJson) {
+      io.stdout(JSON.stringify({ name: "headrace", version: "0.4.0" }, null, 2));
+    } else {
+      io.stdout("headrace v0.4.0");
+    }
+    return 0;
+  }
 
   if (!cmd || cmd === "help" || flags.help === true) {
     printHelp(io);
@@ -730,11 +803,26 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
     });
 
     if (flags.run === true) {
+      let runWorkspaceId: string;
+      try {
+        runWorkspaceId = resolveCliWorkspace(flags);
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+      const runCwd =
+        typeof flags.cwd === "string"
+          ? flags.cwd
+          : typeof flags.workspace === "string"
+            ? undefined
+            : process.cwd();
       const adapters = new AdapterRegistry(undefined, { headraceHome: homeOverride });
       const report = await withSigintAbort((signal) =>
         startPersistedDagRun(store, plan, {
           accounts: pool,
           adapters,
+          workspaceId: runWorkspaceId,
+          cwd: runCwd,
           signal,
         }),
       );
@@ -1043,6 +1131,556 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
     return 1;
   }
 
+  if (cmd === "hive") {
+    const sub = positionals[1] ?? "blackboard";
+    const hiveStore = new HiveMemoryStore(store);
+
+    const trustRes = validateEnumFlag(flags.trust, VALID_TRUST_TIERS, "trust", "private");
+    if (!trustRes.ok) {
+      io.stderr(trustRes.error);
+      return 1;
+    }
+
+    let limit: number | undefined;
+    if (flags.limit !== undefined) {
+      const parsedLimit = Number(flags.limit);
+      if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 100) {
+        io.stderr("Flag '--limit' must be an integer between 1 and 100.");
+        return 1;
+      }
+      limit = parsedLimit;
+    }
+
+    const parseCsvKinds = ():
+      | { ok: true; kinds?: HiveRecordKind[] }
+      | { ok: false; error: string } => {
+      if (typeof flags.kind !== "string") return { ok: true };
+      const items = flags.kind
+        .split(",")
+        .map((k) => k.trim())
+        .filter(Boolean);
+      for (const k of items) {
+        if (!HIVE_RECORD_KINDS.has(k as HiveRecordKind)) {
+          return {
+            ok: false,
+            error: `Invalid Hive record kind '${k}'. Allowed: ${[...HIVE_RECORD_KINDS].join(", ")}.`,
+          };
+        }
+      }
+      return { ok: true, kinds: items as HiveRecordKind[] };
+    };
+
+    const parseCsvList = (raw: string | boolean | undefined): string[] | undefined => {
+      if (typeof raw !== "string") return undefined;
+      return raw
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+    };
+
+    if (sub === "blackboard" || sub === "status") {
+      const kindsRes = parseCsvKinds();
+      if (!kindsRes.ok) {
+        io.stderr(kindsRes.error);
+        return 1;
+      }
+      const requireZdrFilter = flags["zero-retention"] === true;
+      try {
+        const workspaceId = resolveCliWorkspace(flags);
+        const hits = hiveStore.query({
+          workspaceId,
+          scope: "blackboard",
+          kinds: kindsRes.kinds,
+          focusFiles: parseCsvList(flags.files),
+          maxTrustTier: trustRes.value,
+          includeQuarantined: flags["include-quarantined"] === true,
+          filter: requireZdrFilter
+            ? (r) => r.requireZeroDataRetention === true || r.trustTier === "regulated"
+            : undefined,
+          limit: limit ?? 30,
+          nowMs,
+        });
+        const summary = hiveStore.summarize(workspaceId, nowMs);
+
+        if (asJson) {
+          io.stdout(
+            JSON.stringify(
+              {
+                workspaceId,
+                summary,
+                records: hits.map((h) => h.record),
+                hits,
+              },
+              null,
+              2,
+            ),
+          );
+          return 0;
+        }
+
+        io.stdout(
+          `HEADRACE HIVE BLACKBOARD — workspace '${workspaceId}' (${summary.activeBlackboardCount} active blackboard, ${summary.activeMemoryCount} consolidated memory, ${summary.quarantinedCount} quarantined)`,
+        );
+        io.stdout("─".repeat(96));
+        if (hits.length === 0) {
+          io.stdout("  No active blackboard entries matching filters.");
+          return 0;
+        }
+        for (const hit of hits) {
+          const r = hit.record;
+          const staleTag = r.staleness === "potentially_stale" ? " [STALE]" : "";
+          const filesTag =
+            r.relatedFiles.length > 0 ? ` · files: ${r.relatedFiles.join(", ")}` : "";
+          io.stdout(
+            `• ${r.id} [${r.kind} · ${r.verificationStatus} · ${r.trustTier}${staleTag}] ${r.title}`,
+          );
+          io.stdout(`    ${r.summary}${filesTag}`);
+        }
+        return 0;
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+    }
+
+    if (sub === "query") {
+      const queryText = positionals.slice(2).join(" ").trim();
+      const scopeRes = validateEnumFlag(
+        flags.scope,
+        new Set<HiveScope | "all">(["all", "blackboard", "memory"]),
+        "scope",
+        "all",
+      );
+      if (!scopeRes.ok) {
+        io.stderr(scopeRes.error);
+        return 1;
+      }
+      const kindsRes = parseCsvKinds();
+      if (!kindsRes.ok) {
+        io.stderr(kindsRes.error);
+        return 1;
+      }
+      const requireZdrFilter = flags["zero-retention"] === true;
+
+      try {
+        const workspaceId = resolveCliWorkspace(flags);
+        const hits = hiveStore.query({
+          workspaceId,
+          query: queryText || undefined,
+          scope: scopeRes.value,
+          kinds: kindsRes.kinds,
+          focusFiles: parseCsvList(flags.files),
+          maxTrustTier: trustRes.value,
+          includeQuarantined: flags["include-quarantined"] === true,
+          filter: requireZdrFilter
+            ? (r) => r.requireZeroDataRetention === true || r.trustTier === "regulated"
+            : undefined,
+          limit: limit ?? 15,
+          nowMs,
+        });
+        const summary = hiveStore.summarize(workspaceId, nowMs);
+
+        if (asJson) {
+          io.stdout(JSON.stringify({ workspaceId, query: queryText, summary, hits }, null, 2));
+          return 0;
+        }
+
+        io.stdout(
+          `HIVE QUERY (${workspaceId}) — ${hits.length} hit(s) for ${queryText ? `'${queryText}'` : "(all active)"}`,
+        );
+        for (const hit of hits) {
+          const r = hit.record;
+          io.stdout(
+            `  ${hit.score.toFixed(3)}  [${r.scope}:${r.kind} · ${r.verificationStatus}] ${r.title} (${r.id})`,
+          );
+          io.stdout(`         ${r.summary}`);
+        }
+        return 0;
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+    }
+
+    if (sub === "post") {
+      let workspaceId: string;
+      try {
+        workspaceId = resolveCliWorkspace(flags);
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+      const rawKind = typeof flags.kind === "string" ? flags.kind.trim() : "fact";
+      if (!HIVE_RECORD_KINDS.has(rawKind as HiveRecordKind)) {
+        io.stderr(
+          `Invalid '--kind' value '${rawKind}'. Allowed: ${[...HIVE_RECORD_KINDS].join(", ")}.`,
+        );
+        return 1;
+      }
+      const kind = rawKind as HiveRecordKind;
+      const title = typeof flags.title === "string" ? flags.title.trim() : "";
+      const summary =
+        typeof flags.summary === "string"
+          ? flags.summary.trim()
+          : positionals.slice(2).join(" ").trim();
+      if (!title || !summary) {
+        io.stderr(
+          'Usage: headrace hive post --kind <kind> --title "<title>" --summary "<summary>" [--files f1:line,f2]',
+        );
+        return 1;
+      }
+      const defaultScope: HiveScope = HIVE_MEMORY_KINDS.has(kind as HiveMemoryKind)
+        ? "memory"
+        : "blackboard";
+      const scopeRes = validateEnumFlag(
+        flags.scope,
+        new Set<HiveScope>(["blackboard", "memory"]),
+        "scope",
+        defaultScope,
+      );
+      if (!scopeRes.ok) {
+        io.stderr(scopeRes.error);
+        return 1;
+      }
+      const originRes = validateEnumFlag(
+        flags.origin,
+        new Set<HiveSourceOrigin>(["agent", "dag", "human", "sandbox", "consolidation", "radar"]),
+        "origin",
+        "human",
+      );
+      if (!originRes.ok) {
+        io.stderr(originRes.error);
+        return 1;
+      }
+
+      try {
+        const posted = await hiveStore.post(
+          {
+            workspaceId,
+            scope: scopeRes.value,
+            kind,
+            title,
+            summary,
+            details: typeof flags.details === "string" ? flags.details : undefined,
+            relatedFiles: parseCsvList(flags.files),
+            tags: parseCsvList(flags.tags),
+            trustTier: trustRes.value,
+            requireZeroDataRetention: flags["zero-retention"] === true,
+            verificationStatus: flags.verified === true ? "verified" : "unverified",
+            supersedesId:
+              typeof flags.supersedes === "string"
+                ? assertSafeRecordId(flags.supersedes)
+                : undefined,
+            provenance: {
+              origin: originRes.value,
+              commitSha: typeof flags.commit === "string" ? flags.commit : undefined,
+              evidencePackId:
+                typeof flags.evidence === "string" ? assertSafeRecordId(flags.evidence) : undefined,
+            },
+          },
+          nowMs,
+        );
+        if (asJson) {
+          io.stdout(JSON.stringify(posted, null, 2));
+        } else {
+          io.stdout(
+            `${posted.deduplicated ? "Confirmed existing" : "Posted"} Hive record ${posted.record.id} (${posted.record.scope}:${posted.record.kind}, status=${posted.record.verificationStatus}) in '${workspaceId}'.`,
+          );
+        }
+        return 0;
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+    }
+
+    if (sub === "promote") {
+      const recordId = positionals[2] ?? (typeof flags.id === "string" ? flags.id : "");
+      if (!recordId) {
+        io.stderr(
+          "Usage: headrace hive promote <recordId> [--workspace <id>] [--to-memory] [--memory-kind <kind>] [--evidence <packId>]",
+        );
+        return 1;
+      }
+      let targetKind: HiveMemoryKind | undefined;
+      if (typeof flags["memory-kind"] === "string") {
+        if (!HIVE_MEMORY_KINDS.has(flags["memory-kind"] as HiveMemoryKind)) {
+          io.stderr(
+            `Invalid '--memory-kind' '${flags["memory-kind"]}'. Allowed: ${[...HIVE_MEMORY_KINDS].join(", ")}.`,
+          );
+          return 1;
+        }
+        targetKind = flags["memory-kind"] as HiveMemoryKind;
+      }
+      try {
+        const workspaceId = resolveCliWorkspace(flags);
+        const promoted = await hiveStore.promote({
+          workspaceId,
+          recordId,
+          targetScope: flags["to-memory"] === true ? "memory" : undefined,
+          targetKind,
+          evidencePackId: typeof flags.evidence === "string" ? flags.evidence : undefined,
+          maxTrustTier: trustRes.value,
+          nowMs,
+        });
+        if (asJson) {
+          io.stdout(JSON.stringify({ record: promoted }, null, 2));
+        } else {
+          io.stdout(
+            `Promoted Hive record ${promoted.id} -> ${promoted.scope}:${promoted.kind} (${promoted.verificationStatus}).`,
+          );
+        }
+        return 0;
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+    }
+
+    if (sub === "reject") {
+      const recordId = positionals[2] ?? (typeof flags.id === "string" ? flags.id : "");
+      if (!recordId) {
+        io.stderr("Usage: headrace hive reject <recordId> [--workspace <id>] [--reason <text>]");
+        return 1;
+      }
+      try {
+        const workspaceId = resolveCliWorkspace(flags);
+        const rejected = await hiveStore.reject({
+          workspaceId,
+          recordId,
+          reason: typeof flags.reason === "string" ? flags.reason : undefined,
+          maxTrustTier: trustRes.value,
+          nowMs,
+        });
+        if (asJson) {
+          io.stdout(JSON.stringify({ record: rejected }, null, 2));
+        } else {
+          io.stdout(`Rejected Hive record ${rejected.id} (status=${rejected.status}).`);
+        }
+        return 0;
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+    }
+
+    if (sub === "handoff") {
+      let tokenBudget: number | undefined;
+      if (flags.budget !== undefined) {
+        const parsedBudget = Number(flags.budget);
+        if (!Number.isInteger(parsedBudget) || parsedBudget < 400 || parsedBudget > 6000) {
+          io.stderr("Flag '--budget' must be an integer token budget between 400 and 6000.");
+          return 1;
+        }
+        tokenBudget = parsedBudget;
+      }
+      const sessionId = typeof flags.session === "string" ? flags.session.trim() : undefined;
+      const goalOverride =
+        typeof flags.goal === "string"
+          ? flags.goal.trim()
+          : positionals.slice(2).join(" ").trim() || undefined;
+      const explicitWorkspace =
+        typeof flags.workspace === "string" ? flags.workspace.trim() : undefined;
+      const cwd =
+        typeof flags.cwd === "string"
+          ? flags.cwd
+          : sessionId || explicitWorkspace
+            ? undefined
+            : process.cwd();
+      const pool = loadOrCreatePool(store, nowMs);
+
+      try {
+        const workspaceId = explicitWorkspace
+          ? assertSafeWorkspaceId(explicitWorkspace)
+          : undefined;
+        const capsule = await buildHandoffCapsule({
+          workspaceId,
+          cwd,
+          sessionId,
+          goalOverride,
+          pool,
+          hiveStore,
+          maxTrustTier: trustRes.value,
+          requireZeroDataRetention: flags["zero-retention"] === true,
+          tokenBudget,
+          routerOptions: { observations: store.loadObservations() },
+          recordOnBlackboard: flags.record === true,
+          requireSession: Boolean(sessionId && !goalOverride),
+          nowMs,
+        });
+        if (asJson) {
+          io.stdout(JSON.stringify(capsule, null, 2));
+        } else {
+          io.stdout(capsule.resumePrompt);
+        }
+        return 0;
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+    }
+
+    if (sub === "consolidate") {
+      const modeRes = validateEnumFlag(
+        flags.mode,
+        new Set<"auto" | "local" | "spillover">(["auto", "local", "spillover"]),
+        "mode",
+        "auto",
+      );
+      if (!modeRes.ok) {
+        io.stderr(modeRes.error);
+        return 1;
+      }
+      try {
+        const workspaceId = resolveCliWorkspace(flags);
+        const repoDir =
+          typeof flags.cwd === "string"
+            ? flags.cwd
+            : typeof flags.workspace === "string"
+              ? undefined
+              : process.cwd();
+        const pool = loadOrCreatePool(store, nowMs);
+        const authBroker = new AuthBroker({ lockDir: store.locksDir });
+        const pacer = new RequestPacer();
+        const adapters = new AdapterRegistry(undefined, { headraceHome: homeOverride });
+        const touchedAccountUpdates = new Map<
+          string,
+          { account: AccountRecord; updatedQuota?: AccountRecord["quota"] }
+        >();
+
+        const mergeQuotaByWindowKind = (
+          base: AccountRecord["quota"],
+          incoming: AccountRecord["quota"],
+        ): AccountRecord["quota"] => {
+          const byKind = new Map(base.windows.map((w) => [w.kind, w]));
+          for (const w of incoming.windows) {
+            byKind.set(w.kind, w);
+          }
+          return {
+            capturedAt: incoming.capturedAt,
+            source: incoming.source,
+            windows: [...byKind.values()],
+            ...(incoming.limitReached !== undefined || base.limitReached !== undefined
+              ? { limitReached: incoming.limitReached ?? base.limitReached }
+              : {}),
+          };
+        };
+
+        const report = await consolidateHiveMemory({
+          workspaceId,
+          hiveStore,
+          store,
+          repoDir,
+          mode: modeRes.value,
+          dryRun: flags["dry-run"] === true,
+          allowPayg: flags["allow-payg"] === true,
+          requireZeroDataRetention: flags["zero-retention"] === true,
+          accounts: pool,
+          authBroker,
+          nowMs,
+          completer: async (accountId, modelId, messages, signal) => {
+            const account = pool.find((a) => a.id === accountId);
+            if (!account) return { ok: false, error: `Account '${accountId}' not found.` };
+            if (account.activeTasks >= account.maxConcurrency) {
+              return { ok: false, error: `Account '${accountId}' is at concurrency capacity.` };
+            }
+            account.activeTasks += 1;
+            try {
+              await pacer.waitForSlot(account, signal);
+              if (UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, Date.now()))) {
+                return { ok: false, error: `Account '${accountId}' became unavailable.` };
+              }
+              const res = await adapters.complete(account, { model: modelId, messages }, signal);
+              const doneMs = Date.now();
+              if (res.ok) {
+                if (res.response.updatedQuota) {
+                  account.quota = mergeQuotaByWindowKind(account.quota, res.response.updatedQuota);
+                }
+                authBroker.recordSuccess(account, doneMs);
+                touchedAccountUpdates.set(account.id, {
+                  account,
+                  updatedQuota: res.response.updatedQuota,
+                });
+                return {
+                  ok: true,
+                  content: res.response.content,
+                  promptTokens: res.response.usage.promptTokens,
+                  completionTokens: res.response.usage.completionTokens,
+                };
+              }
+              authBroker.recordError(account, { ...res.error, modelId }, doneMs);
+              touchedAccountUpdates.set(account.id, { account });
+              return { ok: false, error: res.error.message };
+            } catch (e) {
+              return { ok: false, error: e instanceof Error ? e.message : String(e) };
+            } finally {
+              account.activeTasks = Math.max(0, account.activeTasks - 1);
+            }
+          },
+        });
+
+        // Persist updated health/quota to pool.json AFTER `finally` has reset `activeTasks`,
+        // merging against a freshly loaded pool under lock so concurrent `pool add`/`auth login`
+        // edits are preserved and transient `activeTasks > 0` is never written to disk.
+        if (touchedAccountUpdates.size > 0 && fs.existsSync(store.poolPath)) {
+          try {
+            await withVaultLock(
+              store.locksDir,
+              "pool-state",
+              async () => {
+                const diskPool = store.loadPool();
+                if (!diskPool) return;
+                for (const [accId, update] of touchedAccountUpdates) {
+                  const target = diskPool.find((a) => a.id === accId);
+                  if (!target) continue;
+                  target.health = update.account.health;
+                  target.reliabilityScore = update.account.reliabilityScore;
+                  target.cooldownUntil = update.account.cooldownUntil;
+                  target.lastHealthMessage = update.account.lastHealthMessage;
+                  target.unsupportedModels = update.account.unsupportedModels;
+                  if (update.updatedQuota) {
+                    target.quota = mergeQuotaByWindowKind(target.quota, update.updatedQuota);
+                  }
+                }
+                store.savePool(diskPool);
+              },
+              { timeoutMs: 5_000 },
+            );
+          } catch {
+            // Best-effort pool state save.
+          }
+        }
+
+        if (asJson) {
+          io.stdout(JSON.stringify(report, null, 2));
+          return 0;
+        }
+        io.stdout(
+          `HIVE CONSOLIDATION (${report.workspaceId}, mode=${report.mode}${report.dryRun ? ", DRY-RUN" : ""})`,
+        );
+        io.stdout(
+          `  Phase 1 (Local):     expired=${report.expiredPruned}, stale=${report.staleMarked}, dagFailures=${report.dagOutcomesIngested}, autoPromoted=${report.autoPromotedCount}`,
+        );
+        if (report.llmConsolidationRan) {
+          io.stdout(
+            `  Phase 2 (Spillover): drained ${report.rescuedTokens} tokens via ${report.spilloverAccountId}/${report.spilloverModelId} -> created=${report.llmMemoriesCreated}, deduplicated=${report.llmMemoriesDeduplicated}`,
+          );
+        } else if (report.llmSkippedReason) {
+          io.stdout(`  Phase 2 (Spillover): skipped (${report.llmSkippedReason})`);
+        }
+        return 0;
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+    }
+
+    io.stderr(
+      `Unknown hive subcommand '${sub}'. Use blackboard, query, post, promote, reject, handoff, or consolidate.`,
+    );
+    return 1;
+  }
+
   if (cmd === "savings") {
     const summary = summarizeStoreLedger(store, nowMs);
     if (asJson) {
@@ -1343,11 +1981,12 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         authToken,
         headraceHome: homeOverride,
       });
-      io.stdout(`Headrace gateway v0.3.0 listening on ${gw.url}`);
+      io.stdout(`Headrace gateway v0.4.0 listening on ${gw.url}`);
       io.stdout(`  Dashboard:         ${gw.url}/`);
       io.stdout(`  OpenAI Gateway:    ${gw.url}/v1/chat/completions (SSE enabled)`);
       io.stdout(`  Anthropic Gateway: ${gw.url}/v1/messages (SSE enabled)`);
       io.stdout(`  MCP JSON-RPC:      ${gw.url}/mcp`);
+      io.stdout(`  Hive Memory API:   ${gw.url}/v1/hive/blackboard`);
       io.stdout(`  Pool Status API:   ${gw.url}/api/pool/status`);
       io.stdout(`  Savings Ledger:    ${gw.url}/api/savings`);
       io.stdout(`  DAG Runs API:      ${gw.url}/api/runs`);

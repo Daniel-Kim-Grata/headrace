@@ -202,7 +202,7 @@ describe("Gateway v0.3.0: SSE Streaming, Spillover Savings, Persisted Runs, and 
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
       })
     ).json()) as { result: { serverInfo: { name: string; version: string } } };
-    expect(init.result.serverInfo).toEqual({ name: "headrace", version: "0.3.0" });
+    expect(init.result.serverInfo).toEqual({ name: "headrace", version: "0.4.0" });
 
     // tools/list
     const list = (await (

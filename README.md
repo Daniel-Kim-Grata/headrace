@@ -15,12 +15,13 @@ Heavy AI builders routinely pay for overlapping plans — Claude Max/Pro, ChatGP
 2. **Spillover waste**: Another subscription resets its weekly quota in 3 days with **100% usage still sitting untouched**.
 3. **Single-model blind spots & unsafe local execution**: Most routers just round-robin HTTP requests. They don't know *which* connected model family excels at backend refactors vs visual QA vs security review, and they execute untrusted agent code directly on your laptop next to your SSH keys and OAuth tokens.
 
-Headrace combines four layers into one clean, local-first, open-source platform:
+Headrace combines five layers into one clean, local-first, open-source platform:
 
 1. **Zero-Spillover, Reset-Aware Quota Router**: Models every account's multi-horizon clocks (5-hour burst, 7-day weekly, 30-day billing/credits). If `codex-pro-2` has 100% weekly quota remaining and resets in 3 days (`2.33x` drain urgency), Headrace actively prioritizes draining it before expiry — while conserving accounts that are burning ahead of pace.
 2. **Auto-Composer (Benchmark-Driven Multi-Agent DAGs)**: Inspects *which* subscriptions you actually have connected, maps sub-tasks to live capability benchmarks (recalibrated by your own repo's verified pass/fail outcomes), splits goals into typed DAGs, and **automatically enforces cross-family adversarial review** (e.g., Codex implements -> Claude audits).
-3. **Single-Writer Auth Broker & 7-State Health FSM**: Isolates every account in its own `0700` vault home, serializes OAuth refreshes to eliminate refresh storms, reads quota with **zero-token telemetry**, dampens provider-wide `529` outages, and generates portable **Handoff Checkpoints** for mid-task failover without burning logical retry attempts.
-4. **Workload-Matched Execution Sandboxes (Tiers 0–5) & Human-Grade QA**: Matches each sub-task to the right isolation tier — from `<50ms` Tier 0 worktree runs (scrubbed env + private `$HOME` on the host; trusted commands only, not an OS sandbox in v0.3) to Tier 1 rootless OCI containers, Tier 2 MicroVMs (gVisor/Tart/Firecracker), Playwright Browser QA with SHA-256 **QA Evidence Packs**, Mobile Maestro iOS/Android runs, and FFmpeg creative sensory checks.
+3. **Hive Blackboard, Context Compiler, Handoff Capsules & Spillover Memory Consolidation**: Repo-scoped shared working memory (`fact`, `decision`, `interface_contract`, `failed_attempt`, `open_question`, `artifact_ref`, `handoff_note`) with `file:line` anchors, `git diff` auto-staleness detection, sandbox write quarantine, code-aware BM25 retrieval, token-budgeted DAG context compilation (with strict **adversarial isolation** withholding author rationale from cross-family reviewers), 2K-token **Failover Handoff Capsules**, and background memory distillation powered by expiring spillover subscription surplus.
+4. **Single-Writer Auth Broker & 7-State Health FSM**: Isolates every account in its own `0700` vault home, serializes OAuth refreshes to eliminate refresh storms, reads quota with **zero-token telemetry**, dampens provider-wide `529` outages, and generates portable **Handoff Checkpoints** for mid-task failover without burning logical retry attempts.
+5. **Workload-Matched Execution Sandboxes (Tiers 0–5) & Human-Grade QA**: Matches each sub-task to the right isolation tier — from `<50ms` Tier 0 worktree runs (scrubbed env + private `$HOME` on the host; trusted commands only, not an OS sandbox in v0.4) to Tier 1 rootless OCI containers, Tier 2 MicroVMs (gVisor/Tart/Firecracker), Playwright Browser QA with SHA-256 **QA Evidence Packs**, Mobile Maestro iOS/Android runs, and FFmpeg creative sensory checks.
 
 ---
 
@@ -111,14 +112,21 @@ npm run headrace -- serve --port 7842
 - Open **`http://127.0.0.1:7842`** for the interactive Reservoir Dashboard (with Spillover-Rescue Savings KPIs), Routing Simulator, and Auto-Composer DAG Visualizer.
 - Point any **OpenAI-compatible** client/SDK at **`http://127.0.0.1:7842/v1`** (`POST /v1/chat/completions` with `stream: true|false`, `GET /v1/models`).
 - Point **Anthropic Messages API** clients at **`http://127.0.0.1:7842`** (`POST /v1/messages` with `stream: true|false`) — both protocols share spillover routing, pre-commit `429`/`401`/`529` failover, pacing, ZDR gates, Spillover Savings Ledger recording, and `X-Headrace-*` provenance headers.
-- Connect any **MCP** client to **`http://127.0.0.1:7842/mcp`** (JSON-RPC 2.0) to query `headrace_pool_status`, `headrace_route_task`, `headrace_compose_goal`, `headrace_session_radar`, and `headrace_spillover_savings`.
+- Connect any **MCP** client to **`http://127.0.0.1:7842/mcp`** (JSON-RPC 2.0) to invoke `headrace_pool_status`, `headrace_route_task`, `headrace_compose_goal`, `headrace_session_radar`, `headrace_spillover_savings`, `headrace_memory_query`, `headrace_blackboard_post`, `headrace_blackboard_read`, `headrace_handoff_capsule`, and `headrace_memory_consolidate`.
+- Query or post to the **Hive Blackboard & Memory REST API** at **`/v1/hive/blackboard`**, **`/v1/hive/memory/query`**, **`/v1/hive/handoff`**, and **`/v1/hive/consolidate`**.
 
-### 6. Run Tier 0–5 Verification, Isolated Vault Login, Resumable DAGs & Session Radar
+### 6. Run Tier 0–5 Verification, Hive Blackboard, Handoff Capsules, Resumable DAGs & Session Radar
 
 ```bash
 # Add a CLI subscription account and inspect its isolated 0700 vault login plan (never touches ~/.codex or ~/.claude)
 npm run headrace -- pool add --id my-codex --provider openai --adapter codex_cli --models gpt-5.3-codex
 npm run headrace -- auth login my-codex --dry-run
+
+# Post to the repo Hive Blackboard, query via BM25, compile a Failover Handoff Capsule, and consolidate via expiring spillover
+npm run headrace -- hive post --kind interface_contract --title "Webhook Idempotency" --summary "Deduplicate on event.id before side effects" --files src/webhooks.ts:42-68 --verified
+npm run headrace -- hive query "webhook idempotency"
+npm run headrace -- hive handoff --goal "Resume Stripe webhook rollout"
+npm run headrace -- hive consolidate --mode auto
 
 # Execute and persist a composed DAG; resume any human approval gate with its SHA-256 digest
 npm run headrace -- compose "Ship mobile release" --pack mobile-app-qa --run
@@ -134,15 +142,16 @@ npm run headrace -- radar
 
 ---
 
-## Current Status (v0.3.0 Shipped vs Roadmap)
+## Current Status (v0.4.0 Shipped vs Roadmap)
 
-| Layer | v0.3.0 (Shipped Today) | Roadmap (v0.4+) |
+| Layer | v0.4.0 (Shipped Today) | Roadmap (v0.5+) |
 |---|---|---|
 | **Spillover & Reset-Urgency Router** | Multi-horizon math, 4 presets, sticky cache affinity, ZDR/regulated gates, online Bayesian recalibration, **Spillover-Rescue Savings Ledger** (`headrace savings` & `GET /api/savings`) | Multi-week trend charts & exportable CSV/Parquet billing reports |
+| **Hive Blackboard, Context Compiler & Consolidation** | Repo-scoped **Hive Blackboard & Consolidated Memory** (`HiveMemoryStore`), `file:line` git-diff staleness invalidation, sandbox write quarantine (`promote`/`reject`), code-aware Okapi BM25 + file-overlap search, **ContextCompiler** with strict cross-family adversarial isolation, **Failover Handoff Capsules**, and **Spillover-Draining Memory Consolidation** (`headrace hive ...`, `/v1/hive/*`, 5 MCP tools) | Cross-machine encrypted CRDT memory sync |
 | **Auth Reliability & Live CLI Adapters** | 7-state FSM, single-flight + cross-process vault locks, active `RequestPacer`, typed error classifier, outage dampening, Handoff Checkpoints, isolated-vault `CodexCliAdapter` (tool-less + zero-burn `app-server` probe), `ClaudeCliAdapter`, `GeminiCliAdapter`, `OpenAICompatibleAdapter` (with live SSE streaming), **interactive `headrace auth login`** | OS Keychain / SecretService vault envelope encryption |
-| **Auto-Composer & Resumable DAG Runner** | Pool inventory, 6 Workflow Packs, topological DAG planning, cross-family adversarial review, `executeComposedPlan` + **`approveAndResumeDagRun`** / **`resumeDagRun`** persisted runs that resume after a crash, kill or Ctrl-C (`headrace compose --run`, `headrace runs list/show/approve/resume [--force]`, `GET /api/runs`) | Parallel multi-worker stage fan-out across remote nodes |
-| **Sandboxes & Human-Grade QA** | `@headrace/sandboxes`: SHA-256 QA Evidence Packs, **scoped `0600` Unix-socket Auth Broker Proxy** (`startSandboxBrokerProxy`, a library primitive not yet wired into sandbox runs), Tier 0 worktree, Tier 1 rootless OCI container, **Tier 2 MicroVM (`gvisor`/`tart`/`firecracker`)**, **Tier 3 Playwright QA**, **Tier 4 Mobile Maestro QA**, **Tier 5 FFmpeg Creative Sensory QA** (`headrace verify --tier 0..5`) | Warm pre-booted Firecracker snapshot pool daemon & live WebRTC browser takeover console |
-| **Gateway, MCP, Radar & CLI** | Hardened loopback OpenAI + Anthropic **SSE streaming** failover gateway, **MCP JSON-RPC endpoint (`POST /mcp`)**, Cross-Tool Session Radar (`headrace radar` & `/api/radar`), dark-mode Reservoir Dashboard with savings KPIs, full `headrace` CLI | Tailscale home-lab worker mesh & signed remote evidence attestation |
+| **Auto-Composer & Resumable DAG Runner** | Pool inventory, 6 Workflow Packs, topological DAG planning, cross-family adversarial review, `ContextCompiler`-powered `executeComposedPlan` + **`approveAndResumeDagRun`** / **`resumeDagRun`** persisted runs that resume after a crash, kill or Ctrl-C (`headrace compose --run`, `headrace runs list/show/approve/resume [--force]`, `GET /api/runs`) | Parallel multi-worker stage fan-out across remote nodes |
+| **Sandboxes & Human-Grade QA** | `@headrace/sandboxes`: SHA-256 QA Evidence Packs, **scoped `0600` Unix-socket Auth Broker Proxy** (`startSandboxBrokerProxy`, supporting `/v1/chat/completions`, `/v1/hive/query`, and quarantined `/v1/hive/post`), Tier 0 worktree, Tier 1 rootless OCI container, **Tier 2 MicroVM (`gvisor`/`tart`/`firecracker`)**, **Tier 3 Playwright QA**, **Tier 4 Mobile Maestro QA**, **Tier 5 FFmpeg Creative Sensory QA** (`headrace verify --tier 0..5`) | Warm pre-booted Firecracker snapshot pool daemon & live WebRTC browser takeover console |
+| **Gateway, MCP, Radar & CLI** | Hardened loopback OpenAI + Anthropic **SSE streaming** failover gateway, **10-tool MCP JSON-RPC endpoint (`POST /mcp`)**, **Hive REST API (`/v1/hive/*`)**, Cross-Tool Session Radar (`headrace radar` & `/api/radar`), dark-mode Reservoir Dashboard with Hive + savings KPIs, full `headrace` CLI | Tailscale home-lab worker mesh & signed remote evidence attestation |
 
 ---
 

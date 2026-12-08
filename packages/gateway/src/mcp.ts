@@ -3,16 +3,33 @@ import {
   type AccountRecord,
   type AuthBroker,
   type ComposedPlan,
+  type ConsolidationCompleter,
+  HIVE_RECORD_KINDS,
+  HandoffSessionNotFoundError,
   type HeadraceStore,
+  type HiveMemoryStore,
+  HiveNotFoundError,
+  type HiveRecordKind,
+  type HiveScope,
+  type HiveSourceOrigin,
+  HiveValidationError,
+  type HiveVerificationStatus,
+  type ModelFamily,
   type RadarReport,
   type RoutingPreset,
   type TaskClass,
   type TaskWeight,
   type TrustTier,
+  VaultLockTimeoutError,
   WORKFLOW_PACKS,
   type WorkflowPackId,
+  assertSafeRecordId,
+  assertSafeWorkspaceId,
+  buildHandoffCapsule,
   composeGoal,
   computeAccountSpilloverUrgency,
+  consolidateHiveMemory,
+  lookupModelSpec,
   routeTask,
   summarizePoolSpillover,
   summarizeStoreLedger,
@@ -28,6 +45,9 @@ export interface McpContext {
   accounts: AccountRecord[];
   authBroker: AuthBroker;
   store: HeadraceStore;
+  hiveStore: HiveMemoryStore;
+  consolidationCompleter?: ConsolidationCompleter;
+  radarScanRoots?: Array<{ tool: "claude" | "codex"; dir: string }>;
   headraceHome?: string;
   nowMs: number;
   getCachedRadar: (nowMs: number) => RadarReport;
@@ -57,6 +77,31 @@ const VALID_PRESETS = new Set<RoutingPreset>([
 
 const VALID_WEIGHTS = new Set<TaskWeight>(["light", "medium", "heavy"]);
 const VALID_TRUST_TIERS = new Set<TrustTier>(["public", "private", "regulated"]);
+const VALID_HIVE_SCOPES = new Set<HiveScope | "all">(["all", "blackboard", "memory"]);
+const VALID_HIVE_POST_SCOPES = new Set<HiveScope>(["blackboard", "memory"]);
+const VALID_HIVE_VERIFICATION = new Set<HiveVerificationStatus>([
+  "verified",
+  "unverified",
+  "quarantined",
+]);
+const VALID_HIVE_ORIGINS = new Set<HiveSourceOrigin>(["agent", "sandbox", "radar"]);
+const VALID_MODEL_FAMILIES = new Set<ModelFamily>([
+  "openai",
+  "anthropic",
+  "google",
+  "open_weights",
+]);
+const VALID_HANDOFF_TOOLS = new Set<"claude" | "codex" | "dag" | "manual">([
+  "claude",
+  "codex",
+  "dag",
+  "manual",
+]);
+const VALID_CONSOLIDATE_MODES = new Set<"auto" | "local" | "spillover">([
+  "auto",
+  "local",
+  "spillover",
+]);
 
 class McpParamError extends Error {
   constructor(message: string) {
@@ -132,6 +177,126 @@ export const HEADRACE_MCP_TOOLS: McpToolDefinition[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: "headrace_memory_query",
+    description:
+      "Search repo-scoped Hive Blackboard and Consolidated Memory using code-aware BM25, focus-file overlap, freshness decay, and trust-tier isolation.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspaceId: { type: "string", description: "Safe workspace/repo identifier." },
+        repoId: { type: "string", description: "Alias for workspaceId." },
+        query: { type: "string", description: "Keywords, symbols, error strings, or file names." },
+        scope: { type: "string", enum: ["all", "blackboard", "memory"] },
+        kinds: { type: "array", items: { type: "string", enum: [...HIVE_RECORD_KINDS] } },
+        focusFiles: { type: "array", items: { type: "string" } },
+        maxTrustTier: { type: "string", enum: [...VALID_TRUST_TIERS] },
+        includeStale: { type: "boolean" },
+        includeQuarantined: { type: "boolean" },
+        limit: { type: "integer", minimum: 1, maximum: 100 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "headrace_blackboard_post",
+    description:
+      "Post a structured finding, decision, interface_contract, failed_attempt, open_question, or artifact_ref to the repo Hive Blackboard with automatic secret redaction and sandbox quarantine.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspaceId: { type: "string" },
+        repoId: { type: "string" },
+        scope: { type: "string", enum: ["blackboard", "memory"] },
+        kind: { type: "string", enum: [...HIVE_RECORD_KINDS] },
+        title: { type: "string" },
+        summary: { type: "string" },
+        details: { type: "string" },
+        relatedFiles: {
+          type: "array",
+          items: { type: "string" },
+          description: "Repo-relative paths with optional :line or :start-end anchors.",
+        },
+        tags: { type: "array", items: { type: "string" } },
+        trustTier: { type: "string", enum: [...VALID_TRUST_TIERS] },
+        requireZeroDataRetention: { type: "boolean" },
+        verificationStatus: { type: "string", enum: [...VALID_HIVE_VERIFICATION] },
+        origin: { type: "string", enum: [...VALID_HIVE_ORIGINS] },
+        agentId: { type: "string" },
+        accountId: { type: "string" },
+        modelId: { type: "string" },
+        modelFamily: { type: "string", enum: [...VALID_MODEL_FAMILIES] },
+        runId: { type: "string" },
+        stageId: { type: "string" },
+        commitSha: { type: "string" },
+        evidencePackId: { type: "string" },
+        supersedesId: { type: "string" },
+        ttlMs: { type: "integer", minimum: 60000, maximum: 31536000000 },
+      },
+      required: ["kind", "title", "summary"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "headrace_blackboard_read",
+    description:
+      "Read active repo Hive Blackboard entries and workspace summary statistics within the caller's trust-tier ceiling.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspaceId: { type: "string" },
+        repoId: { type: "string" },
+        kinds: { type: "array", items: { type: "string", enum: [...HIVE_RECORD_KINDS] } },
+        focusFiles: { type: "array", items: { type: "string" } },
+        maxTrustTier: { type: "string", enum: [...VALID_TRUST_TIERS] },
+        includeStale: { type: "boolean" },
+        includeQuarantined: { type: "boolean" },
+        runId: { type: "string" },
+        limit: { type: "integer", minimum: 1, maximum: 100 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "headrace_handoff_capsule",
+    description:
+      "Compile a token-budgeted Failover Handoff Capsule combining stalled Claude/Codex session progress, Hive context, failed attempts, and optimal expiring-surplus replacement account.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspaceId: { type: "string" },
+        repoId: { type: "string" },
+        sessionId: { type: "string" },
+        transcriptText: { type: "string" },
+        fromTool: { type: "string", enum: ["claude", "codex", "dag", "manual"] },
+        goal: { type: "string" },
+        maxTrustTier: { type: "string", enum: [...VALID_TRUST_TIERS] },
+        requireZeroDataRetention: { type: "boolean" },
+        tokenBudget: { type: "integer", minimum: 400, maximum: 6000 },
+        recordOnBlackboard: { type: "boolean" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "headrace_memory_consolidate",
+    description:
+      "Run Hive Memory Consolidation: prune expired entries, promote multi-confirmed verified blackboard findings, and distill working notes into durable memory using expiring spillover subscription capacity.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspaceId: { type: "string" },
+        repoId: { type: "string" },
+        mode: { type: "string", enum: ["auto", "local", "spillover"] },
+        dryRun: { type: "boolean" },
+        minSpilloverPaceRatio: { type: "number", minimum: 0.1, maximum: 10 },
+        minRecordsForLlm: { type: "integer", minimum: 1, maximum: 50 },
+        allowPayg: { type: "boolean" },
+        requireZeroDataRetention: { type: "boolean" },
+      },
+      additionalProperties: false,
+    },
+  },
 ];
 
 function jsonRpcError(id: unknown, code: number, message: string): Record<string, unknown> {
@@ -161,6 +326,80 @@ function parseOptionalEnum<T extends string>(
     throw new McpParamError(`Invalid MCP parameter '${field}': '${String(raw)}'`);
   }
   return raw as T;
+}
+
+function parseMcpWorkspaceField(raw: unknown, field: string): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "string") {
+    throw new McpParamError(`MCP parameter '${field}' must be a string.`);
+  }
+  try {
+    return assertSafeWorkspaceId(raw);
+  } catch (err) {
+    throw new McpParamError(err instanceof Error ? err.message : `Invalid '${field}'.`);
+  }
+}
+
+function parseMcpWorkspaceAndRepo(args: Record<string, unknown>): {
+  workspaceId: string;
+  repoId: string;
+} {
+  const ws = parseMcpWorkspaceField(args.workspaceId, "workspaceId");
+  const repo = parseMcpWorkspaceField(args.repoId, "repoId");
+  const workspaceId = ws ?? repo ?? "default-workspace";
+  const repoId = repo ?? workspaceId;
+  return { workspaceId, repoId };
+}
+
+function parseMcpOptionalString(raw: unknown, field: string, maxLen: number): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "string") {
+    throw new McpParamError(`MCP parameter '${field}' must be a string.`);
+  }
+  const trimmed = raw.trim();
+  return trimmed ? trimmed.slice(0, maxLen) : undefined;
+}
+
+function parseMcpStringArray(raw: unknown, field: string, maxItems = 32): string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.some((item) => typeof item !== "string")) {
+    throw new McpParamError(`MCP parameter '${field}' must be an array of strings.`);
+  }
+  return (raw as string[]).slice(0, maxItems);
+}
+
+function parseMcpKinds(raw: unknown): HiveRecordKind[] | undefined {
+  const list = parseMcpStringArray(raw, "kinds", 20);
+  if (!list) return undefined;
+  for (const k of list) {
+    if (!HIVE_RECORD_KINDS.has(k as HiveRecordKind)) {
+      throw new McpParamError(`Invalid Hive record kind '${k}' in 'kinds'.`);
+    }
+  }
+  return list as HiveRecordKind[];
+}
+
+function parseMcpOptionalBool(raw: unknown, field: string, fallback: boolean): boolean {
+  if (raw === undefined) return fallback;
+  if (typeof raw !== "boolean") {
+    throw new McpParamError(`MCP parameter '${field}' must be a boolean.`);
+  }
+  return raw;
+}
+
+function parseMcpOptionalInt(
+  raw: unknown,
+  field: string,
+  min: number,
+  max: number,
+): number | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < min || raw > max) {
+    throw new McpParamError(
+      `MCP parameter '${field}' must be an integer between ${min} and ${max}.`,
+    );
+  }
+  return raw;
 }
 
 /**
@@ -193,10 +432,10 @@ export const SUPPORTED_MCP_PROTOCOL_VERSIONS: readonly string[] = ["2025-06-18"]
  * Handles a single JSON-RPC 2.0 Streamable-HTTP MCP request (`initialize`,
  * notifications, `ping`, `tools/list`, `tools/call`).
  */
-export function handleMcpJsonRpcRequest(
+export async function handleMcpJsonRpcRequest(
   body: Record<string, unknown>,
   ctx: McpContext,
-): { statusCode: number; response: Record<string, unknown> | null } {
+): Promise<{ statusCode: number; response: Record<string, unknown> | null }> {
   const hasId = Object.hasOwn(body, "id");
   const rawId = hasId ? body.id : undefined;
   const method = body.method;
@@ -261,7 +500,7 @@ export function handleMcpJsonRpcRequest(
         },
         serverInfo: {
           name: "headrace",
-          version: "0.3.0",
+          version: "0.4.0",
         },
       }),
     };
@@ -421,6 +660,312 @@ export function handleMcpJsonRpcRequest(
         };
       } else if (toolName === "headrace_spillover_savings") {
         payload = summarizeStoreLedger(ctx.store, ctx.nowMs);
+      } else if (toolName === "headrace_memory_query") {
+        if (Object.hasOwn(args, "cwd") || Object.hasOwn(args, "repoDir")) {
+          throw new McpParamError("Host filesystem paths are not accepted over MCP.");
+        }
+        const { workspaceId } = parseMcpWorkspaceAndRepo(args);
+        if (args.query !== undefined && typeof args.query !== "string") {
+          throw new McpParamError("MCP parameter 'query' must be a string.");
+        }
+        const scope = parseOptionalEnum(args.scope, VALID_HIVE_SCOPES, "scope", "all");
+        const kinds = parseMcpKinds(args.kinds);
+        const focusFiles = parseMcpStringArray(args.focusFiles, "focusFiles", 32);
+        const maxTrustTier = parseOptionalEnum(
+          args.maxTrustTier,
+          VALID_TRUST_TIERS,
+          "maxTrustTier",
+          "private",
+        );
+        const includeStale = parseMcpOptionalBool(args.includeStale, "includeStale", true);
+        const includeQuarantined = parseMcpOptionalBool(
+          args.includeQuarantined,
+          "includeQuarantined",
+          false,
+        );
+        const limit = parseMcpOptionalInt(args.limit, "limit", 1, 100) ?? 15;
+        const hits = ctx.hiveStore.query({
+          workspaceId,
+          query: args.query as string | undefined,
+          scope,
+          kinds,
+          focusFiles,
+          maxTrustTier,
+          includeStale,
+          includeQuarantined,
+          limit,
+          nowMs: ctx.nowMs,
+        });
+        payload = {
+          workspaceId,
+          summary: ctx.hiveStore.summarize(workspaceId, ctx.nowMs),
+          hits,
+        };
+      } else if (toolName === "headrace_blackboard_post") {
+        if (Object.hasOwn(args, "cwd") || Object.hasOwn(args, "repoDir")) {
+          throw new McpParamError("Host filesystem paths are not accepted over MCP.");
+        }
+        const { workspaceId, repoId } = parseMcpWorkspaceAndRepo(args);
+        const kind = parseOptionalEnum(args.kind, HIVE_RECORD_KINDS, "kind", "fact");
+        if (typeof args.kind !== "string") {
+          throw new McpParamError("Tool 'headrace_blackboard_post' requires string 'kind'.");
+        }
+        const title = typeof args.title === "string" ? args.title.trim() : "";
+        const summary = typeof args.summary === "string" ? args.summary.trim() : "";
+        if (!title || !summary) {
+          throw new McpParamError(
+            "Tool 'headrace_blackboard_post' requires non-empty string 'title' and 'summary'.",
+          );
+        }
+        if (args.details !== undefined && typeof args.details !== "string") {
+          throw new McpParamError("MCP parameter 'details' must be a string.");
+        }
+        // Validate optional `scope` enum if provided, then clamp external MCP posts to "blackboard"
+        // so durable `scope: "memory"` requires explicit `/promote` or `consolidateHiveMemory()`.
+        parseOptionalEnum(args.scope, VALID_HIVE_POST_SCOPES, "scope", "blackboard");
+        const scope: HiveScope = "blackboard";
+        const trustTier = parseOptionalEnum(
+          args.trustTier,
+          VALID_TRUST_TIERS,
+          "trustTier",
+          "private",
+        );
+        const requireZeroDataRetention = parseMcpOptionalBool(
+          args.requireZeroDataRetention,
+          "requireZeroDataRetention",
+          false,
+        );
+        const origin = parseOptionalEnum(args.origin, VALID_HIVE_ORIGINS, "origin", "agent");
+        parseOptionalEnum(
+          args.verificationStatus,
+          VALID_HIVE_VERIFICATION,
+          "verificationStatus",
+          "unverified",
+        );
+        const agentId = parseMcpOptionalString(args.agentId, "agentId", 80);
+        const accountId = parseMcpOptionalString(args.accountId, "accountId", 80);
+        const modelId = parseMcpOptionalString(args.modelId, "modelId", 80);
+        const explicitFamily =
+          args.modelFamily !== undefined
+            ? parseOptionalEnum(args.modelFamily, VALID_MODEL_FAMILIES, "modelFamily", "openai")
+            : undefined;
+        const modelFamily =
+          explicitFamily ?? (modelId ? lookupModelSpec(modelId).family : undefined);
+        const runId = parseMcpOptionalString(args.runId, "runId", 80);
+        const stageId = parseMcpOptionalString(args.stageId, "stageId", 80);
+        const commitSha = parseMcpOptionalString(args.commitSha, "commitSha", 40);
+        const relatedFiles = parseMcpStringArray(args.relatedFiles, "relatedFiles", 32);
+        const tags = parseMcpStringArray(args.tags, "tags", 20);
+        const ttlMs = parseMcpOptionalInt(args.ttlMs, "ttlMs", 60_000, 365 * 24 * 60 * 60 * 1000);
+        let supersedesId: string | undefined;
+        if (args.supersedesId !== undefined) {
+          if (typeof args.supersedesId !== "string") {
+            throw new McpParamError("MCP parameter 'supersedesId' must be a string.");
+          }
+          try {
+            supersedesId = assertSafeRecordId(args.supersedesId);
+          } catch (e) {
+            throw new McpParamError(e instanceof Error ? e.message : "Invalid supersedesId.");
+          }
+        }
+        if (args.evidencePackId !== undefined) {
+          if (typeof args.evidencePackId !== "string") {
+            throw new McpParamError("MCP parameter 'evidencePackId' must be a string.");
+          }
+          try {
+            assertSafeRecordId(args.evidencePackId);
+          } catch (e) {
+            throw new McpParamError(e instanceof Error ? e.message : "Invalid evidencePackId.");
+          }
+        }
+        // External MCP callers may only post as "agent", "sandbox", or "radar" (never "human"/"dag")
+        // and cannot self-attest "verified" or attach a verified `evidencePackId` at post time —
+        // promotion and evidence-pack linkage require explicit `/promote`.
+        const effectiveVerification: HiveVerificationStatus =
+          origin === "sandbox" ? "quarantined" : "unverified";
+
+        payload = await ctx.hiveStore.post(
+          {
+            workspaceId,
+            repoId,
+            scope,
+            kind,
+            title,
+            summary,
+            details: args.details as string | undefined,
+            relatedFiles,
+            tags,
+            trustTier,
+            requireZeroDataRetention,
+            verificationStatus: effectiveVerification,
+            supersedesId,
+            ttlMs,
+            provenance: {
+              origin,
+              agentId,
+              accountId,
+              modelId,
+              modelFamily,
+              runId,
+              stageId,
+              commitSha,
+            },
+          },
+          ctx.nowMs,
+        );
+      } else if (toolName === "headrace_blackboard_read") {
+        if (Object.hasOwn(args, "cwd") || Object.hasOwn(args, "repoDir")) {
+          throw new McpParamError("Host filesystem paths are not accepted over MCP.");
+        }
+        const { workspaceId } = parseMcpWorkspaceAndRepo(args);
+        const kinds = parseMcpKinds(args.kinds);
+        const focusFiles = parseMcpStringArray(args.focusFiles, "focusFiles", 32);
+        const maxTrustTier = parseOptionalEnum(
+          args.maxTrustTier,
+          VALID_TRUST_TIERS,
+          "maxTrustTier",
+          "private",
+        );
+        const includeStale = parseMcpOptionalBool(args.includeStale, "includeStale", true);
+        const includeQuarantined = parseMcpOptionalBool(
+          args.includeQuarantined,
+          "includeQuarantined",
+          false,
+        );
+        const runId = parseMcpOptionalString(args.runId, "runId", 80);
+        const limit = parseMcpOptionalInt(args.limit, "limit", 1, 100) ?? 30;
+        const hits = ctx.hiveStore.query({
+          workspaceId,
+          scope: "blackboard",
+          kinds,
+          focusFiles,
+          maxTrustTier,
+          includeStale,
+          includeQuarantined,
+          runId,
+          limit,
+          nowMs: ctx.nowMs,
+        });
+        payload = {
+          workspaceId,
+          summary: ctx.hiveStore.summarize(workspaceId, ctx.nowMs),
+          records: hits.map((h) => h.record),
+          hits,
+        };
+      } else if (toolName === "headrace_handoff_capsule") {
+        if (Object.hasOwn(args, "cwd") || Object.hasOwn(args, "repoDir")) {
+          throw new McpParamError("Host filesystem paths are not accepted over MCP.");
+        }
+        const ws = parseMcpWorkspaceField(args.workspaceId, "workspaceId");
+        const repo = parseMcpWorkspaceField(args.repoId, "repoId");
+        const workspaceId = ws ?? repo;
+        if (args.sessionId !== undefined && typeof args.sessionId !== "string") {
+          throw new McpParamError("MCP parameter 'sessionId' must be a string.");
+        }
+        if (args.transcriptText !== undefined && typeof args.transcriptText !== "string") {
+          throw new McpParamError("MCP parameter 'transcriptText' must be a string.");
+        }
+        if (args.goal !== undefined && typeof args.goal !== "string") {
+          throw new McpParamError("MCP parameter 'goal' must be a string.");
+        }
+        const fromTool = parseOptionalEnum(
+          args.fromTool,
+          VALID_HANDOFF_TOOLS,
+          "fromTool",
+          "manual",
+        );
+        const maxTrustTier = parseOptionalEnum(
+          args.maxTrustTier,
+          VALID_TRUST_TIERS,
+          "maxTrustTier",
+          "private",
+        );
+        const requireZeroDataRetention = parseMcpOptionalBool(
+          args.requireZeroDataRetention,
+          "requireZeroDataRetention",
+          false,
+        );
+        const tokenBudget = parseMcpOptionalInt(args.tokenBudget, "tokenBudget", 400, 6000);
+        const recordOnBlackboard = parseMcpOptionalBool(
+          args.recordOnBlackboard,
+          "recordOnBlackboard",
+          false,
+        );
+        const sessionId =
+          typeof args.sessionId === "string" && args.sessionId.trim()
+            ? args.sessionId.trim()
+            : undefined;
+        const goalOverride =
+          typeof args.goal === "string" && args.goal.trim() ? args.goal.trim() : undefined;
+        payload = await buildHandoffCapsule({
+          workspaceId,
+          sessionId,
+          transcriptText: args.transcriptText as string | undefined,
+          fromTool,
+          goalOverride,
+          pool: ctx.accounts,
+          hiveStore: ctx.hiveStore,
+          maxTrustTier,
+          requireZeroDataRetention,
+          tokenBudget,
+          scanRoots: ctx.radarScanRoots,
+          routerOptions: {
+            observations: ctx.store.loadObservations(),
+            providerHealthMultipliers: ctx.authBroker.getProviderHealthMultipliers(ctx.nowMs),
+          },
+          recordOnBlackboard,
+          requireSession: Boolean(sessionId && args.transcriptText === undefined && !goalOverride),
+          allowTranscriptCwd: false,
+          nowMs: ctx.nowMs,
+        });
+      } else if (toolName === "headrace_memory_consolidate") {
+        if (Object.hasOwn(args, "cwd") || Object.hasOwn(args, "repoDir")) {
+          throw new McpParamError("Host filesystem paths are not accepted over MCP.");
+        }
+        const { workspaceId } = parseMcpWorkspaceAndRepo(args);
+        const mode = parseOptionalEnum(args.mode, VALID_CONSOLIDATE_MODES, "mode", "auto");
+        const dryRun = parseMcpOptionalBool(args.dryRun, "dryRun", false);
+        const allowPayg = parseMcpOptionalBool(args.allowPayg, "allowPayg", false);
+        const requireZeroDataRetention = parseMcpOptionalBool(
+          args.requireZeroDataRetention,
+          "requireZeroDataRetention",
+          false,
+        );
+        let minSpilloverPaceRatio: number | undefined;
+        if (args.minSpilloverPaceRatio !== undefined) {
+          if (
+            typeof args.minSpilloverPaceRatio !== "number" ||
+            !Number.isFinite(args.minSpilloverPaceRatio) ||
+            args.minSpilloverPaceRatio < 0.1 ||
+            args.minSpilloverPaceRatio > 10
+          ) {
+            throw new McpParamError(
+              "MCP parameter 'minSpilloverPaceRatio' must be a number in [0.1, 10].",
+            );
+          }
+          minSpilloverPaceRatio = args.minSpilloverPaceRatio;
+        }
+        const minRecordsForLlm = parseMcpOptionalInt(
+          args.minRecordsForLlm,
+          "minRecordsForLlm",
+          1,
+          50,
+        );
+        payload = await consolidateHiveMemory({
+          workspaceId,
+          hiveStore: ctx.hiveStore,
+          store: ctx.store,
+          mode,
+          dryRun,
+          accounts: ctx.accounts,
+          authBroker: ctx.authBroker,
+          completer: ctx.consolidationCompleter,
+          minSpilloverPaceRatio,
+          minRecordsForLlm,
+          allowPayg,
+          requireZeroDataRetention,
+          nowMs: ctx.nowMs,
+        });
       } else {
         return {
           statusCode: 200,
@@ -436,10 +981,21 @@ export function handleMcpJsonRpcRequest(
         }),
       };
     } catch (err) {
-      if (err instanceof McpParamError) {
+      if (
+        err instanceof McpParamError ||
+        err instanceof HiveValidationError ||
+        err instanceof HiveNotFoundError ||
+        err instanceof HandoffSessionNotFoundError
+      ) {
         return {
           statusCode: 200,
           response: jsonRpcError(id, -32602, err.message),
+        };
+      }
+      if (err instanceof VaultLockTimeoutError) {
+        return {
+          statusCode: 200,
+          response: jsonRpcError(id, -32000, "Hive workspace is temporarily busy; retry shortly."),
         };
       }
       return {

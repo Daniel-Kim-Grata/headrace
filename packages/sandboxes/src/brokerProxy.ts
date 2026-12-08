@@ -7,17 +7,28 @@ import type { AdapterRegistry, CompletionMessage } from "@headrace/adapters";
 import {
   type AccountRecord,
   AuthBroker,
+  HIVE_BLACKBOARD_KINDS,
   type HeadraceStore,
+  type HiveBlackboardKind,
+  type HiveMemoryStore,
+  type HiveRecord,
+  type HiveRecordKind,
+  type ModelFamily,
   RequestPacer,
   type RoutingPreset,
+  TRUST_TIER_RANK,
   type TaskClass,
   type TrustTier,
   UNAVAILABLE_HEALTH_STATES,
   acquireVaultLock,
+  assertSafeWorkspaceId,
   buildSpilloverLedgerEntry,
   effectiveHealthState,
+  isIsolatedFromAdversarialReview,
+  redactPotentialSecrets,
   resolveHeadraceHome,
   routeTask,
+  sanitizeTags,
 } from "@headrace/core";
 
 const MAX_PROXY_BODY_BYTES = 512 * 1024; // 512 KiB
@@ -56,6 +67,20 @@ export interface SandboxBrokerProxyOptions {
   allowedTaskClasses?: TaskClass[];
   /** Routing preset enforced by the broker (default "balanced"). */
   preset?: RoutingPreset;
+  /** Optional Hive store + workspace ID exposing zero-credential `/v1/hive/query` and quarantined `/v1/hive/post` to the sandbox. */
+  hiveStore?: HiveMemoryStore;
+  workspaceId?: string;
+  /** Maximum Hive blackboard operations permitted for this sandbox session (default 100). */
+  maxHiveRequests?: number;
+  /** Optional adversarial isolation context withholding author rationale on `/v1/hive/query`. */
+  adversarialIsolation?: {
+    reviewedStageId: string;
+    runId?: string;
+    reviewedAuthorFamily?: ModelFamily;
+    reviewedAuthorAccountId?: string;
+    reviewerFamily?: ModelFamily;
+    reviewerAccountId?: string;
+  };
   nowMs?: () => number;
 }
 
@@ -71,6 +96,47 @@ function constantTimeEquals(a: string, b: string): boolean {
   const ha = createHash("sha256").update(a, "utf8").digest();
   const hb = createHash("sha256").update(b, "utf8").digest();
   return timingSafeEqual(ha, hb);
+}
+
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function createSandboxAccountScrubber(accounts: AccountRecord[]): {
+  scrubRecord: (record: HiveRecord) => HiveRecord;
+} {
+  const rawTerms = [
+    ...new Set(accounts.flatMap((a) => [a.id.trim(), a.label.trim()]).filter((s) => s.length >= 2)),
+  ].sort((a, b) => b.length - a.length);
+  const patterns = rawTerms.map((term) => new RegExp(escapeRegExp(term), "gi"));
+
+  // Non-alphanumeric redaction marker ("[•••]") contributes zero BM25 tokens in `tokenizeForHive`,
+  // ensuring pre-BM25 record scrubbing leaves zero token, IDF, docLen, or score side channels.
+  const scrubText = (text: string | undefined): string | undefined => {
+    if (!text || patterns.length === 0) return text;
+    let out = text;
+    for (const pat of patterns) {
+      out = out.replace(pat, "[•••]");
+    }
+    return out;
+  };
+
+  const scrubRecord = (record: HiveRecord): HiveRecord => ({
+    ...record,
+    title: scrubText(record.title) ?? record.title,
+    summary: scrubText(record.summary) ?? record.summary,
+    details: scrubText(record.details),
+    staleReason: scrubText(record.staleReason),
+    tags: record.tags.map((tag) => scrubText(tag) ?? tag).filter((tag) => !tag.includes("[•••]")),
+    provenance: {
+      origin: record.provenance.origin,
+      stageId: record.provenance.stageId,
+      commitSha: record.provenance.commitSha,
+      evidencePackId: record.provenance.evidencePackId,
+    },
+  });
+
+  return { scrubRecord };
 }
 
 function isAuthorized(req: IncomingMessage, expectedToken: string): boolean {
@@ -155,6 +221,31 @@ export async function startSandboxBrokerProxy(
       `Invalid broker maxRequests: ${String(options.maxRequests)} (must be a positive integer).`,
     );
   }
+  const maxHiveRequests = options.maxHiveRequests ?? 100;
+  if (!Number.isInteger(maxHiveRequests) || maxHiveRequests < 1) {
+    throw new Error(
+      `Invalid broker maxHiveRequests: ${String(options.maxHiveRequests)} (must be a positive integer).`,
+    );
+  }
+  const trustTier: TrustTier = options.trustTier ?? "private";
+  if (!Object.hasOwn(TRUST_TIER_RANK, trustTier)) {
+    throw new Error(`Invalid broker trustTier: '${String(trustTier)}'.`);
+  }
+  const requireZeroDataRetention =
+    options.requireZeroDataRetention === true || trustTier === "regulated";
+  if (
+    options.adversarialIsolation &&
+    (typeof options.adversarialIsolation.reviewedStageId !== "string" ||
+      !options.adversarialIsolation.reviewedStageId.trim())
+  ) {
+    throw new Error(
+      "Invalid broker adversarialIsolation.reviewedStageId (must be a non-empty string).",
+    );
+  }
+  const hiveStore = options.hiveStore;
+  const hiveWorkspaceId = hiveStore
+    ? assertSafeWorkspaceId(options.workspaceId ?? "default-workspace")
+    : undefined;
   const headraceHome = resolveHeadraceHome(options.headraceHome);
   const runDir = path.join(headraceHome, "run");
   const socketPath =
@@ -258,11 +349,10 @@ export async function startSandboxBrokerProxy(
   const authBroker = options.authBroker ?? new AuthBroker();
   const pacer = options.pacer ?? new RequestPacer();
   const nowFn = options.nowMs ?? (() => Date.now());
-  const trustTier = options.trustTier ?? "private";
-  const requireZeroDataRetention = options.requireZeroDataRetention === true;
   const allowedTaskSet = options.allowedTaskClasses ? new Set(options.allowedTaskClasses) : null;
   const preset = options.preset ?? "balanced";
   let requestsUsed = 0;
+  let hiveRequestsUsed = 0;
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -510,6 +600,184 @@ export async function startSandboxBrokerProxy(
         }
 
         sendJson(res, 503, { error: { type: "pool_exhausted", message: lastError } });
+        return;
+      }
+
+      if (hiveStore && hiveWorkspaceId && method === "POST" && pathname === "/v1/hive/query") {
+        if (hiveRequestsUsed >= maxHiveRequests) {
+          sendJson(res, 429, {
+            error: {
+              type: "sandbox_hive_budget_exceeded",
+              message: `Sandbox Hive query/post budget exhausted (${maxHiveRequests}/${maxHiveRequests}).`,
+            },
+          });
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (hiveRequestsUsed >= maxHiveRequests) {
+          sendJson(res, 429, {
+            error: {
+              type: "sandbox_hive_budget_exceeded",
+              message: `Sandbox Hive query/post budget exhausted (${maxHiveRequests}/${maxHiveRequests}).`,
+            },
+          });
+          return;
+        }
+        hiveRequestsUsed += 1;
+
+        const { scrubRecord } = createSandboxAccountScrubber(options.accounts);
+        const query = typeof body.query === "string" ? body.query.slice(0, 500) : undefined;
+        const focusFiles = Array.isArray(body.focusFiles)
+          ? body.focusFiles.filter((f): f is string => typeof f === "string").slice(0, 16)
+          : undefined;
+        const rawLimit =
+          typeof body.limit === "number" && Number.isInteger(body.limit) ? body.limit : 12;
+        const limit = Math.max(1, Math.min(rawLimit, 30));
+
+        // Clamp maxTrustTier to the sandbox's fixed trustTier ceiling; quarantined items never returned.
+        let effectiveMaxTier: TrustTier = trustTier;
+        if (
+          typeof body.maxTrustTier === "string" &&
+          Object.hasOwn(TRUST_TIER_RANK, body.maxTrustTier)
+        ) {
+          const reqTier = body.maxTrustTier as TrustTier;
+          if (TRUST_TIER_RANK[reqTier] < TRUST_TIER_RANK[trustTier]) {
+            effectiveMaxTier = reqTier;
+          }
+        }
+
+        const iso = options.adversarialIsolation;
+        // Scrub pooled account IDs/labels via `transformRecord` BEFORE BM25 tokenization & scoring
+        // and leave `query` untouched so neither `score`, `matchedTerms`, nor exact-ID query
+        // pre-stripping can act as an account enumeration oracle.
+        const sanitizedHits = hiveStore.query({
+          workspaceId: hiveWorkspaceId,
+          query,
+          focusFiles,
+          maxTrustTier: effectiveMaxTier,
+          includeStale: body.includeStale !== false,
+          includeQuarantined: false,
+          filter: (rec) => {
+            if (rec.requireZeroDataRetention && !requireZeroDataRetention) {
+              return false;
+            }
+            if (iso) {
+              return !isIsolatedFromAdversarialReview(
+                rec,
+                { crossFamilyReviewOf: iso.reviewedStageId },
+                iso.runId,
+                iso.reviewedAuthorFamily,
+                iso.reviewedAuthorAccountId,
+                iso.reviewerFamily,
+                iso.reviewerAccountId,
+              );
+            }
+            return true;
+          },
+          transformRecord: scrubRecord,
+          limit,
+          nowMs: nowFn(),
+        });
+
+        sendJson(res, 200, { workspaceId: hiveWorkspaceId, hits: sanitizedHits });
+        return;
+      }
+
+      if (hiveStore && hiveWorkspaceId && method === "POST" && pathname === "/v1/hive/post") {
+        if (hiveRequestsUsed >= maxHiveRequests) {
+          sendJson(res, 429, {
+            error: {
+              type: "sandbox_hive_budget_exceeded",
+              message: `Sandbox Hive query/post budget exhausted (${maxHiveRequests}/${maxHiveRequests}).`,
+            },
+          });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const rawKind = typeof body.kind === "string" ? body.kind.trim() : "fact";
+        if (!HIVE_BLACKBOARD_KINDS.has(rawKind as HiveBlackboardKind)) {
+          sendJson(res, 400, {
+            error: {
+              type: "invalid_request_error",
+              message: `Invalid sandbox blackboard kind '${rawKind.slice(0, 48)}'.`,
+            },
+          });
+          return;
+        }
+        const title = typeof body.title === "string" ? body.title.trim() : "";
+        const summary = typeof body.summary === "string" ? body.summary.trim() : "";
+        if (!title || !summary) {
+          sendJson(res, 400, {
+            error: {
+              type: "invalid_request_error",
+              message: "Sandbox blackboard post requires non-empty 'title' and 'summary'.",
+            },
+          });
+          return;
+        }
+
+        if (hiveRequestsUsed >= maxHiveRequests) {
+          sendJson(res, 429, {
+            error: {
+              type: "sandbox_hive_budget_exceeded",
+              message: `Sandbox Hive query/post budget exhausted (${maxHiveRequests}/${maxHiveRequests}).`,
+            },
+          });
+          return;
+        }
+        hiveRequestsUsed += 1;
+
+        // Force origin="sandbox" unconditionally so HiveMemoryStore quarantines the write on the blackboard.
+        const posted = await hiveStore.post(
+          {
+            workspaceId: hiveWorkspaceId,
+            scope: "blackboard",
+            kind: rawKind as HiveRecordKind,
+            title,
+            summary,
+            details: typeof body.details === "string" ? body.details : undefined,
+            relatedFiles: Array.isArray(body.relatedFiles)
+              ? body.relatedFiles.filter((f): f is string => typeof f === "string")
+              : undefined,
+            tags: Array.isArray(body.tags)
+              ? body.tags.filter((t): t is string => typeof t === "string")
+              : undefined,
+            trustTier,
+            requireZeroDataRetention,
+            verificationStatus: "quarantined",
+            provenance: {
+              origin: "sandbox",
+              stageId:
+                typeof body.stageId === "string" ? body.stageId.trim().slice(0, 64) : undefined,
+            },
+          },
+          nowFn(),
+        );
+
+        // Do NOT run host-pool `options.accounts` scrubber over sandbox-submitted input (prevents
+        // echoed-redaction dictionary probing of pooled account IDs/labels) and return only
+        // current-request redacted fields rather than merged details/tags from prior posts.
+        const submittedDetails =
+          typeof body.details === "string"
+            ? redactPotentialSecrets(body.details.slice(0, 20_096)).trim().slice(0, 16_000) ||
+              undefined
+            : undefined;
+        const submittedTags = Array.isArray(body.tags)
+          ? sanitizeTags(body.tags.filter((t): t is string => typeof t === "string"))
+          : [];
+        const stageIdEcho =
+          typeof body.stageId === "string" ? body.stageId.trim().slice(0, 64) : undefined;
+        const receiptRecord = {
+          ...posted.record,
+          details: submittedDetails,
+          tags: submittedTags,
+          provenance: {
+            origin: "sandbox" as const,
+            ...(stageIdEcho ? { stageId: stageIdEcho } : {}),
+          },
+        };
+
+        sendJson(res, 201, { record: receiptRecord, deduplicated: posted.deduplicated });
         return;
       }
 

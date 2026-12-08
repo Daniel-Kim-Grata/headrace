@@ -1,6 +1,6 @@
 {
   "name": "@headrace/core",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Core quota-pool router, auth reliability broker, auto-composer, sandbox planner, and workflow packs for Headrace.",
   "license": "Apache-2.0",
   "type": "module",
