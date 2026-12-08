@@ -29,21 +29,44 @@ describe("vault lock files that are not regular files", () => {
 
   it.skipIf(process.platform === "win32")(
     "does not hang on a FIFO at the lock path and reclaims it as unreadable",
-    async () => {
+    () => {
       const lockDir = lockDirWith((lockPath) => {
         const res = spawnSync("mkfifo", [lockPath]);
         if (res.status !== 0) throw new Error("mkfifo failed");
         const old = new Date(Date.now() - 60_000);
         fs.utimesSync(lockPath, old, old);
       });
-      expect(reclaimVaultLockIf(lockDir, "acct", () => true)).toBe("unreadable");
-      const started = Date.now();
-      const value = await withVaultLock(lockDir, "acct", async () => "ran", { timeoutMs: 3_000 });
-      expect(value).toBe("ran");
-      expect(Date.now() - started).toBeLessThan(3_000);
+      // A regression would block the thread in a synchronous open of the FIFO, which no test
+      // timeout can interrupt, so exercise the lock in a child process with a hard timeout.
+      const script = `
+        const { reclaimVaultLockIf, withVaultLock } = await import(${JSON.stringify(
+          new URL("../dist/vaultLock.js", import.meta.url).href,
+        )});
+        const dir = ${JSON.stringify(lockDir)};
+        if (reclaimVaultLockIf(dir, "acct", () => true) !== "unreadable") process.exit(2);
+        const value = await withVaultLock(dir, "acct", async () => "ran", { timeoutMs: 3000 });
+        process.exit(value === "ran" ? 0 : 3);
+      `;
+      const res = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+        timeout: 8_000,
+        encoding: "utf8",
+      });
+      expect(res.error, res.stderr).toBeUndefined();
+      expect(res.status, res.stderr).toBe(0);
     },
-    10_000,
+    15_000,
   );
+
+  it("names a directory at the lock path instead of failing with a raw unlink error", async () => {
+    const lockDir = lockDirWith((lockPath) => {
+      fs.mkdirSync(lockPath);
+      const old = new Date(Date.now() - 60_000);
+      fs.utimesSync(lockPath, old, old);
+    });
+    await expect(
+      withVaultLock(lockDir, "acct", async () => "ran", { timeoutMs: 2_000 }),
+    ).rejects.toThrow(/is a directory/);
+  });
 
   it("treats an oversized lock file as unreadable", async () => {
     const lockDir = lockDirWith((lockPath) => {

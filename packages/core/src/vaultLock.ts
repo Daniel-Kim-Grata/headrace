@@ -392,9 +392,22 @@ export async function acquireVaultLock(
           try {
             fs.unlinkSync(lockPath);
           } catch (err) {
-            if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-              throw err;
+            const code = (err as NodeJS.ErrnoException).code;
+            if (code === "ENOENT") return;
+            if (code === "EPERM" || code === "EISDIR") {
+              let isDir = false;
+              try {
+                isDir = fs.lstatSync(lockPath).isDirectory();
+              } catch {
+                // Fall through to the original error.
+              }
+              if (isDir) {
+                throw new Error(
+                  `Lock path ${lockPath} is a directory, not a lock file; remove it and retry.`,
+                );
+              }
             }
+            throw err;
           }
         }
       });
@@ -419,6 +432,22 @@ export async function withVaultLock<T>(
     return await fn();
   } finally {
     handle.release();
+  }
+}
+
+/**
+ * Reads the record of an existing lock without taking or changing it (no symlink following,
+ * never blocks on special files, only small regular files). Undefined if absent or unreadable.
+ */
+export function peekVaultLockRecord(
+  lockDir: string,
+  accountId: string,
+): VaultLockRecord | undefined {
+  const lockPath = path.join(lockDir, `${sanitizeAccountId(accountId)}.lock`);
+  try {
+    return readLockRecord(lockPath).record ?? undefined;
+  } catch {
+    return undefined;
   }
 }
 

@@ -18,6 +18,7 @@ import {
   computeBurstHeadroomScore,
   computeTopologicalDepths,
   effectiveHealthState,
+  peekVaultLockRecord,
   reclaimVaultLockIf,
   recordEmpiricalOutcome,
   replanRemainingNodes,
@@ -581,8 +582,10 @@ function processStartTimeMs(pid: number, opts: { self?: boolean } = {}): number 
   if (process.platform === "win32" || !Number.isInteger(pid) || pid <= 0) return null;
   if (process.platform === "linux") {
     const fromProc = linuxProcStartMs(opts.self ? "self" : pid);
-    // For this process, a missing /proc/self means /proc is not ours (e.g. another PID
-    // namespace's); `ps` would read the same /proc by number and could time another process.
+    // For this process, /proc/self is the only trusted source: if it is missing, /proc is not
+    // ours (e.g. another PID namespace's) and `ps` would read the same /proc by number and could
+    // time another process; if it is unusable (unparseable, or a start in the future), `ps`
+    // reads the same kernel data. Either way, fail closed with an unknown start.
     if (fromProc !== null || opts.self) return fromProc;
   }
   const nowMs = Date.now();
@@ -754,23 +757,7 @@ function takeOverReusedRunLock(store: HeadraceStore, runId: string): void {
 
 /** PID recorded in a run's lock file, if it can be read. */
 function runLockHolderPid(store: HeadraceStore, runId: string): number | undefined {
-  const lockPath = path.join(store.locksDir, `dag-run-${runId}.lock`);
-  let fd: number | undefined;
-  try {
-    // Never follow a symlink or block on a FIFO, and only read a small regular file.
-    fd = fs.openSync(
-      lockPath,
-      fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
-    );
-    const stat = fs.fstatSync(fd);
-    if (!stat.isFile() || stat.size > 4_096) return undefined;
-    const record = JSON.parse(fs.readFileSync(fd, "utf8")) as { pid?: unknown } | null;
-    return typeof record?.pid === "number" ? record.pid : undefined;
-  } catch {
-    return undefined;
-  } finally {
-    if (fd !== undefined) fs.closeSync(fd);
-  }
+  return peekVaultLockRecord(store.locksDir, `dag-run-${runId}`)?.pid;
 }
 
 async function withRunLock<T>(

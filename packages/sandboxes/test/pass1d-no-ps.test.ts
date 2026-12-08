@@ -134,9 +134,9 @@ describe("Recovery without ps", () => {
   });
 
   describe("on a platform with neither /proc nor ps", () => {
-    const realPlatform = process.platform;
+    const realPlatform = Object.getOwnPropertyDescriptor(process, "platform");
     afterEach(() => {
-      Object.defineProperty(process, "platform", { value: realPlatform, configurable: true });
+      if (realPlatform) Object.defineProperty(process, "platform", realPlatform);
       psControl.psEtime = undefined;
       vi.restoreAllMocks();
     });
