@@ -45,23 +45,6 @@ export interface VaultLockRecord {
 type LockFileRecord = VaultLockRecord;
 
 const RECLAIM_GUARD_STALE_MS = 5_000;
-/**
- * Open errors on a regular lock file that say nothing about whether its holder is alive:
- * transient ones, and permission errors (e.g. a lock taken by another OS user on the same
- * home), which must never be mistaken for an abandoned lock.
- */
-const NON_RECLAIMABLE_OPEN_ERRORS = new Set([
-  "EACCES",
-  "EPERM",
-  "EAGAIN",
-  "EWOULDBLOCK",
-  "EINTR",
-  "EBUSY",
-  "EMFILE",
-  "ENFILE",
-  "EIO",
-  "ETIMEDOUT",
-]);
 /** Lock records are one short JSON line; anything larger is not a lock record. */
 const MAX_LOCK_FILE_BYTES = 4_096;
 /** Safety margin below `staleMs` within which release may bypass a contended guard. */
@@ -157,10 +140,12 @@ function readLockRecord(lockPath: string): {
       if (stat.isSymbolicLink()) {
         throw new Error(`Refusing to inspect symlinked lock path: ${lockPath}`);
       }
-      if (stat.isFile() && code !== undefined && NON_RECLAIMABLE_OPEN_ERRORS.has(code)) {
-        // A regular lock file that cannot be opened (EAGAIN from the non-blocking open while
-        // another process holds a lease on it, fd exhaustion, or a lock owned by another user)
-        // may belong to a live holder: report it without mtime so it is never reclaimed.
+      if (stat.isFile() && typeof code === "string" && code !== "ELOOP") {
+        // A regular lock file that cannot be opened or read (EAGAIN from the non-blocking open
+        // while another process holds a lease on it, fd exhaustion, a lock owned by another
+        // user, a stale NFS handle, ...) says nothing about whether its holder is alive:
+        // report it without mtime so it is never reclaimed. Only unparseable content (no errno)
+        // and non-regular files count as unreadable records.
         return { record: null, ino: stat.ino, openError: code };
       }
       return { record: null, ino: stat.ino, mtimeMs: stat.mtimeMs };
@@ -216,7 +201,11 @@ function withReclaimGuard<T>(
             `Lock guard path ${guardPath} is a directory, not a guard file; remove it and retry.`,
           );
         }
-        if (!recheck.isSymbolicLink() && recheck.ino === stat.ino) {
+        if (
+          !recheck.isSymbolicLink() &&
+          recheck.ino === stat.ino &&
+          recheck.mtimeMs === stat.mtimeMs
+        ) {
           fs.unlinkSync(guardPath);
         }
       }
@@ -314,6 +303,9 @@ export async function acquireVaultLock(
   const lockPath = path.join(lockDir, `${safeId}.lock`);
   const ownerToken = randomUUID();
   const deadline = Date.now() + timeoutMs;
+  // Consecutive polls that found the lock file present but impossible to open; a single
+  // transient failure on the last poll must not be reported as a permanent condition.
+  let openErrorStreak = 0;
 
   while (true) {
     assertNotSymlink(lockPath);
@@ -381,6 +373,7 @@ export async function acquireVaultLock(
     }
 
     const inspected = readLockRecord(lockPath);
+    openErrorStreak = inspected.openError ? openErrorStreak + 1 : 0;
     const now = Date.now();
     let isStale = false;
     if (inspected.record) {
@@ -437,7 +430,7 @@ export async function acquireVaultLock(
       throw new VaultLockTimeoutError(
         accountId,
         timeoutMs,
-        inspected.openError
+        inspected.openError && openErrorStreak >= 3
           ? `The lock file ${lockPath} exists but cannot be opened (${inspected.openError}); if no process holds it (for example it belongs to another OS user or a removed mount), remove it by hand.`
           : undefined,
       );
@@ -489,8 +482,9 @@ export type VaultLockReclaimResult = "absent" | "unreadable" | "kept" | "reclaim
  * this assumes no guard holder stalls past the guard's 5s staleness).
  *
  * - `absent`: there was no lock.
- * - `unreadable`: the lock file has no parseable record; it is left for the normal stale
- *   reclamation in {@link acquireVaultLock} (which removes such files once they are 1s old).
+ * - `unreadable`: the lock file has no parseable record. It is left to {@link acquireVaultLock},
+ *   which removes unparseable or non-regular files once they are 1s old but never a regular
+ *   file it cannot open or read (that may be a live holder's).
  * - `kept`: `shouldReclaim` declined; the lock is untouched.
  * - `reclaimed`: the approved lock was removed.
  * - `replaced`: the approved lock was already gone or replaced by another holder; untouched.

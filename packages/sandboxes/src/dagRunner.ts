@@ -581,14 +581,14 @@ export function parsePsElapsedSeconds(text: string): number | null {
 function processStartTimeMs(pid: number, opts: { self?: boolean } = {}): number | null {
   if (process.platform === "win32" || !Number.isInteger(pid) || pid <= 0) return null;
   if (process.platform === "linux") {
-    // Without /proc/self, the mounted /proc is not this PID namespace's: neither /proc/<pid>
-    // nor `ps` (which reads it) can be trusted for any PID.
-    if (!opts.self && linuxProcStartMs("self") === null) return null;
+    // /proc is trusted only if it is this PID namespace's: /proc/self must resolve to this
+    // process's own PID. A parent namespace's procfs still shows this process, under another
+    // number, and /proc/<pid> there is an unrelated process. `ps` reads the same /proc, so
+    // there is no fallback either.
+    if (!procIsThisPidNamespace()) return null;
     const fromProc = linuxProcStartMs(opts.self ? "self" : pid);
-    // For this process, /proc/self is the only trusted source: if it is missing, /proc is not
-    // ours (e.g. another PID namespace's) and `ps` would read the same /proc by number and could
-    // time another process; if it is unusable (unparseable, or a start in the future), `ps`
-    // reads the same kernel data. Either way, fail closed with an unknown start.
+    // For this process, an unusable /proc/self entry (unparseable, or a start in the future)
+    // is not second-guessed with `ps`, which reads the same kernel data: fail closed.
     if (fromProc !== null || opts.self) return fromProc;
   }
   const nowMs = Date.now();
@@ -625,6 +625,15 @@ export function parseProcStartMs(pidStatText: string, procStatText: string): num
   if (!Number.isSafeInteger(startTicks) || startTicks < 0) return null;
   if (!Number.isSafeInteger(btimeSec) || btimeSec <= 0) return null;
   return btimeSec * 1_000 + startTicks * 10;
+}
+
+/** Linux: whether the mounted /proc belongs to this process's PID namespace. */
+function procIsThisPidNamespace(): boolean {
+  try {
+    return fs.readlinkSync("/proc/self") === String(process.pid);
+  } catch {
+    return false;
+  }
 }
 
 /**

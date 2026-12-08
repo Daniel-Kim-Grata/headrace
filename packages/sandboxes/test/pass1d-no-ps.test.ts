@@ -141,6 +141,59 @@ describe("Recovery without ps", () => {
       vi.restoreAllMocks();
     });
 
+    /**
+     * Pretends to run on Linux with a /proc whose /proc/self resolves to `procSelfPid` and whose
+     * stat files say this process started 1s ago, then returns a freshly loaded dagRunner.
+     */
+    async function pretendLinuxProc(procSelfPid: string) {
+      Object.defineProperty(process, "platform", { value: "linux", configurable: true });
+      const realReadlinkSync = fs.readlinkSync;
+      vi.spyOn(fs, "readlinkSync").mockImplementation(((file: unknown, ...rest: unknown[]) =>
+        file === "/proc/self"
+          ? procSelfPid
+          : (realReadlinkSync as (...args: unknown[]) => unknown)(
+              file,
+              ...rest,
+            )) as typeof fs.readlinkSync);
+      const btimeSec = Math.floor((Date.now() - 1_000) / 1_000);
+      const realReadFileSync = fs.readFileSync;
+      vi.spyOn(fs, "readFileSync").mockImplementation(((file: unknown, ...rest: unknown[]) => {
+        if (file === "/proc/stat") return `cpu 1 2 3\nbtime ${btimeSec}\n`;
+        if (typeof file === "string" && /^\/proc\/(self|\d+)\/stat$/.test(file)) {
+          return "4242 (node) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 0 1000 50";
+        }
+        if (typeof file === "string" && file.startsWith("/proc/")) {
+          throw Object.assign(new Error(`ENOENT: ${file}`), { code: "ENOENT" });
+        }
+        return (realReadFileSync as (...args: unknown[]) => unknown)(file, ...rest);
+      }) as typeof fs.readFileSync);
+      vi.resetModules();
+      return import("../src/dagRunner.js");
+    }
+
+    it("on Linux, trusts /proc when /proc/self is this process (restarted container recovers)", async () => {
+      const { store, accounts, runId } = await crashedRunWithOwnPid(beforeThisProcess(), false);
+      const fresh = await pretendLinuxProc(String(process.pid));
+      const resumed = await fresh.resumeDagRun(store, runId, {
+        accounts,
+        adapters: new AdapterRegistry([new MockProviderAdapter()]),
+        nowMs: () => NOW,
+      });
+      expect(resumed.status).toBe("completed");
+    });
+
+    it("on Linux, distrusts a /proc from another PID namespace (/proc/self is another PID)", async () => {
+      const { store, accounts, runId } = await crashedRunWithOwnPid(beforeThisProcess(), false);
+      const fresh = await pretendLinuxProc(String(process.pid + 1));
+      await expect(
+        fresh.resumeDagRun(store, runId, {
+          accounts,
+          adapters: new AdapterRegistry([new MockProviderAdapter()]),
+          nowMs: () => NOW,
+        }),
+      ).rejects.toThrow(/could not be determined/);
+    });
+
     it("on Linux, never times this process through ps when /proc/self is unreadable", async () => {
       // ps would claim this process started 1s ago, which would make a 10-minute-old record
       // look like a restarted container's. Only /proc/self may be trusted for this process.
