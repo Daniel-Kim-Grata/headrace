@@ -39,6 +39,7 @@ import { withVaultLock } from "./vaultLock.js";
 const MAX_COORD_FILE_BYTES = 4 * 1024 * 1024; // 4 MiB safety cap
 const MAX_ACTIVE_TRUSTED_LEASES = 128;
 const MAX_ACTIVE_QUARANTINED_LEASES = 32;
+const MAX_QUARANTINED_LEASES_PER_AGENT = 8;
 const MAX_TRUSTED_SIGNALS_RING = 256;
 const MAX_QUARANTINED_SIGNALS_RING = 64;
 const MIN_LEASE_TTL_MS = 30_000;
@@ -235,6 +236,7 @@ function readBoundedCoordJson(filePath: string, safeId: string): HiveCoordinatio
                 typeof l === "object" &&
                 typeof l.leaseId === "string" &&
                 typeof l.agentId === "string" &&
+                typeof l.intent === "string" &&
                 Array.isArray(l.scopePaths),
             ),
           )
@@ -478,6 +480,17 @@ export class HiveCoordinationStore {
           existing.updatedAt = nowIso;
           existing.expiresAt = expiresAt;
           return { granted: true, renewed: true, lease: { ...existing }, conflicts };
+        }
+
+        if (quarantined) {
+          const agentQuarantinedCount = snapshot.leases.filter(
+            (l) => l.quarantined && l.agentId === agentId,
+          ).length;
+          if (agentQuarantinedCount >= MAX_QUARANTINED_LEASES_PER_AGENT) {
+            throw new HiveValidationError(
+              `Active quarantined lease limit (${MAX_QUARANTINED_LEASES_PER_AGENT}) reached for agent '${agentId}'; release unused leases before claiming more.`,
+            );
+          }
         }
 
         const partitionCount = snapshot.leases.filter((l) => l.quarantined === quarantined).length;

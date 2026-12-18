@@ -1070,11 +1070,13 @@ describe("@headrace/core v0.5.0 persistent auth, trajectory routing, hybrid RRF 
     if (!acc) throw new Error("Missing demo account");
 
     const staleBroker = new AuthBroker({ lockDir: store.locksDir });
+    staleBroker.loadFromStore(store, pool, undefined, NOW - 1_000);
     staleBroker.recordError(
       acc,
-      { accountId: acc.id, provider: acc.provider, statusCode: 401, message: "Expired token" },
+      { accountId: acc.id, provider: acc.provider, httpStatus: 401, message: "Expired token" },
       NOW,
     );
+    expect(acc.health).toBe("auth_expired");
     await staleBroker.saveToStore(store, pool, undefined, NOW);
 
     // Operator resets account (pool demo / pool add / auth login) at NOW + 1_000
@@ -1117,7 +1119,7 @@ describe("@headrace/core v0.5.0 persistent auth, trajectory routing, hybrid RRF 
     ).toBe(0.77);
 
     // Stale sibling still holding pre-reset auth_expired runs a partial burst_5h probe at NOW + 8_000:
-    // must NEVER resurrect auth_expired or pre-reset weekly quota, while updating post-reset burst_5h.
+    // must NEVER resurrect auth_expired, degraded reliability, or pre-reset weekly quota.
     acc.quota = mergeQuotaSnapshot(acc.quota, {
       capturedAt: new Date(NOW + 8_000).toISOString(),
       source: "http_headers",
@@ -1132,6 +1134,38 @@ describe("@headrace/core v0.5.0 persistent auth, trajectory routing, hybrid RRF 
     });
     acc.lastProbedAt = new Date(NOW + 8_000).toISOString();
     await staleBroker.saveToStore(store, [acc], undefined, NOW + 8_000);
+    expect(store.loadAuthState()?.accounts[acc.id]?.health).toBeUndefined();
+
+    // Stale sibling triggering background refreshAccount (failure -> auth_expired) and
+    // reconcileClock (circuit_open -> degraded) AFTER resetAtMs must NEVER bypass the watermark!
+    await staleBroker.refreshAccount(
+      acc,
+      async () => ({ refreshed: false, errorMessage: "stale refresh fail" }),
+      NOW + 9_000,
+    );
+    await staleBroker.saveToStore(store, [acc], undefined, NOW + 9_000);
+    expect(store.loadAuthState()?.accounts[acc.id]?.health).toBeUndefined();
+
+    // Also verify circuit_open -> degraded via reconcileClock on a stale sibling cannot bypass resetAtMs
+    const cbPool = createDemoPool(NOW);
+    const cbAcc = cbPool[1];
+    if (!cbAcc) throw new Error("Missing second demo account");
+    const staleCbBroker = new AuthBroker({ lockDir: store.locksDir });
+    staleCbBroker.loadFromStore(store, cbPool, undefined, NOW);
+    for (let i = 0; i < 4; i += 1) {
+      staleCbBroker.recordError(
+        cbAcc,
+        { accountId: cbAcc.id, provider: cbAcc.provider, httpStatus: 500, message: "500" },
+        NOW + i * 10,
+      );
+    }
+    expect(cbAcc.health).toBe("circuit_open");
+    await staleCbBroker.saveToStore(store, [cbAcc], undefined, NOW + 50);
+    await resetBroker.resetAccountsInStore(store, [cbAcc.id], NOW + 1_000);
+    const transitions = staleCbBroker.reconcileClock([cbAcc], NOW + 400_000);
+    expect(transitions.some((t) => t.includes("circuit_open -> degraded"))).toBe(true);
+    await staleCbBroker.saveToStore(store, [cbAcc], undefined, NOW + 400_000);
+    expect(store.loadAuthState()?.accounts[cbAcc.id]).toBeUndefined();
 
     const reloadedPool = createDemoPool(NOW + 1_000);
     const reloadedAcc = reloadedPool[0];
@@ -1141,6 +1175,7 @@ describe("@headrace/core v0.5.0 persistent auth, trajectory routing, hybrid RRF 
     readerBroker.loadFromStore(store, reloadedPool, undefined, NOW + 10_000);
 
     expect(reloadedAcc.health).toBe("healthy");
+    expect(reloadedAcc.reliabilityScore).toBe(freshAcc.reliabilityScore);
     expect(reloadedAcc.lastRefreshedAt).toBe(new Date(NOW + 10_000).toISOString());
     expect(reloadedAcc.lastProbedAt).toBe(new Date(NOW + 8_000).toISOString());
     expect(reloadedAcc.quota.windows.find((w) => w.kind === "burst_5h")?.remainingFraction).toBe(
@@ -1150,7 +1185,23 @@ describe("@headrace/core v0.5.0 persistent auth, trajectory routing, hybrid RRF 
       0.66,
     );
 
-    // 2. Partial burst_5h merges preserve weekly capturedAt and never collapse weekly burn velocity
+    // Real post-reset health mutation on a post-reset broker cleanly supersedes quota-only overlay (stateUpdatedAtMs: 0)
+    readerBroker.recordError(
+      reloadedAcc,
+      {
+        accountId: reloadedAcc.id,
+        provider: reloadedAcc.provider,
+        httpStatus: 429,
+        message: "Burst limit hit",
+      },
+      NOW + 12_000,
+    );
+    expect(reloadedAcc.health).toBe("throttled_burst");
+    await readerBroker.saveToStore(store, [reloadedAcc], undefined, NOW + 12_000);
+    expect(store.loadAuthState()?.accounts[reloadedAcc.id]?.health).toBe("throttled_burst");
+
+    // 2. Partial burst_5h merges preserve weekly capturedAt, concurrent older-top-level CLI RPC
+    // still upgrades stale weekly windows, and malformed snapshots never leak untimestamped windows.
     const trajAcc = createDemoPool(NOW)[0];
     if (!trajAcc) throw new Error("Missing traj account");
     const weeklyResetIso = new Date(NOW + 4 * DAY_MS).toISOString();
@@ -1218,8 +1269,9 @@ describe("@headrace/core v0.5.0 persistent auth, trajectory routing, hybrid RRF 
         ],
       };
       trajAcc.quota = mergeQuotaSnapshot(trajAcc.quota, partial);
-      // Even if a caller passes the merged snapshot (or raw partial), weekly velocity must stay intact
+      // Pass BOTH the raw partial AND the merged snapshot to verify neither fabricates flat weekly samples
       tracker.recordSnapshot(trajAcc.id, partial, NOW + h * HOUR_MS);
+      tracker.recordSnapshot(trajAcc.id, trajAcc.quota, NOW + h * HOUR_MS);
     }
 
     // Malformed incoming capturedAt must be safely ignored by mergeQuotaSnapshot
@@ -1232,11 +1284,70 @@ describe("@headrace/core v0.5.0 persistent auth, trajectory routing, hybrid RRF 
       }),
     ).toBe(beforeMalformed);
 
+    // Malformed existing snapshot with untimestamped weekly window must NOT leak into valid incoming
+    const mergedFromMalformedExisting = mergeQuotaSnapshot(
+      {
+        capturedAt: "corrupt-ts",
+        source: "cli_rpc",
+        windows: [
+          {
+            kind: "weekly",
+            remainingFraction: 0.05,
+            windowDurationMs: 7 * DAY_MS,
+            resetsAt: weeklyResetIso,
+          },
+        ],
+      },
+      {
+        capturedAt: new Date(NOW + 6 * HOUR_MS).toISOString(),
+        source: "http_headers",
+        windows: [
+          {
+            kind: "burst_5h",
+            remainingFraction: 0.5,
+            windowDurationMs: 5 * HOUR_MS,
+            resetsAt: burstResetIso,
+          },
+        ],
+      },
+    );
+    expect(mergedFromMalformedExisting.windows.map((w) => w.kind)).toEqual(["burst_5h"]);
+
     const afterPartialsWeekly = tracker.forecastAccount(trajAcc, NOW + 5 * HOUR_MS).windows.weekly;
     expect(afterPartialsWeekly?.sampleCount).toBe(2);
     expect(afterPartialsWeekly?.burnRateFractionPerHour).toBeCloseTo(baselineWeeklyRate, 4);
 
-    // 3. Cross-session quarantined sandbox leases NEVER conflict with each other
+    // Concurrent slow CLI RPC (captured at +4.5h) arriving AFTER partial burst_5h (+5h)
+    // must keep burst_5h@+5h AND upgrade weekly from +2h to +4.5h!
+    const slowerRpc = {
+      capturedAt: new Date(NOW + 4.5 * HOUR_MS).toISOString(),
+      source: "cli_rpc" as const,
+      windows: [
+        {
+          kind: "burst_5h" as const,
+          remainingFraction: 0.55,
+          windowDurationMs: 5 * HOUR_MS,
+          resetsAt: burstResetIso,
+        },
+        {
+          kind: "weekly" as const,
+          remainingFraction: 0.35,
+          windowDurationMs: 7 * DAY_MS,
+          resetsAt: weeklyResetIso,
+        },
+      ],
+    };
+    const concurrentMerged = mergeQuotaSnapshot(trajAcc.quota, slowerRpc);
+    expect(concurrentMerged.capturedAt).toBe(new Date(NOW + 5 * HOUR_MS).toISOString());
+    expect(
+      concurrentMerged.windows.find((w) => w.kind === "burst_5h")?.remainingFraction,
+    ).toBeCloseTo(0.4, 5);
+    expect(concurrentMerged.windows.find((w) => w.kind === "weekly")?.remainingFraction).toBe(0.35);
+    expect(concurrentMerged.windows.find((w) => w.kind === "weekly")?.capturedAt).toBe(
+      new Date(NOW + 4.5 * HOUR_MS).toISOString(),
+    );
+
+    // 3. Cross-session quarantined sandbox leases NEVER conflict with each other and per-agent cap prevents starvation
     const coord = new HiveCoordinationStore(store);
     const sb1 = await coord.claimLease(
       {
@@ -1250,6 +1361,34 @@ describe("@headrace/core v0.5.0 persistent auth, trajectory routing, hybrid RRF 
       NOW,
     );
     expect(sb1.granted).toBe(true);
+    for (let i = 1; i < 8; i += 1) {
+      const extra = await coord.claimLease(
+        {
+          workspaceId: "r3-sb-ws",
+          origin: "sandbox",
+          quarantined: true,
+          agentId: "sandbox-1",
+          scopePaths: [`packages/core/src/f${i}.ts`],
+          intent: `Claim ${i}`,
+        },
+        NOW + i,
+      );
+      expect(extra.granted).toBe(true);
+    }
+    await expect(
+      coord.claimLease(
+        {
+          workspaceId: "r3-sb-ws",
+          origin: "sandbox",
+          quarantined: true,
+          agentId: "sandbox-1",
+          scopePaths: ["packages/core/src/f9.ts"],
+          intent: "Exceeds per-agent quarantined cap",
+        },
+        NOW + 20,
+      ),
+    ).rejects.toThrow(/per-agent|quarantined lease limit/i);
+
     const sb2 = await coord.claimLease(
       {
         workspaceId: "r3-sb-ws",

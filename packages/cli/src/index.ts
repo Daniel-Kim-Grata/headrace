@@ -691,17 +691,26 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       }
       const results: Array<{ accountId: string; ok: boolean; windows?: number; error?: string }> =
         [];
+      const probedUpdates = new Map<
+        string,
+        { quota?: AccountRecord["quota"]; lastProbedAt: string }
+      >();
 
       for (const account of pool) {
         try {
           const probe = await registry.probeQuota(account);
           if (probe.ok) {
             const doneMs = Date.now();
+            const probedIso = new Date(doneMs).toISOString();
             if (probe.quota.windows.length > 0) {
               account.quota = mergeQuotaSnapshot(account.quota, probe.quota);
               trajectoryTracker.recordSnapshot(account.id, probe.quota, doneMs);
             }
-            account.lastProbedAt = new Date(doneMs).toISOString();
+            account.lastProbedAt = probedIso;
+            probedUpdates.set(account.id, {
+              ...(probe.quota.windows.length > 0 ? { quota: probe.quota } : {}),
+              lastProbedAt: probedIso,
+            });
             results.push({ accountId: account.id, ok: true, windows: probe.quota.windows.length });
           } else {
             results.push({ accountId: account.id, ok: false, error: probe.error });
@@ -715,7 +724,37 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         }
       }
 
-      store.savePool(pool);
+      // Selectively merge ONLY newly probed quota + lastProbedAt onto a freshly loaded pool.json
+      // under lock so transient runtime auth-state lockouts are never baked into pool.json and
+      // concurrent `auth login` / `pool add` edits are never clobbered.
+      if (probedUpdates.size > 0 && fs.existsSync(store.poolPath)) {
+        try {
+          await withVaultLock(
+            store.locksDir,
+            "pool-state",
+            async () => {
+              const diskPool = store.loadPool();
+              if (!diskPool) return;
+              for (const [accId, update] of probedUpdates) {
+                const target = diskPool.find((a) => a.id === accId);
+                if (!target) continue;
+                if (update.quota) {
+                  target.quota = mergeQuotaSnapshot(target.quota, update.quota);
+                }
+                const prevMs = target.lastProbedAt ? Date.parse(target.lastProbedAt) : Number.NaN;
+                const nextMs = Date.parse(update.lastProbedAt);
+                if (!Number.isFinite(prevMs) || (Number.isFinite(nextMs) && nextMs >= prevMs)) {
+                  target.lastProbedAt = update.lastProbedAt;
+                }
+              }
+              store.savePool(diskPool);
+            },
+            { timeoutMs: 5_000 },
+          );
+        } catch {
+          // Best-effort pool state save.
+        }
+      }
       try {
         await authBroker.saveToStore(store, pool, trajectoryTracker, Date.now());
       } catch {
@@ -1131,6 +1170,33 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         await authBroker.resetAccountsInStore(store, [account.id], loginDoneMs);
         const adapters = new AdapterRegistry(undefined, { headraceHome: homeOverride });
         const probe = await adapters.probeQuota(account);
+        const persistLoginToPool = async (
+          probedQuota?: AccountRecord["quota"],
+          probedAtIso?: string,
+        ): Promise<void> => {
+          await withVaultLock(
+            store.locksDir,
+            "pool-state",
+            async () => {
+              const diskPool = store.loadPool() ?? pool;
+              const target = diskPool.find((a) => a.id === account.id);
+              if (target) {
+                target.health = "healthy";
+                target.cooldownUntil = undefined;
+                target.lastRefreshedAt = account.lastRefreshedAt;
+                target.lastHealthMessage = account.lastHealthMessage;
+                if (probedQuota) {
+                  target.quota = mergeQuotaSnapshot(target.quota, probedQuota);
+                }
+                if (probedAtIso) {
+                  target.lastProbedAt = probedAtIso;
+                }
+              }
+              store.savePool(diskPool);
+            },
+            { timeoutMs: 5_000 },
+          );
+        };
         if (probe.ok) {
           const probeDoneMs = Math.max(Date.now(), loginDoneMs + 1);
           const rawCapturedMs = Date.parse(probe.quota.capturedAt);
@@ -1148,13 +1214,13 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           const tracker = new QuotaTrajectoryTracker();
           tracker.recordSnapshot(account.id, effectiveQuota, probeDoneMs);
           authBroker.markAccountMutated(account.id, probeDoneMs);
-          store.savePool(pool);
+          await persistLoginToPool(effectiveQuota, probeIso);
           await authBroker.saveToStore(store, [account], tracker, probeDoneMs);
           io.stdout(
             `Authenticated '${account.id}' and refreshed quota (${probe.quota.windows.length} windows).`,
           );
         } else {
-          store.savePool(pool);
+          await persistLoginToPool();
           io.stdout(`Login completed for '${account.id}'. (${probe.error})`);
         }
         return 0;
@@ -1855,9 +1921,14 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
                     trajectoryTracker.recordSnapshot(account.id, res.response.updatedQuota, doneMs);
                   }
                   authBroker.recordSuccess(account, doneMs);
+                  const prevQuota = touchedAccountUpdates.get(account.id)?.updatedQuota;
+                  const mergedUpdatedQuota =
+                    prevQuota && res.response.updatedQuota
+                      ? mergeQuotaSnapshot(prevQuota, res.response.updatedQuota)
+                      : (res.response.updatedQuota ?? prevQuota);
                   touchedAccountUpdates.set(account.id, {
                     account,
-                    updatedQuota: res.response.updatedQuota,
+                    ...(mergedUpdatedQuota ? { updatedQuota: mergedUpdatedQuota } : {}),
                   });
                   return {
                     ok: true,
@@ -1867,7 +1938,11 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
                   };
                 }
                 authBroker.recordError(account, { ...res.error, modelId }, doneMs);
-                touchedAccountUpdates.set(account.id, { account });
+                const prevQuota = touchedAccountUpdates.get(account.id)?.updatedQuota;
+                touchedAccountUpdates.set(account.id, {
+                  account,
+                  ...(prevQuota ? { updatedQuota: prevQuota } : {}),
+                });
                 return { ok: false, error: res.error.message };
               } catch (e) {
                 return { ok: false, error: e instanceof Error ? e.message : String(e) };

@@ -252,51 +252,135 @@ function isFresherQuota(candidate: QuotaSnapshot, current: QuotaSnapshot): boole
   return candMs >= currMs;
 }
 
+function normalizeQuotaWindow(w: unknown, fallbackCapturedAt?: string): QuotaWindow | null {
+  if (!w || typeof w !== "object") return null;
+  const cand = w as Partial<QuotaWindow>;
+  if (
+    typeof cand.kind !== "string" ||
+    !VALID_WINDOW_KINDS.has(cand.kind) ||
+    typeof cand.remainingFraction !== "number" ||
+    !Number.isFinite(cand.remainingFraction) ||
+    cand.remainingFraction < 0 ||
+    cand.remainingFraction > 1 ||
+    typeof cand.windowDurationMs !== "number" ||
+    !Number.isFinite(cand.windowDurationMs) ||
+    cand.windowDurationMs <= 0 ||
+    typeof cand.resetsAt !== "string"
+  ) {
+    return null;
+  }
+  const winCap = validIso(cand.capturedAt) ?? validIso(fallbackCapturedAt);
+  if (!winCap) return null;
+  const { capturedAt: _rawCap, ...rest } = cand as QuotaWindow;
+  return {
+    ...rest,
+    capturedAt: winCap,
+  };
+}
+
+function isUsableQuotaSnapshot(q: unknown): q is QuotaSnapshot {
+  if (!q || typeof q !== "object") return false;
+  const cand = q as Partial<QuotaSnapshot>;
+  return typeof cand.capturedAt === "string" && Array.isArray(cand.windows);
+}
+
 /**
  * Merges a partial or full incoming `QuotaSnapshot` into an existing account snapshot
- * by `QuotaWindow.kind`, preserving untouched horizons (e.g. `weekly`/`monthly`/`credits`
- * when an HTTP header only reports `burst_5h`) along with each window's real `capturedAt`,
- * and ignoring malformed or stale out-of-order snapshots.
+ * per `QuotaWindow.kind` using each window's real observation timestamp (`w.capturedAt ??
+ * snapshot.capturedAt`). Preserves untouched horizons, allows an older top-level probe
+ * carrying a fresher long-horizon window (e.g. `weekly`) to upgrade that window without
+ * regressing fresher `burst_5h` observations, and drops malformed/untimestamped windows.
  */
 export function mergeQuotaSnapshot(
   existing: QuotaSnapshot,
   incoming: QuotaSnapshot,
 ): QuotaSnapshot {
-  const existingMs = Date.parse(existing.capturedAt);
-  const incomingMs = Date.parse(incoming.capturedAt);
-  if (!Number.isFinite(incomingMs)) {
-    return existing;
-  }
-  if (Number.isFinite(existingMs) && incomingMs < existingMs) {
-    return existing;
-  }
-  const byKind = new Map<QuotaWindow["kind"], QuotaWindow>();
-  for (const w of existing.windows) {
-    const carriedCapturedAt = validIso(w.capturedAt) ?? validIso(existing.capturedAt);
-    byKind.set(w.kind, {
-      ...w,
-      ...(carriedCapturedAt ? { capturedAt: carriedCapturedAt } : {}),
-    });
-  }
-  for (const w of incoming.windows) {
-    const incomingWinCapturedAt = validIso(w.capturedAt) ?? incoming.capturedAt;
-    const prev = byKind.get(w.kind);
-    const prevMs = prev ? Date.parse(prev.capturedAt ?? existing.capturedAt) : Number.NaN;
-    const nextMs = Date.parse(incomingWinCapturedAt);
-    if (prev && Number.isFinite(prevMs) && Number.isFinite(nextMs) && nextMs < prevMs) {
-      continue;
+  const existingCap = validIso(existing?.capturedAt);
+  const incomingCap = validIso(incoming?.capturedAt);
+  const existingMs = existingCap ? Date.parse(existingCap) : Number.NaN;
+  const incomingMs = incomingCap ? Date.parse(incomingCap) : Number.NaN;
+
+  const existingWins: QuotaWindow[] = [];
+  if (Array.isArray(existing?.windows)) {
+    for (const raw of existing.windows) {
+      const norm = normalizeQuotaWindow(raw, existingCap);
+      if (norm) existingWins.push(norm);
     }
-    byKind.set(w.kind, {
-      ...w,
-      capturedAt: incomingWinCapturedAt,
-    });
   }
+  const incomingWins: QuotaWindow[] = [];
+  if (Array.isArray(incoming?.windows)) {
+    for (const raw of incoming.windows) {
+      const norm = normalizeQuotaWindow(raw, incomingCap);
+      if (norm) incomingWins.push(norm);
+    }
+  }
+
+  if (!incomingCap && incomingWins.length === 0) {
+    return existing;
+  }
+  if (!existingCap && existingWins.length === 0) {
+    return {
+      capturedAt: incomingCap ?? incomingWins[0]?.capturedAt ?? incoming.capturedAt,
+      source: incoming.source,
+      ...(incoming.limitReached !== undefined ? { limitReached: incoming.limitReached } : {}),
+      windows: incomingWins,
+    };
+  }
+
+  const byKind = new Map<QuotaWindow["kind"], QuotaWindow>();
+  for (const w of existingWins) {
+    const prev = byKind.get(w.kind);
+    const prevMs = prev?.capturedAt ? Date.parse(prev.capturedAt) : Number.NEGATIVE_INFINITY;
+    const nextMs = w.capturedAt ? Date.parse(w.capturedAt) : Number.NEGATIVE_INFINITY;
+    if (!prev || nextMs >= prevMs) {
+      byKind.set(w.kind, w);
+    }
+  }
+
+  let anyWindowUpdated = false;
+  for (const w of incomingWins) {
+    const prev = byKind.get(w.kind);
+    const prevMs = prev?.capturedAt ? Date.parse(prev.capturedAt) : Number.NEGATIVE_INFINITY;
+    const nextMs = w.capturedAt ? Date.parse(w.capturedAt) : Number.NEGATIVE_INFINITY;
+    if (!prev || nextMs >= prevMs) {
+      byKind.set(w.kind, w);
+      anyWindowUpdated = true;
+    }
+  }
+
+  const incomingIsNewer =
+    Number.isFinite(incomingMs) && (!Number.isFinite(existingMs) || incomingMs >= existingMs);
+
+  // Preserve reference equality when incoming is completely stale and updates zero windows.
+  if (!incomingIsNewer && !anyWindowUpdated && existingCap) {
+    return existing;
+  }
+
+  let maxCapturedMs = Number.NEGATIVE_INFINITY;
+  let maxCapturedIso = incomingIsNewer
+    ? (incomingCap ?? existingCap ?? incoming.capturedAt)
+    : (existingCap ?? incomingCap ?? existing.capturedAt);
+  for (const candIso of [
+    existingCap,
+    incomingCap,
+    ...[...byKind.values()].map((w) => w.capturedAt),
+  ]) {
+    if (!candIso) continue;
+    const ms = Date.parse(candIso);
+    if (Number.isFinite(ms) && ms > maxCapturedMs) {
+      maxCapturedMs = ms;
+      maxCapturedIso = candIso;
+    }
+  }
+
+  const limitReached = incomingIsNewer
+    ? (incoming.limitReached ?? existing.limitReached)
+    : (existing.limitReached ?? incoming.limitReached);
+
   return {
-    capturedAt: incoming.capturedAt,
-    source: incoming.source,
-    ...(incoming.limitReached !== undefined || existing.limitReached !== undefined
-      ? { limitReached: incoming.limitReached ?? existing.limitReached }
-      : {}),
+    capturedAt: maxCapturedIso,
+    source: incomingIsNewer ? incoming.source : existing.source,
+    ...(limitReached !== undefined ? { limitReached } : {}),
     windows: [...byKind.values()],
   };
 }
@@ -336,6 +420,9 @@ export class AuthBroker {
   private readonly counters = new Map<string, AccountRuntimeCounters>();
   private readonly providerOutages = new Map<ProviderKind, ProviderOutageEvent[]>();
   private readonly accountStateUpdatedAtMs = new Map<string, number>();
+  private readonly accountStateOriginAtMs = new Map<string, number>();
+  private readonly hydratedAtMs = new Map<string, number>();
+  private readonly observedResetAtMs = new Map<string, number>();
   private readonly dirtyAccounts = new Set<string>();
 
   constructor(options: AuthBrokerOptions = {}) {
@@ -350,6 +437,24 @@ export class AuthBroker {
   markAccountMutated(accountId: string, nowMs = Date.now()): void {
     const prev = this.accountStateUpdatedAtMs.get(accountId) ?? 0;
     this.accountStateUpdatedAtMs.set(accountId, Math.max(prev, nowMs));
+    if (!this.accountStateOriginAtMs.has(accountId)) {
+      this.accountStateOriginAtMs.set(accountId, nowMs);
+    }
+    this.dirtyAccounts.add(accountId);
+  }
+
+  /**
+   * Marks an internal FSM transition derived from pre-existing in-memory state
+   * (`reconcileClock` cooldown expiry or `refreshAccount`). When no lineage origin has
+   * been recorded yet, stamps origin `0` so a stale sibling that has not observed a newer
+   * `resetAtMs` watermark can never bypass reset protection via background timer ticks.
+   */
+  private markDerivedStateTransition(accountId: string, nowMs: number): void {
+    const prev = this.accountStateUpdatedAtMs.get(accountId) ?? 0;
+    this.accountStateUpdatedAtMs.set(accountId, Math.max(prev, nowMs));
+    if (!this.accountStateOriginAtMs.has(accountId)) {
+      this.accountStateOriginAtMs.set(accountId, 0);
+    }
     this.dirtyAccounts.add(accountId);
   }
 
@@ -413,7 +518,7 @@ export class AuthBroker {
           account.tokenIssuedAt = result.tokenIssuedAt ?? refreshedIso;
           account.tokenExpiresAt = result.tokenExpiresAt ?? account.tokenExpiresAt;
           account.lastHealthMessage = "OAuth session refreshed cleanly.";
-          this.markAccountMutated(account.id, resolvedNowMs);
+          this.markDerivedStateTransition(account.id, resolvedNowMs);
         } else {
           account.health =
             currentState === "disabled" || previousState === "disabled"
@@ -421,7 +526,7 @@ export class AuthBroker {
               : "auth_expired";
           account.lastHealthMessage =
             result.errorMessage ?? "Token refresh rejected; manual re-authentication required.";
-          this.markAccountMutated(account.id, resolvedNowMs);
+          this.markDerivedStateTransition(account.id, resolvedNowMs);
         }
         return result;
       })
@@ -442,7 +547,7 @@ export class AuthBroker {
             ? "disabled"
             : "auth_expired";
         account.lastHealthMessage = `Token refresh threw: ${message}`;
-        this.markAccountMutated(account.id, resolvedNowMs);
+        this.markDerivedStateTransition(account.id, resolvedNowMs);
         return { refreshed: false, errorMessage: message };
       })
       .finally(() => {
@@ -518,7 +623,7 @@ export class AuthBroker {
         const c = this.getCounters(account.id);
         c.circuitHalfOpen = false;
         account.lastHealthMessage = `Cooldown elapsed; recovered from ${prev}.`;
-        this.markAccountMutated(account.id, nowMs);
+        this.markDerivedStateTransition(account.id, nowMs);
         transitions.push(`${account.id}: ${prev} -> healthy`);
       } else if (account.health === "circuit_open") {
         account.health = "degraded";
@@ -527,7 +632,7 @@ export class AuthBroker {
         c.circuitHalfOpen = true;
         c.consecutiveSuccesses = 0;
         account.lastHealthMessage = "Circuit breaker half-open; eligible for cautious probe.";
-        this.markAccountMutated(account.id, nowMs);
+        this.markDerivedStateTransition(account.id, nowMs);
         transitions.push(`${account.id}: circuit_open -> degraded`);
       }
     }
@@ -877,8 +982,22 @@ export class AuthBroker {
     trajectoryTracker?: QuotaTrajectoryTracker,
     nowMs = Date.now(),
   ): string[] {
+    for (const account of accounts) {
+      this.hydratedAtMs.set(account.id, nowMs);
+    }
+
     if (!state || state.schemaVersion !== 1 || !state.accounts) {
       return this.reconcileClock(accounts, nowMs);
+    }
+
+    if (state.resetAtMs && typeof state.resetAtMs === "object") {
+      for (const key of Object.keys(state.resetAtMs)) {
+        const ts = state.resetAtMs[key];
+        if (typeof ts === "number" && Number.isFinite(ts) && ts > 0) {
+          const prev = this.observedResetAtMs.get(key) ?? 0;
+          this.observedResetAtMs.set(key, Math.max(prev, ts));
+        }
+      }
     }
 
     const fallbackStateTs = Date.parse(state.updatedAt);
@@ -942,39 +1061,21 @@ export class AuthBroker {
       if (bestLastRefreshedAt) {
         account.lastRefreshedAt = bestLastRefreshedAt;
       }
-      if (
-        saved.quota &&
-        typeof saved.quota === "object" &&
-        Array.isArray(saved.quota.windows) &&
-        typeof saved.quota.capturedAt === "string" &&
-        isFresherQuota(saved.quota, account.quota)
-      ) {
+      if (isUsableQuotaSnapshot(saved.quota) && validIso(saved.quota.capturedAt)) {
         const validWindows = saved.quota.windows
-          .filter(
-            (w) =>
-              Boolean(w) &&
-              typeof w === "object" &&
-              typeof w.kind === "string" &&
-              VALID_WINDOW_KINDS.has(w.kind) &&
-              typeof w.remainingFraction === "number" &&
-              Number.isFinite(w.remainingFraction) &&
-              w.remainingFraction >= 0 &&
-              w.remainingFraction <= 1 &&
-              typeof w.windowDurationMs === "number" &&
-              Number.isFinite(w.windowDurationMs) &&
-              w.windowDurationMs > 0 &&
-              typeof w.resetsAt === "string",
-          )
-          .map((w) => {
-            const { capturedAt: rawCap, ...rest } = w;
-            const validCap = validIso(rawCap);
-            return validCap ? { ...rest, capturedAt: validCap } : rest;
+          .map((w) => normalizeQuotaWindow(w, saved.quota?.capturedAt))
+          .filter((w): w is QuotaWindow => w !== null);
+        if (validWindows.length > 0) {
+          account.quota = mergeQuotaSnapshot(account.quota, {
+            ...saved.quota,
+            windows: validWindows,
           });
-        if (validWindows.length > 0 || saved.quota.windows.length === 0) {
-          account.quota =
-            validWindows.length > 0
-              ? mergeQuotaSnapshot(account.quota, { ...saved.quota, windows: validWindows })
-              : { ...saved.quota, windows: validWindows };
+        } else if (
+          saved.quota.windows.length === 0 &&
+          account.quota.windows.length === 0 &&
+          isFresherQuota(saved.quota, account.quota)
+        ) {
+          account.quota = { ...saved.quota, windows: [] };
         }
       }
 
@@ -986,15 +1087,24 @@ export class AuthBroker {
             : 0;
       if (savedStateTs > 0) {
         this.accountStateUpdatedAtMs.set(account.id, savedStateTs);
+        const prevOrigin = this.accountStateOriginAtMs.get(account.id);
+        this.accountStateOriginAtMs.set(
+          account.id,
+          prevOrigin !== undefined ? Math.min(prevOrigin, savedStateTs) : savedStateTs,
+        );
       }
 
       this.counters.set(account.id, {
         consecutiveFailures:
-          typeof saved.consecutiveFailures === "number" && saved.consecutiveFailures >= 0
+          typeof saved.consecutiveFailures === "number" &&
+          Number.isFinite(saved.consecutiveFailures) &&
+          saved.consecutiveFailures >= 0
             ? Math.floor(saved.consecutiveFailures)
             : 0,
         consecutiveSuccesses:
-          typeof saved.consecutiveSuccesses === "number" && saved.consecutiveSuccesses >= 0
+          typeof saved.consecutiveSuccesses === "number" &&
+          Number.isFinite(saved.consecutiveSuccesses) &&
+          saved.consecutiveSuccesses >= 0
             ? Math.floor(saved.consecutiveSuccesses)
             : 0,
         circuitHalfOpen: saved.circuitHalfOpen === true,
@@ -1095,29 +1205,49 @@ export class AuthBroker {
           const isDirty = this.dirtyAccounts.has(id);
           const freshTs = freshEntry.stateUpdatedAtMs ?? 0;
           const resetTs = Object.hasOwn(mergedResetAtMs, id) ? mergedResetAtMs[id] : undefined;
+          const observedReset = this.observedResetAtMs.get(id) ?? 0;
+          const hasObservedReset = resetTs === undefined || observedReset >= resetTs;
+          const originTs = this.accountStateOriginAtMs.get(id);
+          const hydratedTs = this.hydratedAtMs.get(id);
+          const hasPreResetLineage =
+            resetTs !== undefined &&
+            !hasObservedReset &&
+            ((originTs !== undefined && originTs <= resetTs) ||
+              (hydratedTs !== undefined && hydratedTs <= resetTs));
 
           const existEntry = Object.hasOwn(mergedAccounts, id) ? mergedAccounts[id] : undefined;
+          const safeExistQuota =
+            existEntry &&
+            isUsableQuotaSnapshot(existEntry.quota) &&
+            validIso(existEntry.quota.capturedAt)
+              ? existEntry.quota
+              : undefined;
+          const safeFreshQuota =
+            isUsableQuotaSnapshot(freshEntry.quota) && validIso(freshEntry.quota.capturedAt)
+              ? freshEntry.quota
+              : undefined;
 
           // Respect cross-process reset watermarks (auth login / pool add / pool demo) so a
-          // long-running sibling process never resurrects stale pre-reset lockouts or counters.
-          // Still persist genuinely post-reset quota probes (`capturedAt > resetTs`) and
-          // `lastProbedAt > resetTs` as quota-only overlays without copying pre-reset health.
-          if (resetTs !== undefined && (!isDirty || freshTs <= resetTs)) {
-            const freshQuotaMs = freshEntry.quota
-              ? Date.parse(freshEntry.quota.capturedAt)
-              : Number.NaN;
-            const postResetWindows =
-              freshEntry.quota && Number.isFinite(freshQuotaMs) && freshQuotaMs > resetTs
-                ? freshEntry.quota.windows.filter((w) => {
-                    const wMs = Date.parse(w.capturedAt ?? freshEntry.quota?.capturedAt ?? "");
+          // long-running sibling process never resurrects stale pre-reset lockouts, counters,
+          // degraded reliability, or cooldowns — including via background `reconcileClock()` or
+          // `refreshAccount()` timer ticks. Still persist genuinely post-reset quota probes
+          // (`w.capturedAt > resetTs`) and `lastProbedAt > resetTs` as quota-only overlays.
+          if (resetTs !== undefined && (!isDirty || freshTs <= resetTs || hasPreResetLineage)) {
+            const postResetWindows = safeFreshQuota
+              ? safeFreshQuota.windows
+                  .map((w) => normalizeQuotaWindow(w, safeFreshQuota.capturedAt))
+                  .filter((w): w is QuotaWindow => {
+                    if (!w?.capturedAt) return false;
+                    const wMs = Date.parse(w.capturedAt);
                     return Number.isFinite(wMs) && wMs > resetTs;
                   })
-                : [];
+              : [];
             const postResetQuota: QuotaSnapshot | undefined =
-              freshEntry.quota && postResetWindows.length > 0
+              safeFreshQuota && postResetWindows.length > 0
                 ? {
-                    ...freshEntry.quota,
-                    windows: postResetWindows.map((w) => ({ ...w })),
+                    capturedAt: safeFreshQuota.capturedAt,
+                    source: safeFreshQuota.source,
+                    windows: postResetWindows,
                   }
                 : undefined;
             const freshProbedMs = freshEntry.lastProbedAt
@@ -1131,11 +1261,9 @@ export class AuthBroker {
 
             if (existEntry) {
               const bestQuota =
-                postResetQuota && existEntry.quota
-                  ? isFresherQuota(postResetQuota, existEntry.quota)
-                    ? mergeQuotaSnapshot(existEntry.quota, postResetQuota)
-                    : mergeQuotaSnapshot(postResetQuota, existEntry.quota)
-                  : (postResetQuota ?? existEntry.quota);
+                postResetQuota && safeExistQuota
+                  ? mergeQuotaSnapshot(safeExistQuota, postResetQuota)
+                  : (postResetQuota ?? safeExistQuota);
               const bestProbedAt = hasPostResetProbe
                 ? newerIso(freshEntry.lastProbedAt, existEntry.lastProbedAt)
                 : existEntry.lastProbedAt;
@@ -1160,7 +1288,7 @@ export class AuthBroker {
           }
 
           if (!existEntry) {
-            mergedAccounts[id] = freshEntry;
+            mergedAccounts[id] = safeFreshQuota ? freshEntry : { ...freshEntry, quota: undefined };
             continue;
           }
 
@@ -1176,22 +1304,23 @@ export class AuthBroker {
           const primary = preferFreshState ? freshEntry : existEntry;
           const secondary = preferFreshState ? existEntry : freshEntry;
 
+          const safePrimaryUnsupported = Array.isArray(primary.unsupportedModels)
+            ? primary.unsupportedModels.filter((m): m is string => typeof m === "string")
+            : [];
+          const safeSecondaryUnsupported = Array.isArray(secondary.unsupportedModels)
+            ? secondary.unsupportedModels.filter((m): m is string => typeof m === "string")
+            : [];
           const mergedUnsupported = [
-            ...new Set([
-              ...(primary.unsupportedModels ?? []),
-              ...(secondary.unsupportedModels ?? []),
-            ]),
+            ...new Set([...safePrimaryUnsupported, ...safeSecondaryUnsupported]),
           ];
           const bestQuota =
-            freshEntry.quota && existEntry.quota
-              ? isFresherQuota(freshEntry.quota, existEntry.quota)
-                ? mergeQuotaSnapshot(existEntry.quota, freshEntry.quota)
-                : mergeQuotaSnapshot(freshEntry.quota, existEntry.quota)
-              : (freshEntry.quota ?? existEntry.quota);
+            safeFreshQuota && safeExistQuota
+              ? mergeQuotaSnapshot(safeExistQuota, safeFreshQuota)
+              : (safeFreshQuota ?? safeExistQuota);
 
           mergedAccounts[id] = {
             ...primary,
-            quota: bestQuota,
+            ...(bestQuota ? { quota: bestQuota } : { quota: undefined }),
             ...(mergedUnsupported.length > 0 ? { unsupportedModels: mergedUnsupported } : {}),
             ...(newerIso(freshEntry.lastProbedAt, existEntry.lastProbedAt)
               ? { lastProbedAt: newerIso(freshEntry.lastProbedAt, existEntry.lastProbedAt) }
@@ -1325,6 +1454,15 @@ export class AuthBroker {
       this.counters.delete(id);
       this.dirtyAccounts.delete(id);
       this.accountStateUpdatedAtMs.delete(id);
+      this.accountStateOriginAtMs.delete(id);
+      this.hydratedAtMs.delete(id);
+      const prevObs = this.observedResetAtMs.get(id) ?? 0;
+      this.observedResetAtMs.set(id, Math.max(prevObs, nowMs));
+    }
+    for (const [provider, events] of this.providerOutages.entries()) {
+      const kept = events.filter((e) => !idSet.has(e.accountId));
+      if (kept.length > 0) this.providerOutages.set(provider, kept);
+      else this.providerOutages.delete(provider);
     }
     store.initDirs();
     await withVaultLock(
@@ -1344,7 +1482,9 @@ export class AuthBroker {
         }
         for (const id of idSet) {
           const prev = Object.hasOwn(nextResetAtMs, id) ? (nextResetAtMs[id] ?? 0) : 0;
-          nextResetAtMs[id] = Math.max(prev, nowMs);
+          const nextTs = Math.max(prev, nowMs);
+          nextResetAtMs[id] = nextTs;
+          this.observedResetAtMs.set(id, Math.max(this.observedResetAtMs.get(id) ?? 0, nextTs));
         }
 
         const nextAccounts: Record<string, PersistedAccountAuthState> = Object.create(null);

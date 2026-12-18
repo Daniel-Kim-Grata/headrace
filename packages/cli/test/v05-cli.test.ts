@@ -140,7 +140,37 @@ describe("@headrace/cli v0.5.0 auth health, trajectories, and hive coordination 
       "--json",
     ]);
     expect(rel.code).toBe(0);
-    expect((JSON.parse(rel.out) as { released: boolean }).released).toBe(true);
+    const relJson = JSON.parse(rel.out) as Record<string, unknown>;
+    expect(relJson.released).toBe(true);
+    expect(Object.keys(relJson).sort()).toEqual(["leaseId", "released"]);
+
+    // pool probe must never bake transient runtime auth-state lockouts back into pool.json
+    const probeHome = makeTempHome();
+    expect((await execCli(["pool", "demo", "--home", probeHome])).code).toBe(0);
+    const probeStore = new HeadraceStore(probeHome);
+    const probePool = probeStore.loadPool();
+    if (!probePool || !probePool[0]) throw new Error("Missing demo pool for probe test");
+    const targetAccId = probePool[0].id;
+    probePool[0].adapterKind = "mock";
+    probeStore.savePool(probePool);
+    const runtimeBroker = new AuthBroker({ lockDir: probeStore.locksDir });
+    const cloneForErr = structuredClone(probePool[0]);
+    runtimeBroker.recordError(
+      cloneForErr,
+      {
+        accountId: cloneForErr.id,
+        provider: cloneForErr.provider,
+        httpStatus: 401,
+        message: "Token expired",
+      },
+      Date.now() + 5_000,
+    );
+    expect(cloneForErr.health).toBe("auth_expired");
+    await runtimeBroker.saveToStore(probeStore, [cloneForErr], undefined, Date.now() + 5_000);
+    const probeRes = await execCli(["pool", "probe", "--home", probeHome, "--json"]);
+    expect(probeRes.code).toBe(0);
+    const afterProbePool = probeStore.loadPool();
+    expect(afterProbePool?.find((a) => a.id === targetAccId)?.health).toBe("healthy");
 
     // Release without --agent or --force fails cleanly
     const badRel = await execCli([
