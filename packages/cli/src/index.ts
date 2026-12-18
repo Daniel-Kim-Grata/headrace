@@ -367,6 +367,28 @@ function loadOrCreatePool(store: HeadraceStore, nowMs: number): AccountRecord[] 
   return createDemoPool(nowMs);
 }
 
+function parseStrictIntFlag(
+  raw: string | boolean | undefined,
+  flagName: string,
+  min: number,
+  max: number,
+): { ok: true; value: number } | { ok: false; error: string } {
+  if (typeof raw !== "string" || !/^\d+$/.test(raw.trim())) {
+    return {
+      ok: false,
+      error: `Invalid '--${flagName}' value '${String(raw)}': expected integer in ${min}..${max}.`,
+    };
+  }
+  const parsed = Number(raw.trim());
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
+    return {
+      ok: false,
+      error: `Invalid '--${flagName}' value '${raw}': expected integer in ${min}..${max}.`,
+    };
+  }
+  return { ok: true, value: parsed };
+}
+
 function loadHydratedPoolContext(store: HeadraceStore, nowMs: number) {
   const pool = loadOrCreatePool(store, nowMs);
   const authBroker = new AuthBroker({ lockDir: store.locksDir });
@@ -500,6 +522,17 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
     if (sub === "demo") {
       const demo = createDemoPool(nowMs);
       store.savePool(demo);
+      const existingAuth = store.loadAuthState();
+      const idsToReset = [
+        ...new Set([...demo.map((a) => a.id), ...Object.keys(existingAuth?.accounts ?? {})]),
+      ];
+      if (idsToReset.length > 0) {
+        await new AuthBroker({ lockDir: store.locksDir }).resetAccountsInStore(
+          store,
+          idsToReset,
+          nowMs,
+        );
+      }
       if (asJson) {
         io.stdout(JSON.stringify({ saved: store.poolPath, accounts: demo.length }, null, 2));
       } else {
@@ -623,6 +656,11 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       const pool = store.loadPool().filter((a) => a.id !== id);
       pool.push(record);
       store.savePool(pool);
+      await new AuthBroker({ lockDir: store.locksDir }).resetAccountsInStore(
+        store,
+        [record.id],
+        nowMs,
+      );
 
       if (asJson) {
         io.stdout(JSON.stringify({ added: record, totalAccounts: pool.length }, null, 2));
@@ -814,6 +852,16 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       return 1;
     }
 
+    let routeWorkspaceId: string | undefined;
+    if (typeof flags.workspace === "string" || typeof flags.cwd === "string") {
+      try {
+        routeWorkspaceId = resolveCliWorkspace(flags);
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+    }
+
     const { pool, authBroker, trajectoryTracker, customModels } = loadHydratedPoolContext(
       store,
       nowMs,
@@ -831,6 +879,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       {
         nowMs,
         observations: store.loadObservations(),
+        workspaceId: routeWorkspaceId,
         customModelCatalog: customModels.models,
         customBenchmarkPriors: customModels.benchmarkPriors,
         trajectories: trajectoryTracker.forecastPool(pool, nowMs),
@@ -901,6 +950,16 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       trustTier = trustRes.value;
     }
 
+    let composeWorkspaceId: string | undefined;
+    if (typeof flags.workspace === "string" || typeof flags.cwd === "string") {
+      try {
+        composeWorkspaceId = resolveCliWorkspace(flags);
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+    }
+
     const { pool, authBroker, trajectoryTracker, customModels } = loadHydratedPoolContext(
       store,
       nowMs,
@@ -913,6 +972,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       requireZeroDataRetention: flags["zero-retention"] === true,
       headraceHome: homeOverride,
       observations: store.loadObservations(),
+      workspaceId: composeWorkspaceId,
       customModelCatalog: customModels.models,
       customBenchmarkPriors: customModels.benchmarkPriors,
       trajectories: trajectoryTracker.forecastPool(pool, nowMs),
@@ -934,15 +994,26 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
             ? undefined
             : process.cwd();
       const adapters = new AdapterRegistry(undefined, { headraceHome: homeOverride });
-      const report = await withSigintAbort((signal) =>
-        startPersistedDagRun(store, plan, {
-          accounts: pool,
-          adapters,
-          workspaceId: runWorkspaceId,
-          cwd: runCwd,
-          signal,
-        }),
-      );
+      let report: Awaited<ReturnType<typeof startPersistedDagRun>>;
+      try {
+        report = await withSigintAbort((signal) =>
+          startPersistedDagRun(store, plan, {
+            accounts: pool,
+            adapters,
+            authBroker,
+            trajectoryTracker,
+            workspaceId: runWorkspaceId,
+            cwd: runCwd,
+            signal,
+          }),
+        );
+      } finally {
+        try {
+          await authBroker.saveToStore(store, pool, trajectoryTracker, Date.now());
+        } catch {
+          // Best-effort auth-state persistence after DAG run.
+        }
+      }
       if (asJson) {
         io.stdout(JSON.stringify(report, null, 2));
         return report.status === "failed" ? 1 : 0;
@@ -1050,16 +1121,29 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           io.stderr(`Login exited with code ${String(loginRes.exitCode)}.`);
           return 1;
         }
+        const loginDoneMs = Date.now();
+        account.health = "healthy";
+        account.cooldownUntil = undefined;
+        account.lastRefreshedAt = new Date(loginDoneMs).toISOString();
+        account.lastHealthMessage = "Re-authenticated via interactive vault login.";
+        const authBroker = new AuthBroker({ lockDir: store.locksDir });
+        await authBroker.resetAccountsInStore(store, [account.id], loginDoneMs);
         const adapters = new AdapterRegistry(undefined, { headraceHome: homeOverride });
         const probe = await adapters.probeQuota(account);
         if (probe.ok) {
+          const probeDoneMs = Date.now();
           account.quota = probe.quota;
-          account.health = "healthy";
+          account.lastProbedAt = new Date(probeDoneMs).toISOString();
+          const tracker = new QuotaTrajectoryTracker();
+          tracker.recordSnapshot(account.id, account.quota, probeDoneMs);
+          authBroker.markAccountMutated(account.id, probeDoneMs);
           store.savePool(pool);
+          await authBroker.saveToStore(store, [account], tracker, probeDoneMs);
           io.stdout(
             `Authenticated '${account.id}' and refreshed quota (${probe.quota.windows.length} windows).`,
           );
         } else {
+          store.savePool(pool);
           io.stdout(`Login completed for '${account.id}'. (${probe.error})`);
         }
         return 0;
@@ -1194,16 +1278,23 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         io.stderr("Usage: headrace runs approve <runId> --digest <sha256>");
         return 1;
       }
-      const pool = loadOrCreatePool(store, nowMs);
+      const { pool, authBroker, trajectoryTracker } = loadHydratedPoolContext(store, nowMs);
       const adapters = new AdapterRegistry(undefined, { headraceHome: homeOverride });
       try {
         const report = await withSigintAbort((signal) =>
           approveAndResumeDagRun(store, runId, digest, {
             accounts: pool,
             adapters,
+            authBroker,
+            trajectoryTracker,
             signal,
           }),
         );
+        try {
+          await authBroker.saveToStore(store, pool, trajectoryTracker, Date.now());
+        } catch {
+          // Best-effort auth-state persistence.
+        }
         if (asJson) {
           io.stdout(JSON.stringify(report, null, 2));
         } else {
@@ -1230,17 +1321,24 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         io.stderr("Usage: headrace runs resume <runId> [--force]");
         return 1;
       }
-      const pool = loadOrCreatePool(store, nowMs);
+      const { pool, authBroker, trajectoryTracker } = loadHydratedPoolContext(store, nowMs);
       const adapters = new AdapterRegistry(undefined, { headraceHome: homeOverride });
       try {
         const report = await withSigintAbort((signal) =>
           resumeDagRun(store, runId, {
             accounts: pool,
             adapters,
+            authBroker,
+            trajectoryTracker,
             signal,
             force: flags.force === true,
           }),
         );
+        try {
+          await authBroker.saveToStore(store, pool, trajectoryTracker, Date.now());
+        } catch {
+          // Best-effort auth-state persistence.
+        }
         if (asJson) {
           io.stdout(JSON.stringify(report, null, 2));
         } else {
@@ -1324,6 +1422,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         return 1;
       }
       const requireZdrFilter = flags["zero-retention"] === true;
+      const allowZdr = requireZdrFilter || trustRes.value === "regulated";
       try {
         const workspaceId = resolveCliWorkspace(flags);
         const hits = hiveStore.query({
@@ -1332,6 +1431,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           kinds: kindsRes.kinds,
           focusFiles: parseCsvList(flags.files),
           maxTrustTier: trustRes.value,
+          allowZeroDataRetention: allowZdr,
           includeQuarantined: flags["include-quarantined"] === true,
           filter: requireZdrFilter
             ? (r) => r.requireZeroDataRetention === true || r.trustTier === "regulated"
@@ -1339,7 +1439,11 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           limit: limit ?? 30,
           nowMs,
         });
-        const summary = hiveStore.summarize(workspaceId, nowMs);
+        const summary = hiveStore.summarize(workspaceId, {
+          nowMs,
+          maxTrustTier: trustRes.value,
+          allowZeroDataRetention: allowZdr,
+        });
 
         if (asJson) {
           io.stdout(
@@ -1400,6 +1504,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         return 1;
       }
       const requireZdrFilter = flags["zero-retention"] === true;
+      const allowZdr = requireZdrFilter || trustRes.value === "regulated";
 
       try {
         const workspaceId = resolveCliWorkspace(flags);
@@ -1410,6 +1515,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           kinds: kindsRes.kinds,
           focusFiles: parseCsvList(flags.files),
           maxTrustTier: trustRes.value,
+          allowZeroDataRetention: allowZdr,
           includeQuarantined: flags["include-quarantined"] === true,
           filter: requireZdrFilter
             ? (r) => r.requireZeroDataRetention === true || r.trustTier === "regulated"
@@ -1417,7 +1523,11 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           limit: limit ?? 15,
           nowMs,
         });
-        const summary = hiveStore.summarize(workspaceId, nowMs);
+        const summary = hiveStore.summarize(workspaceId, {
+          nowMs,
+          maxTrustTier: trustRes.value,
+          allowZeroDataRetention: allowZdr,
+        });
 
         if (asJson) {
           io.stdout(JSON.stringify({ workspaceId, query: queryText, summary, hits }, null, 2));
@@ -1503,6 +1613,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
             details: typeof flags.details === "string" ? flags.details : undefined,
             relatedFiles: parseCsvList(flags.files),
             tags: parseCsvList(flags.tags),
+            linkedRecordIds: parseCsvList(flags.links)?.map((linkId) => assertSafeRecordId(linkId)),
             trustTier: trustRes.value,
             requireZeroDataRetention: flags["zero-retention"] === true,
             verificationStatus: flags.verified === true ? "verified" : "unverified",
@@ -1678,8 +1789,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
             : typeof flags.workspace === "string"
               ? undefined
               : process.cwd();
-        const pool = loadOrCreatePool(store, nowMs);
-        const authBroker = new AuthBroker({ lockDir: store.locksDir });
+        const { pool, authBroker, trajectoryTracker } = loadHydratedPoolContext(store, nowMs);
         const pacer = new RequestPacer();
         const adapters = new AdapterRegistry(undefined, { headraceHome: homeOverride });
         const touchedAccountUpdates = new Map<
@@ -1691,6 +1801,11 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           base: AccountRecord["quota"],
           incoming: AccountRecord["quota"],
         ): AccountRecord["quota"] => {
+          const baseMs = Date.parse(base.capturedAt);
+          const incMs = Date.parse(incoming.capturedAt);
+          if (Number.isFinite(baseMs) && Number.isFinite(incMs) && incMs < baseMs) {
+            return base;
+          }
           const byKind = new Map(base.windows.map((w) => [w.kind, w]));
           for (const w of incoming.windows) {
             byKind.set(w.kind, w);
@@ -1713,6 +1828,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           mode: modeRes.value,
           dryRun: flags["dry-run"] === true,
           allowPayg: flags["allow-payg"] === true,
+          maxTrustTier: trustRes.value,
           requireZeroDataRetention: flags["zero-retention"] === true,
           accounts: pool,
           authBroker,
@@ -1734,6 +1850,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
               if (res.ok) {
                 if (res.response.updatedQuota) {
                   account.quota = mergeQuotaByWindowKind(account.quota, res.response.updatedQuota);
+                  trajectoryTracker.recordSnapshot(account.id, account.quota, doneMs);
                 }
                 authBroker.recordSuccess(account, doneMs);
                 touchedAccountUpdates.set(account.id, {
@@ -1757,6 +1874,14 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
             }
           },
         });
+
+        if (touchedAccountUpdates.size > 0) {
+          try {
+            await authBroker.saveToStore(store, pool, trajectoryTracker, Date.now());
+          } catch {
+            // Best-effort auth-state persistence.
+          }
+        }
 
         // Persist updated health/quota to pool.json AFTER `finally` has reset `activeTasks`,
         // merging against a freshly loaded pool under lock so concurrent `pool add`/`auth login`
@@ -1844,20 +1969,33 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         io.stderr(modeRes.error);
         return 1;
       }
+      const originRes = validateEnumFlag(
+        flags.origin,
+        new Set<HiveSourceOrigin>(["agent", "dag", "human", "sandbox", "consolidation", "radar"]),
+        "origin",
+        "agent",
+      );
+      if (!originRes.ok) {
+        io.stderr(originRes.error);
+        return 1;
+      }
       let ttlMs: number | undefined;
       if (flags["ttl-sec"] !== undefined) {
-        const sec = Number(flags["ttl-sec"]);
-        if (!Number.isInteger(sec) || sec < 30 || sec > 7200) {
-          io.stderr("Flag '--ttl-sec' must be an integer between 30 and 7200.");
+        const ttlRes = parseStrictIntFlag(flags["ttl-sec"], "ttl-sec", 30, 7200);
+        if (!ttlRes.ok) {
+          io.stderr(ttlRes.error);
           return 1;
         }
-        ttlMs = sec * 1000;
+        ttlMs = ttlRes.value * 1000;
       }
       try {
         const workspaceId = resolveCliWorkspace(flags);
         const result = await coordStore.claimLease(
           {
             workspaceId,
+            origin: originRes.value,
+            trustTier: trustRes.value,
+            requireZeroDataRetention: flags["zero-retention"] === true,
             agentId,
             role: typeof flags.role === "string" ? flags.role : undefined,
             mode: modeRes.value,
@@ -1890,8 +2028,10 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       const coordStore = new HiveCoordinationStore(store);
       const leaseId = positionals[2] ?? (typeof flags.lease === "string" ? flags.lease.trim() : "");
       const agentId = typeof flags.agent === "string" ? flags.agent.trim() : undefined;
-      if (!leaseId) {
-        io.stderr("Usage: headrace hive release <leaseId> [--agent <id>] [--force]");
+      if (!leaseId || (!agentId && flags.force !== true)) {
+        io.stderr(
+          "Usage: headrace hive release <leaseId> --agent <id> (or pass --force for operator override)",
+        );
         return 1;
       }
       try {
@@ -1921,9 +2061,15 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
 
     if (sub === "leases") {
       const coordStore = new HiveCoordinationStore(store);
+      const allowZdr = flags["zero-retention"] === true || trustRes.value === "regulated";
       try {
         const workspaceId = resolveCliWorkspace(flags);
-        const leases = coordStore.listActiveLeases(workspaceId, nowMs);
+        const leases = coordStore.listActiveLeases(workspaceId, {
+          nowMs,
+          maxTrustTier: trustRes.value,
+          allowZeroDataRetention: allowZdr,
+          includeQuarantined: flags["include-quarantined"] === true,
+        });
         if (asJson) {
           io.stdout(JSON.stringify({ workspaceId, leases }, null, 2));
           return 0;
@@ -1943,6 +2089,10 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
 
     if (sub === "signal") {
       const coordStore = new HiveCoordinationStore(store);
+      if (typeof flags.kind !== "string" || !flags.kind.trim()) {
+        io.stderr(`Flag '--kind' is required. Allowed: ${[...HIVE_SIGNAL_KINDS].join(", ")}.`);
+        return 1;
+      }
       const kindRes = validateEnumFlag(
         flags.kind,
         HIVE_SIGNAL_KINDS,
@@ -2020,12 +2170,12 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       }
       let sinceSeq = 0;
       if (flags.since !== undefined) {
-        const parsed = Number(flags.since);
-        if (!Number.isInteger(parsed) || parsed < 0) {
-          io.stderr("Flag '--since' must be a non-negative integer.");
+        const sinceRes = parseStrictIntFlag(flags.since, "since", 0, 1_000_000_000);
+        if (!sinceRes.ok) {
+          io.stderr(sinceRes.error);
           return 1;
         }
-        sinceSeq = parsed;
+        sinceSeq = sinceRes.value;
       }
       const focusFiles =
         typeof flags.files === "string"
@@ -2036,6 +2186,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           : undefined;
       try {
         const workspaceId = resolveCliWorkspace(flags);
+        const allowZdr = flags["zero-retention"] === true || trustRes.value === "regulated";
         const delta = coordStore.pollDelta({
           workspaceId,
           agentId: typeof flags.agent === "string" ? flags.agent : undefined,
@@ -2043,8 +2194,9 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           focusFiles,
           sinceSeq,
           maxTrustTier: trustRes.value,
-          allowZeroDataRetention: flags["zero-retention"] === true,
+          allowZeroDataRetention: allowZdr,
           includeQuarantined: flags["include-quarantined"] === true,
+          limit: limit ?? 20,
           nowMs,
         });
         if (asJson) {
@@ -2368,14 +2520,12 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
 
     let probeIntervalSec = 300;
     if (flags["probe-interval"] !== undefined) {
-      const parsed = Number(flags["probe-interval"]);
-      if (!Number.isInteger(parsed) || parsed < 0 || parsed > 86_400) {
-        io.stderr(
-          `Invalid '--probe-interval' value '${String(flags["probe-interval"])}': expected integer seconds in 0..86400.`,
-        );
+      const probeRes = parseStrictIntFlag(flags["probe-interval"], "probe-interval", 0, 86_400);
+      if (!probeRes.ok) {
+        io.stderr(probeRes.error);
         return 1;
       }
-      probeIntervalSec = parsed;
+      probeIntervalSec = probeRes.value;
     }
 
     try {

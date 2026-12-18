@@ -542,6 +542,7 @@ export async function buildHandoffCapsule(
       query: `${goal} ${recentErrors.join(" ")}`,
       focusFiles: touchedFiles,
       maxTrustTier,
+      allowZeroDataRetention: requireZeroDataRetention,
       includeStale: true,
       includeQuarantined: false,
       limit: 10,

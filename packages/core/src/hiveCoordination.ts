@@ -37,7 +37,8 @@ import type { TrustTier } from "./types.js";
 import { withVaultLock } from "./vaultLock.js";
 
 const MAX_COORD_FILE_BYTES = 4 * 1024 * 1024; // 4 MiB safety cap
-const MAX_ACTIVE_LEASES = 128;
+const MAX_ACTIVE_TRUSTED_LEASES = 128;
+const MAX_ACTIVE_QUARANTINED_LEASES = 32;
 const MAX_SIGNALS_RING = 256;
 const MIN_LEASE_TTL_MS = 30_000;
 const DEFAULT_LEASE_TTL_MS = 10 * 60_000; // 10 minutes
@@ -118,6 +119,70 @@ function isSignalExpired(signal: HiveSignal, nowMs: number): boolean {
   return !Number.isFinite(exp) || exp <= nowMs;
 }
 
+const VALID_ORIGINS: ReadonlySet<HiveSourceOrigin> = new Set([
+  "dag",
+  "agent",
+  "human",
+  "radar",
+  "consolidation",
+  "sandbox",
+]);
+
+function normalizeLoadedLease(l: HiveScopeLease, safeId: string): HiveScopeLease | null {
+  const scopePaths = sanitizeRelatedFiles(l.scopePaths);
+  if (scopePaths.length === 0) return null;
+  const origin: HiveSourceOrigin =
+    typeof l.origin === "string" && VALID_ORIGINS.has(l.origin as HiveSourceOrigin)
+      ? (l.origin as HiveSourceOrigin)
+      : "agent";
+  const quarantined = origin === "sandbox" || l.quarantined === true;
+  const trustTier: TrustTier =
+    typeof l.trustTier === "string" && Object.hasOwn(TRUST_TIER_RANK, l.trustTier)
+      ? l.trustTier
+      : "private";
+  const requireZdr = l.requireZeroDataRetention === true || trustTier === "regulated";
+  const mode: HiveLeaseMode = HIVE_LEASE_MODES.has(l.mode) ? l.mode : "exclusive_write";
+  return {
+    ...l,
+    workspaceId: safeId,
+    origin,
+    quarantined,
+    trustTier,
+    ...(requireZdr ? { requireZeroDataRetention: true } : { requireZeroDataRetention: undefined }),
+    mode,
+    scopePaths,
+  };
+}
+
+function normalizeLoadedSignal(s: HiveSignal, safeId: string): HiveSignal {
+  const origin: HiveSourceOrigin =
+    typeof s.origin === "string" && VALID_ORIGINS.has(s.origin as HiveSourceOrigin)
+      ? (s.origin as HiveSourceOrigin)
+      : "agent";
+  const quarantined = origin === "sandbox" || s.quarantined === true;
+  const trustTier: TrustTier =
+    typeof s.trustTier === "string" && Object.hasOwn(TRUST_TIER_RANK, s.trustTier)
+      ? s.trustTier
+      : "private";
+  const requireZdr = s.requireZeroDataRetention === true || trustTier === "regulated";
+  return {
+    ...s,
+    workspaceId: safeId,
+    origin,
+    quarantined,
+    trustTier,
+    ...(requireZdr ? { requireZeroDataRetention: true } : { requireZeroDataRetention: undefined }),
+    scopeFiles: sanitizeRelatedFiles(s.scopeFiles),
+  };
+}
+
+export interface HiveLeaseListOptions {
+  nowMs?: number;
+  maxTrustTier?: TrustTier;
+  allowZeroDataRetention?: boolean;
+  includeQuarantined?: boolean;
+}
+
 function readBoundedCoordJson(filePath: string, safeId: string): HiveCoordinationSnapshot {
   const fallback: HiveCoordinationSnapshot = {
     schemaVersion: 1,
@@ -156,26 +221,31 @@ function readBoundedCoordJson(filePath: string, safeId: string): HiveCoordinatio
     const parsed = JSON.parse(buf.subarray(0, offset).toString("utf8")) as HiveCoordinationSnapshot;
     if (!parsed || parsed.schemaVersion !== 1) return fallback;
     const leases = Array.isArray(parsed.leases)
-      ? parsed.leases.filter((l): l is HiveScopeLease =>
-          Boolean(
-            l &&
-              typeof l === "object" &&
-              typeof l.leaseId === "string" &&
-              typeof l.agentId === "string" &&
-              Array.isArray(l.scopePaths),
-          ),
-        )
+      ? parsed.leases
+          .filter((l): l is HiveScopeLease =>
+            Boolean(
+              l &&
+                typeof l === "object" &&
+                typeof l.leaseId === "string" &&
+                typeof l.agentId === "string" &&
+                Array.isArray(l.scopePaths),
+            ),
+          )
+          .map((l) => normalizeLoadedLease(l, safeId))
+          .filter((l): l is HiveScopeLease => l !== null)
       : [];
     const signals = Array.isArray(parsed.signals)
-      ? parsed.signals.filter((s): s is HiveSignal =>
-          Boolean(
-            s &&
-              typeof s === "object" &&
-              typeof s.seq === "number" &&
-              typeof s.signalId === "string" &&
-              typeof s.summary === "string",
-          ),
-        )
+      ? parsed.signals
+          .filter((s): s is HiveSignal =>
+            Boolean(
+              s &&
+                typeof s === "object" &&
+                typeof s.seq === "number" &&
+                typeof s.signalId === "string" &&
+                typeof s.summary === "string",
+            ),
+          )
+          .map((s) => normalizeLoadedSignal(s, safeId))
       : [];
     const maxSeq = signals.reduce((m, s) => Math.max(m, s.seq), 0);
     const nextSeq =
@@ -262,16 +332,13 @@ export class HiveCoordinationStore {
       hiveWorkspaceCoordLockKey(safeId),
       async () => {
         const snapshot = this.loadSnapshot(safeId);
-        // Reap expired leases and signals automatically on every write.
-        snapshot.leases = snapshot.leases
-          .filter((l) => !isLeaseExpired(l, nowMs))
-          .slice(-MAX_ACTIVE_LEASES);
+        // Reap expired leases and signals automatically on every write (never silently evict live leases).
+        snapshot.leases = snapshot.leases.filter((l) => !isLeaseExpired(l, nowMs));
         snapshot.signals = snapshot.signals
           .filter((s) => !isSignalExpired(s, nowMs))
           .slice(-MAX_SIGNALS_RING);
 
         const result = await fn(snapshot);
-        snapshot.leases = snapshot.leases.slice(-MAX_ACTIVE_LEASES);
         snapshot.signals = snapshot.signals.slice(-MAX_SIGNALS_RING);
         snapshot.updatedAt = new Date(nowMs).toISOString();
         writeJsonAtomic(this.coordPath(safeId), snapshot);
@@ -310,6 +377,16 @@ export class HiveCoordinationStore {
             .trim()
             .slice(0, MAX_INTENT_CHARS)
         : undefined;
+    const origin: HiveSourceOrigin = input.origin ?? "agent";
+    if (!VALID_ORIGINS.has(origin)) {
+      throw new HiveValidationError(`Invalid lease origin '${String(origin)}'.`);
+    }
+    const quarantined = origin === "sandbox" || input.quarantined === true;
+    const trustTier: TrustTier = input.trustTier ?? "private";
+    if (!Object.hasOwn(TRUST_TIER_RANK, trustTier)) {
+      throw new HiveValidationError(`Invalid trustTier '${String(trustTier)}'.`);
+    }
+    const requireZdr = input.requireZeroDataRetention === true || trustTier === "regulated";
     const ttlMs =
       input.ttlMs !== undefined && Number.isFinite(input.ttlMs)
         ? Math.max(MIN_LEASE_TTL_MS, Math.min(Math.floor(input.ttlMs), MAX_LEASE_TTL_MS))
@@ -320,18 +397,35 @@ export class HiveCoordinationStore {
     return this.withCoordWrite(
       safeWorkspaceId,
       (snapshot) => {
+        // Asymmetric quarantine partitioning:
+        // - Trusted host claims NEVER conflict with or get blocked by quarantined sandbox leases.
+        // - Quarantined sandbox claims respect other sandbox leases plus trusted leases strictly
+        //   within the sandbox's own trustTier & ZDR ceiling (never probing higher-tier leases).
         const conflicts: HiveLeaseConflict[] = [];
         for (const active of snapshot.leases) {
-          if (active.agentId === agentId) continue;
+          if (!quarantined && active.quarantined) continue;
+          if (quarantined && !active.quarantined) {
+            if (
+              !isTrustTierAllowed(active.trustTier, trustTier) ||
+              ((active.requireZeroDataRetention || active.trustTier === "regulated") && !requireZdr)
+            ) {
+              continue;
+            }
+          }
+          if (active.agentId === agentId && active.quarantined === quarantined) continue;
           if (mode === "shared_read" && active.mode === "shared_read") continue;
           const overlapping = findOverlappingPaths(scopePaths, active.scopePaths);
           if (overlapping.length > 0) {
+            const canViewConflictDetails =
+              isTrustTierAllowed(active.trustTier, trustTier) &&
+              ((!active.requireZeroDataRetention && active.trustTier !== "regulated") ||
+                requireZdr);
             conflicts.push({
-              leaseId: active.leaseId,
-              ownerAgentId: active.agentId,
+              leaseId: canViewConflictDetails ? active.leaseId : "restricted",
+              ownerAgentId: canViewConflictDetails ? active.agentId : "restricted",
               mode: active.mode,
               overlappingPaths: overlapping,
-              intent: active.intent,
+              intent: canViewConflictDetails ? active.intent : "[restricted trust/ZDR lease]",
               expiresAt: active.expiresAt,
             });
           }
@@ -341,10 +435,13 @@ export class HiveCoordinationStore {
           return { granted: false, renewed: false, lease: null, conflicts };
         }
 
-        // Idempotent renewal if same agent re-claims the exact same normalized scopePaths.
+        // Idempotent renewal if same agent re-claims the exact same normalized scopePaths within the same quarantine partition.
         const scopeKey = scopePaths.join("\0");
         const existing = snapshot.leases.find(
-          (l) => l.agentId === agentId && l.scopePaths.join("\0") === scopeKey,
+          (l) =>
+            l.agentId === agentId &&
+            l.quarantined === quarantined &&
+            l.scopePaths.join("\0") === scopeKey,
         );
         if (existing) {
           existing.mode = mode;
@@ -354,14 +451,30 @@ export class HiveCoordinationStore {
           existing.runId = input.runId ? input.runId.trim().slice(0, 80) : existing.runId;
           existing.stageId = input.stageId ? input.stageId.trim().slice(0, 80) : existing.stageId;
           existing.modelFamily = input.modelFamily ?? existing.modelFamily;
+          existing.trustTier = trustTier;
+          existing.requireZeroDataRetention = requireZdr ? true : undefined;
           existing.updatedAt = nowIso;
           existing.expiresAt = expiresAt;
           return { granted: true, renewed: true, lease: { ...existing }, conflicts };
         }
 
+        const partitionCount = snapshot.leases.filter((l) => l.quarantined === quarantined).length;
+        const partitionCap = quarantined
+          ? MAX_ACTIVE_QUARANTINED_LEASES
+          : MAX_ACTIVE_TRUSTED_LEASES;
+        if (partitionCount >= partitionCap) {
+          throw new HiveValidationError(
+            `Active ${quarantined ? "quarantined " : ""}lease capacity (${partitionCap}) reached for workspace '${safeWorkspaceId}'; release unused leases before claiming more.`,
+          );
+        }
+
         const lease: HiveScopeLease = {
           leaseId: `lease_${randomBytes(6).toString("hex")}`,
           workspaceId: safeWorkspaceId,
+          origin,
+          quarantined,
+          trustTier,
+          ...(requireZdr ? { requireZeroDataRetention: true } : {}),
           agentId,
           ...(input.role?.trim() ? { role: input.role.trim().slice(0, 64) } : {}),
           ...(input.runId?.trim() ? { runId: input.runId.trim().slice(0, 80) } : {}),
@@ -389,6 +502,7 @@ export class HiveCoordinationStore {
     workspaceId: string;
     leaseId: string;
     agentId: string;
+    origin?: HiveSourceOrigin;
     ttlMs?: number;
     nowMs?: number;
   }): Promise<HiveScopeLease> {
@@ -405,12 +519,12 @@ export class HiveCoordinationStore {
       safeWorkspaceId,
       (snapshot) => {
         const lease = snapshot.leases.find((l) => l.leaseId === safeLeaseId);
-        if (!lease) {
+        if (!lease || (options.origin === "sandbox" && !lease.quarantined)) {
           throw new HiveNotFoundError(`Lease '${safeLeaseId}' not found or expired.`);
         }
         if (lease.agentId !== agentId) {
           throw new HiveValidationError(
-            `Lease '${safeLeaseId}' is owned by '${lease.agentId}', not '${agentId}'.`,
+            `Lease '${safeLeaseId}' is owned by another agent and cannot be renewed by '${agentId}'.`,
           );
         }
         lease.updatedAt = new Date(nowMs).toISOString();
@@ -422,18 +536,25 @@ export class HiveCoordinationStore {
   }
 
   /**
-   * Releases an active lease. When `agentId` is provided, verifies ownership unless `force: true`.
+   * Releases an active lease. Requires either `agentId` (verified against lease owner)
+   * or explicit operator `force: true`.
    */
   async releaseLease(options: {
     workspaceId: string;
     leaseId: string;
     agentId?: string;
+    origin?: HiveSourceOrigin;
     force?: boolean;
     nowMs?: number;
   }): Promise<{ released: boolean; leaseId: string }> {
     const safeWorkspaceId = assertSafeWorkspaceId(options.workspaceId);
     const safeLeaseId = assertSafeRecordId(options.leaseId);
     const agentId = options.agentId ? assertSafeAgentId(options.agentId, "agentId") : undefined;
+    if (!agentId && options.force !== true) {
+      throw new HiveValidationError(
+        "Releasing a lease requires either 'agentId' (owner) or explicit 'force: true'.",
+      );
+    }
     const nowMs = options.nowMs ?? Date.now();
 
     return this.withCoordWrite(
@@ -447,9 +568,14 @@ export class HiveCoordinationStore {
         if (!existing) {
           return { released: false, leaseId: safeLeaseId };
         }
+        if (options.origin === "sandbox" && !existing.quarantined) {
+          throw new HiveValidationError(
+            `Cannot release lease '${safeLeaseId}': caller is not authorized to release this lease.`,
+          );
+        }
         if (agentId && !options.force && existing.agentId !== agentId) {
           throw new HiveValidationError(
-            `Cannot release lease '${safeLeaseId}': owned by '${existing.agentId}', not '${agentId}'.`,
+            `Cannot release lease '${safeLeaseId}': caller '${agentId}' is not the lease owner.`,
           );
         }
         snapshot.leases.splice(idx, 1);
@@ -459,9 +585,26 @@ export class HiveCoordinationStore {
     );
   }
 
-  listActiveLeases(workspaceId: string, nowMs = Date.now()): HiveScopeLease[] {
+  listActiveLeases(
+    workspaceId: string,
+    nowMsOrOptions: number | HiveLeaseListOptions = Date.now(),
+  ): HiveScopeLease[] {
+    const opts: HiveLeaseListOptions =
+      typeof nowMsOrOptions === "number" ? { nowMs: nowMsOrOptions } : nowMsOrOptions;
+    const nowMs = opts.nowMs ?? Date.now();
+    const maxTrustTier: TrustTier = opts.maxTrustTier ?? "private";
+    const allowZdr = opts.allowZeroDataRetention ?? maxTrustTier === "regulated";
+    const includeQuarantined = opts.includeQuarantined === true;
     const snapshot = this.loadSnapshot(workspaceId);
-    return snapshot.leases.filter((l) => !isLeaseExpired(l, nowMs)).map((l) => ({ ...l }));
+    return snapshot.leases
+      .filter(
+        (l) =>
+          !isLeaseExpired(l, nowMs) &&
+          (!l.quarantined || includeQuarantined) &&
+          isTrustTierAllowed(l.trustTier, maxTrustTier) &&
+          (allowZdr || (!l.requireZeroDataRetention && l.trustTier !== "regulated")),
+      )
+      .map((l) => ({ ...l, scopePaths: [...l.scopePaths] }));
   }
 
   /**
@@ -512,6 +655,8 @@ export class HiveCoordinationStore {
           const existing = snapshot.signals.find(
             (s) =>
               s.idempotencyKey === idempotencyKey &&
+              s.fromAgentId === fromAgentId &&
+              s.kind === input.kind &&
               s.quarantined === quarantined &&
               s.trustTier === trustTier &&
               Boolean(s.requireZeroDataRetention) === requireZdr,
@@ -588,33 +733,49 @@ export class HiveCoordinationStore {
       if (isSignalExpired(sig, nowMs)) continue;
       if (sig.quarantined && !includeQuarantined) continue;
       if (!isTrustTierAllowed(sig.trustTier, maxTrustTier)) continue;
-      if (sig.requireZeroDataRetention && !allowZdr) continue;
+      if ((sig.requireZeroDataRetention || sig.trustTier === "regulated") && !allowZdr) continue;
       if (agentId && sig.fromAgentId === agentId) continue;
 
+      const isDirected = Boolean(sig.toAgentId || sig.toRole);
       let relevant = false;
       if (agentId && sig.toAgentId === agentId) {
         relevant = true;
       } else if (role && sig.toRole === role) {
         relevant = true;
-      } else if (
-        focusFiles.length > 0 &&
-        sig.scopeFiles.length > 0 &&
-        findOverlappingPaths(focusFiles, sig.scopeFiles).length > 0
-      ) {
-        relevant = true;
-      } else if (!sig.toAgentId && !sig.toRole) {
-        relevant = !hasScopedTarget || BROADCAST_PRIORITY_KINDS.has(sig.kind);
+      } else if (!isDirected) {
+        if (
+          focusFiles.length > 0 &&
+          sig.scopeFiles.length > 0 &&
+          findOverlappingPaths(focusFiles, sig.scopeFiles).length > 0
+        ) {
+          relevant = true;
+        } else {
+          relevant = !hasScopedTarget || BROADCAST_PRIORITY_KINDS.has(sig.kind);
+        }
       }
 
       if (!relevant) continue;
-      const projected = options.transformSignal ? options.transformSignal(sig) : { ...sig };
+      const projected = options.transformSignal
+        ? options.transformSignal({ ...sig, scopeFiles: [...sig.scopeFiles] })
+        : { ...sig, scopeFiles: [...sig.scopeFiles] };
       matchedSignals.push(projected);
       if (matchedSignals.length >= limit) break;
     }
 
     const activePeerLeases = snapshot.leases
-      .filter((l) => !isLeaseExpired(l, nowMs) && (!agentId || l.agentId !== agentId))
-      .map((l) => (options.transformLease ? options.transformLease(l) : { ...l }));
+      .filter(
+        (l) =>
+          !isLeaseExpired(l, nowMs) &&
+          (!l.quarantined || includeQuarantined) &&
+          isTrustTierAllowed(l.trustTier, maxTrustTier) &&
+          (allowZdr || (!l.requireZeroDataRetention && l.trustTier !== "regulated")) &&
+          (!agentId || l.agentId !== agentId),
+      )
+      .map((l) =>
+        options.transformLease
+          ? options.transformLease({ ...l, scopePaths: [...l.scopePaths] })
+          : { ...l, scopePaths: [...l.scopePaths] },
+      );
 
     const cursor =
       matchedSignals.length > 0

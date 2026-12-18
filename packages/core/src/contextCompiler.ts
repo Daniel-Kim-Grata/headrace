@@ -7,7 +7,7 @@ import type {
   HiveSearchHit,
   HiveSignal,
 } from "./hiveTypes.js";
-import type { ComposedNode, ModelFamily, TrustTier } from "./types.js";
+import type { ComposedNode, ModelFamily, ModelSpec, TrustTier } from "./types.js";
 
 const DEFAULT_CONTEXT_TOKEN_BUDGET = 6_000;
 const MIN_CONTEXT_TOKEN_BUDGET = 400;
@@ -42,6 +42,8 @@ export interface CompileStageContextInput {
   reviewerAccountId?: string;
   /** Override token budget for compiled prompt context. */
   tokenBudget?: number;
+  /** Optional custom model catalog from `$HEADRACE_HOME/models.json`. */
+  customModelCatalog?: Record<string, ModelSpec>;
 }
 
 /**
@@ -52,14 +54,18 @@ export function estimateContextTokens(text: string): number {
   return Math.ceil(text.length / 3.8);
 }
 
-export function deriveStageTokenBudget(targetModelId?: string, override?: number): number {
+export function deriveStageTokenBudget(
+  targetModelId?: string,
+  override?: number,
+  customModelCatalog?: Record<string, ModelSpec>,
+): number {
   if (override !== undefined && Number.isFinite(override) && override > 0) {
     return Math.max(
       MIN_CONTEXT_TOKEN_BUDGET,
       Math.min(Math.floor(override), MAX_CONTEXT_TOKEN_BUDGET),
     );
   }
-  const spec = targetModelId ? lookupModelSpec(targetModelId) : undefined;
+  const spec = targetModelId ? lookupModelSpec(targetModelId, customModelCatalog) : undefined;
   if (!spec) return DEFAULT_CONTEXT_TOKEN_BUDGET;
   const scaled = Math.floor(spec.contextWindow * 0.08);
   return Math.max(MIN_CONTEXT_TOKEN_BUDGET, Math.min(scaled, 12_000));
@@ -290,12 +296,16 @@ function formatHiveRecordBullet(record: HiveRecord, maxChars: number): string {
  * Enforces strict trust-tier bounds and cross-family adversarial review isolation.
  */
 export function compileStageContext(input: CompileStageContextInput): CompiledContextPacket {
-  const tokenBudget = deriveStageTokenBudget(input.targetModelId, input.tokenBudget);
+  const tokenBudget = deriveStageTokenBudget(
+    input.targetModelId,
+    input.tokenBudget,
+    input.customModelCatalog,
+  );
   const charBudget = Math.floor(tokenBudget * 3.8);
   const maxTrustTier: TrustTier = input.trustTier ?? "private";
   const adversarialIsolationActive = Boolean(input.stage.crossFamilyReviewOf);
   const reviewerFamily = input.targetModelId
-    ? lookupModelSpec(input.targetModelId).family
+    ? lookupModelSpec(input.targetModelId, input.customModelCatalog).family
     : undefined;
 
   const headerLines = [
@@ -364,17 +374,37 @@ export function compileStageContext(input: CompileStageContextInput): CompiledCo
         return true;
       };
 
-      for (const lease of rawPeerLeases.slice(0, 3)) {
+      let includedLeases = 0;
+      for (const lease of rawPeerLeases) {
+        if (lease.quarantined || lease.origin === "sandbox") continue;
+        const leaseTier: TrustTier = lease.trustTier ?? "private";
+        const leaseRequiresZdr =
+          lease.requireZeroDataRetention === true || leaseTier === "regulated";
+        if (
+          !isTrustTierAllowed(leaseTier, maxTrustTier) ||
+          (leaseRequiresZdr && input.accountZeroDataRetention !== true)
+        ) {
+          excludedForTrustTierCount += 1;
+          continue;
+        }
+        if (includedLeases >= 3) break;
         const paths = lease.scopePaths.slice(0, 3).join(", ");
         const intent = sliceUtf16Safe(lease.intent, 0, 80);
-        pushCoordLine(`- [lease:${lease.mode}] ${lease.agentId} holds ${paths} (${intent})`);
+        if (pushCoordLine(`- [lease:${lease.mode}] ${lease.agentId} holds ${paths} (${intent})`)) {
+          includedLeases += 1;
+          if (leaseRequiresZdr) {
+            includedZeroDataRetentionRecord = true;
+          }
+        }
       }
 
       for (const sig of rawUnreadSignals) {
-        if (sig.quarantined) continue;
+        if (sig.quarantined || sig.origin === "sandbox") continue;
+        const sigRequiresZdr =
+          sig.requireZeroDataRetention === true || sig.trustTier === "regulated";
         if (
           !isTrustTierAllowed(sig.trustTier, maxTrustTier) ||
-          (sig.requireZeroDataRetention === true && input.accountZeroDataRetention !== true)
+          (sigRequiresZdr && input.accountZeroDataRetention !== true)
         ) {
           excludedForTrustTierCount += 1;
           continue;
@@ -390,7 +420,7 @@ export function compileStageContext(input: CompileStageContextInput): CompiledCo
           )
         ) {
           includedSignalSeqs.push(sig.seq);
-          if (sig.requireZeroDataRetention === true || sig.trustTier === "regulated") {
+          if (sigRequiresZdr) {
             includedZeroDataRetentionRecord = true;
           }
         }
@@ -412,7 +442,8 @@ export function compileStageContext(input: CompileStageContextInput): CompiledCo
     }
     if (
       !isTrustTierAllowed(rec.trustTier, maxTrustTier) ||
-      (rec.requireZeroDataRetention === true && input.accountZeroDataRetention !== true)
+      ((rec.requireZeroDataRetention === true || rec.trustTier === "regulated") &&
+        input.accountZeroDataRetention !== true)
     ) {
       excludedForTrustTierCount += 1;
       continue;

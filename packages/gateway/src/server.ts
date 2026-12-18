@@ -25,6 +25,8 @@ import {
   HiveNotFoundError,
   type HiveRecordKind,
   type HiveScope,
+  type HiveScopeLease,
+  type HiveSignal,
   type HiveSignalKind,
   type HiveSourceOrigin,
   HiveValidationError,
@@ -75,6 +77,7 @@ const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
 const MAX_STICKY_SESSIONS = 1000;
 const MAX_SESSION_ID_LENGTH = 128;
 const MAX_HIVE_SSE_SUBSCRIBERS = 64;
+const MAX_SSE_BUFFER_BYTES = 256 * 1024; // 256 KiB per-subscriber backpressure ceiling
 const HIVE_SSE_HEARTBEAT_MS = 15_000;
 const PROBE_CACHE_TTL_MS = 30_000;
 const RADAR_CACHE_TTL_MS = 15_000;
@@ -430,6 +433,11 @@ function parseStrictHeaderEnum<T extends string>(
 }
 
 function mergeQuotaSnapshot(existing: QuotaSnapshot, incoming: QuotaSnapshot): QuotaSnapshot {
+  const existingMs = Date.parse(existing.capturedAt);
+  const incomingMs = Date.parse(incoming.capturedAt);
+  if (Number.isFinite(existingMs) && Number.isFinite(incomingMs) && incomingMs < existingMs) {
+    return existing;
+  }
   const byKind = new Map(existing.windows.map((w) => [w.kind, w]));
   for (const w of incoming.windows) {
     byKind.set(w.kind, w);
@@ -723,7 +731,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       authPersistTimer = null;
     }
     authPersistDirty = true;
-    if (authPersistInFlight) {
+    while (authPersistInFlight) {
       await authPersistInFlight;
       if (!authPersistDirty) return;
     }
@@ -772,6 +780,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       const transitions = authBroker.reconcileClock(accounts, tickMs);
       let probed = 0;
       let refreshed = 0;
+      let authStateChanged = false;
 
       for (const account of accounts) {
         if (closingGateway) break;
@@ -782,9 +791,17 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           refreshFn &&
           authBroker.needsProactiveRefresh(account, account.tokenIssuedAt, nowFn())
         ) {
-          const refreshRes = await authBroker.refreshAccount(account, () => refreshFn(account));
+          const refreshRes = await authBroker.refreshAccount(
+            account,
+            () => refreshFn(account),
+            nowFn(),
+          );
           if (refreshRes.refreshed) {
             refreshed += 1;
+            authStateChanged = true;
+          } else if (!refreshRes.retryable) {
+            // Persist terminal auth_expired transitions too, not just successes.
+            authStateChanged = true;
           }
         }
 
@@ -803,7 +820,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         }
       }
 
-      if (probed > 0 || refreshed > 0 || transitions.length > 0) {
+      if (probed > 0 || refreshed > 0 || authStateChanged || transitions.length > 0) {
         scheduleAuthStatePersist();
       }
       return { probed, refreshed, transitions };
@@ -841,23 +858,45 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
   const hiveSseSubscribers = new Set<HiveSseSubscriber>();
   let hiveSseHeartbeat: ReturnType<typeof setInterval> | null = null;
 
+  const dropSseSubscriber = (sub: HiveSseSubscriber, destroy = false): void => {
+    hiveSseSubscribers.delete(sub);
+    if (destroy) {
+      try {
+        sub.res.destroy();
+      } catch {
+        // Ignore teardown errors.
+      }
+    }
+    if (hiveSseSubscribers.size === 0 && hiveSseHeartbeat) {
+      clearInterval(hiveSseHeartbeat);
+      hiveSseHeartbeat = null;
+    }
+  };
+
+  const safeWriteSse = (sub: HiveSseSubscriber, payload: string): boolean => {
+    if (sub.res.writableEnded || sub.res.destroyed) {
+      dropSseSubscriber(sub);
+      return false;
+    }
+    if (sub.res.writableLength > MAX_SSE_BUFFER_BYTES) {
+      // Evict stalled/slow consumers so unbounded write buffering can never OOM the gateway.
+      dropSseSubscriber(sub, true);
+      return false;
+    }
+    try {
+      sub.res.write(payload);
+      return true;
+    } catch {
+      dropSseSubscriber(sub, true);
+      return false;
+    }
+  };
+
   const ensureSseHeartbeat = () => {
     if (hiveSseHeartbeat || hiveSseSubscribers.size === 0) return;
     hiveSseHeartbeat = setInterval(() => {
       for (const sub of [...hiveSseSubscribers]) {
-        if (sub.res.writableEnded || sub.res.destroyed) {
-          hiveSseSubscribers.delete(sub);
-          continue;
-        }
-        try {
-          sub.res.write(": keepalive\n\n");
-        } catch {
-          hiveSseSubscribers.delete(sub);
-        }
-      }
-      if (hiveSseSubscribers.size === 0 && hiveSseHeartbeat) {
-        clearInterval(hiveSseHeartbeat);
-        hiveSseHeartbeat = null;
+        safeWriteSse(sub, ": keepalive\n\n");
       }
     }, HIVE_SSE_HEARTBEAT_MS);
     hiveSseHeartbeat.unref();
@@ -867,7 +906,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     if (hiveSseSubscribers.size === 0) return;
     for (const sub of [...hiveSseSubscribers]) {
       if (sub.res.writableEnded || sub.res.destroyed) {
-        hiveSseSubscribers.delete(sub);
+        dropSseSubscriber(sub);
         continue;
       }
       if (sub.workspaceId !== event.workspaceId) continue;
@@ -876,10 +915,17 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         const sig = event.signal;
         if (sig.quarantined && !sub.includeQuarantined) continue;
         if (!isTrustTierAllowed(sig.trustTier, sub.maxTrustTier)) continue;
-        if (sig.requireZeroDataRetention && !sub.allowZeroDataRetention) continue;
+        if (
+          (sig.requireZeroDataRetention || sig.trustTier === "regulated") &&
+          !sub.allowZeroDataRetention
+        ) {
+          continue;
+        }
         if (sub.agentId && sig.fromAgentId === sub.agentId) continue;
+        const isDirected = Boolean(sig.toAgentId || sig.toRole);
         const hasScopedTarget = Boolean(sub.agentId || sub.role || sub.focusFiles.length > 0);
         const matchesFocus =
+          !isDirected &&
           sub.focusFiles.length > 0 &&
           sig.scopeFiles.length > 0 &&
           sub.focusFiles.some((f) => sig.scopeFiles.some((sf) => scopePathsOverlap(f, sf)));
@@ -887,54 +933,63 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           (sub.agentId && sig.toAgentId === sub.agentId) ||
           (sub.role && sig.toRole === sub.role) ||
           matchesFocus ||
-          (!sig.toAgentId &&
-            !sig.toRole &&
+          (!isDirected &&
             (!hasScopedTarget ||
               sig.kind === "blocker" ||
               sig.kind === "contract_ready" ||
               sig.kind === "file_conflict"));
         if (!relevant) continue;
-        try {
-          sub.res.write(`id: ${sig.seq}\nevent: hive_signal\ndata: ${JSON.stringify(sig)}\n\n`);
-        } catch {
-          hiveSseSubscribers.delete(sub);
-        }
+        safeWriteSse(sub, `id: ${sig.seq}\nevent: hive_signal\ndata: ${JSON.stringify(sig)}\n\n`);
       } else if (event.type === "hive_lease") {
-        try {
-          sub.res.write(
-            `event: hive_lease\ndata: ${JSON.stringify({
-              action: event.action,
-              workspaceId: event.workspaceId,
-              ...(event.lease ? { lease: event.lease } : {}),
-              ...(event.leaseId ? { leaseId: event.leaseId } : {}),
-            })}\n\n`,
-          );
-        } catch {
-          hiveSseSubscribers.delete(sub);
-        }
+        const leaseQuarantined = event.lease?.quarantined ?? event.quarantined ?? false;
+        const leaseTier: TrustTier = event.lease?.trustTier ?? event.trustTier ?? "private";
+        const leaseRequiresZdr =
+          event.lease?.requireZeroDataRetention === true ||
+          event.requireZeroDataRetention === true ||
+          leaseTier === "regulated";
+        if (leaseQuarantined && !sub.includeQuarantined) continue;
+        if (!isTrustTierAllowed(leaseTier, sub.maxTrustTier)) continue;
+        if (leaseRequiresZdr && !sub.allowZeroDataRetention) continue;
+        safeWriteSse(
+          sub,
+          `event: hive_lease\ndata: ${JSON.stringify({
+            action: event.action,
+            workspaceId: event.workspaceId,
+            ...(event.lease ? { lease: event.lease } : {}),
+            ...(event.leaseId ? { leaseId: event.leaseId } : {}),
+          })}\n\n`,
+        );
       } else if (event.type === "hive_blackboard") {
         const rec = event.record;
         if (rec.verificationStatus === "quarantined" && !sub.includeQuarantined) continue;
         if (!isTrustTierAllowed(rec.trustTier, sub.maxTrustTier)) continue;
-        if (rec.requireZeroDataRetention && !sub.allowZeroDataRetention) continue;
-        try {
-          sub.res.write(
-            `event: hive_blackboard\ndata: ${JSON.stringify({
-              action: event.action,
-              workspaceId: event.workspaceId,
-              record: rec,
-            })}\n\n`,
-          );
-        } catch {
-          hiveSseSubscribers.delete(sub);
+        if (
+          (rec.requireZeroDataRetention || rec.trustTier === "regulated") &&
+          !sub.allowZeroDataRetention
+        ) {
+          continue;
         }
+        safeWriteSse(
+          sub,
+          `event: hive_blackboard\ndata: ${JSON.stringify({
+            action: event.action,
+            workspaceId: event.workspaceId,
+            record: rec,
+          })}\n\n`,
+        );
       }
     }
   };
 
   const summarizeHiveStatus = (atMs: number) => {
     const ids = hiveStore.listWorkspaces(50);
-    const workspaces: HiveWorkspaceSummary[] = ids.map((id) => hiveStore.summarize(id, atMs));
+    const workspaces: HiveWorkspaceSummary[] = ids.map((id) =>
+      hiveStore.summarize(id, {
+        nowMs: atMs,
+        maxTrustTier: "private",
+        allowZeroDataRetention: false,
+      }),
+    );
     let activeBlackboardCount = 0;
     let activeMemoryCount = 0;
     let quarantinedCount = 0;
@@ -1986,6 +2041,11 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           "includeQuarantined",
           false,
         );
+        const allowZeroDataRetention = parseStrictQueryBool(
+          url.searchParams.get("allowZeroDataRetention"),
+          "allowZeroDataRetention",
+          maxTrustTier === "regulated",
+        );
         const rawLimit = url.searchParams.get("limit");
         let limit = 30;
         if (rawLimit !== null) {
@@ -2002,6 +2062,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           kinds,
           focusFiles,
           maxTrustTier,
+          allowZeroDataRetention,
           includeStale,
           includeQuarantined,
           runId,
@@ -2010,7 +2071,11 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         });
         sendJson(res, 200, {
           workspaceId,
-          summary: hiveStore.summarize(workspaceId, nowMs),
+          summary: hiveStore.summarize(workspaceId, {
+            nowMs,
+            maxTrustTier,
+            allowZeroDataRetention,
+          }),
           records: hits.map((h) => h.record),
           hits,
         });
@@ -2240,7 +2305,28 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           workspaceId: url.searchParams.get("workspaceId"),
           repoId: url.searchParams.get("repoId"),
         });
-        const leases = coordStore.listActiveLeases(workspaceId, nowMs);
+        const maxTrustTier = parseStrictEnum(
+          url.searchParams.get("maxTrustTier") ?? undefined,
+          VALID_TRUST_TIERS,
+          "maxTrustTier",
+          "private",
+        );
+        const allowZeroDataRetention = parseStrictQueryBool(
+          url.searchParams.get("allowZeroDataRetention"),
+          "allowZeroDataRetention",
+          maxTrustTier === "regulated",
+        );
+        const includeQuarantined = parseStrictQueryBool(
+          url.searchParams.get("includeQuarantined"),
+          "includeQuarantined",
+          false,
+        );
+        const leases = coordStore.listActiveLeases(workspaceId, {
+          nowMs,
+          maxTrustTier,
+          allowZeroDataRetention,
+          includeQuarantined,
+        });
         sendJson(res, 200, { workspaceId, leases });
         return;
       }
@@ -2250,7 +2336,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         assertNoHostPathFields(body);
         const { workspaceId } = parseSafeHttpWorkspaceAndRepo(body);
         const agentId = parseStrictOptionalStringField(body.agentId, "agentId", 80);
-        const intent = parseStrictOptionalStringField(body.intent, "intent", 240);
+        // Allow pre-redaction buffer so secrets near the end of intent are redacted before truncation.
+        const intent = parseStrictOptionalStringField(body.intent, "intent", 496);
         const scopePaths = parseStrictStringArrayField(body.scopePaths, "scopePaths", 32);
         if (!agentId || !intent || !scopePaths || scopePaths.length === 0) {
           throw httpError(
@@ -2259,6 +2346,18 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           );
         }
         const mode = parseStrictEnum(body.mode, HIVE_LEASE_MODES, "mode", "exclusive_write");
+        const origin = parseStrictEnum(body.origin, VALID_HIVE_ORIGINS, "origin", "agent");
+        const trustTier = parseStrictEnum(
+          body.trustTier,
+          VALID_TRUST_TIERS,
+          "trustTier",
+          "private",
+        );
+        const requireZeroDataRetention = parseStrictOptionalBoolField(
+          body.requireZeroDataRetention,
+          "requireZeroDataRetention",
+          false,
+        );
         const allowConflict = parseStrictOptionalBoolField(
           body.allowConflict,
           "allowConflict",
@@ -2283,6 +2382,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         const result = await coordStore.claimLease(
           {
             workspaceId,
+            origin,
+            trustTier,
+            requireZeroDataRetention,
             agentId,
             role: parseStrictOptionalStringField(body.role, "role", 64),
             runId: parseStrictOptionalStringField(body.runId, "runId", 80),
@@ -2294,7 +2396,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             expectedDeliverable: parseStrictOptionalStringField(
               body.expectedDeliverable,
               "expectedDeliverable",
-              240,
+              496,
             ),
             ttlMs,
             allowConflict,
@@ -2364,6 +2466,14 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         const leaseId = assertSafeRecordId(body.leaseId);
         const agentId = parseStrictOptionalStringField(body.agentId, "agentId", 80);
         const force = parseStrictOptionalBoolField(body.force, "force", false);
+        const priorLease = coordStore
+          .listActiveLeases(workspaceId, {
+            nowMs,
+            maxTrustTier: "regulated",
+            allowZeroDataRetention: true,
+            includeQuarantined: true,
+          })
+          .find((l) => l.leaseId === leaseId);
         const released = await coordStore.releaseLease({
           workspaceId,
           leaseId,
@@ -2377,6 +2487,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             action: "released",
             workspaceId,
             leaseId,
+            quarantined: priorLease?.quarantined,
+            trustTier: priorLease?.trustTier,
+            requireZeroDataRetention: priorLease?.requireZeroDataRetention,
           });
         }
         sendJson(res, 200, released);
@@ -2453,7 +2566,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           throw httpError(400, "Field 'kind' is required and must be a valid Hive signal kind.");
         }
         const fromAgentId = parseStrictOptionalStringField(body.fromAgentId, "fromAgentId", 80);
-        const summary = parseStrictOptionalStringField(body.summary, "summary", 600);
+        // Allow pre-redaction buffer so secrets near the end of summary are redacted before truncation.
+        const summary = parseStrictOptionalStringField(body.summary, "summary", 1_112);
         if (!fromAgentId || !summary) {
           throw httpError(400, "Fields 'fromAgentId' and 'summary' must be non-empty strings.");
         }
@@ -2531,6 +2645,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       }
 
       if (method === "GET" && url.pathname === "/v1/hive/events") {
+        if (closingGateway) {
+          sendJson(res, 503, { error: "Gateway is shutting down." });
+          return;
+        }
         if (hiveSseSubscribers.size >= MAX_HIVE_SSE_SUBSCRIBERS) {
           sendJson(res, 429, {
             error: `Too many concurrent Hive SSE subscribers (limit ${MAX_HIVE_SSE_SUBSCRIBERS}).`,
@@ -2557,19 +2675,24 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           "includeQuarantined",
           false,
         );
-        const headerLastId =
+        const parseNonNegSeq = (raw: string | null, label: string): number | null => {
+          if (raw === null || raw === "") return null;
+          const parsed = Number(raw);
+          if (!Number.isInteger(parsed) || parsed < 0) {
+            throw httpError(400, `${label} must be a non-negative integer.`);
+          }
+          return parsed;
+        };
+        const urlSince = parseNonNegSeq(url.searchParams.get("sinceSeq"), "sinceSeq");
+        const headerSince = parseNonNegSeq(
           typeof req.headers["last-event-id"] === "string"
             ? req.headers["last-event-id"].trim()
-            : null;
-        const rawSince = url.searchParams.get("sinceSeq") ?? headerLastId;
-        let sinceSeq = 0;
-        if (rawSince !== null && rawSince !== "") {
-          const parsed = Number(rawSince);
-          if (!Number.isInteger(parsed) || parsed < 0) {
-            throw httpError(400, "sinceSeq / Last-Event-ID must be a non-negative integer.");
-          }
-          sinceSeq = parsed;
-        }
+            : null,
+          "Last-Event-ID",
+        );
+        // When EventSource reconnects with a static ?sinceSeq=0 URL and Last-Event-ID header,
+        // resume from the greater cursor so reconnections never replay old signals.
+        const sinceSeq = Math.max(urlSince ?? 0, headerSince ?? 0);
         const rawFiles = url.searchParams.get("focusFiles");
         const focusFiles = sanitizeRelatedFiles(
           rawFiles
@@ -2582,37 +2705,47 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         const agentId = url.searchParams.get("agentId")?.trim() || undefined;
         const role = url.searchParams.get("role")?.trim() || undefined;
 
+        // Run full catch-up over the entire signal ring BEFORE writing HTTP 200 headers so
+        // store errors fail cleanly with JSON and >50-signal bursts never lose events.
+        const catchUpSignals: HiveSignal[] = [];
+        let scanSeq = sinceSeq;
+        let latestSeq = 0;
+        let activePeerLeases: HiveScopeLease[] = [];
+        for (let page = 0; page < 6; page += 1) {
+          const batch = coordStore.pollDelta({
+            workspaceId,
+            agentId,
+            role,
+            focusFiles,
+            sinceSeq: scanSeq,
+            maxTrustTier,
+            allowZeroDataRetention,
+            includeQuarantined,
+            limit: 50,
+            nowMs,
+          });
+          latestSeq = batch.latestSeq;
+          activePeerLeases = batch.activePeerLeases;
+          if (batch.signals.length === 0) {
+            scanSeq = Math.max(scanSeq, batch.cursor);
+            break;
+          }
+          catchUpSignals.push(...batch.signals);
+          scanSeq = batch.cursor;
+          if (batch.signals.length < 50 || scanSeq >= latestSeq) break;
+        }
+
+        if (closingGateway) {
+          sendJson(res, 503, { error: "Gateway is shutting down." });
+          return;
+        }
+
         res.writeHead(200, {
           "content-type": "text/event-stream; charset=utf-8",
           "cache-control": "no-cache, no-transform",
           connection: "keep-alive",
           "x-content-type-options": "nosniff",
         });
-        res.write(`: connected workspace=${workspaceId}\n\n`);
-
-        const catchUp = coordStore.pollDelta({
-          workspaceId,
-          agentId,
-          role,
-          focusFiles,
-          sinceSeq,
-          maxTrustTier,
-          allowZeroDataRetention,
-          includeQuarantined,
-          limit: 50,
-          nowMs,
-        });
-        for (const sig of catchUp.signals) {
-          res.write(`id: ${sig.seq}\nevent: hive_signal\ndata: ${JSON.stringify(sig)}\n\n`);
-        }
-        res.write(
-          `event: hive_snapshot\ndata: ${JSON.stringify({
-            workspaceId,
-            cursor: catchUp.cursor,
-            latestSeq: catchUp.latestSeq,
-            activePeerLeases: catchUp.activePeerLeases,
-          })}\n\n`,
-        );
 
         const sub: HiveSseSubscriber = {
           res,
@@ -2624,17 +2757,40 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           allowZeroDataRetention,
           includeQuarantined,
         };
-        hiveSseSubscribers.add(sub);
-        ensureSseHeartbeat();
         const cleanup = () => {
-          hiveSseSubscribers.delete(sub);
-          if (hiveSseSubscribers.size === 0 && hiveSseHeartbeat) {
-            clearInterval(hiveSseHeartbeat);
-            hiveSseHeartbeat = null;
-          }
+          dropSseSubscriber(sub);
         };
         req.once("close", cleanup);
         res.once("close", cleanup);
+        res.once("error", cleanup);
+
+        if (!safeWriteSse(sub, `: connected workspace=${workspaceId}\n\n`)) return;
+        for (const sig of catchUpSignals) {
+          if (
+            !safeWriteSse(
+              sub,
+              `id: ${sig.seq}\nevent: hive_signal\ndata: ${JSON.stringify(sig)}\n\n`,
+            )
+          ) {
+            return;
+          }
+        }
+        if (
+          !safeWriteSse(
+            sub,
+            `event: hive_snapshot\ndata: ${JSON.stringify({
+              workspaceId,
+              cursor: scanSeq,
+              latestSeq,
+              activePeerLeases,
+            })}\n\n`,
+          )
+        ) {
+          return;
+        }
+
+        hiveSseSubscribers.add(sub);
+        ensureSseHeartbeat();
         return;
       }
 
@@ -2684,6 +2840,11 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             "includeQuarantined",
             false,
           );
+          const allowZeroDataRetention = parseStrictQueryBool(
+            url.searchParams.get("allowZeroDataRetention"),
+            "allowZeroDataRetention",
+            maxTrustTier === "regulated",
+          );
           const diverse = parseStrictQueryBool(url.searchParams.get("diverse"), "diverse", true);
           const enableGraphExpansion = parseStrictQueryBool(
             url.searchParams.get("enableGraphExpansion"),
@@ -2706,6 +2867,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             kinds,
             focusFiles,
             maxTrustTier,
+            allowZeroDataRetention,
             includeStale,
             includeQuarantined,
             diverse,
@@ -2715,7 +2877,11 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           });
           sendJson(res, 200, {
             workspaceId,
-            summary: hiveStore.summarize(workspaceId, nowMs),
+            summary: hiveStore.summarize(workspaceId, {
+              nowMs,
+              maxTrustTier,
+              allowZeroDataRetention,
+            }),
             hits,
           });
           return;
@@ -2735,6 +2901,11 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           VALID_TRUST_TIERS,
           "maxTrustTier",
           "private",
+        );
+        const allowZeroDataRetention = parseStrictOptionalBoolField(
+          body.allowZeroDataRetention,
+          "allowZeroDataRetention",
+          maxTrustTier === "regulated",
         );
         const includeStale = parseStrictOptionalBoolField(body.includeStale, "includeStale", true);
         const includeQuarantined = parseStrictOptionalBoolField(
@@ -2767,6 +2938,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           kinds,
           focusFiles,
           maxTrustTier,
+          allowZeroDataRetention,
           includeStale,
           includeQuarantined,
           diverse,
@@ -2776,7 +2948,11 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         });
         sendJson(res, 200, {
           workspaceId,
-          summary: hiveStore.summarize(workspaceId, nowMs),
+          summary: hiveStore.summarize(workspaceId, {
+            nowMs,
+            maxTrustTier,
+            allowZeroDataRetention,
+          }),
           hits,
         });
         return;
@@ -3120,6 +3296,13 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             if (!sub.res.writableEnded) sub.res.end();
           } catch {
             // Ignore write errors during shutdown.
+          }
+        }
+        if (probePoolInFlight) {
+          try {
+            await probePoolInFlight;
+          } catch {
+            // Best-effort wait so in-flight probes finish before final auth-state persistence.
           }
         }
         await persistAuthStateNow();

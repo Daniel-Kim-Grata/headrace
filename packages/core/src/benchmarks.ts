@@ -380,11 +380,7 @@ export function computeEvalScore(
   const prior = lookupBenchmarkPrior(modelId, taskClass, opts.customBenchmarkPriors);
 
   const matching = observations.filter(
-    (o) =>
-      o.modelId === modelId &&
-      o.taskClass === taskClass &&
-      o.trials > 0 &&
-      (!o.workspaceId || o.workspaceId === opts.workspaceId),
+    (o) => o.modelId === modelId && o.taskClass === taskClass && o.trials > 0,
   );
   if (matching.length === 0) {
     return prior;
@@ -407,8 +403,14 @@ export function computeEvalScore(
         decay = 0.15 + 0.85 * Math.exp((-Math.LN2 * ageMs) / EMPIRICAL_HALF_LIFE_MS);
       }
     }
-    const scopeWeight =
-      opts.workspaceId && obs.workspaceId === opts.workspaceId ? WORKSPACE_OBSERVATION_WEIGHT : 1.0;
+    // Global callers (workspaceId unset) learn from all observations at 1.0x;
+    // workspace-scoped callers boost matching workspace observations (1.6x) while still
+    // transferring global/other-workspace calibration at 0.6x.
+    const scopeWeight = opts.workspaceId
+      ? obs.workspaceId === opts.workspaceId
+        ? WORKSPACE_OBSERVATION_WEIGHT
+        : 0.6
+      : 1.0;
     const weight = decay * scopeWeight;
     weightedSuccesses += boundedSuccesses * weight;
     weightedTrials += obs.trials * weight;
@@ -470,8 +472,20 @@ export function recordEmpiricalOutcome(
       (o.workspaceId ?? undefined) === workspaceId,
   );
   if (existing) {
-    existing.trials += 1;
-    if (passed) existing.successes += 1;
+    // Decay prior counts over the elapsed interval before folding in the new outcome
+    // so recording a new success can never resurrect ancient failures and drop evalScore.
+    const prevMs = Date.parse(existing.updatedAt);
+    const nextMs = Date.parse(nowIso);
+    if (Number.isFinite(prevMs) && Number.isFinite(nextMs) && nextMs > prevMs) {
+      const elapsedMs = nextMs - prevMs;
+      if (elapsedMs > 60_000) {
+        const decay = 0.15 + 0.85 * Math.exp((-Math.LN2 * elapsedMs) / EMPIRICAL_HALF_LIFE_MS);
+        existing.trials = Number((existing.trials * decay).toFixed(4));
+        existing.successes = Number((existing.successes * decay).toFixed(4));
+      }
+    }
+    existing.trials = Number((existing.trials + 1).toFixed(4));
+    if (passed) existing.successes = Number((existing.successes + 1).toFixed(4));
     existing.updatedAt = nowIso;
     if (latencyMs !== undefined) {
       existing.avgLatencyMs =

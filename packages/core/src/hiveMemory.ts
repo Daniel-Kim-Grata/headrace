@@ -346,9 +346,18 @@ export function stripFileLineAnchor(relPath: string): string {
   return match?.[1] ? match[1] : relPath;
 }
 
+function hasAsciiControlChar(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
 export function sanitizeRelativeRepoPath(raw: string): string | null {
   const trimmed = raw.trim().replace(/\\/g, "/");
-  if (!trimmed || trimmed.length > 240 || trimmed.includes("\0")) return null;
+  // Reject empty, oversized, or any ASCII control char (including \r/\n) to prevent prompt/header injection.
+  if (!trimmed || trimmed.length > 240 || hasAsciiControlChar(trimmed)) return null;
   if (
     trimmed.startsWith("/") ||
     trimmed.startsWith("~") ||
@@ -598,6 +607,99 @@ interface CachedWorkspaceIndex {
   featuresById: Map<string, PrecomputedHiveFeatures>;
 }
 
+function normalizeLoadedWorkspaceSnapshot(
+  safeId: string,
+  loaded: HiveWorkspaceSnapshot | null | undefined,
+): HiveWorkspaceSnapshot {
+  const fallback: HiveWorkspaceSnapshot = {
+    schemaVersion: 1,
+    workspaceId: safeId,
+    updatedAt: new Date(0).toISOString(),
+    records: [],
+  };
+  if (!loaded || loaded.schemaVersion !== 1 || !Array.isArray(loaded.records)) {
+    return fallback;
+  }
+  return {
+    schemaVersion: 1,
+    workspaceId: safeId,
+    updatedAt: typeof loaded.updatedAt === "string" ? loaded.updatedAt : fallback.updatedAt,
+    lastConsolidatedAt:
+      typeof loaded.lastConsolidatedAt === "string" ? loaded.lastConsolidatedAt : undefined,
+    lastEmptyConsolidationDigest:
+      typeof loaded.lastEmptyConsolidationDigest === "string"
+        ? loaded.lastEmptyConsolidationDigest
+        : undefined,
+    ingestedDagFailureKeys: Array.isArray(loaded.ingestedDagFailureKeys)
+      ? loaded.ingestedDagFailureKeys.filter((k): k is string => typeof k === "string").slice(-400)
+      : undefined,
+    records: loaded.records
+      .filter((r): r is HiveRecord =>
+        Boolean(
+          r &&
+            typeof r === "object" &&
+            typeof r.id === "string" &&
+            typeof r.title === "string" &&
+            typeof r.summary === "string",
+        ),
+      )
+      .map((r) => {
+        const cleanLinks = Array.isArray(r.linkedRecordIds)
+          ? r.linkedRecordIds
+              .filter((id): id is string => typeof id === "string" && SAFE_RECORD_ID_REGEX.test(id))
+              .slice(0, 16)
+          : undefined;
+        const cleanEmbedding = sanitizeEmbeddingVector(r.embedding);
+        const trustTier: TrustTier =
+          typeof r.trustTier === "string" && Object.hasOwn(TRUST_TIER_RANK, r.trustTier)
+            ? r.trustTier
+            : "private";
+        const requireZdr = r.requireZeroDataRetention === true || trustTier === "regulated";
+        return {
+          ...r,
+          repoId: typeof r.repoId === "string" && r.repoId ? r.repoId : safeId,
+          relatedFiles: Array.isArray(r.relatedFiles) ? sanitizeRelatedFiles(r.relatedFiles) : [],
+          tags: Array.isArray(r.tags) ? sanitizeTags(r.tags) : [],
+          ...(cleanLinks && cleanLinks.length > 0
+            ? { linkedRecordIds: cleanLinks }
+            : { linkedRecordIds: undefined }),
+          ...(cleanEmbedding ? { embedding: cleanEmbedding } : { embedding: undefined }),
+          trustTier,
+          ...(requireZdr ? { requireZeroDataRetention: true } : {}),
+          provenance:
+            r.provenance && typeof r.provenance === "object" && !Array.isArray(r.provenance)
+              ? r.provenance
+              : { origin: "agent" },
+        };
+      }),
+  };
+}
+
+function cloneHiveRecord(r: HiveRecord): HiveRecord {
+  return {
+    ...r,
+    relatedFiles: [...r.relatedFiles],
+    tags: [...r.tags],
+    ...(r.supersedesIds ? { supersedesIds: [...r.supersedesIds] } : {}),
+    ...(r.linkedRecordIds ? { linkedRecordIds: [...r.linkedRecordIds] } : {}),
+    ...(r.embedding ? { embedding: [...r.embedding] } : {}),
+    provenance: {
+      ...r.provenance,
+      ...(r.provenance.sourceFamilies ? { sourceFamilies: [...r.provenance.sourceFamilies] } : {}),
+      ...(r.provenance.sourceAccountIds
+        ? { sourceAccountIds: [...r.provenance.sourceAccountIds] }
+        : {}),
+      ...(r.provenance.sourceStageIds ? { sourceStageIds: [...r.provenance.sourceStageIds] } : {}),
+    },
+  };
+}
+
+export interface HiveSummarizeOptions {
+  nowMs?: number;
+  maxTrustTier?: TrustTier;
+  allowZeroDataRetention?: boolean;
+}
+
 const MAX_CACHED_WORKSPACES = 16;
 
 /**
@@ -650,70 +752,8 @@ export class HiveMemoryStore {
     const safeId = assertSafeWorkspaceId(workspaceId);
     this.assertSafeAncestors();
     const filePath = this.workspacePath(safeId);
-    const fallback: HiveWorkspaceSnapshot = {
-      schemaVersion: 1,
-      workspaceId: safeId,
-      updatedAt: new Date(0).toISOString(),
-      records: [],
-    };
-    const loaded = readBoundedPrivateJson<HiveWorkspaceSnapshot>(filePath, fallback);
-    if (!loaded || loaded.schemaVersion !== 1 || !Array.isArray(loaded.records)) {
-      return fallback;
-    }
-    return {
-      schemaVersion: 1,
-      workspaceId: safeId,
-      updatedAt: typeof loaded.updatedAt === "string" ? loaded.updatedAt : fallback.updatedAt,
-      lastConsolidatedAt:
-        typeof loaded.lastConsolidatedAt === "string" ? loaded.lastConsolidatedAt : undefined,
-      lastEmptyConsolidationDigest:
-        typeof loaded.lastEmptyConsolidationDigest === "string"
-          ? loaded.lastEmptyConsolidationDigest
-          : undefined,
-      ingestedDagFailureKeys: Array.isArray(loaded.ingestedDagFailureKeys)
-        ? loaded.ingestedDagFailureKeys
-            .filter((k): k is string => typeof k === "string")
-            .slice(-400)
-        : undefined,
-      records: loaded.records
-        .filter((r): r is HiveRecord =>
-          Boolean(
-            r &&
-              typeof r === "object" &&
-              typeof r.id === "string" &&
-              typeof r.title === "string" &&
-              typeof r.summary === "string",
-          ),
-        )
-        .map((r) => {
-          const cleanLinks = Array.isArray(r.linkedRecordIds)
-            ? r.linkedRecordIds
-                .filter(
-                  (id): id is string => typeof id === "string" && SAFE_RECORD_ID_REGEX.test(id),
-                )
-                .slice(0, 16)
-            : undefined;
-          const cleanEmbedding = sanitizeEmbeddingVector(r.embedding);
-          return {
-            ...r,
-            repoId: typeof r.repoId === "string" && r.repoId ? r.repoId : safeId,
-            relatedFiles: Array.isArray(r.relatedFiles) ? sanitizeRelatedFiles(r.relatedFiles) : [],
-            tags: Array.isArray(r.tags) ? sanitizeTags(r.tags) : [],
-            ...(cleanLinks && cleanLinks.length > 0
-              ? { linkedRecordIds: cleanLinks }
-              : { linkedRecordIds: undefined }),
-            ...(cleanEmbedding ? { embedding: cleanEmbedding } : { embedding: undefined }),
-            trustTier:
-              typeof r.trustTier === "string" && Object.hasOwn(TRUST_TIER_RANK, r.trustTier)
-                ? r.trustTier
-                : "private",
-            provenance:
-              r.provenance && typeof r.provenance === "object" && !Array.isArray(r.provenance)
-                ? r.provenance
-                : { origin: "agent" },
-          };
-        }),
-    };
+    const loaded = readBoundedPrivateJson<HiveWorkspaceSnapshot | null>(filePath, null);
+    return normalizeLoadedWorkspaceSnapshot(safeId, loaded);
   }
 
   listWorkspaces(limit = 50): string[] {
@@ -745,39 +785,83 @@ export class HiveMemoryStore {
     this.assertSafeAncestors();
     const filePath = this.workspacePath(safeId);
     assertNotSymlink(filePath);
-    let fileSig = "missing";
+    const flags =
+      fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+    let fd: number | undefined;
     try {
-      const st = fs.lstatSync(filePath);
-      if (st.isSymbolicLink() || !st.isFile()) {
-        throw new Error(`Refusing to read non-regular hive file: ${filePath}`);
-      }
-      fileSig = `${st.dev}:${st.ino}:${st.mtimeMs}:${st.size}`;
+      fd = fs.openSync(filePath, flags);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
         throw err;
       }
     }
 
-    const cached = this.readCache.get(safeId);
-    if (cached && cached.fileSig === fileSig) {
-      // Refresh LRU position.
-      this.readCache.delete(safeId);
-      this.readCache.set(safeId, cached);
-      return cached;
+    if (fd === undefined) {
+      const cachedMissing = this.readCache.get(safeId);
+      if (cachedMissing && cachedMissing.fileSig === "missing") {
+        this.readCache.delete(safeId);
+        this.readCache.set(safeId, cachedMissing);
+        return cachedMissing;
+      }
+      const emptyEntry: CachedWorkspaceIndex = {
+        fileSig: "missing",
+        snapshot: normalizeLoadedWorkspaceSnapshot(safeId, null),
+        featuresById: new Map(),
+      };
+      this.readCache.set(safeId, emptyEntry);
+      if (this.readCache.size > MAX_CACHED_WORKSPACES) {
+        const oldest = this.readCache.keys().next().value;
+        if (oldest !== undefined) this.readCache.delete(oldest);
+      }
+      return emptyEntry;
     }
 
-    const snapshot = this.loadWorkspace(safeId);
-    const featuresById = new Map<string, PrecomputedHiveFeatures>();
-    for (const r of snapshot.records) {
-      featuresById.set(r.id, precomputeHiveFeatures(r, tokenizeForHive, stripFileLineAnchor));
+    try {
+      // Single-fd nanosecond fstat avoids lstat-to-open TOCTOU and sub-millisecond cache staleness.
+      const st = fs.fstatSync(fd, { bigint: true });
+      if (!st.isFile()) {
+        throw new Error(`Refusing to read non-regular hive file: ${filePath}`);
+      }
+      const fileSig = `${st.dev}:${st.ino}:${st.mtimeNs}:${st.ctimeNs}:${st.size}`;
+      const cached = this.readCache.get(safeId);
+      if (cached && cached.fileSig === fileSig) {
+        this.readCache.delete(safeId);
+        this.readCache.set(safeId, cached);
+        return cached;
+      }
+
+      const byteSize = Number(st.size);
+      if (byteSize > MAX_HIVE_FILE_BYTES) {
+        throw new Error(
+          `Hive workspace file exceeds ${MAX_HIVE_FILE_BYTES} byte limit: ${filePath}`,
+        );
+      }
+      let parsed: HiveWorkspaceSnapshot | null = null;
+      if (byteSize > 0) {
+        const buf = Buffer.alloc(byteSize);
+        let offset = 0;
+        while (offset < byteSize) {
+          const n = fs.readSync(fd, buf, offset, byteSize - offset, offset);
+          if (n <= 0) break;
+          offset += n;
+        }
+        parsed = JSON.parse(buf.subarray(0, offset).toString("utf8")) as HiveWorkspaceSnapshot;
+      }
+      const snapshot = normalizeLoadedWorkspaceSnapshot(safeId, parsed);
+      const featuresById = new Map<string, PrecomputedHiveFeatures>();
+      for (const r of snapshot.records) {
+        featuresById.set(r.id, precomputeHiveFeatures(r, tokenizeForHive, stripFileLineAnchor));
+      }
+      const entry: CachedWorkspaceIndex = { fileSig, snapshot, featuresById };
+      this.readCache.set(safeId, entry);
+      if (this.readCache.size > MAX_CACHED_WORKSPACES) {
+        const oldest = this.readCache.keys().next().value;
+        if (oldest !== undefined) this.readCache.delete(oldest);
+      }
+      return entry;
+    } finally {
+      fs.closeSync(fd);
     }
-    const entry: CachedWorkspaceIndex = { fileSig, snapshot, featuresById };
-    this.readCache.set(safeId, entry);
-    if (this.readCache.size > MAX_CACHED_WORKSPACES) {
-      const oldest = this.readCache.keys().next().value;
-      if (oldest !== undefined) this.readCache.delete(oldest);
-    }
-    return entry;
   }
 
   async withWorkspaceWrite<T>(
@@ -1486,6 +1570,7 @@ export class HiveMemoryStore {
     const safeWorkspaceId = assertSafeWorkspaceId(options.workspaceId);
     const nowMs = options.nowMs ?? Date.now();
     const maxTrustTier: TrustTier = options.maxTrustTier ?? "private";
+    const allowZeroDataRetention = options.allowZeroDataRetention ?? maxTrustTier === "regulated";
     const scope = options.scope ?? "all";
     const includeStale = options.includeStale !== false;
     const includeQuarantined = options.includeQuarantined === true;
@@ -1504,6 +1589,12 @@ export class HiveMemoryStore {
       if (scope !== "all" && r.scope !== scope) continue;
       if (kindSet && !kindSet.has(r.kind)) continue;
       if (!isTrustTierAllowed(r.trustTier, maxTrustTier)) continue;
+      if (
+        (r.requireZeroDataRetention === true || r.trustTier === "regulated") &&
+        !allowZeroDataRetention
+      ) {
+        continue;
+      }
       if (!includeQuarantined && r.verificationStatus === "quarantined") continue;
       if (!includeStale && r.staleness === "potentially_stale") continue;
       if (options.runId && r.provenance.runId !== options.runId) continue;
@@ -1512,11 +1603,11 @@ export class HiveMemoryStore {
       if (options.transformRecord) {
         // Always compute fresh features on transformed records (e.g., sandbox account scrubber)
         // so pre-scrubbed tokens/ngrams never leak into ranking or IDF.
-        const projected = options.transformRecord(r);
+        const projected = options.transformRecord(cloneHiveRecord(r));
         eligible.push(projected);
         features.push(precomputeHiveFeatures(projected, tokenizeForHive, stripFileLineAnchor));
       } else {
-        eligible.push(r);
+        eligible.push(cloneHiveRecord(r));
         features.push(
           cached.featuresById.get(r.id) ??
             precomputeHiveFeatures(r, tokenizeForHive, stripFileLineAnchor),
@@ -1543,9 +1634,22 @@ export class HiveMemoryStore {
     });
   }
 
-  summarize(workspaceId: string, nowMs = Date.now()): HiveWorkspaceSummary {
+  summarize(
+    workspaceId: string,
+    nowMsOrOptions: number | HiveSummarizeOptions = Date.now(),
+  ): HiveWorkspaceSummary {
     const safeWorkspaceId = assertSafeWorkspaceId(workspaceId);
+    const opts: HiveSummarizeOptions =
+      typeof nowMsOrOptions === "number" ? { nowMs: nowMsOrOptions } : nowMsOrOptions;
+    const nowMs = opts.nowMs ?? Date.now();
+    const maxTrustTier: TrustTier = opts.maxTrustTier ?? "private";
+    const allowZeroDataRetention = opts.allowZeroDataRetention ?? maxTrustTier === "regulated";
     const snapshot = this.loadCachedWorkspaceForRead(safeWorkspaceId).snapshot;
+    const visibleRecords = snapshot.records.filter(
+      (r) =>
+        isTrustTierAllowed(r.trustTier, maxTrustTier) &&
+        (allowZeroDataRetention || (!r.requireZeroDataRetention && r.trustTier !== "regulated")),
+    );
     const byKind = new Map<string, number>();
 
     let activeBlackboardCount = 0;
@@ -1557,7 +1661,7 @@ export class HiveMemoryStore {
     let rejectedCount = 0;
     let expiredCount = 0;
 
-    for (const r of snapshot.records) {
+    for (const r of visibleRecords) {
       byKind.set(r.kind, (byKind.get(r.kind) ?? 0) + 1);
       if (r.status === "superseded") {
         supersededCount += 1;
@@ -1585,7 +1689,7 @@ export class HiveMemoryStore {
     }
 
     const contradictions = detectHiveContradictions(
-      snapshot.records,
+      visibleRecords,
       tokenizeForHive,
       stripFileLineAnchor,
       nowMs,
@@ -1593,9 +1697,9 @@ export class HiveMemoryStore {
 
     return {
       workspaceId: safeWorkspaceId,
-      updatedAt: snapshot.records.length > 0 ? snapshot.updatedAt : null,
+      updatedAt: visibleRecords.length > 0 ? snapshot.updatedAt : null,
       lastConsolidatedAt: snapshot.lastConsolidatedAt,
-      totalRecords: snapshot.records.length,
+      totalRecords: visibleRecords.length,
       activeBlackboardCount,
       activeMemoryCount,
       verifiedCount,

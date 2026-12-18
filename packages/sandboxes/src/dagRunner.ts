@@ -184,7 +184,9 @@ export async function executeComposedPlan(
   trajectoryTracker.recordPool(options.accounts, nowFn());
   const captureToBlackboard = options.captureToBlackboard !== false && Boolean(hiveStore);
   const captureHandoffOnFailure = options.captureHandoffOnFailure !== false && Boolean(hiveStore);
-  let coordSignalCursor = 0;
+  // Track coordination signal cursors per (stageRole, allowZdr) so role-directed, ZDR-only,
+  // or budget-clipped signals are never silently dropped for subsequent stages.
+  const coordCursorByScope = new Map<string, number>();
 
   let currentPlan = initialPlan;
   let observations = [...(options.observations ?? options.store?.loadObservations() ?? [])];
@@ -246,7 +248,9 @@ export async function executeComposedPlan(
               stageId: params.node.id,
               accountId: params.accountId,
               modelId: params.modelId,
-              modelFamily: params.modelId ? lookupModelSpec(params.modelId).family : undefined,
+              modelFamily: params.modelId
+                ? lookupModelSpec(params.modelId, customModels.models).family
+                : undefined,
             },
           },
           params.atMs,
@@ -259,7 +263,9 @@ export async function executeComposedPlan(
               origin: "dag",
               fromAgentId: `dag:${runId}:${params.node.id}`,
               fromRole: params.node.taskClass,
-              fromModelFamily: params.modelId ? lookupModelSpec(params.modelId).family : undefined,
+              fromModelFamily: params.modelId
+                ? lookupModelSpec(params.modelId, customModels.models).family
+                : undefined,
               runId,
               stageId: params.node.id,
               refRecordId: failedPost.record.id,
@@ -440,13 +446,16 @@ export async function executeComposedPlan(
             reviewedAuthorAccountId =
               reviewedOutcome?.accountId ?? reviewedPlanNode?.routing.selected?.accountId;
             if (reviewedOutcome?.modelId) {
-              reviewedAuthorFamily = lookupModelSpec(reviewedOutcome.modelId).family;
+              reviewedAuthorFamily = lookupModelSpec(
+                reviewedOutcome.modelId,
+                customModels.models,
+              ).family;
             } else if (reviewedPlanNode?.routing.selected?.family) {
               reviewedAuthorFamily = reviewedPlanNode.routing.selected.family;
             }
           }
 
-          const reviewerFamily = lookupModelSpec(selected.modelId).family;
+          const reviewerFamily = lookupModelSpec(selected.modelId, customModels.models).family;
           // Sticky ZDR Hive records may ONLY enter a DAG stage when the stage/plan enforces ZDR
           // end-to-end AND the selected account is ZDR-capable, preventing ZDR taint laundering
           // into downstream non-ZDR stages or non-ZDR blackboard captures.
@@ -462,10 +471,14 @@ export async function executeComposedPlan(
                 workspaceId: resolvedWorkspaceId,
                 query: `${currentPlan.goal} ${liveNode.title} ${liveNode.description}`,
                 maxTrustTier: effectiveTrustTier,
+                allowZeroDataRetention: true,
                 includeStale: true,
                 includeQuarantined: false,
                 filter: (rec) => {
-                  if (!allowZdrHiveRecords && rec.requireZeroDataRetention === true) {
+                  if (
+                    !allowZdrHiveRecords &&
+                    (rec.requireZeroDataRetention === true || rec.trustTier === "regulated")
+                  ) {
                     preFilteredTrustCount += 1;
                     return false;
                   }
@@ -494,16 +507,18 @@ export async function executeComposedPlan(
             }
           }
 
+          const coordScopeKey = `${liveNode.taskClass}:${allowZdrHiveRecords ? "zdr" : "std"}`;
+          const prevCoordCursor = coordCursorByScope.get(coordScopeKey) ?? 0;
           let peerLeases: HiveScopeLease[] | undefined;
           let unreadSignals: HiveSignal[] | undefined;
-          let nextCoordCursor = coordSignalCursor;
+          let polledDeltaCursor = prevCoordCursor;
           if (coordinationStore && resolvedWorkspaceId && !liveNode.crossFamilyReviewOf) {
             try {
               const delta = coordinationStore.pollDelta({
                 workspaceId: resolvedWorkspaceId,
                 agentId: `dag:${runId}:${liveNode.id}`,
                 role: liveNode.taskClass,
-                sinceSeq: coordSignalCursor,
+                sinceSeq: prevCoordCursor,
                 maxTrustTier: effectiveTrustTier,
                 allowZeroDataRetention: allowZdrHiveRecords,
                 includeQuarantined: false,
@@ -512,7 +527,7 @@ export async function executeComposedPlan(
               });
               peerLeases = delta.activePeerLeases;
               unreadSignals = delta.signals;
-              nextCoordCursor = delta.cursor;
+              polledDeltaCursor = delta.cursor;
             } catch {
               // Best-effort peer coordination delta; never block stage dispatch.
             }
@@ -526,6 +541,7 @@ export async function executeComposedPlan(
             reviewerAccountId: account.id,
             trustTier: effectiveTrustTier,
             accountZeroDataRetention: allowZdrHiveRecords,
+            customModelCatalog: customModels.models,
             dependencies: liveNode.dependsOn.map((dep) => {
               const depOutcome = outcomes.find((o) => o.nodeId === dep && o.status === "completed");
               return {
@@ -535,7 +551,7 @@ export async function executeComposedPlan(
                   : "(empty)",
                 authorModelId: depOutcome?.modelId,
                 authorFamily: depOutcome?.modelId
-                  ? lookupModelSpec(depOutcome.modelId).family
+                  ? lookupModelSpec(depOutcome.modelId, customModels.models).family
                   : undefined,
               };
             }),
@@ -644,9 +660,30 @@ export async function executeComposedPlan(
           const completedNow = nowFn();
 
           if (result.ok) {
-            coordSignalCursor = Math.max(coordSignalCursor, nextCoordCursor);
+            if (!liveNode.crossFamilyReviewOf && unreadSignals !== undefined) {
+              const includedSeqs = compiled.includedSignalSeqs ?? [];
+              let consumedCursor = prevCoordCursor;
+              if (unreadSignals.length === 0) {
+                consumedCursor = polledDeltaCursor;
+              } else if (includedSeqs.length >= unreadSignals.length) {
+                consumedCursor = polledDeltaCursor;
+              } else if (includedSeqs.length > 0) {
+                consumedCursor = Math.max(...includedSeqs);
+              }
+              if (consumedCursor > prevCoordCursor) {
+                coordCursorByScope.set(coordScopeKey, consumedCursor);
+              }
+            }
             authBroker.recordSuccess(account, completedNow);
             if (result.response.updatedQuota) {
+              const candMs = Date.parse(result.response.updatedQuota.capturedAt);
+              const currMs = Date.parse(account.quota.capturedAt);
+              if (!Number.isFinite(currMs) || (Number.isFinite(candMs) && candMs >= currMs)) {
+                account.quota = {
+                  ...result.response.updatedQuota,
+                  windows: result.response.updatedQuota.windows.map((w) => ({ ...w })),
+                };
+              }
               trajectoryTracker.recordSnapshot(
                 account.id,
                 result.response.updatedQuota,
@@ -788,7 +825,7 @@ export async function executeComposedPlan(
                       stageId: liveNode.id,
                       accountId: account.id,
                       modelId: selected.modelId,
-                      modelFamily: lookupModelSpec(selected.modelId).family,
+                      modelFamily: lookupModelSpec(selected.modelId, customModels.models).family,
                     },
                   },
                   completedNow,
@@ -804,7 +841,8 @@ export async function executeComposedPlan(
                       origin: "dag",
                       fromAgentId: `dag:${runId}:${liveNode.id}`,
                       fromRole: liveNode.taskClass,
-                      fromModelFamily: lookupModelSpec(selected.modelId).family,
+                      fromModelFamily: lookupModelSpec(selected.modelId, customModels.models)
+                        .family,
                       runId,
                       stageId: liveNode.id,
                       refRecordId: posted.record.id,
@@ -929,6 +967,7 @@ export async function executeComposedPlan(
         store: options.store,
         repoDir: options.cwd,
         mode,
+        maxTrustTier: finalTrustTier,
         requireZeroDataRetention: finalRequireZdr,
         accounts: options.accounts,
         authBroker,
@@ -950,6 +989,17 @@ export async function executeComposedPlan(
             const doneMs = nowFn();
             if (res.ok) {
               authBroker.recordSuccess(acc, doneMs);
+              if (res.response.updatedQuota) {
+                const candMs = Date.parse(res.response.updatedQuota.capturedAt);
+                const currMs = Date.parse(acc.quota.capturedAt);
+                if (!Number.isFinite(currMs) || (Number.isFinite(candMs) && candMs >= currMs)) {
+                  acc.quota = {
+                    ...res.response.updatedQuota,
+                    windows: res.response.updatedQuota.windows.map((w) => ({ ...w })),
+                  };
+                }
+                trajectoryTracker.recordSnapshot(acc.id, res.response.updatedQuota, doneMs);
+              }
               return {
                 ok: true,
                 content: res.response.content,

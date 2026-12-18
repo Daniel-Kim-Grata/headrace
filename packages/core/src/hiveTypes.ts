@@ -129,6 +129,8 @@ export interface HiveQueryOptions {
   focusFiles?: string[];
   /** Upper bound on returned record trust tier (default "private"). */
   maxTrustTier?: TrustTier;
+  /** Allow sticky-ZDR (`requireZeroDataRetention` / `regulated`) records. Defaults to `maxTrustTier === "regulated"`. */
+  allowZeroDataRetention?: boolean;
   includeStale?: boolean;
   includeQuarantined?: boolean;
   includeInactive?: boolean;
@@ -272,6 +274,8 @@ export type HiveLeaseMode = "exclusive_write" | "shared_read";
 export interface HiveScopeLease {
   leaseId: string;
   workspaceId: string;
+  origin: HiveSourceOrigin;
+  quarantined: boolean;
   agentId: string;
   role?: string;
   runId?: string;
@@ -282,6 +286,8 @@ export interface HiveScopeLease {
   scopePaths: string[];
   intent: string;
   expectedDeliverable?: string;
+  trustTier: TrustTier;
+  requireZeroDataRetention?: boolean;
   createdAt: string;
   updatedAt: string;
   expiresAt: string;
@@ -298,6 +304,9 @@ export interface HiveLeaseConflict {
 
 export interface HiveLeaseClaimInput {
   workspaceId: string;
+  origin?: HiveSourceOrigin;
+  /** Explicitly mark lease as quarantined (always forced true when origin === "sandbox"). */
+  quarantined?: boolean;
   agentId: string;
   role?: string;
   runId?: string;
@@ -307,6 +316,8 @@ export interface HiveLeaseClaimInput {
   scopePaths: string[];
   intent: string;
   expectedDeliverable?: string;
+  trustTier?: TrustTier;
+  requireZeroDataRetention?: boolean;
   ttlMs?: number;
   /** When false (default), refuses exclusive/conflicting claims rather than colliding silently. */
   allowConflict?: boolean;

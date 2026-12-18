@@ -604,17 +604,23 @@ export function renderDashboardHtml(): string {
       return raw || "default-workspace";
     }
 
+    let hiveQuerySeq = 0;
+    let hiveCoordSeq = 0;
+
     async function runHiveQuery() {
+      const reqSeq = ++hiveQuerySeq;
       const workspaceId = currentHiveWorkspace();
       const scope = document.getElementById("hive-scope").value;
       const maxTrustTier = document.getElementById("hive-trust").value;
+      const allowZeroDataRetention = maxTrustTier === "regulated";
       const query = document.getElementById("hive-query").value.trim() || undefined;
       const includeQuarantined = document.getElementById("hive-quarantined").checked;
       const res = await fetchJsonSafe("/v1/hive/memory/query", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ workspaceId, scope, maxTrustTier, query, includeQuarantined, limit: 20 }),
+        body: JSON.stringify({ workspaceId, scope, maxTrustTier, allowZeroDataRetention, query, includeQuarantined, limit: 20 }),
       });
+      if (reqSeq !== hiveQuerySeq) return;
       const summaryEl = document.getElementById("hive-summary");
       const out = document.getElementById("hive-output");
       summaryEl.replaceChildren();
@@ -822,14 +828,17 @@ export function renderDashboardHtml(): string {
     }
 
     async function loadHiveCoordination(workspaceId, maxTrustTier, includeQuarantined) {
+      const reqSeq = ++hiveCoordSeq;
       const panel = document.getElementById("hive-coord-panel");
       const qs = new URLSearchParams({
         workspaceId,
         maxTrustTier: maxTrustTier || "private",
+        allowZeroDataRetention: maxTrustTier === "regulated" ? "true" : "false",
         includeQuarantined: includeQuarantined ? "true" : "false",
-        limit: "8",
+        limit: "100",
       });
       const res = await fetchJsonSafe("/v1/hive/signals?" + qs.toString());
+      if (reqSeq !== hiveCoordSeq) return;
       panel.replaceChildren();
       if (!res.ok) return;
       const data = res.data;

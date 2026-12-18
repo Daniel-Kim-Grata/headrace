@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { HeadraceStore } from "./store.js";
-import type { QuotaTrajectoryTracker } from "./trajectory.js";
+import { type QuotaTrajectoryTracker, mergeTrajectoryHistories } from "./trajectory.js";
 import type {
   AccountAuthDiagnostics,
   AccountHealthState,
@@ -229,6 +229,8 @@ const VALID_PROVIDERS: ReadonlySet<ProviderKind> = new Set([
   "custom",
 ]);
 
+const VALID_WINDOW_KINDS = new Set(["burst_5h", "daily", "weekly", "monthly", "credits"]);
+
 function isFresherQuota(candidate: QuotaSnapshot, current: QuotaSnapshot): boolean {
   const candMs = Date.parse(candidate.capturedAt);
   const currMs = Date.parse(current.capturedAt);
@@ -271,10 +273,22 @@ export class AuthBroker {
   private readonly inFlightRefreshes = new Map<string, Promise<RefreshResult>>();
   private readonly counters = new Map<string, AccountRuntimeCounters>();
   private readonly providerOutages = new Map<ProviderKind, ProviderOutageEvent[]>();
+  private readonly accountStateUpdatedAtMs = new Map<string, number>();
+  private readonly dirtyAccounts = new Set<string>();
 
   constructor(options: AuthBrokerOptions = {}) {
     this.lockDir = options.lockDir;
     this.lockOptions = options.lockOptions;
+  }
+
+  /**
+   * Marks an account's auth/health state as modified at `nowMs` so cross-process
+   * persistence knows which accounts this process actually mutated versus untouched siblings.
+   */
+  markAccountMutated(accountId: string, nowMs = Date.now()): void {
+    const prev = this.accountStateUpdatedAtMs.get(accountId) ?? 0;
+    this.accountStateUpdatedAtMs.set(accountId, Math.max(prev, nowMs));
+    this.dirtyAccounts.add(accountId);
   }
 
   private getCounters(accountId: string): AccountRuntimeCounters {
@@ -294,6 +308,7 @@ export class AuthBroker {
   async refreshAccount(
     account: AccountRecord,
     refreshFn: () => Promise<RefreshResult>,
+    nowMs?: number,
   ): Promise<RefreshResult> {
     const existing = this.inFlightRefreshes.get(account.id);
     if (existing) {
@@ -308,6 +323,7 @@ export class AuthBroker {
         this.lockDir ? this.runUnderRefreshLock(this.lockDir, account.id, refreshFn) : refreshFn(),
       )
       .then((result): RefreshResult => {
+        const resolvedNowMs = nowMs ?? Date.now();
         const currentState = account.health;
         if (result.refreshed) {
           if (currentState === "disabled" || previousState === "disabled") {
@@ -327,11 +343,12 @@ export class AuthBroker {
             c.consecutiveFailures = 0;
             c.circuitHalfOpen = false;
           }
-          const refreshedIso = new Date().toISOString();
+          const refreshedIso = new Date(resolvedNowMs).toISOString();
           account.lastRefreshedAt = refreshedIso;
           account.tokenIssuedAt = result.tokenIssuedAt ?? refreshedIso;
           account.tokenExpiresAt = result.tokenExpiresAt ?? account.tokenExpiresAt;
           account.lastHealthMessage = "OAuth session refreshed cleanly.";
+          this.markAccountMutated(account.id, resolvedNowMs);
         } else {
           account.health =
             currentState === "disabled" || previousState === "disabled"
@@ -339,10 +356,12 @@ export class AuthBroker {
               : "auth_expired";
           account.lastHealthMessage =
             result.errorMessage ?? "Token refresh rejected; manual re-authentication required.";
+          this.markAccountMutated(account.id, resolvedNowMs);
         }
         return result;
       })
       .catch((err): RefreshResult => {
+        const resolvedNowMs = nowMs ?? Date.now();
         const message = err instanceof Error ? err.message : String(err);
         if (err instanceof VaultLockTimeoutError || err instanceof RefreshLockUnavailableError) {
           // Another process is still refreshing this account. That is contention, not an
@@ -358,6 +377,7 @@ export class AuthBroker {
             ? "disabled"
             : "auth_expired";
         account.lastHealthMessage = `Token refresh threw: ${message}`;
+        this.markAccountMutated(account.id, resolvedNowMs);
         return { refreshed: false, errorMessage: message };
       })
       .finally(() => {
@@ -430,7 +450,10 @@ export class AuthBroker {
         const prev = account.health;
         account.health = "healthy";
         account.cooldownUntil = undefined;
+        const c = this.getCounters(account.id);
+        c.circuitHalfOpen = false;
         account.lastHealthMessage = `Cooldown elapsed; recovered from ${prev}.`;
+        this.markAccountMutated(account.id, nowMs);
         transitions.push(`${account.id}: ${prev} -> healthy`);
       } else if (account.health === "circuit_open") {
         account.health = "degraded";
@@ -439,6 +462,7 @@ export class AuthBroker {
         c.circuitHalfOpen = true;
         c.consecutiveSuccesses = 0;
         account.lastHealthMessage = "Circuit breaker half-open; eligible for cautious probe.";
+        this.markAccountMutated(account.id, nowMs);
         transitions.push(`${account.id}: circuit_open -> degraded`);
       }
     }
@@ -473,6 +497,7 @@ export class AuthBroker {
       c.circuitHalfOpen = false;
       account.lastHealthMessage = "Recovered to healthy after consecutive successes.";
     }
+    this.markAccountMutated(account.id, nowMs);
   }
 
   recordError(account: AccountRecord, signal: AuthErrorSignal, nowMs = Date.now()): FailoverAction {
@@ -514,6 +539,7 @@ export class AuthBroker {
         }
       }
       account.lastHealthMessage = `Account misconfigured: ${signal.message}`;
+      this.markAccountMutated(account.id, nowMs);
       return {
         errorClass,
         nextAccountState: account.health,
@@ -545,6 +571,7 @@ export class AuthBroker {
         account.health = "degraded";
         account.lastHealthMessage = `Degraded after ${c.consecutiveFailures} empty answers in a row.`;
       }
+      this.markAccountMutated(account.id, nowMs);
       return {
         errorClass,
         nextAccountState: account.health,
@@ -559,6 +586,7 @@ export class AuthBroker {
         const existing = new Set(account.unsupportedModels ?? []);
         existing.add(signal.modelId);
         account.unsupportedModels = [...existing];
+        this.markAccountMutated(account.id, nowMs);
       }
       return {
         errorClass,
@@ -597,6 +625,7 @@ export class AuthBroker {
         }
       }
       account.lastHealthMessage = `${account.health} until ${account.cooldownUntil ?? computedCooldownIso}: ${signal.message}`;
+      this.markAccountMutated(account.id, nowMs);
 
       return {
         errorClass,
@@ -613,6 +642,7 @@ export class AuthBroker {
         account.health = "auth_expired";
       }
       account.lastHealthMessage = `Auth expired: ${signal.message}`;
+      this.markAccountMutated(account.id, nowMs);
       return {
         errorClass,
         nextAccountState: account.health,
@@ -657,6 +687,7 @@ export class AuthBroker {
         }
       }
       account.lastHealthMessage = `Circuit opened after ${c.consecutiveFailures} consecutive failures.`;
+      this.markAccountMutated(account.id, nowMs);
       return {
         errorClass,
         nextAccountState: account.health,
@@ -671,6 +702,7 @@ export class AuthBroker {
       account.health = "degraded";
       account.lastHealthMessage = `Degraded after ${c.consecutiveFailures} transient failures.`;
     }
+    this.markAccountMutated(account.id, nowMs);
 
     return {
       errorClass,
@@ -714,9 +746,10 @@ export class AuthBroker {
     trajectoryTracker?: QuotaTrajectoryTracker,
     nowMs = Date.now(),
   ): PersistedAuthState {
-    const persistedAccounts: Record<string, PersistedAccountAuthState> = {};
+    const persistedAccounts: Record<string, PersistedAccountAuthState> = Object.create(null);
     for (const account of accounts) {
       const c = this.counters.get(account.id);
+      const stateUpdatedAtMs = this.accountStateUpdatedAtMs.get(account.id);
       // Never persist transient `auth_refreshing` across restarts; fall back to degraded
       // so a crashed process never permanently pins an account in `auth_refreshing`.
       const persistedHealth: AccountHealthState =
@@ -741,10 +774,12 @@ export class AuthBroker {
         consecutiveSuccesses: c?.consecutiveSuccesses ?? 0,
         circuitHalfOpen: c?.circuitHalfOpen ?? false,
         ...(c?.lastErrorAt !== undefined ? { lastErrorAt: c.lastErrorAt } : {}),
+        ...(stateUpdatedAtMs !== undefined ? { stateUpdatedAtMs } : {}),
       };
     }
 
-    const outages: Partial<Record<ProviderKind, PersistedProviderOutageEvent[]>> = {};
+    const outages: Partial<Record<ProviderKind, PersistedProviderOutageEvent[]>> =
+      Object.create(null);
     for (const [provider, events] of this.providerOutages.entries()) {
       const recent = events
         .filter((e) => nowMs - e.atMs <= PROVIDER_OUTAGE_WINDOW_MS)
@@ -781,6 +816,8 @@ export class AuthBroker {
       return this.reconcileClock(accounts, nowMs);
     }
 
+    const fallbackStateTs = Date.parse(state.updatedAt);
+
     for (const account of accounts) {
       if (!Object.hasOwn(state.accounts, account.id)) continue;
       const saved = state.accounts[account.id];
@@ -803,8 +840,14 @@ export class AuthBroker {
       ) {
         account.reliabilityScore = saved.reliabilityScore;
       }
-      if (typeof saved.cooldownUntil === "string") {
+      if (
+        typeof saved.cooldownUntil === "string" &&
+        Number.isFinite(Date.parse(saved.cooldownUntil))
+      ) {
         account.cooldownUntil = saved.cooldownUntil;
+      } else if (account.health === "healthy") {
+        // Clear any stale pool.json cooldown once persisted runtime state recovered to healthy.
+        account.cooldownUntil = undefined;
       }
       if (typeof saved.lastHealthMessage === "string") {
         account.lastHealthMessage = saved.lastHealthMessage;
@@ -834,12 +877,42 @@ export class AuthBroker {
         saved.quota &&
         typeof saved.quota === "object" &&
         Array.isArray(saved.quota.windows) &&
+        typeof saved.quota.capturedAt === "string" &&
         isFresherQuota(saved.quota, account.quota)
       ) {
-        account.quota = {
-          ...saved.quota,
-          windows: saved.quota.windows.map((w) => ({ ...w })),
-        };
+        const validWindows = saved.quota.windows
+          .filter(
+            (w) =>
+              Boolean(w) &&
+              typeof w === "object" &&
+              typeof w.kind === "string" &&
+              VALID_WINDOW_KINDS.has(w.kind) &&
+              typeof w.remainingFraction === "number" &&
+              Number.isFinite(w.remainingFraction) &&
+              w.remainingFraction >= 0 &&
+              w.remainingFraction <= 1 &&
+              typeof w.windowDurationMs === "number" &&
+              Number.isFinite(w.windowDurationMs) &&
+              w.windowDurationMs > 0 &&
+              typeof w.resetsAt === "string",
+          )
+          .map((w) => ({ ...w }));
+        if (validWindows.length > 0 || saved.quota.windows.length === 0) {
+          account.quota = {
+            ...saved.quota,
+            windows: validWindows,
+          };
+        }
+      }
+
+      const savedStateTs =
+        typeof saved.stateUpdatedAtMs === "number" && Number.isFinite(saved.stateUpdatedAtMs)
+          ? saved.stateUpdatedAtMs
+          : Number.isFinite(fallbackStateTs)
+            ? fallbackStateTs
+            : 0;
+      if (savedStateTs > 0) {
+        this.accountStateUpdatedAtMs.set(account.id, savedStateTs);
       }
 
       this.counters.set(account.id, {
@@ -903,8 +976,9 @@ export class AuthBroker {
 
   /**
    * Persists current runtime auth state and trajectories atomically under a
-   * cross-process VaultLock, merging accounts absent from the current slice
-   * so partial CLI runs never wipe other pooled accounts' runtime state.
+   * cross-process VaultLock, merging per-account state by modification recency
+   * (never letting an untouched sibling overwrite another process's fresher lockout
+   * or outage), unioning recent provider outages, and merging trajectory rings.
    */
   async saveToStore(
     store: HeadraceStore,
@@ -919,22 +993,198 @@ export class AuthBroker {
       async () => {
         const existing = store.loadAuthState();
         const fresh = this.exportState(accounts, trajectoryTracker, nowMs);
-        const mergedAccounts: Record<string, PersistedAccountAuthState> = {
-          ...(existing?.accounts ?? {}),
-          ...fresh.accounts,
-        };
-        const mergedTrajectories = {
-          ...(existing?.trajectories ?? {}),
-          ...(fresh.trajectories ?? {}),
-        };
+
+        const mergedAccounts: Record<string, PersistedAccountAuthState> = Object.create(null);
+        if (existing?.accounts && typeof existing.accounts === "object") {
+          for (const key of Object.keys(existing.accounts)) {
+            const val = existing.accounts[key];
+            if (val && typeof val === "object") {
+              mergedAccounts[key] = val;
+            }
+          }
+        }
+
+        const existingFallbackTs = existing?.updatedAt ? Date.parse(existing.updatedAt) : 0;
+
+        for (const id of Object.keys(fresh.accounts)) {
+          const freshEntry = fresh.accounts[id];
+          if (!freshEntry) continue;
+          const existEntry = Object.hasOwn(mergedAccounts, id) ? mergedAccounts[id] : undefined;
+          if (!existEntry) {
+            mergedAccounts[id] = freshEntry;
+            continue;
+          }
+
+          const isDirty = this.dirtyAccounts.has(id);
+          const freshTs = freshEntry.stateUpdatedAtMs ?? 0;
+          const existTs =
+            typeof existEntry.stateUpdatedAtMs === "number" &&
+            Number.isFinite(existEntry.stateUpdatedAtMs)
+              ? existEntry.stateUpdatedAtMs
+              : Number.isFinite(existingFallbackTs)
+                ? existingFallbackTs
+                : 0;
+
+          const preferFreshState = isDirty && freshTs >= existTs;
+          const primary = preferFreshState ? freshEntry : existEntry;
+          const secondary = preferFreshState ? existEntry : freshEntry;
+
+          const mergedUnsupported = [
+            ...new Set([
+              ...(primary.unsupportedModels ?? []),
+              ...(secondary.unsupportedModels ?? []),
+            ]),
+          ];
+          const bestQuota =
+            freshEntry.quota && existEntry.quota
+              ? isFresherQuota(freshEntry.quota, existEntry.quota)
+                ? freshEntry.quota
+                : existEntry.quota
+              : (freshEntry.quota ?? existEntry.quota);
+          const newerIso = (a?: string, b?: string): string | undefined => {
+            if (!a) return b;
+            if (!b) return a;
+            const am = Date.parse(a);
+            const bm = Date.parse(b);
+            if (!Number.isFinite(am)) return b;
+            if (!Number.isFinite(bm)) return a;
+            return am >= bm ? a : b;
+          };
+
+          mergedAccounts[id] = {
+            ...primary,
+            quota: bestQuota,
+            ...(mergedUnsupported.length > 0 ? { unsupportedModels: mergedUnsupported } : {}),
+            ...(newerIso(freshEntry.lastProbedAt, existEntry.lastProbedAt)
+              ? { lastProbedAt: newerIso(freshEntry.lastProbedAt, existEntry.lastProbedAt) }
+              : {}),
+            ...(newerIso(freshEntry.lastRefreshedAt, existEntry.lastRefreshedAt)
+              ? {
+                  lastRefreshedAt: newerIso(freshEntry.lastRefreshedAt, existEntry.lastRefreshedAt),
+                }
+              : {}),
+            ...(newerIso(freshEntry.tokenIssuedAt, existEntry.tokenIssuedAt)
+              ? { tokenIssuedAt: newerIso(freshEntry.tokenIssuedAt, existEntry.tokenIssuedAt) }
+              : {}),
+            ...(newerIso(freshEntry.tokenExpiresAt, existEntry.tokenExpiresAt)
+              ? { tokenExpiresAt: newerIso(freshEntry.tokenExpiresAt, existEntry.tokenExpiresAt) }
+              : {}),
+          };
+        }
+
+        const mergedOutages: Partial<Record<ProviderKind, PersistedProviderOutageEvent[]>> =
+          Object.create(null);
+        for (const provider of VALID_PROVIDERS) {
+          const combined = [
+            ...(existing?.providerOutages?.[provider] ?? []),
+            ...(fresh.providerOutages[provider] ?? []),
+          ];
+          const seen = new Set<string>();
+          const deduped: PersistedProviderOutageEvent[] = [];
+          for (const ev of combined) {
+            if (
+              !ev ||
+              typeof ev !== "object" ||
+              typeof ev.accountId !== "string" ||
+              typeof ev.atMs !== "number" ||
+              !Number.isFinite(ev.atMs) ||
+              nowMs - ev.atMs > PROVIDER_OUTAGE_WINDOW_MS
+            ) {
+              continue;
+            }
+            const key = `${ev.accountId}:${ev.atMs}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            deduped.push({ accountId: ev.accountId, atMs: ev.atMs });
+          }
+          deduped.sort((a, b) => a.atMs - b.atMs);
+          if (deduped.length > 0) {
+            mergedOutages[provider] = deduped.slice(-32);
+          }
+        }
+
+        const mergedTrajectories = mergeTrajectoryHistories(
+          existing?.trajectories,
+          fresh.trajectories,
+        );
+
         store.saveAuthState({
           schemaVersion: 1,
           updatedAt: fresh.updatedAt,
           accounts: mergedAccounts,
-          providerOutages: fresh.providerOutages,
+          providerOutages: mergedOutages,
           ...(Object.keys(mergedTrajectories).length > 0
             ? { trajectories: mergedTrajectories }
             : {}),
+        });
+
+        for (const id of Object.keys(fresh.accounts)) {
+          this.dirtyAccounts.delete(id);
+        }
+      },
+      { timeoutMs: 5_000 },
+    );
+  }
+
+  /**
+   * Clears persisted runtime auth lockouts, failure counters, provider outage events,
+   * and quota trajectories for specific account IDs (e.g. after `headrace auth login`,
+   * `pool add`, or `pool demo`).
+   */
+  async resetAccountsInStore(
+    store: HeadraceStore,
+    accountIds: readonly string[],
+    nowMs = Date.now(),
+  ): Promise<void> {
+    const idSet = new Set(accountIds.filter((id) => typeof id === "string" && id.length > 0));
+    if (idSet.size === 0) return;
+    for (const id of idSet) {
+      this.counters.delete(id);
+      this.dirtyAccounts.delete(id);
+      this.accountStateUpdatedAtMs.delete(id);
+    }
+    store.initDirs();
+    await withVaultLock(
+      store.locksDir,
+      "auth-state",
+      async () => {
+        const existing = store.loadAuthState();
+        if (!existing) return;
+
+        const nextAccounts: Record<string, PersistedAccountAuthState> = Object.create(null);
+        for (const key of Object.keys(existing.accounts ?? {})) {
+          if (idSet.has(key)) continue;
+          const val = existing.accounts[key];
+          if (val) nextAccounts[key] = val;
+        }
+
+        const nextOutages: Partial<Record<ProviderKind, PersistedProviderOutageEvent[]>> =
+          Object.create(null);
+        for (const provider of VALID_PROVIDERS) {
+          const filtered = (existing.providerOutages?.[provider] ?? []).filter(
+            (e) => e && !idSet.has(e.accountId),
+          );
+          if (filtered.length > 0) {
+            nextOutages[provider] = filtered;
+          }
+        }
+
+        const nextTrajectories: NonNullable<PersistedAuthState["trajectories"]> =
+          Object.create(null);
+        if (existing.trajectories && typeof existing.trajectories === "object") {
+          for (const key of Object.keys(existing.trajectories)) {
+            if (idSet.has(key)) continue;
+            const val = existing.trajectories[key];
+            if (val) nextTrajectories[key] = val;
+          }
+        }
+
+        store.saveAuthState({
+          schemaVersion: 1,
+          updatedAt: new Date(nowMs).toISOString(),
+          accounts: nextAccounts,
+          providerOutages: nextOutages,
+          ...(Object.keys(nextTrajectories).length > 0 ? { trajectories: nextTrajectories } : {}),
         });
       },
       { timeoutMs: 5_000 },

@@ -54,6 +54,9 @@ export type HiveLiveEvent =
       workspaceId: string;
       lease?: HiveScopeLease;
       leaseId?: string;
+      quarantined?: boolean;
+      trustTier?: TrustTier;
+      requireZeroDataRetention?: boolean;
     }
   | {
       type: "hive_blackboard";
@@ -222,6 +225,7 @@ export const HEADRACE_MCP_TOOLS: McpToolDefinition[] = [
         kinds: { type: "array", items: { type: "string", enum: [...HIVE_RECORD_KINDS] } },
         focusFiles: { type: "array", items: { type: "string" } },
         maxTrustTier: { type: "string", enum: [...VALID_TRUST_TIERS] },
+        allowZeroDataRetention: { type: "boolean" },
         includeStale: { type: "boolean" },
         includeQuarantined: { type: "boolean" },
         diverse: { type: "boolean" },
@@ -283,6 +287,7 @@ export const HEADRACE_MCP_TOOLS: McpToolDefinition[] = [
         kinds: { type: "array", items: { type: "string", enum: [...HIVE_RECORD_KINDS] } },
         focusFiles: { type: "array", items: { type: "string" } },
         maxTrustTier: { type: "string", enum: [...VALID_TRUST_TIERS] },
+        allowZeroDataRetention: { type: "boolean" },
         includeStale: { type: "boolean" },
         includeQuarantined: { type: "boolean" },
         runId: { type: "string" },
@@ -355,6 +360,9 @@ export const HEADRACE_MCP_TOOLS: McpToolDefinition[] = [
         runId: { type: "string" },
         stageId: { type: "string" },
         mode: { type: "string", enum: [...HIVE_LEASE_MODES] },
+        origin: { type: "string", enum: [...VALID_HIVE_ORIGINS] },
+        trustTier: { type: "string", enum: [...VALID_TRUST_TIERS] },
+        requireZeroDataRetention: { type: "boolean" },
         scopePaths: { type: "array", items: { type: "string" } },
         intent: { type: "string" },
         expectedDeliverable: { type: "string" },
@@ -824,6 +832,11 @@ export async function handleMcpJsonRpcRequest(
           "maxTrustTier",
           "private",
         );
+        const allowZeroDataRetention = parseMcpOptionalBool(
+          args.allowZeroDataRetention,
+          "allowZeroDataRetention",
+          maxTrustTier === "regulated",
+        );
         const includeStale = parseMcpOptionalBool(args.includeStale, "includeStale", true);
         const includeQuarantined = parseMcpOptionalBool(
           args.includeQuarantined,
@@ -844,6 +857,7 @@ export async function handleMcpJsonRpcRequest(
           kinds,
           focusFiles,
           maxTrustTier,
+          allowZeroDataRetention,
           includeStale,
           includeQuarantined,
           diverse,
@@ -853,7 +867,11 @@ export async function handleMcpJsonRpcRequest(
         });
         payload = {
           workspaceId,
-          summary: ctx.hiveStore.summarize(workspaceId, ctx.nowMs),
+          summary: ctx.hiveStore.summarize(workspaceId, {
+            nowMs: ctx.nowMs,
+            maxTrustTier,
+            allowZeroDataRetention,
+          }),
           hits,
         };
       } else if (toolName === "headrace_blackboard_post") {
@@ -997,6 +1015,11 @@ export async function handleMcpJsonRpcRequest(
           "maxTrustTier",
           "private",
         );
+        const allowZeroDataRetention = parseMcpOptionalBool(
+          args.allowZeroDataRetention,
+          "allowZeroDataRetention",
+          maxTrustTier === "regulated",
+        );
         const includeStale = parseMcpOptionalBool(args.includeStale, "includeStale", true);
         const includeQuarantined = parseMcpOptionalBool(
           args.includeQuarantined,
@@ -1011,6 +1034,7 @@ export async function handleMcpJsonRpcRequest(
           kinds,
           focusFiles,
           maxTrustTier,
+          allowZeroDataRetention,
           includeStale,
           includeQuarantined,
           runId,
@@ -1019,7 +1043,11 @@ export async function handleMcpJsonRpcRequest(
         });
         payload = {
           workspaceId,
-          summary: ctx.hiveStore.summarize(workspaceId, ctx.nowMs),
+          summary: ctx.hiveStore.summarize(workspaceId, {
+            nowMs: ctx.nowMs,
+            maxTrustTier,
+            allowZeroDataRetention,
+          }),
           records: hits.map((h) => h.record),
           hits,
         };
@@ -1154,7 +1182,8 @@ export async function handleMcpJsonRpcRequest(
         }
         const { workspaceId } = parseMcpWorkspaceAndRepo(args);
         const agentId = parseMcpOptionalString(args.agentId, "agentId", 80);
-        const intent = parseMcpOptionalString(args.intent, "intent", 240);
+        // Allow pre-redaction buffer so secrets near the end of intent are fully redacted before truncation.
+        const intent = parseMcpOptionalString(args.intent, "intent", 496);
         const scopePaths = parseMcpStringArray(args.scopePaths, "scopePaths", 32);
         if (!agentId || !intent || !scopePaths || scopePaths.length === 0) {
           throw new McpParamError(
@@ -1162,11 +1191,26 @@ export async function handleMcpJsonRpcRequest(
           );
         }
         const mode = parseOptionalEnum(args.mode, HIVE_LEASE_MODES, "mode", "exclusive_write");
+        const origin = parseOptionalEnum(args.origin, VALID_HIVE_ORIGINS, "origin", "agent");
+        const trustTier = parseOptionalEnum(
+          args.trustTier,
+          VALID_TRUST_TIERS,
+          "trustTier",
+          "private",
+        );
+        const requireZeroDataRetention = parseMcpOptionalBool(
+          args.requireZeroDataRetention,
+          "requireZeroDataRetention",
+          false,
+        );
         const ttlMs = parseMcpOptionalInt(args.ttlMs, "ttlMs", 30_000, 7_200_000);
         const allowConflict = parseMcpOptionalBool(args.allowConflict, "allowConflict", false);
         const claim = await coordStore.claimLease(
           {
             workspaceId,
+            origin,
+            trustTier,
+            requireZeroDataRetention,
             agentId,
             role: parseMcpOptionalString(args.role, "role", 64),
             runId: parseMcpOptionalString(args.runId, "runId", 80),
@@ -1177,7 +1221,7 @@ export async function handleMcpJsonRpcRequest(
             expectedDeliverable: parseMcpOptionalString(
               args.expectedDeliverable,
               "expectedDeliverable",
-              240,
+              496,
             ),
             ttlMs,
             allowConflict,
@@ -1206,6 +1250,14 @@ export async function handleMcpJsonRpcRequest(
           );
         }
         const leaseId = assertSafeRecordId(leaseIdRaw);
+        const priorLease = coordStore
+          .listActiveLeases(workspaceId, {
+            nowMs: ctx.nowMs,
+            maxTrustTier: "regulated",
+            allowZeroDataRetention: true,
+            includeQuarantined: true,
+          })
+          .find((l) => l.leaseId === leaseId);
         const released = await coordStore.releaseLease({
           workspaceId,
           leaseId,
@@ -1218,6 +1270,9 @@ export async function handleMcpJsonRpcRequest(
             action: "released",
             workspaceId,
             leaseId,
+            quarantined: priorLease?.quarantined,
+            trustTier: priorLease?.trustTier,
+            requireZeroDataRetention: priorLease?.requireZeroDataRetention,
           });
         }
         payload = released;
@@ -1231,7 +1286,8 @@ export async function handleMcpJsonRpcRequest(
           throw new McpParamError("Tool 'headrace_hive_signal' requires string 'kind'.");
         }
         const fromAgentId = parseMcpOptionalString(args.fromAgentId, "fromAgentId", 80);
-        const summary = parseMcpOptionalString(args.summary, "summary", 600);
+        // Allow pre-redaction buffer so secrets near the end of summary are fully redacted before truncation.
+        const summary = parseMcpOptionalString(args.summary, "summary", 1_112);
         if (!fromAgentId || !summary) {
           throw new McpParamError(
             "Tool 'headrace_hive_signal' requires non-empty 'fromAgentId' and 'summary'.",

@@ -206,6 +206,8 @@ export interface PersistedAccountAuthState {
   consecutiveSuccesses: number;
   circuitHalfOpen: boolean;
   lastErrorAt?: number;
+  /** Wall-clock ms when this account's FSM state last changed locally (used for cross-process conflict-free merge). */
+  stateUpdatedAtMs?: number;
 }
 
 export interface PersistedProviderOutageEvent {

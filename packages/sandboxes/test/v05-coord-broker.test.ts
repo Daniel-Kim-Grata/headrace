@@ -97,6 +97,9 @@ describe("@headrace/sandboxes v0.5.0 broker coordination, container socket mount
       expect(args).toContain("--network=none");
       expect(args).toContain("--read-only");
       expect(args).toContain("HEADRACE_BROKER_SOCKET=/run/headrace/broker.sock");
+      // Secret bearer token must be inherited via key-only `-e HEADRACE_BROKER_TOKEN`, never raw in argv
+      expect(args).toContain("HEADRACE_BROKER_TOKEN");
+      expect(args.some((a) => a.includes(broker.sandboxToken))).toBe(false);
       expect(args.some((a) => a.endsWith(":/run/headrace/broker.sock:rw"))).toBe(true);
 
       // Socket outside $HEADRACE_HOME/run must be rejected (blocks /var/run/docker.sock, $SSH_AUTH_SOCK)
@@ -188,7 +191,7 @@ describe("@headrace/sandboxes v0.5.0 broker coordination, container socket mount
       expect(conflicts[0]?.ownerAgentId).not.toContain("codex-pro-2");
       expect(conflicts[0]?.intent).not.toContain("Codex Pro #2");
 
-      // Sandbox cannot release host-owned lease
+      // Sandbox cannot release host-owned lease and error must not leak host agent ID / pooled account
       const stealRes = await unixSocketJsonRequest(
         broker.socketPath,
         "POST",
@@ -197,6 +200,51 @@ describe("@headrace/sandboxes v0.5.0 broker coordination, container socket mount
         { leaseId: hostLease.lease?.leaseId ?? "" },
       );
       expect(stealRes.status).toBe(400);
+      expect(String(stealRes.json.error ?? "")).not.toContain("codex-pro-2");
+
+      // Sandbox claim on unheld file is quarantined and NEVER blocks a subsequent trusted host claim
+      const sbOwnClaim = await unixSocketJsonRequest(
+        broker.socketPath,
+        "POST",
+        "/v1/hive/leases/claim",
+        broker.sandboxToken,
+        { scopePaths: ["packages/core/src/trajectory.ts"], intent: "Sandbox draft edit" },
+      );
+      expect(sbOwnClaim.status).toBe(201);
+      expect((sbOwnClaim.json.lease as { quarantined: boolean }).quarantined).toBe(true);
+      const hostAfterSandbox = await coord.claimLease(
+        {
+          workspaceId: ws,
+          origin: "agent",
+          agentId: "host-lead",
+          scopePaths: ["packages/core/src/trajectory.ts"],
+          intent: "Trusted host edit unaffected by sandbox lease",
+        },
+        NOW + 600,
+      );
+      expect(hostAfterSandbox.granted).toBe(true);
+
+      // Regulated host lease is completely invisible (not even a 409 conflict oracle) to private sandbox
+      await coord.claimLease(
+        {
+          workspaceId: ws,
+          origin: "agent",
+          agentId: "host-phi",
+          trustTier: "regulated",
+          scopePaths: ["packages/core/src/phi.ts"],
+          intent: "Regulated PHI secret work",
+        },
+        NOW + 650,
+      );
+      const probeRegLease = await unixSocketJsonRequest(
+        broker.socketPath,
+        "POST",
+        "/v1/hive/leases/claim",
+        broker.sandboxToken,
+        { scopePaths: ["packages/core/src/phi.ts"], intent: "Probe regulated path" },
+      );
+      expect(probeRegLease.status).toBe(201);
+      expect(probeRegLease.json.conflicts).toEqual([]);
 
       // Sandbox signal emit is unconditionally quarantined
       const emitRes = await unixSocketJsonRequest(
@@ -247,6 +295,24 @@ describe("@headrace/sandboxes v0.5.0 broker coordination, container socket mount
       expect(isoPoll.status).toBe(200);
       expect(isoPoll.json.signals).toEqual([]);
       expect(isoPoll.json.activePeerLeases).toEqual([]);
+
+      // Adversarially isolated broker proxy also hard-blocks lease claim & release (403)
+      const isoClaim = await unixSocketJsonRequest(
+        isoBroker.socketPath,
+        "POST",
+        "/v1/hive/leases/claim",
+        isoBroker.sandboxToken,
+        { scopePaths: ["packages/core/src/router.ts"], intent: "Probe host lease" },
+      );
+      expect(isoClaim.status).toBe(403);
+      const isoRelease = await unixSocketJsonRequest(
+        isoBroker.socketPath,
+        "POST",
+        "/v1/hive/leases/release",
+        isoBroker.sandboxToken,
+        { leaseId: hostLease.lease?.leaseId ?? "" },
+      );
+      expect(isoRelease.status).toBe(403);
     } finally {
       await isoBroker.close();
     }

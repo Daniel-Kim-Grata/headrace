@@ -17,6 +17,8 @@ export interface PrecomputedHiveFeatures {
   uniqueTokens: Set<string>;
   /** Precomputed L2-normalized character 3/4-gram vectors per distinct document token for high-precision fuzzy/typo matching. */
   wordNgrams: Array<{ word: string; vec: Map<string, number> }>;
+  /** Inverted 3-gram index into `wordNgrams` so fuzzy query matching only evaluates candidate doc words sharing at least one 3-gram. */
+  ngramIndex: Map<string, number[]>;
   baseFiles: string[];
   baseFileSet: Set<string>;
   baseDirs: Set<string>;
@@ -175,9 +177,21 @@ export function precomputeHiveFeatures(
   const baseDirs = new Set(baseFiles.map((f) => path.posix.dirname(f)).filter((d) => d !== "."));
   const uniqueTokens = new Set(tf.keys());
   const wordNgrams: Array<{ word: string; vec: Map<string, number> }> = [];
+  const ngramIndex = new Map<string, number[]>();
   for (const word of uniqueTokens) {
     if (word.length < 3) continue;
-    wordNgrams.push({ word, vec: extractWordNgramVec(word) });
+    const vec = extractWordNgramVec(word);
+    const wordIdx = wordNgrams.length;
+    wordNgrams.push({ word, vec });
+    for (const gram of vec.keys()) {
+      if (gram.length !== 3) continue;
+      let posting = ngramIndex.get(gram);
+      if (!posting) {
+        posting = [];
+        ngramIndex.set(gram, posting);
+      }
+      posting.push(wordIdx);
+    }
     if (wordNgrams.length >= MAX_FUZZY_WORDS_PER_DOC) break;
   }
 
@@ -187,6 +201,7 @@ export function precomputeHiveFeatures(
     docLen: Math.max(1, docLen),
     uniqueTokens,
     wordNgrams,
+    ngramIndex,
     baseFiles,
     baseFileSet,
     baseDirs,
@@ -326,14 +341,26 @@ export function rankHiveRecordsHybrid(
     }
 
     // Per-word fuzzy n-gram recall for unmatched query terms (additive like BM25 so unrelated
-    // query terms never penalize matched terms or create length-norm side channels).
+    // query terms never penalize matched terms or create length-norm side channels), prefiltered
+    // via `feat.ngramIndex` to avoid scanning completely disjoint vocabulary words.
     let ngramSim = 0;
     if (queryWordVecs.length > 0 && feat.wordNgrams.length > 0) {
       const matchedSet = new Set(matchedTerms);
       for (const qItem of queryWordVecs) {
         if (matchedSet.has(qItem.word)) continue;
+        const candidateIdxs = new Set<number>();
+        for (const gram of qItem.vec.keys()) {
+          if (gram.length !== 3) continue;
+          const posting = feat.ngramIndex.get(gram);
+          if (!posting) continue;
+          for (const idx of posting) {
+            candidateIdxs.add(idx);
+          }
+        }
         let bestWordSim = 0;
-        for (const docItem of feat.wordNgrams) {
+        for (const idx of candidateIdxs) {
+          const docItem = feat.wordNgrams[idx];
+          if (!docItem) continue;
           const sim = cosineSparse(qItem.vec, docItem.vec);
           if (sim > bestWordSim) bestWordSim = sim;
         }
@@ -445,9 +472,12 @@ export function rankHiveRecordsHybrid(
     if (seeds.length > 0) {
       const byId = new Map<string, CandidateScoring>();
       const byFile = new Map<string, CandidateScoring[]>();
-      for (const c of scored) {
+      const newestFirst = [...scored].sort(
+        (a, b) => Date.parse(b.record.updatedAt) - Date.parse(a.record.updatedAt),
+      );
+      for (const c of newestFirst) {
         byId.set(c.record.id, c);
-        for (const f of c.feat.baseFiles) {
+        for (const f of c.feat.baseFileSet) {
           let list = byFile.get(f);
           if (!list) {
             list = [];
@@ -502,7 +532,7 @@ export function rankHiveRecordsHybrid(
     if (hasQuery && c.seedScore <= 0 && c.graphBoost < 0.08) {
       continue;
     }
-    const graphContribution = c.seedScore > 0 ? c.graphBoost : c.graphBoost * c.qualityMult;
+    const graphContribution = c.graphBoost * c.qualityMult;
     c.finalScore = Number((c.seedScore + graphContribution).toFixed(4));
     if (c.finalScore > 0) {
       matched.push(c);
@@ -574,6 +604,8 @@ const NORMATIVE_KINDS: ReadonlySet<HiveRecordKind> = new Set([
   "architecture_invariant",
 ]);
 
+const NEGATED_POSITIVE_NORM_REGEX =
+  /\b(?:never|do\s+not|don't|must\s+not|cannot|can't|avoid|stop)\s+(?:always\s+)?(?:require|requiring|enforce|enforcing|enable|enabling|allow|allowing|use|using)\b/gi;
 const NEGATIVE_NORM_REGEX =
   /\b(?:never|must\s+not|do\s+not|don't|disallow|disallowed|forbid|forbidden|disable|disabled|prohibit|prohibited|avoid|reject)\b/i;
 const POSITIVE_NORM_REGEX =
@@ -603,14 +635,18 @@ export function detectHiveContradictions(
       }
       return true;
     })
+    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
     .slice(0, 200);
 
   if (activeNormative.length < 2) return [];
 
   const meta = activeNormative.map((r) => {
     const text = `${r.title} ${r.summary}`;
-    const hasNeg = NEGATIVE_NORM_REGEX.test(text);
-    const hasPos = POSITIVE_NORM_REGEX.test(text);
+    NEGATED_POSITIVE_NORM_REGEX.lastIndex = 0;
+    const hasNegatedPos = NEGATED_POSITIVE_NORM_REGEX.test(text);
+    const withoutNegatedPos = hasNegatedPos ? text.replace(NEGATED_POSITIVE_NORM_REGEX, " ") : text;
+    const hasNeg = hasNegatedPos || NEGATIVE_NORM_REGEX.test(text);
+    const hasPos = POSITIVE_NORM_REGEX.test(withoutNegatedPos);
     return {
       record: r,
       files: new Set(r.relatedFiles.map(stripLineAnchor)),

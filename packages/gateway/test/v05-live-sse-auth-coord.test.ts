@@ -3,7 +3,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { AdapterRegistry, MockProviderAdapter } from "@headrace/adapters";
-import { createDemoPool } from "@headrace/core";
+import { HeadraceStore, createDemoPool } from "@headrace/core";
 import { afterEach, describe, expect, it } from "vitest";
 import { startGateway } from "../src/index.js";
 
@@ -272,6 +272,122 @@ describe("@headrace/gateway v0.5.0 persistent auth, trajectories, proactive prob
       expect(mcpTraj.status).toBe(200);
 
       (sseReq as http.ClientRequest | null)?.destroy();
+    } finally {
+      await gw.close();
+    }
+  });
+
+  it("enforces trust-tier/ZDR filtering on summarize, SSE lease broadcasts, Last-Event-ID catch-up, and persists failed refreshes", async () => {
+    const home = makeTempHome("headrace-gw-v05-r1-");
+    const pool = createDemoPool(NOW);
+    const failingAcc = pool[0];
+    if (!failingAcc) throw new Error("Expected demo account");
+    failingAcc.tokenIssuedAt = new Date(NOW - 55 * 60_000).toISOString();
+    failingAcc.tokenExpiresAt = new Date(NOW + 5 * 60_000).toISOString();
+
+    const gw = await startGateway({
+      host: "127.0.0.1",
+      port: 0,
+      headraceHome: home,
+      accounts: pool,
+      adapters: new AdapterRegistry([new MockProviderAdapter()]),
+      refreshAccountFn: async () => ({ refreshed: false, errorMessage: "Revoked refresh token" }),
+      nowMs: () => NOW,
+    });
+
+    try {
+      // 1. Failed proactive refresh transitions to auth_expired and persists cleanly
+      const probeRes = await gw.probePoolNow();
+      expect(probeRes.refreshed).toBe(0);
+      expect(failingAcc.health).toBe("auth_expired");
+      await gw.persistAuthStateNow();
+      const savedAuth = new HeadraceStore(home).loadAuthState();
+      expect(savedAuth?.accounts[failingAcc.id]?.health).toBe("auth_expired");
+
+      // 2. Regulated contradictions must NOT leak in public /v1/hive/memory/query or /v1/hive/blackboard summary
+      await gw.hiveStore.post(
+        {
+          workspaceId: "privacy-ws",
+          kind: "interface_contract",
+          title: "PHI Rule A",
+          summary: "Always require HIPAA audit logging for patient records.",
+          relatedFiles: ["src/hipaa.ts"],
+          trustTier: "regulated",
+          verificationStatus: "verified",
+          provenance: { origin: "human" },
+        },
+        NOW,
+      );
+      await gw.hiveStore.post(
+        {
+          workspaceId: "privacy-ws",
+          kind: "interface_contract",
+          title: "PHI Rule B",
+          summary: "Never require HIPAA audit logging for patient records.",
+          relatedFiles: ["src/hipaa.ts"],
+          trustTier: "regulated",
+          verificationStatus: "verified",
+          provenance: { origin: "human" },
+        },
+        NOW + 100,
+      );
+
+      const pubQuery = await fetch(`${gw.url}/v1/hive/memory/query`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ workspaceId: "privacy-ws", maxTrustTier: "public" }),
+      });
+      const pubQueryJson = (await pubQuery.json()) as {
+        summary: { potentialContradictionCount: number; contradictions?: unknown[] };
+      };
+      expect(pubQueryJson.summary.potentialContradictionCount).toBe(0);
+
+      // 3. Emit 60 broadcast signals and verify SSE catches up ALL >50 signals and honors Last-Event-ID > sinceSeq=0
+      for (let i = 1; i <= 60; i += 1) {
+        await gw.coordStore.emitSignal(
+          {
+            workspaceId: "catchup-ws",
+            kind: "contract_ready",
+            fromAgentId: "agent-producer",
+            summary: `Contract revision ${i}`,
+          },
+          NOW + i * 10,
+        );
+      }
+
+      const catchUpText = await new Promise<string>((resolve, reject) => {
+        const parsed = new URL(`${gw.url}/v1/hive/events?workspaceId=catchup-ws&sinceSeq=0`);
+        let buf = "";
+        const req = http.request(
+          {
+            hostname: parsed.hostname,
+            port: parsed.port,
+            path: `${parsed.pathname}${parsed.search}`,
+            method: "GET",
+            headers: { "last-event-id": "5" },
+          },
+          (res) => {
+            res.setEncoding("utf8");
+            res.on("data", (chunk: string) => {
+              buf += chunk;
+              if (buf.includes("event: hive_snapshot")) {
+                req.destroy();
+                resolve(buf);
+              }
+            });
+          },
+        );
+        req.on("error", () => {
+          if (buf.includes("event: hive_snapshot")) resolve(buf);
+          else reject(new Error("SSE catch-up closed early"));
+        });
+        req.end();
+      });
+
+      expect(catchUpText).not.toContain("Contract revision 5\n");
+      expect(catchUpText).not.toContain('"seq":5,');
+      expect(catchUpText).toContain("Contract revision 6");
+      expect(catchUpText).toContain("Contract revision 60");
     } finally {
       await gw.close();
     }

@@ -17,10 +17,20 @@ import type {
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
+const MAX_JSON_FILE_BYTES = 16 * 1024 * 1024; // 16 MiB safety bound for JSON state files
 const MAX_AUDIT_TAIL_BYTES = 512 * 1024; // 512 KiB bounded tail read
 const MAX_LEDGER_TAIL_BYTES = 1024 * 1024; // 1 MiB bounded tail read
 const MAX_LEDGER_LINE_CHARS = 256 * 1024; // a ledger entry is ~400 bytes
 const SAFE_RUN_ID_REGEX = /^[a-zA-Z0-9._-]{1,96}$/;
+const VALID_CUSTOM_PROVIDERS = new Set([
+  "openai",
+  "anthropic",
+  "google",
+  "openrouter",
+  "local",
+  "custom",
+]);
+const VALID_CUSTOM_FAMILIES = new Set(["openai", "anthropic", "google", "open_weights"]);
 
 function assertSafeRunId(runId: string): string {
   const trimmed = runId.trim();
@@ -196,14 +206,36 @@ export function writeJsonAtomic(filePath: string, data: unknown): void {
 
 export function readJsonIfExists<T>(filePath: string, fallback: T): T {
   assertNotSymlink(filePath);
+  const flags =
+    fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+  let fd: number;
   try {
-    const raw = fs.readFileSync(filePath, "utf8");
-    return JSON.parse(raw) as T;
+    fd = fs.openSync(filePath, flags);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") {
       return fallback;
     }
     throw err;
+  }
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) {
+      throw new Error(`Refusing to read non-regular JSON file: ${filePath}`);
+    }
+    if (st.size === 0) return fallback;
+    if (st.size > MAX_JSON_FILE_BYTES) {
+      throw new Error(`JSON state file exceeds ${MAX_JSON_FILE_BYTES} byte limit: ${filePath}`);
+    }
+    const buf = Buffer.alloc(st.size);
+    let offset = 0;
+    while (offset < st.size) {
+      const n = fs.readSync(fd, buf, offset, st.size - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    return JSON.parse(buf.subarray(0, offset).toString("utf8")) as T;
+  } finally {
+    fs.closeSync(fd);
   }
 }
 
@@ -268,7 +300,18 @@ export class HeadraceStore {
   }
 
   loadAuthState(): PersistedAuthState | null {
-    const raw = readJsonIfExists<PersistedAuthState | null>(this.authStatePath, null);
+    assertNotSymlink(this.homeDir);
+    assertNotSymlink(path.join(this.homeDir, "state"));
+    let raw: PersistedAuthState | null;
+    try {
+      raw = readJsonIfExists<PersistedAuthState | null>(this.authStatePath, null);
+    } catch (err) {
+      // Recover cleanly from truncated/corrupt JSON while still surfacing symlink/FIFO/permission faults.
+      if (err instanceof SyntaxError) {
+        return null;
+      }
+      throw err;
+    }
     if (
       !raw ||
       typeof raw !== "object" ||
@@ -285,6 +328,8 @@ export class HeadraceStore {
 
   saveAuthState(state: PersistedAuthState): void {
     this.initDirs();
+    assertNotSymlink(this.homeDir);
+    assertNotSymlink(path.join(this.homeDir, "state"));
     writeJsonAtomic(this.authStatePath, state);
   }
 
@@ -295,6 +340,7 @@ export class HeadraceStore {
   loadCustomModels(): CustomModelCatalogConfig {
     let raw: unknown;
     try {
+      assertNotSymlink(this.homeDir);
       raw = readJsonIfExists<unknown>(this.customModelsPath, null);
     } catch {
       return {};
@@ -317,7 +363,9 @@ export class HeadraceStore {
           typeof s.id === "string" &&
           typeof s.displayName === "string" &&
           typeof s.provider === "string" &&
+          VALID_CUSTOM_PROVIDERS.has(s.provider) &&
           typeof s.family === "string" &&
+          VALID_CUSTOM_FAMILIES.has(s.family) &&
           typeof s.contextWindow === "number" &&
           Number.isFinite(s.contextWindow) &&
           s.contextWindow > 0 &&

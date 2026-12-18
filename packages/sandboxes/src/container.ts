@@ -140,6 +140,13 @@ export function assertSafeBrokerSocketPath(rawSocketPath: string, headraceHome?:
   if (st.isSymbolicLink() || !st.isSocket()) {
     throw new Error(`Broker socket path must be a non-symlink Unix domain socket: ${resolved}`);
   }
+  if (
+    process.platform !== "win32" &&
+    typeof process.getuid === "function" &&
+    st.uid !== process.getuid()
+  ) {
+    throw new Error(`Broker socket '${resolved}' must be owned by the current user.`);
+  }
   const real = fs.realpathSync.native(resolved);
   if (real.includes(":") || real.includes("\0")) {
     throw new Error(`Refusing broker socket path containing ':' or NUL characters: ${real}`);
@@ -154,18 +161,40 @@ export function assertSafeBrokerSocketPath(rawSocketPath: string, headraceHome?:
       );
     }
   }
-  // Only allow sockets inside Headrace's own private run directory ($HEADRACE_HOME/run) so
-  // arbitrary host sockets (/var/run/docker.sock, $SSH_AUTH_SOCK, gpg-agent) can never be mounted.
-  const allowedRunDir = realpathOrResolved(path.join(resolveHeadraceHome(headraceHome), "run"));
-  const normAllowed = normalizeForComparison(allowedRunDir);
-  const normReal = normalizeForComparison(real);
-  const prefix = normAllowed.endsWith(path.sep) ? normAllowed : `${normAllowed}${path.sep}`;
-  if (!normReal.startsWith(prefix)) {
+  // Verify $HEADRACE_HOME and $HEADRACE_HOME/run are non-symlink directories and require
+  // the socket to reside directly inside $HEADRACE_HOME/run (blocking arbitrary host sockets
+  // like /var/run/docker.sock or $SSH_AUTH_SOCK and symlinked home/run redirections).
+  const homeResolved = resolveHeadraceHome(headraceHome);
+  const homeStat = fs.lstatSync(homeResolved);
+  if (homeStat.isSymbolicLink() || !homeStat.isDirectory()) {
+    throw new Error(`Headrace home directory must be a non-symlink directory: ${homeResolved}`);
+  }
+  const runDirPath = path.join(homeResolved, "run");
+  let runDirStat: fs.Stats;
+  try {
+    runDirStat = fs.lstatSync(runDirPath);
+  } catch {
+    throw new Error(
+      `Refusing to mount Unix socket outside Headrace run directory (${runDirPath}): ${real}`,
+    );
+  }
+  if (runDirStat.isSymbolicLink() || !runDirStat.isDirectory()) {
+    throw new Error(`Headrace run directory must be a non-symlink directory: ${runDirPath}`);
+  }
+  const allowedRunDir = fs.realpathSync.native(runDirPath);
+  if (normalizeForComparison(parentReal) !== normalizeForComparison(allowedRunDir)) {
     throw new Error(
       `Refusing to mount Unix socket outside Headrace run directory (${allowedRunDir}): ${real}`,
     );
   }
   return real;
+}
+
+function scrubSandboxToken(text: string, token: string | undefined): string {
+  if (!text || !token) return text;
+  const cleanTok = token.trim();
+  if (!cleanTok) return text;
+  return text.split(cleanTok).join("[REDACTED_BROKER_TOKEN]");
 }
 
 function redactCommandSecrets(argv: string[]): string[] {
@@ -245,13 +274,15 @@ export function buildContainerArgs(options: ContainerRunOptions, containerName?:
     if (!token || /[\r\n\0]/.test(token)) {
       throw new Error("Invalid brokerProxy.sandboxToken.");
     }
+    // Pass key-only `-e HEADRACE_BROKER_TOKEN` so the secret is inherited from the spawned
+    // runtime's private environment rather than exposed in host `ps` command-line argv.
     args.push(
       "-v",
       `${sockReal}:/run/headrace/broker.sock:rw`,
       "-e",
       "HEADRACE_BROKER_SOCKET=/run/headrace/broker.sock",
       "-e",
-      `HEADRACE_BROKER_TOKEN=${token}`,
+      "HEADRACE_BROKER_TOKEN",
     );
   }
 
@@ -410,6 +441,10 @@ export async function runContainerVerification(
   let stderr = "";
   let verdict: VerificationVerdict = "infra_error";
 
+  const containerRunEnv: NodeJS.ProcessEnv = options.brokerProxy
+    ? { ...runtimeEnv, HEADRACE_BROKER_TOKEN: options.brokerProxy.sandboxToken.trim() }
+    : runtimeEnv;
+
   const remainingMs = timeoutMs - (Date.now() - startedAt);
   if (options.signal?.aborted) {
     verdict = "infra_error";
@@ -420,7 +455,7 @@ export async function runContainerVerification(
       const proc = await spawnCliProcess({
         binary,
         args,
-        env: runtimeEnv,
+        env: containerRunEnv,
         timeoutMs: remainingMs,
         signal: options.signal,
       });
@@ -465,6 +500,8 @@ export async function runContainerVerification(
     }
   }
 
+  const safeStdout = scrubSandboxToken(stdout, options.brokerProxy?.sandboxToken);
+  const safeStderr = scrubSandboxToken(stderr, options.brokerProxy?.sandboxToken);
   const durationMs = Date.now() - startedAt;
   const pack = writeEvidencePack({
     headraceHome: options.headraceHome,
@@ -475,16 +512,16 @@ export async function runContainerVerification(
     exitCode,
     durationMs,
     command: redactCommandSecrets([binary, ...args]),
-    stdout,
-    stderr,
+    stdout: safeStdout,
+    stderr: safeStderr,
   });
 
   return {
     verdict,
     exitCode,
     durationMs,
-    stdout,
-    stderr,
+    stdout: safeStdout,
+    stderr: safeStderr,
     ...pack,
   };
 }
@@ -498,13 +535,15 @@ export async function runContainerWithBroker(
   containerOptions: Omit<ContainerRunOptions, "brokerProxy">,
   brokerOptions: SandboxBrokerProxyOptions,
 ): Promise<SandboxExecutionResult & { brokerRequestsUsed: number }> {
+  const resolvedHome = brokerOptions.headraceHome ?? containerOptions.headraceHome;
   const broker = await startSandboxBrokerProxy({
     ...brokerOptions,
-    headraceHome: brokerOptions.headraceHome ?? containerOptions.headraceHome,
+    headraceHome: resolvedHome,
   });
   try {
     const result = await runContainerVerification({
       ...containerOptions,
+      headraceHome: resolvedHome,
       brokerProxy: {
         socketPath: broker.socketPath,
         sandboxToken: broker.sandboxToken,

@@ -151,17 +151,22 @@ When an agent stalls on a 5-hour burst limit (`429`), weekly quota cap, or expir
   - `headrace hive handoff [--session <sessionId>] [--goal "<goal>"] [--budget <tokens>] [--record] [--json]`
   - `headrace hive consolidate [--mode auto|local|spillover] [--dry-run] [--allow-payg] [--json]`
   - `headrace hive claim --agent <id> --paths <p1,p2> --intent "<msg>" [--mode exclusive_write|shared_read] [--ttl-sec <n>] [--json]`
-  - `headrace hive release <leaseId> [--agent <id>] [--force] [--json]`
-  - `headrace hive leases [--workspace <id>] [--json]`
-  - `headrace hive signal --kind <kind> --agent <from> --summary "<msg>" [--to <agent>] [--files <f1,f2>] [--json]`
-  - `headrace hive poll [--agent <id>] [--role <role>] [--files <f1,f2>] [--since <seq>] [--trust <tier>] [--json]`
-- **MCP (`POST /mcp`)**:
+  - `headrace hive release <leaseId> --agent <id> [--force] [--json]`
+  - `headrace hive leases [--workspace <id>] [--trust <tier>] [--include-quarantined] [--json]`
+  - `headrace hive signal --kind <kind> --agent <from> --summary "<msg>" [--to <agent>] [--to-role <role>] [--files <f1,f2>] [--ref-record <id>] [--json]`
+  - `headrace hive poll [--agent <id>] [--role <role>] [--files <f1,f2>] [--since <seq>] [--limit <n>] [--trust <tier>] [--json]`
+- **MCP (`POST /mcp` — 15 total tools; 10 Hive + trajectory tools)**:
   - `headrace_memory_query`
   - `headrace_blackboard_post`
   - `headrace_blackboard_read`
   - `headrace_handoff_capsule`
   - `headrace_memory_consolidate`
-- **Gateway REST API**:
+  - `headrace_routing_trajectories`
+  - `headrace_hive_claim`
+  - `headrace_hive_release`
+  - `headrace_hive_signal`
+  - `headrace_hive_poll`
+- **Gateway REST & SSE API**:
   - `GET /api/hive/status`
   - `GET` / `POST /v1/hive/blackboard`
   - `POST /v1/hive/blackboard/promote`
@@ -169,6 +174,12 @@ When an agent stalls on a 5-hour burst limit (`429`), weekly quota cap, or expir
   - `GET` / `POST /v1/hive/memory/query`
   - `POST /v1/hive/handoff`
   - `POST /v1/hive/consolidate`
+  - `GET /v1/hive/leases`, `POST /v1/hive/leases/claim`, `POST /v1/hive/leases/renew`, `POST /v1/hive/leases/release`
+  - `GET` / `POST /v1/hive/signals`
+  - `GET /v1/hive/events` (zero-token SSE delta hub with `Last-Event-ID` catch-up and per-subscriber trust/ZDR/quarantine filtering)
 - **Scoped Unix-Socket Sandbox Broker Proxy (`startSandboxBrokerProxy`)**:
-  - `POST /v1/hive/query` (trust-clamped, account-ID scrubbed, adversarially isolated)
+  - `POST /v1/hive/query` (trust-clamped, ZDR-enforced, account-ID scrubbed with recomputed `contentHash`, adversarially isolated)
   - `POST /v1/hive/post` (unconditionally quarantined on `blackboard`)
+  - `POST /v1/hive/leases/claim` & `POST /v1/hive/leases/release` (unconditionally quarantined & partitioned from host leases; returns `403` under adversarial isolation)
+  - `POST /v1/hive/signals/poll` (trust/ZDR-filtered, account-ID scrubbed; returns empty under adversarial isolation)
+  - `POST /v1/hive/signals/emit` (unconditionally quarantined)

@@ -10,6 +10,7 @@ import type {
 } from "./types.js";
 
 const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
 const MIN_SAMPLE_SPAN_MS = 60_000; // 1 minute minimum span for reliable slope
 const DEDUPE_INTERVAL_MS = 10_000;
 const MAX_SAMPLES_PER_WINDOW = 48;
@@ -23,6 +24,14 @@ const VALID_WINDOW_KINDS = new Set<QuotaWindowKind>([
   "monthly",
   "credits",
 ]);
+
+const DEFAULT_DURATION_BY_KIND: Record<QuotaWindowKind, number> = {
+  burst_5h: 5 * HOUR_MS,
+  daily: DAY_MS,
+  weekly: 7 * DAY_MS,
+  monthly: 30 * DAY_MS,
+  credits: 30 * DAY_MS,
+};
 
 function clamp01(value: number): number {
   if (!Number.isFinite(value)) return 0;
@@ -40,49 +49,94 @@ function halfLifeMsForWindow(kind: QuotaWindowKind): number {
   }
 }
 
+function isUnsafeKey(key: string): boolean {
+  return key === "__proto__" || key === "constructor" || key === "prototype";
+}
+
 /**
  * Pure trajectory forecaster for a single quota window given its current state
- * and recent bounded quota samples.
+ * and recent bounded quota samples. Never fabricates a synthetic `nowMs` point,
+ * preventing false 2-sample triggers or burn-rate dilution between periodic probes.
  */
 export function forecastWindowTrajectory(
   window: QuotaWindow,
   samples: readonly QuotaTrajectorySample[],
   nowMs = Date.now(),
+  capturedAtMs?: number,
 ): WindowTrajectoryForecast {
-  const remaining = clamp01(window.remainingFraction);
+  const durationMs =
+    Number.isFinite(window.windowDurationMs) && window.windowDurationMs > 0
+      ? window.windowDurationMs
+      : DEFAULT_DURATION_BY_KIND[window.kind];
   const resetMs = Date.parse(window.resetsAt);
-  const durationMs = Math.max(1, window.windowDurationMs);
+
+  // If the quota cycle already rolled over, match `computeWindowUrgency` / `computeBurstHeadroomScore`
+  // by treating the window as freshly reset and idle (never discounting headroom with stale velocity).
+  if (Number.isFinite(resetMs) && resetMs <= nowMs) {
+    return {
+      kind: window.kind,
+      sampleCount: 1,
+      burnRateFractionPerHour: 0,
+      projectedRemainingAtReset: 1,
+      projectedExhaustionMs: null,
+      trajectoryState: "idle",
+    };
+  }
+
+  const remaining = clamp01(window.remainingFraction);
   const timeToResetMs = Number.isFinite(resetMs) ? Math.max(0, resetMs - nowMs) : durationMs;
   const timeToResetHours = timeToResetMs / HOUR_MS;
   const timeRemainingFraction = clamp01(timeToResetMs / durationMs);
 
-  // Merge current observation into sorted view without mutating caller array.
-  const ordered = [...samples]
-    .filter(
-      (s) =>
-        Number.isFinite(s.timestampMs) &&
-        Number.isFinite(s.remainingFraction) &&
-        s.timestampMs <= nowMs + 60_000,
-    )
+  // Retain only samples belonging to the active cycle (matching resetsAt within tolerance).
+  const ordered = samples
+    .filter((s) => {
+      if (
+        !Number.isFinite(s.timestampMs) ||
+        !Number.isFinite(s.remainingFraction) ||
+        s.timestampMs > nowMs + 60_000
+      ) {
+        return false;
+      }
+      if (Number.isFinite(resetMs)) {
+        const sResetMs = Date.parse(s.resetsAt);
+        if (Number.isFinite(sResetMs) && Math.abs(sResetMs - resetMs) > RESET_SHIFT_THRESHOLD_MS) {
+          return false;
+        }
+      }
+      return true;
+    })
     .sort((a, b) => a.timestampMs - b.timestampMs);
 
-  const last = ordered[ordered.length - 1];
-  if (
-    !last ||
-    nowMs > last.timestampMs + DEDUPE_INTERVAL_MS ||
-    Math.abs(last.remainingFraction - remaining) > 1e-4
-  ) {
-    ordered.push({
-      timestampMs: nowMs,
-      remainingFraction: remaining,
-      resetsAt: window.resetsAt,
-    });
+  // Incorporate current snapshot using its real `capturedAtMs` (if provided and distinct) without
+  // fabricating a fake sample at `nowMs`.
+  const obsTs =
+    capturedAtMs !== undefined && Number.isFinite(capturedAtMs) && capturedAtMs <= nowMs + 60_000
+      ? capturedAtMs
+      : ordered.length === 0
+        ? nowMs
+        : undefined;
+  if (obsTs !== undefined) {
+    const last = ordered[ordered.length - 1];
+    if (
+      !last ||
+      (obsTs >= last.timestampMs &&
+        (obsTs - last.timestampMs > DEDUPE_INTERVAL_MS ||
+          Math.abs(last.remainingFraction - remaining) > 1e-4))
+    ) {
+      ordered.push({
+        timestampMs: obsTs,
+        remainingFraction: remaining,
+        resetsAt: window.resetsAt,
+      });
+      ordered.sort((a, b) => a.timestampMs - b.timestampMs);
+    }
   }
 
   if (remaining <= 0.005) {
     return {
       kind: window.kind,
-      sampleCount: ordered.length,
+      sampleCount: Math.max(1, ordered.length),
       burnRateFractionPerHour: 0,
       projectedRemainingAtReset: 0,
       projectedExhaustionMs: 0,
@@ -110,8 +164,6 @@ export function forecastWindowTrajectory(
         const segRate = Math.min(1, deltaBurn / dtHours);
         const midTime = (prev.timestampMs + curr.timestampMs) / 2;
         const ageMs = Math.max(0, nowMs - midTime);
-        // Weight each interval by duration (capped to prevent one stale gap from dominating)
-        // times exponential recency decay so recent burst acceleration dominates quickly.
         const durationWeight = Math.min(dtHours, 6);
         const recencyWeight = Math.exp((-Math.LN2 * ageMs) / halfLifeMs);
         const weight = Math.max(1e-4, durationWeight * recencyWeight);
@@ -148,7 +200,7 @@ export function forecastWindowTrajectory(
 
   return {
     kind: window.kind,
-    sampleCount: ordered.length,
+    sampleCount: Math.max(1, ordered.length),
     burnRateFractionPerHour: Number(burnRateFractionPerHour.toFixed(6)),
     projectedRemainingAtReset: Number(projectedRemainingAtReset.toFixed(4)),
     projectedExhaustionMs,
@@ -157,15 +209,35 @@ export function forecastWindowTrajectory(
 }
 
 /**
+ * Merges two persisted per-account trajectory histories per `(accountId, windowKind)`,
+ * deduplicating by timestamp and retaining only samples from the newest reset cycle.
+ */
+export function mergeTrajectoryHistories(
+  existing:
+    | Record<string, Partial<Record<QuotaWindowKind, QuotaTrajectorySample[]>>>
+    | undefined
+    | null,
+  incoming:
+    | Record<string, Partial<Record<QuotaWindowKind, QuotaTrajectorySample[]>>>
+    | undefined
+    | null,
+): Record<string, Partial<Record<QuotaWindowKind, QuotaTrajectorySample[]>>> {
+  const merged = new QuotaTrajectoryTracker();
+  merged.hydrateHistory(existing);
+  merged.mergeFromHistory(incoming);
+  return merged.exportHistory();
+}
+
+/**
  * Bounded per-account quota trajectory tracker. Records quota snapshots over time,
- * automatically resets window history on cycle rollovers, and computes burn-velocity
- * forecasts for spillover-aware routing.
+ * safely rejects out-of-order snapshots before rollover detection, resets window history
+ * on cycle rollovers, and computes burn-velocity forecasts for spillover-aware routing.
  */
 export class QuotaTrajectoryTracker {
   private readonly history = new Map<string, Map<QuotaWindowKind, QuotaTrajectorySample[]>>();
 
   recordSnapshot(accountId: string, quota: QuotaSnapshot, nowMs = Date.now()): void {
-    if (!accountId || !quota || !Array.isArray(quota.windows)) return;
+    if (!accountId || isUnsafeKey(accountId) || !quota || !Array.isArray(quota.windows)) return;
     const capturedMs = Date.parse(quota.capturedAt);
     const sampleTimeMs = Number.isFinite(capturedMs) ? capturedMs : nowMs;
 
@@ -182,6 +254,11 @@ export class QuotaTrajectoryTracker {
       const prev = samples[samples.length - 1];
 
       if (prev) {
+        // Reject out-of-order older snapshots FIRST so concurrent completions never trigger
+        // a false upward-jump rollover reset.
+        if (sampleTimeMs < prev.timestampMs) {
+          continue;
+        }
         const prevResetMs = Date.parse(prev.resetsAt);
         const nextResetMs = Date.parse(w.resetsAt);
         const resetRolledForward =
@@ -191,11 +268,7 @@ export class QuotaTrajectoryTracker {
         const quotaJumpedUp = rem > prev.remainingFraction + RESET_JUMP_THRESHOLD;
 
         if (resetRolledForward || quotaJumpedUp) {
-          // New quota cycle started; discard stale samples from the previous cycle.
           samples.length = 0;
-        } else if (sampleTimeMs < prev.timestampMs) {
-          // Out-of-order stale snapshot; ignore so history remains monotonic.
-          continue;
         } else if (
           sampleTimeMs - prev.timestampMs < DEDUPE_INTERVAL_MS &&
           Math.abs(prev.remainingFraction - rem) < 1e-4
@@ -222,12 +295,22 @@ export class QuotaTrajectoryTracker {
     }
   }
 
+  clearAccount(accountId: string): void {
+    this.history.delete(accountId);
+  }
+
   forecastAccount(account: AccountRecord, nowMs = Date.now()): AccountTrajectoryForecast {
     const byWindow = this.history.get(account.id);
+    const capturedMs = Date.parse(account.quota.capturedAt);
     const windows: Partial<Record<QuotaWindowKind, WindowTrajectoryForecast>> = {};
     for (const w of account.quota.windows) {
       const samples = byWindow?.get(w.kind) ?? [];
-      windows[w.kind] = forecastWindowTrajectory(w, samples, nowMs);
+      windows[w.kind] = forecastWindowTrajectory(
+        w,
+        samples,
+        nowMs,
+        Number.isFinite(capturedMs) ? capturedMs : undefined,
+      );
     }
     return {
       accountId: account.id,
@@ -242,21 +325,29 @@ export class QuotaTrajectoryTracker {
   ): Record<string, AccountTrajectoryForecast> {
     const out: Record<string, AccountTrajectoryForecast> = Object.create(null);
     for (const account of accounts) {
+      if (isUnsafeKey(account.id)) continue;
       out[account.id] = this.forecastAccount(account, nowMs);
     }
     return out;
   }
 
   exportHistory(): Record<string, Partial<Record<QuotaWindowKind, QuotaTrajectorySample[]>>> {
-    const out: Record<string, Partial<Record<QuotaWindowKind, QuotaTrajectorySample[]>>> = {};
+    const out: Record<
+      string,
+      Partial<Record<QuotaWindowKind, QuotaTrajectorySample[]>>
+    > = Object.create(null);
     for (const [accountId, byWindow] of this.history.entries()) {
-      const windows: Partial<Record<QuotaWindowKind, QuotaTrajectorySample[]>> = {};
+      if (isUnsafeKey(accountId)) continue;
+      const windows: Partial<Record<QuotaWindowKind, QuotaTrajectorySample[]>> =
+        Object.create(null);
+      let count = 0;
       for (const [kind, samples] of byWindow.entries()) {
         if (samples.length > 0) {
           windows[kind] = samples.slice(-MAX_SAMPLES_PER_WINDOW).map((s) => ({ ...s }));
+          count += 1;
         }
       }
-      if (Object.keys(windows).length > 0) {
+      if (count > 0) {
         out[accountId] = windows;
       }
     }
@@ -269,11 +360,19 @@ export class QuotaTrajectoryTracker {
       | undefined
       | null,
   ): void {
+    this.mergeFromHistory(raw, true);
+  }
+
+  mergeFromHistory(
+    raw:
+      | Record<string, Partial<Record<QuotaWindowKind, QuotaTrajectorySample[]>>>
+      | undefined
+      | null,
+    replaceExisting = false,
+  ): void {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
     for (const accountId of Object.keys(raw)) {
-      if (accountId === "__proto__" || accountId === "constructor" || accountId === "prototype") {
-        continue;
-      }
+      if (isUnsafeKey(accountId)) continue;
       const winMap = raw[accountId];
       if (!winMap || typeof winMap !== "object" || Array.isArray(winMap)) continue;
       let byWindow = this.history.get(accountId);
@@ -286,7 +385,8 @@ export class QuotaTrajectoryTracker {
         const kind = kindKey as QuotaWindowKind;
         const arr = winMap[kind];
         if (!Array.isArray(arr)) continue;
-        const cleaned = arr
+        const existing = replaceExisting ? [] : (byWindow.get(kind) ?? []);
+        const combined = [...existing, ...arr]
           .filter((s): s is QuotaTrajectorySample =>
             Boolean(
               s &&
@@ -303,10 +403,33 @@ export class QuotaTrajectoryTracker {
             remainingFraction: clamp01(s.remainingFraction),
             resetsAt: s.resetsAt,
           }))
-          .sort((a, b) => a.timestampMs - b.timestampMs)
-          .slice(-MAX_SAMPLES_PER_WINDOW);
-        if (cleaned.length > 0) {
-          byWindow.set(kind, cleaned);
+          .sort((a, b) => a.timestampMs - b.timestampMs);
+
+        // Replay sequentially to preserve cycle rollovers and deduplicate identical samples.
+        const replayed: QuotaTrajectorySample[] = [];
+        for (const s of combined) {
+          const prev = replayed[replayed.length - 1];
+          if (prev) {
+            const prevReset = Date.parse(prev.resetsAt);
+            const nextReset = Date.parse(s.resetsAt);
+            const rolled =
+              Number.isFinite(prevReset) &&
+              Number.isFinite(nextReset) &&
+              nextReset - prevReset > RESET_SHIFT_THRESHOLD_MS;
+            const jumped = s.remainingFraction > prev.remainingFraction + RESET_JUMP_THRESHOLD;
+            if (rolled || jumped) {
+              replayed.length = 0;
+            } else if (
+              s.timestampMs - prev.timestampMs < DEDUPE_INTERVAL_MS &&
+              Math.abs(prev.remainingFraction - s.remainingFraction) < 1e-4
+            ) {
+              continue;
+            }
+          }
+          replayed.push(s);
+        }
+        if (replayed.length > 0) {
+          byWindow.set(kind, replayed.slice(-MAX_SAMPLES_PER_WINDOW));
         }
       }
     }

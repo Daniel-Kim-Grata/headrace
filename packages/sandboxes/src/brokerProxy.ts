@@ -34,6 +34,7 @@ import {
   assertSafeRecordId,
   assertSafeWorkspaceId,
   buildSpilloverLedgerEntry,
+  computeHiveContentHash,
   effectiveHealthState,
   isIsolatedFromAdversarialReview,
   redactPotentialSecrets,
@@ -141,32 +142,101 @@ function createSandboxAccountScrubber(accounts: AccountRecord[]): {
     return out;
   };
 
-  const scrubRecord = (record: HiveRecord): HiveRecord => ({
-    ...record,
-    title: scrubText(record.title) ?? record.title,
-    summary: scrubText(record.summary) ?? record.summary,
-    details: scrubText(record.details),
-    staleReason: scrubText(record.staleReason),
-    tags: record.tags.map((tag) => scrubText(tag) ?? tag).filter((tag) => !tag.includes("[•••]")),
-    provenance: {
-      origin: record.provenance.origin,
-      stageId: record.provenance.stageId,
-      commitSha: record.provenance.commitSha,
-      evidencePackId: record.provenance.evidencePackId,
-    },
-  });
+  const scrubRecord = (record: HiveRecord): HiveRecord => {
+    const title = scrubText(record.title) ?? record.title;
+    const summary = scrubText(record.summary) ?? record.summary;
+    const details = scrubText(record.details);
+    const staleReason = scrubText(record.staleReason);
+    const tags = record.tags
+      .map((tag) => scrubText(tag) ?? tag)
+      .filter((tag) => !tag.includes("[•••]"));
+    return {
+      schemaVersion: record.schemaVersion,
+      id: record.id,
+      workspaceId: record.workspaceId,
+      repoId: record.repoId,
+      scope: record.scope,
+      kind: record.kind,
+      title,
+      summary,
+      ...(details !== undefined ? { details } : {}),
+      relatedFiles: [...record.relatedFiles],
+      tags,
+      trustTier: record.trustTier,
+      ...(record.requireZeroDataRetention ? { requireZeroDataRetention: true } : {}),
+      verificationStatus: record.verificationStatus,
+      status: record.status,
+      staleness: record.staleness,
+      ...(staleReason !== undefined ? { staleReason } : {}),
+      // Recompute contentHash over scrubbed text so original pre-scrubbed hashes cannot
+      // act as an offline dictionary oracle for pooled account IDs/labels.
+      contentHash: computeHiveContentHash({
+        kind: record.kind,
+        title,
+        summary,
+        relatedFiles: record.relatedFiles,
+      }),
+      confirmations: record.confirmations,
+      ...(record.supersedesId ? { supersedesId: record.supersedesId } : {}),
+      ...(record.supersedesIds ? { supersedesIds: [...record.supersedesIds] } : {}),
+      ...(record.supersededById ? { supersededById: record.supersededById } : {}),
+      createdAt: record.createdAt,
+      updatedAt: record.updatedAt,
+      ...(record.expiresAt ? { expiresAt: record.expiresAt } : {}),
+      provenance: {
+        origin: record.provenance.origin,
+        stageId: scrubText(record.provenance.stageId),
+        commitSha: record.provenance.commitSha,
+        evidencePackId: record.provenance.evidencePackId,
+      },
+    };
+  };
 
   const scrubSignal = (signal: HiveSignal): HiveSignal => ({
-    ...signal,
+    seq: signal.seq,
+    signalId: signal.signalId,
+    workspaceId: signal.workspaceId,
+    kind: signal.kind,
+    origin: signal.origin,
+    quarantined: signal.quarantined,
     fromAgentId: scrubText(signal.fromAgentId) ?? signal.fromAgentId,
+    ...(signal.fromRole ? { fromRole: scrubText(signal.fromRole) ?? signal.fromRole } : {}),
+    ...(signal.fromModelFamily ? { fromModelFamily: signal.fromModelFamily } : {}),
+    ...(signal.runId ? { runId: scrubText(signal.runId) ?? signal.runId } : {}),
+    ...(signal.stageId ? { stageId: scrubText(signal.stageId) ?? signal.stageId } : {}),
+    ...(signal.toAgentId ? { toAgentId: scrubText(signal.toAgentId) ?? signal.toAgentId } : {}),
+    ...(signal.toRole ? { toRole: scrubText(signal.toRole) ?? signal.toRole } : {}),
+    scopeFiles: [...signal.scopeFiles],
     summary: scrubText(signal.summary) ?? signal.summary,
+    ...(signal.refRecordId ? { refRecordId: signal.refRecordId } : {}),
+    ...(signal.refLeaseId ? { refLeaseId: signal.refLeaseId } : {}),
+    trustTier: signal.trustTier,
+    ...(signal.requireZeroDataRetention ? { requireZeroDataRetention: true } : {}),
+    createdAt: signal.createdAt,
+    expiresAt: signal.expiresAt,
   });
 
   const scrubLease = (lease: HiveScopeLease): HiveScopeLease => ({
-    ...lease,
+    leaseId: lease.leaseId,
+    workspaceId: lease.workspaceId,
+    origin: lease.origin,
+    quarantined: lease.quarantined,
+    trustTier: lease.trustTier,
+    ...(lease.requireZeroDataRetention ? { requireZeroDataRetention: true } : {}),
     agentId: scrubText(lease.agentId) ?? lease.agentId,
+    ...(lease.role ? { role: scrubText(lease.role) ?? lease.role } : {}),
+    ...(lease.runId ? { runId: scrubText(lease.runId) ?? lease.runId } : {}),
+    ...(lease.stageId ? { stageId: scrubText(lease.stageId) ?? lease.stageId } : {}),
+    ...(lease.modelFamily ? { modelFamily: lease.modelFamily } : {}),
+    mode: lease.mode,
+    scopePaths: [...lease.scopePaths],
     intent: scrubText(lease.intent) ?? lease.intent,
-    expectedDeliverable: scrubText(lease.expectedDeliverable),
+    ...(lease.expectedDeliverable
+      ? { expectedDeliverable: scrubText(lease.expectedDeliverable) ?? lease.expectedDeliverable }
+      : {}),
+    createdAt: lease.createdAt,
+    updatedAt: lease.updatedAt,
+    expiresAt: lease.expiresAt,
   });
 
   return { scrubText, scrubRecord, scrubSignal, scrubLease };
@@ -585,6 +655,21 @@ export async function startSandboxBrokerProxy(
           const doneNow = nowFn();
           if (result.ok) {
             authBroker.recordSuccess(account, doneNow);
+            if (result.response.updatedQuota) {
+              const candMs = Date.parse(result.response.updatedQuota.capturedAt);
+              const currMs = Date.parse(account.quota.capturedAt);
+              if (!Number.isFinite(currMs) || (Number.isFinite(candMs) && candMs >= currMs)) {
+                account.quota = {
+                  ...result.response.updatedQuota,
+                  windows: result.response.updatedQuota.windows.map((w) => ({ ...w })),
+                };
+              }
+              options.trajectoryTracker?.recordSnapshot(
+                account.id,
+                result.response.updatedQuota,
+                doneNow,
+              );
+            }
             if (options.store) {
               try {
                 options.store.appendLedgerEntry(
@@ -695,10 +780,14 @@ export async function startSandboxBrokerProxy(
           query,
           focusFiles,
           maxTrustTier: effectiveMaxTier,
+          allowZeroDataRetention: requireZeroDataRetention,
           includeStale: body.includeStale !== false,
           includeQuarantined: false,
           filter: (rec) => {
-            if (rec.requireZeroDataRetention && !requireZeroDataRetention) {
+            if (
+              (rec.requireZeroDataRetention || rec.trustTier === "regulated") &&
+              !requireZeroDataRetention
+            ) {
               return false;
             }
             if (iso) {
@@ -827,6 +916,16 @@ export async function startSandboxBrokerProxy(
         method === "POST" &&
         pathname === "/v1/hive/leases/claim"
       ) {
+        // Adversarial reviewers cannot claim or probe peer leases.
+        if (options.adversarialIsolation) {
+          sendJson(res, 403, {
+            error: {
+              type: "adversarial_isolation_forbidden",
+              message: "Scope lease coordination is disabled during adversarial review.",
+            },
+          });
+          return;
+        }
         if (hiveRequestsUsed >= maxHiveRequests) {
           sendJson(res, 429, {
             error: {
@@ -862,9 +961,14 @@ export async function startSandboxBrokerProxy(
         const ttlMs =
           typeof body.ttlMs === "number" && Number.isFinite(body.ttlMs) ? body.ttlMs : undefined;
 
+        // Sandbox leases are unconditionally quarantined and bound to the sandbox trust/ZDR ceiling.
         const claim = await coordinationStore.claimLease(
           {
             workspaceId: hiveWorkspaceId,
+            origin: "sandbox",
+            quarantined: true,
+            trustTier,
+            requireZeroDataRetention,
             agentId: sandboxAgentId,
             mode: rawMode as HiveLeaseMode,
             scopePaths,
@@ -874,7 +978,7 @@ export async function startSandboxBrokerProxy(
           },
           nowFn(),
         );
-        const { scrubText } = createSandboxAccountScrubber(options.accounts);
+        const { scrubText, scrubLease } = createSandboxAccountScrubber(options.accounts);
         const safeConflicts = claim.conflicts.map((c) => ({
           ...c,
           ownerAgentId: scrubText(c.ownerAgentId) ?? c.ownerAgentId,
@@ -883,7 +987,7 @@ export async function startSandboxBrokerProxy(
         sendJson(res, claim.granted ? (claim.renewed ? 200 : 201) : 409, {
           granted: claim.granted,
           renewed: claim.renewed,
-          lease: claim.lease,
+          lease: claim.lease ? scrubLease(claim.lease) : null,
           conflicts: safeConflicts,
         });
         return;
@@ -895,6 +999,15 @@ export async function startSandboxBrokerProxy(
         method === "POST" &&
         pathname === "/v1/hive/leases/release"
       ) {
+        if (options.adversarialIsolation) {
+          sendJson(res, 403, {
+            error: {
+              type: "adversarial_isolation_forbidden",
+              message: "Scope lease coordination is disabled during adversarial review.",
+            },
+          });
+          return;
+        }
         if (hiveRequestsUsed >= maxHiveRequests) {
           sendJson(res, 429, {
             error: {
@@ -927,6 +1040,7 @@ export async function startSandboxBrokerProxy(
           workspaceId: hiveWorkspaceId,
           leaseId,
           agentId: sandboxAgentId,
+          origin: "sandbox",
           force: false,
           nowMs: nowFn(),
         });
@@ -1080,8 +1194,10 @@ export async function startSandboxBrokerProxy(
           : 500;
       if (err instanceof HiveValidationError) code = 400;
       else if (err instanceof HiveNotFoundError) code = 404;
-      const msg =
+      const { scrubText } = createSandboxAccountScrubber(options.accounts);
+      const rawMsg =
         code < 500 && err instanceof Error ? err.message : "Sandbox broker internal error.";
+      const msg = code < 500 ? (scrubText(rawMsg) ?? rawMsg) : rawMsg;
       sendJson(res, code, { error: msg });
     }
   });

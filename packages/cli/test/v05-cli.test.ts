@@ -140,5 +140,85 @@ describe("@headrace/cli v0.5.0 auth health, trajectories, and hive coordination 
     ]);
     expect(rel.code).toBe(0);
     expect((JSON.parse(rel.out) as { released: boolean }).released).toBe(true);
+
+    // Release without --agent or --force fails cleanly
+    const badRel = await execCli([
+      "hive",
+      "release",
+      claim1Json.lease.leaseId,
+      "--home",
+      home,
+      "--workspace",
+      "cli-ws",
+    ]);
+    expect(badRel.code).toBe(1);
+
+    // Signal without --kind fails cleanly
+    const badSig = await execCli([
+      "hive",
+      "signal",
+      "--home",
+      home,
+      "--workspace",
+      "cli-ws",
+      "--agent",
+      "agent-a",
+      "--summary",
+      "Missing kind",
+    ]);
+    expect(badSig.code).toBe(1);
+
+    // Strict integer validation rejects empty/non-numeric --since and --ttl-sec
+    const badSince = await execCli([
+      "hive",
+      "poll",
+      "--home",
+      home,
+      "--workspace",
+      "cli-ws",
+      "--since",
+      "",
+    ]);
+    expect(badSince.code).toBe(1);
+
+    // hive post --links wires linkedRecordIds
+    const p1 = await execCli([
+      "hive",
+      "post",
+      "--home",
+      home,
+      "--workspace",
+      "cli-ws",
+      "--kind",
+      "fact",
+      "--title",
+      "Base contract",
+      "--summary",
+      "Base summary",
+      "--json",
+    ]);
+    expect(p1.code).toBe(0);
+    const p1Id = (JSON.parse(p1.out) as { record: { id: string } }).record.id;
+    const p2 = await execCli([
+      "hive",
+      "post",
+      "--home",
+      home,
+      "--workspace",
+      "cli-ws",
+      "--kind",
+      "fact",
+      "--title",
+      "Linked follow-up",
+      "--summary",
+      "Follow-up summary",
+      "--links",
+      p1Id,
+      "--json",
+    ]);
+    expect(p2.code).toBe(0);
+    expect(
+      (JSON.parse(p2.out) as { record: { linkedRecordIds?: string[] } }).record.linkedRecordIds,
+    ).toEqual([p1Id]);
   });
 });

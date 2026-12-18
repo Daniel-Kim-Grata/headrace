@@ -53,6 +53,8 @@ export interface ConsolidateHiveOptions {
   allowPayg?: boolean;
   /** Enforce zero-data-retention accounts for all Phase 2 spillover distillation calls. */
   requireZeroDataRetention?: boolean;
+  /** Maximum trust tier reflected in the returned consolidation summary (defaults to "private"). */
+  maxTrustTier?: TrustTier;
   nowMs?: number;
   signal?: AbortSignal;
 }
@@ -701,6 +703,10 @@ async function runConsolidationLocked(
     llmMemoriesCreated,
     llmMemoriesDeduplicated,
     rescuedTokens,
-    summary: options.hiveStore.summarize(workspaceId, nowMs),
+    summary: options.hiveStore.summarize(workspaceId, {
+      nowMs,
+      maxTrustTier: options.maxTrustTier ?? "private",
+      allowZeroDataRetention: requireZdrOption || options.maxTrustTier === "regulated",
+    }),
   };
 }
