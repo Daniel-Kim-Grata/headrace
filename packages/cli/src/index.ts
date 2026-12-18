@@ -11,6 +11,7 @@ import {
   type AccountRecord,
   type AdapterKind,
   AuthBroker,
+  HEADRACE_VERSION,
   HIVE_MEMORY_KINDS,
   HIVE_RECORD_KINDS,
   HeadraceStore,
@@ -355,7 +356,7 @@ function resolveCliWorkspace(flags: Record<string, string | boolean>): string {
 }
 
 function printHelp(io: CliIo): void {
-  io.stdout(`Headrace v0.4.0 — Zero-Spillover AI Subscription Router, Auto-Composer, Hive Memory & QA Sandboxes
+  io.stdout(`Headrace v${HEADRACE_VERSION} — Zero-Spillover AI Subscription Router, Auto-Composer, Hive Memory & QA Sandboxes
 
 Usage:
   headrace pool demo [--home <dir>] [--json]
@@ -437,9 +438,9 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
 
   if (cmd === "version" || flags.version === true) {
     if (asJson) {
-      io.stdout(JSON.stringify({ name: "headrace", version: "0.4.0" }, null, 2));
+      io.stdout(JSON.stringify({ name: "headrace", version: HEADRACE_VERSION }, null, 2));
     } else {
-      io.stdout("headrace v0.4.0");
+      io.stdout(`headrace v${HEADRACE_VERSION}`);
     }
     return 0;
   }
@@ -1981,7 +1982,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         authToken,
         headraceHome: homeOverride,
       });
-      io.stdout(`Headrace gateway v0.4.0 listening on ${gw.url}`);
+      io.stdout(`Headrace gateway v${HEADRACE_VERSION} listening on ${gw.url}`);
       io.stdout(`  Dashboard:         ${gw.url}/`);
       io.stdout(`  OpenAI Gateway:    ${gw.url}/v1/chat/completions (SSE enabled)`);
       io.stdout(`  Anthropic Gateway: ${gw.url}/v1/messages (SSE enabled)`);

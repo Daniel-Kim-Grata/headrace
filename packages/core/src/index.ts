@@ -1,3 +1,4 @@
+export * from "./version.js";
 export * from "./types.js";
 export * from "./hiveTypes.js";
 export * from "./benchmarks.js";

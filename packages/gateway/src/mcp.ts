@@ -4,6 +4,7 @@ import {
   type AuthBroker,
   type ComposedPlan,
   type ConsolidationCompleter,
+  HEADRACE_VERSION,
   HIVE_RECORD_KINDS,
   HandoffSessionNotFoundError,
   type HeadraceStore,
@@ -500,7 +501,7 @@ export async function handleMcpJsonRpcRequest(
         },
         serverInfo: {
           name: "headrace",
-          version: "0.4.0",
+          version: HEADRACE_VERSION,
         },
       }),
     };

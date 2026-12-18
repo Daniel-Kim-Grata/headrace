@@ -11,6 +11,7 @@ import {
   type AccountRecord,
   AuthBroker,
   type ConsolidationCompleter,
+  HEADRACE_VERSION,
   HIVE_MEMORY_KINDS,
   HIVE_RECORD_KINDS,
   HandoffSessionNotFoundError,
@@ -565,7 +566,7 @@ function extractAnthropicTextContent(raw: unknown): string {
     } else {
       throw httpError(
         400,
-        `Unsupported Anthropic content block type '${String(type)}' in v0.4.0 (supported: text, tool_use, tool_result).`,
+        `Unsupported Anthropic content block type '${String(type)}' in v${HEADRACE_VERSION} (supported: text, tool_use, tool_result).`,
       );
     }
   }
@@ -1335,7 +1336,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         sendJson(res, 200, {
           status: "ok",
           service: "headrace-gateway",
-          version: "0.4.0",
+          version: HEADRACE_VERSION,
           accounts: accounts.length,
           hiveWorkspaces: hiveStore.listWorkspaces(50).length,
           summary: summarizePoolSpillover(accounts, nowMs),

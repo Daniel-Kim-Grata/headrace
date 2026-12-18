@@ -7,7 +7,7 @@ import {
   type CompletionRequest,
   type ProviderAdapter,
 } from "@headrace/adapters";
-import { type AccountRecord, createDemoPool } from "@headrace/core";
+import { type AccountRecord, HEADRACE_VERSION, createDemoPool } from "@headrace/core";
 import { afterEach, describe, expect, it } from "vitest";
 import { type RunningGateway, startGateway } from "../src/index.js";
 
@@ -101,13 +101,23 @@ describe("Gateway v0.4.0 Hive REST API (/v1/hive/*) & Native Hive MCP Tools (/mc
       nowMs: () => NOW,
     });
 
-    // /health reports 0.4.0
+    // /health reports canonical HEADRACE_VERSION
     const health = (await (await fetch(`${gw.url}/health`)).json()) as {
       version: string;
       hiveWorkspaces: number;
     };
-    expect(health.version).toBe("0.4.0");
+    expect(health.version).toBe(HEADRACE_VERSION);
     expect(health.hiveWorkspaces).toBe(0);
+
+    // Dashboard renders interactive Hive panel strictly without unsafe innerHTML
+    const dashRes = await fetch(`${gw.url}/`);
+    expect(dashRes.status).toBe(200);
+    const dashHtml = await dashRes.text();
+    expect(dashHtml).toContain(`v${HEADRACE_VERSION}`);
+    expect(dashHtml).toContain('id="hive-card"');
+    expect(dashHtml).toContain('id="hive-consolidate-btn"');
+    expect(dashHtml).toContain('id="hive-handoff-btn"');
+    expect(dashHtml).not.toContain("innerHTML");
 
     // 1. POST /v1/hive/blackboard (trusted verified contract + regulated secret + sandbox quarantined write)
     const post1 = await fetch(`${gw.url}/v1/hive/blackboard`, {

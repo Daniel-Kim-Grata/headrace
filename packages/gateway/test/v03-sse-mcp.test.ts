@@ -9,7 +9,13 @@ import {
   MockProviderAdapter,
   type ProviderAdapter,
 } from "@headrace/adapters";
-import { type AccountRecord, HeadraceStore, composeGoal, createDemoPool } from "@headrace/core";
+import {
+  type AccountRecord,
+  HEADRACE_VERSION,
+  HeadraceStore,
+  composeGoal,
+  createDemoPool,
+} from "@headrace/core";
 import { afterEach, describe, expect, it } from "vitest";
 import { type RunningGateway, startGateway } from "../src/index.js";
 
@@ -202,7 +208,7 @@ describe("Gateway v0.3.0: SSE Streaming, Spillover Savings, Persisted Runs, and 
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
       })
     ).json()) as { result: { serverInfo: { name: string; version: string } } };
-    expect(init.result.serverInfo).toEqual({ name: "headrace", version: "0.4.0" });
+    expect(init.result.serverInfo).toEqual({ name: "headrace", version: HEADRACE_VERSION });
 
     // tools/list
     const list = (await (

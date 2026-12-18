@@ -2,6 +2,16 @@
 
 All notable changes to Headrace are documented in this file.
 
+## [0.4.1] - 2026-12-18
+
+### Added
+- **Interactive Hive Blackboard & Memory Dashboard Panel (`@headrace/gateway`)**: Added a dark-mode, strictly DOM-safe (`createElement`/`textContent`, zero `innerHTML`) Hive panel to `/` supporting live workspace discovery, scope & trust-tier filtered BM25 search, quick blackboard posting, inline Verify / Promote-to-Memory / Reject controls, one-click Auto Consolidation, and Handoff Capsule compilation — plus clean `401`/error banners when gateway token auth is enabled.
+- **Canonical Workspace Version Constant (`@headrace/core`)**: Exported `HEADRACE_VERSION` from `@headrace/core` and wired it across `@headrace/adapters`, `@headrace/gateway`, and `@headrace/cli` with a workspace sync test to prevent version drift.
+- **Open-Source Documentation, Examples & Community Templates**:
+  - Added [`docs/HIVE_MEMORY.md`](docs/HIVE_MEMORY.md) specifying the Hive Blackboard, quarantine, BM25 retrieval, adversarial Context Compiler isolation, Handoff Capsules, and spillover consolidation architecture.
+  - Updated [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`README.md`](README.md), and [`CONTRIBUTING.md`](CONTRIBUTING.md) to reflect all 5 packages, the Hive Memory plane, 10-tool MCP endpoint, and exact `$HEADRACE_HOME` state layout.
+  - Added [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md), GitHub issue/PR templates, [`examples/mcp-client-config.json`](examples/mcp-client-config.json), [`examples/hive-demo.sh`](examples/hive-demo.sh), and full OSS repository/homepage/bugs/keywords metadata across all package manifests.
+
 ## [0.4.0] - 2026-12-08
 
 ### Added

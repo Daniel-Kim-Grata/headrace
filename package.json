@@ -1,9 +1,30 @@
 {
   "name": "headrace",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "private": true,
-  "description": "Pool AI subscriptions and API quotas, route by reset-window urgency and live benchmarks, and execute multi-agent workflows in workload-matched QA and runtime sandboxes.",
+  "description": "Pool AI subscriptions and API quotas, route by reset-window urgency and live benchmarks, share repo-scoped Hive memory across agents, and execute multi-agent workflows in workload-matched QA and runtime sandboxes.",
   "license": "Apache-2.0",
+  "author": "Daniel Kim",
+  "homepage": "https://github.com/Daniel-Kim-Grata/headrace#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Daniel-Kim-Grata/headrace.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Daniel-Kim-Grata/headrace/issues"
+  },
+  "keywords": [
+    "ai-agents",
+    "llm-router",
+    "quota-routing",
+    "mcp",
+    "multi-agent",
+    "hive-memory",
+    "claude-code",
+    "codex",
+    "sandbox",
+    "typescript"
+  ],
   "type": "module",
   "engines": {
     "node": ">=22.0.0"

@@ -1,8 +1,21 @@
 {
   "name": "@headrace/adapters",
-  "version": "0.4.0",
-  "description": "Provider adapters for Codex, Claude Code, Gemini, OpenAI-compatible APIs, local runtimes, and deterministic mock pools.",
+  "version": "0.4.1",
+  "description": "Isolated-vault CLI and HTTP provider adapters for Codex, Claude Code, Gemini, OpenAI-compatible APIs, local runtimes, and deterministic mock pools.",
   "license": "Apache-2.0",
+  "author": "Daniel Kim",
+  "homepage": "https://github.com/Daniel-Kim-Grata/headrace#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Daniel-Kim-Grata/headrace.git",
+    "directory": "packages/adapters"
+  },
+  "bugs": {
+    "url": "https://github.com/Daniel-Kim-Grata/headrace/issues"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -13,7 +26,7 @@
     }
   },
   "dependencies": {
-    "@headrace/core": "0.4.0"
+    "@headrace/core": "0.4.1"
   },
   "files": ["dist", "LICENSE", "NOTICE"]
 }

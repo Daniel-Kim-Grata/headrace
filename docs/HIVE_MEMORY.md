@@ -1,0 +1,157 @@
+# Hive Blackboard, Context Compiler, Handoff Capsules & Spillover Memory Consolidation
+
+Headrace's Hive layer lets heterogeneous agents (Claude Code, Codex, Gemini, OpenAI-compatible SDKs, and Auto-Composer DAG stages) share high-signal engineering context **without** causing groupthink during adversarial review, leaking secrets, poisoning memory from untrusted sandboxes, or letting stale notes mislead later runs.
+
+---
+
+## 1. Architecture Overview
+
+```mermaid
+flowchart LR
+    subgraph Producers["Agents & Pipelines"]
+        MCP["External Agents via POST /mcp\n(Claude Code · Codex · Cursor)"]
+        DAG["Auto-Composer DAG Runner\n(executeComposedPlan)"]
+        Sandbox["Untrusted Sandboxes\n(Unix Broker Proxy /v1/hive/*)"]
+        Radar["Cross-Tool Session Radar\n(Stalled 429 / 401 Tails)"]
+    end
+
+    subgraph Hive["Hive Memory Plane ($HEADRACE_HOME/state/hive/<workspaceId>.json, 0600)"]
+        BB["Working Blackboard\n(TTL-bounded, file:line anchored)"]
+        Q["Sandbox Quarantine\n(excluded from default queries)"]
+        MEM["Consolidated Memory\n(long-lived invariants & pitfalls)"]
+        BM25["Code-Aware Okapi BM25\n+ Focus-File Overlap + Decay"]
+        Git["git diff / status -z\nAuto-Staleness Reconciler"]
+    end
+
+    subgraph Consumers["Context Consumers"]
+        CC["Budget-Aware Context Compiler\n(Adversarial Isolation for crossFamilyReviewOf)"]
+        HC["Failover Handoff Capsules\n(2K-token Secret-Redacted Resume Brief)"]
+        SC["Spillover Memory Consolidator\n(Phase 1 Zero-Token + Phase 2 Expiring Surplus)"]
+    end
+
+    MCP --> BB
+    DAG --> BB
+    Sandbox --> Q
+    Q -. "Explicit promote() / reject()" .-> BB
+    Radar --> HC
+    BB --> BM25
+    MEM --> BM25
+    Git --> BB
+    Git --> MEM
+    BM25 --> CC
+    BM25 --> HC
+    BB --> SC
+    SC --> MEM
+```
+
+---
+
+## 2. Repo-Scoped Workspace Anchoring
+
+`resolveWorkspaceId(cwd)` (`packages/core/src/hiveMemory.ts`) anchors every local directory to `git rev-parse --git-common-dir` when inside a git repository, then formats `<sanitized-basename>-<sha256-prefix-8>`.
+
+- **Parallel worktrees share one hive**: Tier 0 read-only worktrees, feature worktrees, and the primary checkout all resolve to the same `workspaceId` without exposing absolute host filesystem paths over HTTP or MCP.
+- **Crash-safe private storage**: Snapshots are stored under `$HEADRACE_HOME/state/hive/<workspaceId>.json` (`0700` dirs, `0600` files, `O_NOFOLLOW`, `O_EXCL` atomic temp rename) serialized by cross-process `withVaultLock(locksDir, "hive-<workspaceId>")`.
+
+---
+
+## 3. Typed Records, Quarantine & Trust-Tier Lattice
+
+Every record belongs to one of two scopes:
+
+| Scope | Record Kinds | Default Retention |
+|---|---|---|
+| `blackboard` | `fact`, `decision`, `interface_contract`, `failed_attempt`, `open_question`, `artifact_ref`, `handoff_note` | 14-day TTL (configurable `ttlMs`) |
+| `memory` | `architecture_invariant`, `build_test_quirk`, `known_pitfall`, `verified_pattern`, `domain_rule` | Persistent until superseded or rejected |
+
+### Security & Integrity Invariants
+
+1. **Trust-tier lattice (`public < private < regulated`)**: Queries specify `maxTrustTier` (default `"private"`). Content-hash deduplication is partitioned by `trustTier`, `requireZeroDataRetention`, and quarantine state so `regulated` or ZDR-tainted facts can never bleed into `public`/`private` callers or merge across privacy boundaries.
+2. **Unconditional sandbox quarantine**: Any write with `provenance.origin === "sandbox"` (including every call to `POST /v1/hive/post` over the `0600` Unix-socket sandbox broker proxy) is forced to `scope: "blackboard"` and `verificationStatus: "quarantined"`. Quarantined records are excluded from default queries, DAG Context Compilation, Handoff Capsules, and LLM Consolidation until explicitly approved via `promote()` (`headrace hive promote` / `POST /v1/hive/blackboard/promote`) or discarded via `reject()`.
+3. **Automatic secret redaction**: `redactPotentialSecrets()` strips common API key and Bearer token formats (`sk-*`, `gh[pousr]_*`, `AIza*`, `xox*-*`, `Bearer ...`) before records or Handoff Capsules hit disk.
+4. **No external host-path probing**: HTTP (`/v1/hive/*`) and MCP (`/mcp`) handlers reject raw `cwd`/`repoDir` fields and set `allowTranscriptCwd: false` during handoff capsule generation so remote/local HTTP callers cannot probe arbitrary host directories.
+5. **Repo-relative `file:line` anchors & git auto-staleness**: `relatedFiles` accepts only sanitized repo-relative paths (with optional `:line` or `:start-end` anchors). `reconcileGitStaleness()` inspects `git status --porcelain -z` and `git diff --name-only <commitSha>..HEAD` and marks records whose cited files changed as `potentially_stale` with an explicit `staleReason`.
+
+---
+
+## 4. Retrieval Ranking (`HiveMemoryStore.query`)
+
+`HiveMemoryStore.query()` combines:
+
+- **Code-aware tokenization**: Splits `camelCase`, `snake_case`, `kebab-case`, and repo paths (`packages/sandboxes/src/qaDrivers.ts`), weighting `title` (`3x`), `relatedFiles` + `tags` (`2x`), and `summary` + `details` (`1x`).
+- **Okapi BM25** (`k1 = 1.2`, `b = 0.75`) across eligible records.
+- **Focus-file overlap boost**: Exact repo-path match (`+1.2`) and same-directory match (`+0.45`).
+- **Exponential recency decay**: 14-day half-life for working blackboard notes, 90-day half-life for consolidated memory.
+- **Verification, confirmation & kind priority multipliers**: Verified entries (`1.25x`), high-signal operational kinds (`failed_attempt`, `known_pitfall`, `interface_contract`, `architecture_invariant`), confirmation counts, and a staleness discount (`0.45x` for `potentially_stale` records, still surfaced with an explicit warning).
+
+---
+
+## 5. Budget-Aware Context Compiler & Adversarial Review Isolation
+
+`compileStageContext()` (`packages/core/src/contextCompiler.ts`) powers `executeComposedPlan()` in `@headrace/sandboxes`:
+
+1. **Deterministic token budgeting**: Derives a stage context budget from the target model's context window (clamped to `400..16,000` tokens) and deterministically compacts oversized upstream stage outputs (`compactTextToCharBudget()`) while preserving opening context, high-signal error/verdict/path lines, closing conclusions, and a `run:<runId>/<stageId>` pointer.
+2. **Priority injection**: Injects `failed_attempt`, `known_pitfall`, `interface_contract`, and `architecture_invariant` entries ahead of general notes so agents do not repeat dead ends across branches or retries.
+3. **Strict Cross-Family Adversarial Isolation (`isIsolatedFromAdversarialReview`)**: When a DAG stage defines `crossFamilyReviewOf` (e.g., Claude reviewing Codex's implementation), the Context Compiler automatically **withholds**:
+   - All records authored by the reviewed stage or the author's model family/account,
+   - Persuasive rationale and narrative kinds (`decision`, `handoff_note`, `open_question`), and
+   - Any unverified claims.
+   Only objective verified constraints (`interface_contract`, `architecture_invariant`, `known_pitfall`, `domain_rule`) and SHA-256 `evidencePackId`-backed `artifact_ref` entries pass through, preserving genuine reviewer independence.
+4. **Sticky ZDR taint tracking**: If a stage reads a `requireZeroDataRetention` Hive record, the stage's output and downstream dependencies inherit sticky ZDR taint and replan onto ZDR-capable accounts automatically.
+
+---
+
+## 6. Failover Handoff Capsules
+
+When an agent stalls on a 5-hour burst limit (`429`), weekly quota cap, or expired auth session, `buildHandoffCapsule()` (`packages/core/src/handoffCapsule.ts`) compiles a token-budgeted (`400..6,000` tokens, default `2,000`) resume brief combining:
+
+- Secret-redacted digest of the stalled Claude Code / Codex JSONL session tail (goal, touched files, recent errors, completed steps, stop reason),
+- Read-only git working-tree state (branch, short `HEAD` SHA, dirty files),
+- Relevant trust-scoped Hive pitfalls and verified contracts, and
+- Live `drain_first` replacement `(accountId, modelId)` selection targeting urgent expiring surplus capacity.
+
+---
+
+## 7. Spillover-Powered Memory Consolidation
+
+`consolidateHiveMemory()` (`packages/core/src/consolidation.ts`) turns idle expiring subscription capacity into durable repository intelligence:
+
+- **Phase 1 — Deterministic Zero-Token Maintenance**:
+  1. Expires TTL-elapsed blackboard entries.
+  2. Reconciles git staleness when a local `repoDir` is supplied.
+  3. Ingests failed persisted DAG stage outcomes for the workspace (idempotently deduplicated).
+  4. Auto-promotes fresh, verified, multi-confirmed (`confirmations >= 2`) blackboard findings into long-term `memory`.
+- **Phase 2 — Expiring-Spillover LLM Distillation**:
+  - Selects a healthy subscription/local-free account with urgent expiring quota (`paceRatio >= 1.15x` by default; `api_payg` is skipped unless `--allow-payg` is explicitly set).
+  - Enforces strict ZDR/trust-tier filtering (non-ZDR accounts never see `regulated` or `requireZeroDataRetention` records) and **supremum trust-tier taint tracking** on all distilled output memories.
+  - Records rescued prompt/completion tokens in the Spillover-Rescue Savings Ledger (`$HEADRACE_HOME/state/spillover-ledger.ndjson`).
+
+---
+
+## 8. Interfaces (CLI, MCP, REST & Unix Broker Proxy)
+
+- **CLI**:
+  - `headrace hive blackboard [--workspace <id>] [--cwd <dir>] [--kind <k1,k2>] [--trust <tier>] [--include-quarantined] [--json]`
+  - `headrace hive query "<query>" [--scope all|blackboard|memory] [--files <f1,f2>] [--trust <tier>] [--json]`
+  - `headrace hive post --kind <kind> --title "<title>" --summary "<summary>" [--files <f1:line>] [--tags <t1,t2>] [--trust <tier>] [--verified] [--evidence <packId>] [--json]`
+  - `headrace hive promote <recordId> [--to-memory] [--memory-kind <kind>] [--evidence <packId>] [--json]`
+  - `headrace hive reject <recordId> [--reason "<why>"] [--json]`
+  - `headrace hive handoff [--session <sessionId>] [--goal "<goal>"] [--budget <tokens>] [--record] [--json]`
+  - `headrace hive consolidate [--mode auto|local|spillover] [--dry-run] [--allow-payg] [--json]`
+- **MCP (`POST /mcp`)**:
+  - `headrace_memory_query`
+  - `headrace_blackboard_post`
+  - `headrace_blackboard_read`
+  - `headrace_handoff_capsule`
+  - `headrace_memory_consolidate`
+- **Gateway REST API**:
+  - `GET /api/hive/status`
+  - `GET` / `POST /v1/hive/blackboard`
+  - `POST /v1/hive/blackboard/promote`
+  - `POST /v1/hive/blackboard/reject`
+  - `GET` / `POST /v1/hive/memory/query`
+  - `POST /v1/hive/handoff`
+  - `POST /v1/hive/consolidate`
+- **Scoped Unix-Socket Sandbox Broker Proxy (`startSandboxBrokerProxy`)**:
+  - `POST /v1/hive/query` (trust-clamped, account-ID scrubbed, adversarially isolated)
+  - `POST /v1/hive/post` (unconditionally quarantined on `blackboard`)

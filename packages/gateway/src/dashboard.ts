@@ -1,5 +1,7 @@
+import { HEADRACE_VERSION } from "@headrace/core";
+
 /**
- * Self-contained dark-mode Control Plane & Reservoir Dashboard HTML.
+ * Self-contained dark-mode Control Plane, Reservoir & Hive Memory Dashboard HTML.
  * Uses strictly safe DOM APIs (textContent / createElement) to avoid XSS.
  */
 export function renderDashboardHtml(): string {
@@ -8,7 +10,7 @@ export function renderDashboardHtml(): string {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Headrace — AI Quota Reservoir & Auto-Composer</title>
+  <title>Headrace — AI Quota Reservoir, Auto-Composer &amp; Hive Memory</title>
   <style>
     :root {
       --bg: #0b0e14;
@@ -39,6 +41,8 @@ export function renderDashboardHtml(): string {
       display: flex;
       justify-content: space-between;
       align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
       background: rgba(18, 23, 34, 0.85);
       backdrop-filter: blur(8px);
       position: sticky;
@@ -118,7 +122,8 @@ export function renderDashboardHtml(): string {
     .badge.critical { color: var(--amber); border-color: rgba(251,191,36,0.45); }
     .badge.throttled { color: var(--red); border-color: rgba(248,113,113,0.45); }
     .badge.family { color: var(--accent); border-color: rgba(56,189,248,0.35); }
-    .controls { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; }
+    .badge.memory { color: var(--purple); border-color: rgba(167,139,250,0.45); }
+    .controls { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; align-items: center; }
     input, select, button {
       background: var(--surface-2);
       color: var(--text);
@@ -128,7 +133,16 @@ export function renderDashboardHtml(): string {
       font-size: 13px;
       font-family: inherit;
     }
-    input { flex: 1; min-width: 220px; }
+    input[type="text"], input:not([type]) { flex: 1; min-width: 180px; }
+    input[type="checkbox"] { width: auto; min-width: 0; margin: 0; accent-color: var(--accent); }
+    label.check {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--muted);
+      cursor: pointer;
+    }
     button {
       background: var(--accent);
       color: #06121f;
@@ -137,6 +151,23 @@ export function renderDashboardHtml(): string {
       cursor: pointer;
     }
     button:hover { filter: brightness(1.08); }
+    button.secondary {
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      font-weight: 600;
+    }
+    button.small {
+      padding: 4px 9px;
+      font-size: 11px;
+      border-radius: 6px;
+    }
+    button.danger {
+      background: transparent;
+      color: var(--red);
+      border: 1px solid rgba(248,113,113,0.45);
+      font-weight: 600;
+    }
     .out {
       background: #090c12;
       border: 1px solid var(--border);
@@ -156,6 +187,32 @@ export function renderDashboardHtml(): string {
     }
     .dag-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; align-items: center; }
     .dag-meta { margin-top: 6px; font-size: 12px; color: var(--muted); font-family: var(--mono); }
+    .hive-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+    .hive-summary { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+    details.post-box {
+      background: #0e131d;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 14px;
+      margin-bottom: 14px;
+    }
+    details.post-box summary {
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--accent);
+      user-select: none;
+    }
+    details.post-box .controls { margin-top: 12px; margin-bottom: 0; }
+    .banner {
+      background: rgba(251, 191, 36, 0.12);
+      border: 1px solid rgba(251, 191, 36, 0.4);
+      border-radius: 10px;
+      padding: 10px 14px;
+      font-size: 13px;
+      color: var(--amber);
+      display: none;
+    }
   </style>
 </head>
 <body>
@@ -164,10 +221,12 @@ export function renderDashboardHtml(): string {
       <h1>Headrace</h1>
       <span>Zero-Spillover AI Subscription Router, Auto-Composer &amp; Hive Memory</span>
     </div>
-    <div class="pill" id="endpoint-pill">v0.4.0 · OpenAI + Anthropic SSE · MCP /mcp · Hive /v1/hive</div>
+    <div class="pill" id="endpoint-pill">v${HEADRACE_VERSION} · OpenAI + Anthropic SSE · MCP /mcp · Hive /v1/hive</div>
   </header>
 
   <main>
+    <div class="banner" id="auth-banner"></div>
+
     <section class="card">
       <h2>Reservoir Pool &amp; Reset-Window Urgency</h2>
       <div class="kpis" id="kpis"></div>
@@ -225,6 +284,59 @@ export function renderDashboardHtml(): string {
         <div id="compose-output"></div>
       </section>
     </div>
+
+    <section class="card" id="hive-card">
+      <h2>Hive Blackboard, Consolidated Memory &amp; Handoff Capsules</h2>
+      <div class="controls">
+        <input id="hive-workspace" list="hive-workspaces-list" value="default-workspace" placeholder="workspaceId" aria-label="Hive workspace ID" />
+        <datalist id="hive-workspaces-list"></datalist>
+        <select id="hive-scope" aria-label="Hive scope">
+          <option value="all">all scopes</option>
+          <option value="blackboard">blackboard</option>
+          <option value="memory">consolidated memory</option>
+        </select>
+        <select id="hive-trust" aria-label="Max trust tier">
+          <option value="private">trust &lt;= private</option>
+          <option value="public">trust &lt;= public</option>
+          <option value="regulated">trust &lt;= regulated</option>
+        </select>
+        <input id="hive-query" placeholder="Search Hive (BM25 symbols, contracts, pitfalls, files)..." aria-label="Hive search query" />
+        <label class="check"><input type="checkbox" id="hive-quarantined" /> Quarantined</label>
+        <button id="hive-search-btn">Query Hive</button>
+        <button class="secondary" id="hive-consolidate-btn">Consolidate (Auto)</button>
+        <button class="secondary" id="hive-handoff-btn">Handoff Capsule</button>
+      </div>
+
+      <details class="post-box">
+        <summary>+ Post Entry to Repo Blackboard</summary>
+        <div class="controls">
+          <select id="hive-post-kind" aria-label="Record kind">
+            <option value="fact">fact</option>
+            <option value="interface_contract">interface_contract</option>
+            <option value="decision">decision</option>
+            <option value="failed_attempt">failed_attempt</option>
+            <option value="open_question">open_question</option>
+            <option value="artifact_ref">artifact_ref</option>
+            <option value="handoff_note">handoff_note</option>
+          </select>
+          <select id="hive-post-trust" aria-label="Trust tier">
+            <option value="private">private</option>
+            <option value="public">public</option>
+            <option value="regulated">regulated</option>
+          </select>
+          <input id="hive-post-title" placeholder="Short title (e.g. Webhook Idempotency Contract)" />
+          <input id="hive-post-files" placeholder="Related files (e.g. src/webhooks.ts:42-68)" />
+        </div>
+        <div class="controls">
+          <input id="hive-post-summary" placeholder="Concise finding, contract, or failed attempt summary..." />
+          <button id="hive-post-btn">Post to Blackboard</button>
+        </div>
+      </details>
+
+      <div class="hive-summary" id="hive-summary"></div>
+      <div id="hive-output"></div>
+      <div class="out" id="hive-action-out" style="display:none; margin-top:12px;"></div>
+    </section>
   </main>
 
   <script>
@@ -241,8 +353,31 @@ export function renderDashboardHtml(): string {
       return hrs.toFixed(1) + "h";
     }
 
+    function showAuthBanner(msg) {
+      const banner = document.getElementById("auth-banner");
+      banner.textContent = msg;
+      banner.style.display = "block";
+    }
+
+    function extractApiError(payload, status) {
+      if (payload && typeof payload === "object") {
+        if (typeof payload.error === "string") return payload.error;
+        if (payload.error && typeof payload.error.message === "string") return payload.error.message;
+      }
+      return "Request failed (HTTP " + status + ")";
+    }
+
     async function loadPool() {
       const [res, savingsRes] = await Promise.all([fetch("/api/pool/status"), fetch("/api/savings")]);
+      if (res.status === 401) {
+        showAuthBanner("Gateway authentication is enabled. Send requests with Authorization: Bearer <token> or use 'headrace' CLI.");
+        return false;
+      }
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => null);
+        showAuthBanner(extractApiError(errBody, res.status));
+        return false;
+      }
       const data = await res.json();
       const savings = savingsRes.ok ? await savingsRes.json() : null;
       const kpis = document.getElementById("kpis");
@@ -310,6 +445,25 @@ export function renderDashboardHtml(): string {
         row.append(left, mid1, mid2, right);
         list.append(row);
       }
+
+      if (data.hive && Array.isArray(data.hive.workspaces)) {
+        const dl = document.getElementById("hive-workspaces-list");
+        dl.replaceChildren();
+        const wsInput = document.getElementById("hive-workspace");
+        for (const ws of data.hive.workspaces) {
+          const opt = document.createElement("option");
+          opt.value = ws.workspaceId;
+          dl.append(opt);
+        }
+        if (
+          data.hive.workspaces.length > 0 &&
+          (!wsInput.value || wsInput.value === "default-workspace") &&
+          !data.hive.workspaces.some(w => w.workspaceId === wsInput.value)
+        ) {
+          wsInput.value = data.hive.workspaces[0].workspaceId;
+        }
+      }
+      return true;
     }
 
     async function runRoute() {
@@ -325,6 +479,10 @@ export function renderDashboardHtml(): string {
         body: JSON.stringify(payload),
       });
       const data = await res.json();
+      if (!res.ok) {
+        document.getElementById("route-output").textContent = extractApiError(data, res.status);
+        return;
+      }
       const lines = [data.explanation, ""];
       lines.push("RANKED CANDIDATES:");
       for (const c of data.rankedCandidates.slice(0, 6)) {
@@ -356,6 +514,10 @@ export function renderDashboardHtml(): string {
       const plan = await res.json();
       const out = document.getElementById("compose-output");
       out.replaceChildren();
+      if (!res.ok) {
+        out.append(el("div", "out", extractApiError(plan, res.status)));
+        return;
+      }
       out.append(el("div", "acc-sub", "Pack: " + plan.packName + " (" + plan.packId + ") · Cross-family diversity: " + (plan.inventory.hasCrossFamilyDiversity ? "ON" : "OFF")));
       const spacer = el("div");
       spacer.style.height = "10px";
@@ -377,9 +539,225 @@ export function renderDashboardHtml(): string {
       }
     }
 
+    function showHiveAction(text) {
+      const box = document.getElementById("hive-action-out");
+      box.textContent = text;
+      box.style.display = "block";
+    }
+
+    function currentHiveWorkspace() {
+      const raw = document.getElementById("hive-workspace").value.trim();
+      return raw || "default-workspace";
+    }
+
+    async function runHiveQuery() {
+      const workspaceId = currentHiveWorkspace();
+      const scope = document.getElementById("hive-scope").value;
+      const maxTrustTier = document.getElementById("hive-trust").value;
+      const query = document.getElementById("hive-query").value.trim() || undefined;
+      const includeQuarantined = document.getElementById("hive-quarantined").checked;
+      const res = await fetch("/v1/hive/memory/query", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ workspaceId, scope, maxTrustTier, query, includeQuarantined, limit: 20 }),
+      });
+      const data = await res.json();
+      const summaryEl = document.getElementById("hive-summary");
+      const out = document.getElementById("hive-output");
+      summaryEl.replaceChildren();
+      out.replaceChildren();
+
+      if (!res.ok) {
+        out.append(el("div", "out", extractApiError(data, res.status)));
+        return;
+      }
+
+      const s = data.summary;
+      if (s) {
+        summaryEl.append(
+          el("span", "badge family", "workspace: " + s.workspaceId),
+          el("span", "badge healthy", "blackboard: " + s.activeBlackboardCount),
+          el("span", "badge memory", "memory: " + s.activeMemoryCount),
+          el("span", "badge healthy", "verified: " + s.verifiedCount),
+          el("span", "badge " + (s.quarantinedCount > 0 ? "critical" : "family"), "quarantined: " + s.quarantinedCount),
+          el("span", "badge " + (s.potentiallyStaleCount > 0 ? "critical" : "family"), "stale: " + s.potentiallyStaleCount)
+        );
+      }
+
+      if (!data.hits || data.hits.length === 0) {
+        out.append(el("div", "acc-sub", "No active Hive records found in '" + workspaceId + "'. Post a finding above or run 'headrace hive post'."));
+        return;
+      }
+
+      for (const hit of data.hits) {
+        const r = hit.record;
+        const card = el("div", "dag-node");
+        const head = el("div", "dag-head");
+        head.append(el("strong", "", r.title));
+
+        const badges = el("div");
+        badges.style.display = "flex";
+        badges.style.gap = "6px";
+        badges.style.flexWrap = "wrap";
+        badges.append(
+          el("span", "badge " + (r.scope === "memory" ? "memory" : "family"), r.scope + ":" + r.kind),
+          el("span", "badge " + (r.verificationStatus === "verified" ? "healthy" : r.verificationStatus === "quarantined" ? "critical" : "family"), r.verificationStatus),
+          el("span", "badge family", r.trustTier)
+        );
+        if (r.staleness === "potentially_stale") {
+          badges.append(el("span", "badge throttled", "STALE"));
+        }
+        head.append(badges);
+        card.append(head);
+
+        const bodyText = el("div");
+        bodyText.style.marginTop = "6px";
+        bodyText.style.fontSize = "13px";
+        bodyText.textContent = r.summary;
+        card.append(bodyText);
+
+        const metaParts = ["id=" + r.id, "score=" + Number(hit.score || 0).toFixed(2), "x" + (r.confirmations || 1)];
+        if (r.relatedFiles && r.relatedFiles.length) metaParts.push("files=" + r.relatedFiles.join(", "));
+        if (r.staleReason) metaParts.push("stale: " + r.staleReason);
+        card.append(el("div", "dag-meta", metaParts.join(" · ")));
+
+        const actions = el("div", "hive-actions");
+        if (r.verificationStatus !== "verified") {
+          const verifyBtn = el("button", "secondary small", "Verify");
+          verifyBtn.addEventListener("click", () => promoteHiveRecord(workspaceId, r.id, false, r.trustTier));
+          actions.append(verifyBtn);
+        }
+        if (r.scope === "blackboard") {
+          const memBtn = el("button", "secondary small", "Promote -> Memory");
+          memBtn.addEventListener("click", () => promoteHiveRecord(workspaceId, r.id, true, r.trustTier));
+          actions.append(memBtn);
+        }
+        const rejectBtn = el("button", "danger small", "Reject");
+        rejectBtn.addEventListener("click", () => rejectHiveRecord(workspaceId, r.id, r.trustTier));
+        actions.append(rejectBtn);
+        card.append(actions);
+
+        out.append(card);
+      }
+    }
+
+    async function promoteHiveRecord(workspaceId, recordId, toMemory, maxTrustTier) {
+      const payload = { workspaceId, recordId, maxTrustTier: maxTrustTier || "private" };
+      if (toMemory) payload.targetScope = "memory";
+      const res = await fetch("/v1/hive/blackboard/promote", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showHiveAction("Promote error: " + extractApiError(data, res.status));
+        return;
+      }
+      showHiveAction("Promoted " + data.record.id + " -> " + data.record.scope + ":" + data.record.kind + " (" + data.record.verificationStatus + ")");
+      await Promise.all([loadPool(), runHiveQuery()]);
+    }
+
+    async function rejectHiveRecord(workspaceId, recordId, maxTrustTier) {
+      const res = await fetch("/v1/hive/blackboard/reject", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ workspaceId, recordId, maxTrustTier: maxTrustTier || "private", reason: "Rejected via dashboard" }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showHiveAction("Reject error: " + extractApiError(data, res.status));
+        return;
+      }
+      showHiveAction("Rejected " + data.record.id + " (status=" + data.record.status + ")");
+      await Promise.all([loadPool(), runHiveQuery()]);
+    }
+
+    async function postHiveRecord() {
+      const workspaceId = currentHiveWorkspace();
+      const kind = document.getElementById("hive-post-kind").value;
+      const trustTier = document.getElementById("hive-post-trust").value;
+      const title = document.getElementById("hive-post-title").value.trim();
+      const summary = document.getElementById("hive-post-summary").value.trim();
+      const rawFiles = document.getElementById("hive-post-files").value.trim();
+      if (!title || !summary) {
+        showHiveAction("Provide both Title and Summary to post to the Hive Blackboard.");
+        return;
+      }
+      const relatedFiles = rawFiles
+        ? rawFiles.split(",").map(s => s.trim()).filter(Boolean)
+        : undefined;
+      const res = await fetch("/v1/hive/blackboard", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ workspaceId, kind, trustTier, title, summary, relatedFiles }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showHiveAction("Post error: " + extractApiError(data, res.status));
+        return;
+      }
+      document.getElementById("hive-post-title").value = "";
+      document.getElementById("hive-post-summary").value = "";
+      document.getElementById("hive-post-files").value = "";
+      if (trustTier === "regulated") {
+        document.getElementById("hive-trust").value = "regulated";
+      }
+      showHiveAction((data.deduplicated ? "Confirmed existing " : "Posted ") + data.record.id + " to '" + workspaceId + "' (" + data.record.verificationStatus + ")");
+      await Promise.all([loadPool(), runHiveQuery()]);
+    }
+
+    async function runHiveConsolidate() {
+      const workspaceId = currentHiveWorkspace();
+      const res = await fetch("/v1/hive/consolidate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ workspaceId, mode: "auto" }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showHiveAction("Consolidate error: " + extractApiError(data, res.status));
+        return;
+      }
+      const lines = [
+        "HIVE CONSOLIDATION (" + data.workspaceId + ", mode=" + data.mode + ")",
+        "  Expired pruned:       " + data.expiredPruned,
+        "  DAG outcomes added:   " + data.dagOutcomesIngested,
+        "  Auto-promoted to mem: " + data.autoPromotedCount,
+        "  Spillover LLM ran:    " + String(data.llmConsolidationRan) + (data.spilloverAccountId ? " via " + data.spilloverAccountId + "/" + data.spilloverModelId : ""),
+        "  LLM memories created: " + data.llmMemoriesCreated + " (rescued tokens: " + data.rescuedTokens + ")",
+      ];
+      if (data.llmSkippedReason) lines.push("  Note: " + data.llmSkippedReason);
+      showHiveAction(lines.join("\\n"));
+      await Promise.all([loadPool(), runHiveQuery()]);
+    }
+
+    async function runHiveHandoff() {
+      const workspaceId = currentHiveWorkspace();
+      const goal = document.getElementById("hive-query").value.trim() || undefined;
+      const maxTrustTier = document.getElementById("hive-trust").value;
+      const res = await fetch("/v1/hive/handoff", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ workspaceId, goal, maxTrustTier }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showHiveAction("Handoff error: " + extractApiError(data, res.status));
+        return;
+      }
+      showHiveAction(data.resumePrompt);
+    }
+
     document.getElementById("route-btn").addEventListener("click", runRoute);
     document.getElementById("compose-btn").addEventListener("click", runCompose);
-    loadPool().then(() => Promise.all([runRoute(), runCompose()]));
+    document.getElementById("hive-search-btn").addEventListener("click", runHiveQuery);
+    document.getElementById("hive-post-btn").addEventListener("click", postHiveRecord);
+    document.getElementById("hive-consolidate-btn").addEventListener("click", runHiveConsolidate);
+    document.getElementById("hive-handoff-btn").addEventListener("click", runHiveHandoff);
+    loadPool().then((ok) => {
+      if (ok) return Promise.all([runRoute(), runCompose(), runHiveQuery()]);
+    });
   </script>
 </body>
 </html>`;

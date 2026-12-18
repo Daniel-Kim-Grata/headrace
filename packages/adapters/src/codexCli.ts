@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import type { AccountRecord, QuotaSnapshot } from "@headrace/core";
+import { type AccountRecord, HEADRACE_VERSION, type QuotaSnapshot } from "@headrace/core";
 import {
   assertSafeModelId,
   buildScrubbedCliEnv,
@@ -502,7 +502,7 @@ export class CodexCliAdapter implements ProviderAdapter {
         jsonrpc: "2.0",
         id: 1,
         method: "initialize",
-        params: { clientInfo: { name: "headrace", version: "0.4.0" } },
+        params: { clientInfo: { name: "headrace", version: HEADRACE_VERSION } },
       });
     });
   }

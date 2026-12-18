@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { HEADRACE_VERSION } from "@headrace/core";
 import { afterEach, describe, expect, it } from "vitest";
 import { runCli } from "../src/index.js";
 
@@ -31,7 +32,7 @@ describe("headrace CLI v0.4.0 hive subcommands", () => {
     // 1. Version
     const ver = await run(["version", "--json"]);
     expect(ver.code).toBe(0);
-    expect(JSON.parse(ver.stdout)).toEqual({ name: "headrace", version: "0.4.0" });
+    expect(JSON.parse(ver.stdout)).toEqual({ name: "headrace", version: HEADRACE_VERSION });
 
     // Seed demo pool with zero pacing for fast spillover consolidation
     expect((await run(["pool", "demo"])).code).toBe(0);

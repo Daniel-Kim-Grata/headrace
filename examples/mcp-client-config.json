@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "headrace": {
+      "url": "http://127.0.0.1:7842/mcp",
+      "headers": {
+        "Content-Type": "application/json"
+      }
+    }
+  }
+}

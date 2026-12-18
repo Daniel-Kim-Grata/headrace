@@ -1,6 +1,10 @@
 # Headrace
 
-**Pool every AI subscription and API plan you pay for. Route work by quota-reset urgency and live benchmarks so zero paid capacity expires unused. Execute multi-agent workflows inside workload-matched QA and runtime sandboxes.**
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D22-339933.svg)](package.json)
+[![Release v0.4.1](https://img.shields.io/badge/Release-v0.4.1-38bdf8.svg)](https://github.com/Daniel-Kim-Grata/headrace/releases)
+
+**Pool every AI subscription and API plan you pay for. Route work by quota-reset urgency and live benchmarks so zero paid capacity expires unused. Share repo-scoped Hive memory across agents without groupthink. Execute multi-agent workflows inside workload-matched QA and runtime sandboxes.**
 
 > In hydropower engineering, a **headrace** channels water from multiple upstream reservoirs into working turbines at optimal pressure so zero capacity spills over unused.
 > **Headrace** does the same for AI engineering capacity.
@@ -109,11 +113,12 @@ Detects Docker/Colima, KVM/Firecracker, Xcode `simctl` (iOS Simulators), Android
 npm run headrace -- serve --port 7842
 ```
 
-- Open **`http://127.0.0.1:7842`** for the interactive Reservoir Dashboard (with Spillover-Rescue Savings KPIs), Routing Simulator, and Auto-Composer DAG Visualizer.
+- Open **`http://127.0.0.1:7842`** for the interactive Reservoir Dashboard (with Spillover-Rescue Savings KPIs, Routing Simulator, Auto-Composer DAG Visualizer, and interactive **Hive Blackboard & Consolidated Memory** panel).
 - Point any **OpenAI-compatible** client/SDK at **`http://127.0.0.1:7842/v1`** (`POST /v1/chat/completions` with `stream: true|false`, `GET /v1/models`).
 - Point **Anthropic Messages API** clients at **`http://127.0.0.1:7842`** (`POST /v1/messages` with `stream: true|false`) — both protocols share spillover routing, pre-commit `429`/`401`/`529` failover, pacing, ZDR gates, Spillover Savings Ledger recording, and `X-Headrace-*` provenance headers.
-- Connect any **MCP** client to **`http://127.0.0.1:7842/mcp`** (JSON-RPC 2.0) to invoke `headrace_pool_status`, `headrace_route_task`, `headrace_compose_goal`, `headrace_session_radar`, `headrace_spillover_savings`, `headrace_memory_query`, `headrace_blackboard_post`, `headrace_blackboard_read`, `headrace_handoff_capsule`, and `headrace_memory_consolidate`.
+- Connect any **MCP** client (Claude Code, Codex, Cursor) to **`http://127.0.0.1:7842/mcp`** (see [examples/mcp-client-config.json](examples/mcp-client-config.json)) to invoke all 10 tools: `headrace_pool_status`, `headrace_route_task`, `headrace_compose_goal`, `headrace_session_radar`, `headrace_spillover_savings`, `headrace_memory_query`, `headrace_blackboard_post`, `headrace_blackboard_read`, `headrace_handoff_capsule`, and `headrace_memory_consolidate`.
 - Query or post to the **Hive Blackboard & Memory REST API** at **`/v1/hive/blackboard`**, **`/v1/hive/memory/query`**, **`/v1/hive/handoff`**, and **`/v1/hive/consolidate`**.
+- Or run the self-contained local walkthrough (`bash examples/hive-demo.sh`) inside an ephemeral `$HEADRACE_HOME`.
 
 ### 6. Run Tier 0–5 Verification, Hive Blackboard, Handoff Capsules, Resumable DAGs & Session Radar
 
@@ -142,9 +147,9 @@ npm run headrace -- radar
 
 ---
 
-## Current Status (v0.4.0 Shipped vs Roadmap)
+## Current Status (v0.4.1 Shipped vs Roadmap)
 
-| Layer | v0.4.0 (Shipped Today) | Roadmap (v0.5+) |
+| Layer | v0.4.1 (Shipped Today) | Roadmap (v0.5+) |
 |---|---|---|
 | **Spillover & Reset-Urgency Router** | Multi-horizon math, 4 presets, sticky cache affinity, ZDR/regulated gates, online Bayesian recalibration, **Spillover-Rescue Savings Ledger** (`headrace savings` & `GET /api/savings`) | Multi-week trend charts & exportable CSV/Parquet billing reports |
 | **Hive Blackboard, Context Compiler & Consolidation** | Repo-scoped **Hive Blackboard & Consolidated Memory** (`HiveMemoryStore`), `file:line` git-diff staleness invalidation, sandbox write quarantine (`promote`/`reject`), code-aware Okapi BM25 + file-overlap search, **ContextCompiler** with strict cross-family adversarial isolation, **Failover Handoff Capsules**, and **Spillover-Draining Memory Consolidation** (`headrace hive ...`, `/v1/hive/*`, 5 MCP tools) | Cross-machine encrypted CRDT memory sync |
@@ -159,7 +164,8 @@ npm run headrace -- radar
 
 Headrace's architecture is fully specified in `docs/`:
 
-- [**Architecture Overview**](docs/ARCHITECTURE.md) — Control plane, split-plane Auth Broker, zero-credential sandbox boundaries, and state layout.
+- [**Architecture Overview**](docs/ARCHITECTURE.md) — Control plane, split-plane Auth Broker, Hive Memory plane, zero-credential sandbox boundaries, and state layout.
+- [**Hive Blackboard, Context Compiler & Memory Consolidation**](docs/HIVE_MEMORY.md) — Repo-scoped shared working memory, `file:line` git-diff auto-staleness, sandbox quarantine, Okapi BM25 ranking, cross-family adversarial isolation, Failover Handoff Capsules, and spillover-draining memory consolidation.
 - [**Routing Math & Zero-Spillover Optimization**](docs/ROUTING_MATH.md) — Multi-horizon drain urgency math, composite scoring, prompt-cache stickiness, and empirical recalibration.
 - [**Auth Reliability & Uptime Engineering**](docs/AUTH_RELIABILITY.md) — Single-writer refresh locks, 7-state FSM, typed error taxonomy, provider-wide incident dampening, and mid-task Handoff Checkpoints.
 - [**Execution Sandboxes, VMs & Human-Grade QA**](docs/EXECUTION_SANDBOXES.md) — Deep guide to Tiers 0–5 (Worktree, Container, MicroVM, Headed Browser VM, Warm iOS/Android Device Pools, Creative GPU Workers) and QA Evidence Packs.
