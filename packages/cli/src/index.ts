@@ -2005,6 +2005,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           );
           if (quotaUpdates.length > 0 && fs.existsSync(store.poolPath)) {
             try {
+              store.initDirs();
               await withVaultLock(
                 store.locksDir,
                 "pool-state",
@@ -2016,8 +2017,11 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
                   for (const [accId, update] of quotaUpdates) {
                     const target = diskPool.find((a) => a.id === accId);
                     if (!target || !update.updatedQuota) continue;
-                    target.quota = mergeQuotaSnapshot(target.quota, update.updatedQuota);
-                    changed = true;
+                    const merged = mergeQuotaSnapshot(target.quota, update.updatedQuota);
+                    if (merged !== target.quota) {
+                      target.quota = merged;
+                      changed = true;
+                    }
                   }
                   if (changed) {
                     store.savePool(diskPool);

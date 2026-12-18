@@ -1548,6 +1548,7 @@ describe("@headrace/core v0.5.0 persistent auth, trajectory routing, hybrid RRF 
     ).toBeUndefined();
 
     // Double-malformed mergeQuotaSnapshot deduplicates duplicate kinds keeping newest window capturedAt
+    // (placed newer-first so a naive last-write-wins implementation would fail)
     const dedupMerged = mergeQuotaSnapshot(
       { capturedAt: "bad-existing", source: "manual", windows: [] },
       {
@@ -1556,17 +1557,17 @@ describe("@headrace/core v0.5.0 persistent auth, trajectory routing, hybrid RRF 
         windows: [
           {
             kind: "burst_5h",
-            remainingFraction: 0.4,
-            windowDurationMs: 5 * HOUR_MS,
-            resetsAt: burstResetIso,
-            capturedAt: new Date(NOW + 1_000).toISOString(),
-          },
-          {
-            kind: "burst_5h",
             remainingFraction: 0.7,
             windowDurationMs: 5 * HOUR_MS,
             resetsAt: burstResetIso,
             capturedAt: new Date(NOW + 2_000).toISOString(),
+          },
+          {
+            kind: "burst_5h",
+            remainingFraction: 0.4,
+            windowDurationMs: 5 * HOUR_MS,
+            resetsAt: burstResetIso,
+            capturedAt: new Date(NOW + 1_000).toISOString(),
           },
         ],
       },
@@ -1574,6 +1575,57 @@ describe("@headrace/core v0.5.0 persistent auth, trajectory routing, hybrid RRF 
     expect(dedupMerged.windows).toHaveLength(1);
     expect(dedupMerged.windows[0]?.remainingFraction).toBe(0.7);
     expect(dedupMerged.capturedAt).toBe(new Date(NOW + 2_000).toISOString());
+
+    // (d) Subset re-hydration after a multi-account reset must NOT prematurely advance observedResetAtMs
+    // for accounts omitted from the subset, and must prune pre-reset providerOutages & trajectoryTracker history.
+    const subHome = makeTempHome("hr-v05-subset-");
+    const subStore = new HeadraceStore(subHome);
+    subStore.initDirs();
+    const subPool = createDemoPool(NOW);
+    const subA = subPool[0];
+    const subB = subPool[1];
+    if (!subA || !subB) throw new Error("Missing demo accounts for subset re-hydration test");
+    const subBroker = new AuthBroker({ lockDir: subStore.locksDir });
+    const subTracker = new QuotaTrajectoryTracker();
+    subBroker.loadFromStore(subStore, [subA, subB], subTracker, NOW);
+    subTracker.recordSnapshot(subA.id, subA.quota, NOW);
+    subTracker.recordSnapshot(subB.id, subB.quota, NOW);
+    for (let i = 0; i < 4; i += 1) {
+      subBroker.recordError(
+        subB,
+        { accountId: subB.id, provider: subB.provider, httpStatus: 500, message: "500" },
+        NOW + 10 + i * 10,
+      );
+    }
+    expect(subB.health).toBe("circuit_open");
+    expect(Object.keys(subBroker.getProviderHealthMultipliers(NOW + 100)).length).toBeGreaterThan(
+      0,
+    );
+    await subBroker.saveToStore(subStore, [subA, subB], subTracker, NOW + 100);
+
+    // Operator resets BOTH subA and subB at NOW + 1_000
+    await new AuthBroker({ lockDir: subStore.locksDir }).resetAccountsInStore(
+      subStore,
+      [subA.id, subB.id],
+      NOW + 1_000,
+    );
+
+    // Subset re-hydration of [subA] only must clear subA's trajectory + prune pre-reset outages,
+    // while leaving subB protected by resetAtMs until subB itself is re-hydrated!
+    subBroker.loadFromStore(subStore, [subA], subTracker, NOW + 2_000);
+    expect(subTracker.exportHistory()[subA.id]).toBeUndefined();
+    expect(subBroker.getProviderHealthMultipliers(NOW + 2_000)[subB.provider]).toBeUndefined();
+
+    // Even if reconcileClock fires on omitted subB, saveToStore must NOT resurrect degraded onto disk
+    subBroker.reconcileClock([subB], NOW + 400_000);
+    await subBroker.saveToStore(subStore, [subA, subB], subTracker, NOW + 400_000);
+    expect(subStore.loadAuthState()?.accounts[subB.id]).toBeUndefined();
+
+    // Later re-hydrating [subB] clears its stale circuit_open/degraded state and trajectory cleanly
+    subBroker.loadFromStore(subStore, [subB], subTracker, NOW + 400_100);
+    expect(subB.health).toBe("healthy");
+    expect(subB.cooldownUntil).toBeUndefined();
+    expect(subTracker.exportHistory()[subB.id]).toBeUndefined();
 
     // Empty saved.quota.windows must NEVER wipe non-empty account.quota.windows during hydrateState
     const keepWinAcc = createDemoPool(NOW + 4_000)[0];

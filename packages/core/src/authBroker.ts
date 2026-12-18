@@ -1033,11 +1033,15 @@ export class AuthBroker {
       return this.reconcileClock(accounts, nowMs);
     }
 
+    const accountIds = new Set(accounts.map((a) => a.id));
+    const diskResetTs = new Map<string, number>();
     const advancedResetTs = new Map<string, number>();
     if (state.resetAtMs && typeof state.resetAtMs === "object") {
       for (const key of Object.keys(state.resetAtMs)) {
         const ts = state.resetAtMs[key];
         if (typeof ts === "number" && Number.isFinite(ts) && ts > 0) {
+          diskResetTs.set(key, ts);
+          if (!accountIds.has(key)) continue;
           const prev = this.observedResetAtMs.get(key) ?? 0;
           if (ts > prev) {
             advancedResetTs.set(key, ts);
@@ -1047,10 +1051,10 @@ export class AuthBroker {
       }
     }
 
-    if (advancedResetTs.size > 0) {
+    if (diskResetTs.size > 0) {
       for (const [provider, events] of this.providerOutages.entries()) {
         const kept = events.filter((ev) => {
-          const rTs = advancedResetTs.get(ev.accountId);
+          const rTs = diskResetTs.get(ev.accountId);
           return rTs === undefined || ev.atMs > rTs;
         });
         if (kept.length > 0) this.providerOutages.set(provider, kept);
