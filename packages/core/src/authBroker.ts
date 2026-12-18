@@ -319,11 +319,30 @@ export function mergeQuotaSnapshot(
     return existing;
   }
   if (!existingCap && existingWins.length === 0) {
+    const deduped = new Map<QuotaWindow["kind"], QuotaWindow>();
+    for (const w of incomingWins) {
+      const prev = deduped.get(w.kind);
+      const prevMs = prev?.capturedAt ? Date.parse(prev.capturedAt) : Number.NEGATIVE_INFINITY;
+      const nextMs = w.capturedAt ? Date.parse(w.capturedAt) : Number.NEGATIVE_INFINITY;
+      if (!prev || nextMs >= prevMs) {
+        deduped.set(w.kind, w);
+      }
+    }
+    let bestMs = Number.NEGATIVE_INFINITY;
+    let bestIso = incomingCap ?? incoming.capturedAt;
+    for (const candIso of [incomingCap, ...[...deduped.values()].map((w) => w.capturedAt)]) {
+      if (!candIso) continue;
+      const ms = Date.parse(candIso);
+      if (Number.isFinite(ms) && ms > bestMs) {
+        bestMs = ms;
+        bestIso = candIso;
+      }
+    }
     return {
-      capturedAt: incomingCap ?? incomingWins[0]?.capturedAt ?? incoming.capturedAt,
+      capturedAt: bestIso,
       source: incoming.source,
       ...(incoming.limitReached !== undefined ? { limitReached: incoming.limitReached } : {}),
-      windows: incomingWins,
+      windows: [...deduped.values()],
     };
   }
 
@@ -990,12 +1009,16 @@ export class AuthBroker {
       return this.reconcileClock(accounts, nowMs);
     }
 
+    const advancedResets = new Set<string>();
     if (state.resetAtMs && typeof state.resetAtMs === "object") {
       for (const key of Object.keys(state.resetAtMs)) {
         const ts = state.resetAtMs[key];
         if (typeof ts === "number" && Number.isFinite(ts) && ts > 0) {
           const prev = this.observedResetAtMs.get(key) ?? 0;
-          this.observedResetAtMs.set(key, Math.max(prev, ts));
+          if (ts > prev) {
+            advancedResets.add(key);
+            this.observedResetAtMs.set(key, ts);
+          }
         }
       }
     }
@@ -1003,7 +1026,15 @@ export class AuthBroker {
     const fallbackStateTs = Date.parse(state.updatedAt);
 
     for (const account of accounts) {
-      if (!Object.hasOwn(state.accounts, account.id)) continue;
+      if (!Object.hasOwn(state.accounts, account.id)) {
+        if (advancedResets.has(account.id)) {
+          this.counters.delete(account.id);
+          this.dirtyAccounts.delete(account.id);
+          this.accountStateUpdatedAtMs.delete(account.id);
+          this.accountStateOriginAtMs.delete(account.id);
+        }
+        continue;
+      }
       const saved = state.accounts[account.id];
       if (!saved || typeof saved !== "object") continue;
 
@@ -1153,6 +1184,9 @@ export class AuthBroker {
     trajectoryTracker?: QuotaTrajectoryTracker,
     nowMs = Date.now(),
   ): string[] {
+    for (const account of accounts) {
+      this.hydratedAtMs.set(account.id, nowMs);
+    }
     const saved = store.loadAuthState();
     return this.hydrateState(accounts, saved, trajectoryTracker, nowMs);
   }
@@ -1269,7 +1303,7 @@ export class AuthBroker {
                 : existEntry.lastProbedAt;
               mergedAccounts[id] = {
                 ...existEntry,
-                ...(bestQuota ? { quota: bestQuota } : {}),
+                ...(bestQuota ? { quota: bestQuota } : { quota: undefined }),
                 ...(bestProbedAt ? { lastProbedAt: bestProbedAt } : {}),
               };
             } else {
@@ -1288,6 +1322,24 @@ export class AuthBroker {
           }
 
           if (!existEntry) {
+            if (!isDirty) {
+              // Untouched sibling writing when no persisted entry exists yet: emit only a
+              // quota/probe overlay with `stateUpdatedAtMs: 0` so file-level `updatedAt` never
+              // beats a concurrent dirty sibling's earlier real health/lockout mutation.
+              const validProbedAt = validIso(freshEntry.lastProbedAt);
+              if (!safeFreshQuota && !validProbedAt) {
+                continue;
+              }
+              mergedAccounts[id] = {
+                consecutiveFailures: 0,
+                consecutiveSuccesses: 0,
+                circuitHalfOpen: false,
+                stateUpdatedAtMs: 0,
+                ...(safeFreshQuota ? { quota: safeFreshQuota } : {}),
+                ...(validProbedAt ? { lastProbedAt: validProbedAt } : {}),
+              };
+              continue;
+            }
             mergedAccounts[id] = safeFreshQuota ? freshEntry : { ...freshEntry, quota: undefined };
             continue;
           }

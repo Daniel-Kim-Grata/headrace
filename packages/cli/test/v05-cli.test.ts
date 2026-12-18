@@ -1,7 +1,8 @@
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { AuthBroker, HeadraceStore } from "@headrace/core";
+import { AuthBroker, HeadraceStore, HiveMemoryStore } from "@headrace/core";
 import { afterEach, describe, expect, it } from "vitest";
 import { runCli } from "../src/index.js";
 
@@ -144,34 +145,6 @@ describe("@headrace/cli v0.5.0 auth health, trajectories, and hive coordination 
     expect(relJson.released).toBe(true);
     expect(Object.keys(relJson).sort()).toEqual(["leaseId", "released"]);
 
-    // pool probe must never bake transient runtime auth-state lockouts back into pool.json
-    const probeHome = makeTempHome();
-    expect((await execCli(["pool", "demo", "--home", probeHome])).code).toBe(0);
-    const probeStore = new HeadraceStore(probeHome);
-    const probePool = probeStore.loadPool();
-    if (!probePool || !probePool[0]) throw new Error("Missing demo pool for probe test");
-    const targetAccId = probePool[0].id;
-    probePool[0].adapterKind = "mock";
-    probeStore.savePool(probePool);
-    const runtimeBroker = new AuthBroker({ lockDir: probeStore.locksDir });
-    const cloneForErr = structuredClone(probePool[0]);
-    runtimeBroker.recordError(
-      cloneForErr,
-      {
-        accountId: cloneForErr.id,
-        provider: cloneForErr.provider,
-        httpStatus: 401,
-        message: "Token expired",
-      },
-      Date.now() + 5_000,
-    );
-    expect(cloneForErr.health).toBe("auth_expired");
-    await runtimeBroker.saveToStore(probeStore, [cloneForErr], undefined, Date.now() + 5_000);
-    const probeRes = await execCli(["pool", "probe", "--home", probeHome, "--json"]);
-    expect(probeRes.code).toBe(0);
-    const afterProbePool = probeStore.loadPool();
-    expect(afterProbePool?.find((a) => a.id === targetAccId)?.health).toBe("healthy");
-
     // Release without --agent or --force fails cleanly
     const badRel = await execCli([
       "hive",
@@ -300,5 +273,282 @@ describe("@headrace/cli v0.5.0 auth health, trajectories, and hive coordination 
     expect(handoff.code).toBe(0);
     const handoffJson = JSON.parse(handoff.out) as { recommendedAccountId?: string };
     expect(handoffJson.recommendedAccountId).not.toBe("codex-pro-2");
+  });
+
+  it("executes real locked selective pool.json merges across pool probe, auth login, pool add, and hive consolidate without baking runtime lockouts", async () => {
+    const binDir = makeTempHome();
+    const fakeCodexPath = path.join(binDir, "fake-codex.mjs");
+    const futureBurst = new Date(Date.now() + 4 * 60 * 60 * 1000).toISOString();
+    const futureWeekly = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000).toISOString();
+
+    const makeFakeCodexScript = (deletePathOnLogin?: string): string => `#!/usr/bin/env node
+import fs from "node:fs";
+import readline from "node:readline";
+const cmd = process.argv[2];
+if (cmd === "login") {
+  ${deletePathOnLogin ? `try { fs.unlinkSync(${JSON.stringify(deletePathOnLogin)}); } catch {}` : ""}
+  process.exit(0);
+}
+if (cmd === "app-server") {
+  const rl = readline.createInterface({ input: process.stdin });
+  rl.on("line", (line) => {
+    let msg;
+    try { msg = JSON.parse(line); } catch { return; }
+    if (msg.id === 1) {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { userAgent: "fake-codex" } }) + "\\n");
+    } else if (msg.id === 2) {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        result: {
+          rateLimits: {
+            primary: { usedPercent: 25, resetsAt: ${JSON.stringify(futureBurst)} },
+            secondary: { usedPercent: 40, resetsAt: ${JSON.stringify(futureWeekly)} }
+          }
+        }
+      }) + "\\n");
+      process.exit(0);
+    }
+  });
+}
+`;
+    fs.writeFileSync(fakeCodexPath, makeFakeCodexScript(), { mode: 0o755 });
+
+    const prevCodexBin = process.env.HEADRACE_CODEX_BIN;
+    const prevTestKey = process.env.HEADRACE_TEST_CONSOLIDATE_KEY;
+    process.env.HEADRACE_CODEX_BIN = fakeCodexPath;
+
+    try {
+      // 1. Concurrent locked `pool add` preserves both accounts cleanly
+      const addHome = makeTempHome();
+      const [add1, add2] = await Promise.all([
+        execCli([
+          "pool",
+          "add",
+          "--home",
+          addHome,
+          "--id",
+          "codex-alpha",
+          "--provider",
+          "openai",
+          "--adapter",
+          "codex_cli",
+          "--models",
+          "gpt-5.3-codex",
+          "--json",
+        ]),
+        execCli([
+          "pool",
+          "add",
+          "--home",
+          addHome,
+          "--id",
+          "codex-beta",
+          "--provider",
+          "openai",
+          "--adapter",
+          "codex_cli",
+          "--models",
+          "gpt-5.4",
+          "--json",
+        ]),
+      ]);
+      expect(add1.code).toBe(0);
+      expect(add2.code).toBe(0);
+      const addStore = new HeadraceStore(addHome);
+      const addedIds = addStore
+        .loadPool()
+        .map((a) => a.id)
+        .sort();
+      expect(addedIds).toEqual(["codex-alpha", "codex-beta"]);
+
+      // 2. Real succeeding `pool probe` executes locked selective merge: updates quota + lastProbedAt
+      // in pool.json while NEVER baking runtime auth_expired from auth-state.json into pool.json!
+      const alphaAcc = addStore.loadPool().find((a) => a.id === "codex-alpha");
+      if (!alphaAcc) throw new Error("Missing codex-alpha");
+      const errBroker = new AuthBroker({ lockDir: addStore.locksDir });
+      const alphaClone = structuredClone(alphaAcc);
+      errBroker.recordError(
+        alphaClone,
+        {
+          accountId: alphaClone.id,
+          provider: alphaClone.provider,
+          httpStatus: 401,
+          message: "Token expired",
+        },
+        Date.now() + 5_000,
+      );
+      expect(alphaClone.health).toBe("auth_expired");
+      await errBroker.saveToStore(addStore, [alphaClone], undefined, Date.now() + 5_000);
+
+      const probeRes = await execCli(["pool", "probe", "--home", addHome, "--json"]);
+      expect(probeRes.code).toBe(0);
+      const probeJson = JSON.parse(probeRes.out) as {
+        results: Array<{ accountId: string; ok: boolean; windows?: number }>;
+      };
+      expect(probeJson.results.find((r) => r.accountId === "codex-alpha")).toMatchObject({
+        accountId: "codex-alpha",
+        ok: true,
+        windows: 2,
+      });
+      const afterProbeAlpha = addStore.loadPool().find((a) => a.id === "codex-alpha");
+      expect(afterProbeAlpha?.health).toBe("healthy");
+      expect(afterProbeAlpha?.lastProbedAt).toBeTruthy();
+      expect(
+        afterProbeAlpha?.quota.windows.find((w) => w.kind === "burst_5h")?.remainingFraction,
+      ).toBe(0.75);
+      expect(
+        afterProbeAlpha?.quota.windows.find((w) => w.kind === "weekly")?.remainingFraction,
+      ).toBe(0.6);
+
+      // 3. `auth login` fallback when pool.json is absent during persistLoginToPool MUST save the
+      // in-memory pool (never empty `[]`) with recovered health + probed quota!
+      const loginHome = makeTempHome();
+      const loginStore = new HeadraceStore(loginHome);
+      expect(
+        (
+          await execCli([
+            "pool",
+            "add",
+            "--home",
+            loginHome,
+            "--id",
+            "login-codex",
+            "--provider",
+            "openai",
+            "--adapter",
+            "codex_cli",
+            "--models",
+            "gpt-5.3-codex",
+          ])
+        ).code,
+      ).toBe(0);
+      const fakeCodexDelPath = path.join(binDir, "fake-codex-del.mjs");
+      fs.writeFileSync(fakeCodexDelPath, makeFakeCodexScript(loginStore.poolPath), { mode: 0o755 });
+      process.env.HEADRACE_CODEX_BIN = fakeCodexDelPath;
+
+      const loginRes = await execCli(["auth", "login", "login-codex", "--home", loginHome]);
+      expect(loginRes.code).toBe(0);
+      const savedAfterLogin = loginStore.loadPool();
+      expect(savedAfterLogin).toHaveLength(1);
+      expect(savedAfterLogin[0]?.id).toBe("login-codex");
+      expect(savedAfterLogin[0]?.health).toBe("healthy");
+      expect(savedAfterLogin[0]?.lastRefreshedAt).toBeTruthy();
+      expect(
+        savedAfterLogin[0]?.quota.windows.find((w) => w.kind === "burst_5h")?.remainingFraction,
+      ).toBe(0.75);
+
+      // 4. `hive consolidate --mode spillover` hitting HTTP 401 records auth_expired ONLY in
+      // auth-state.json and NEVER bakes auth_expired into pool.json!
+      let serverHits = 0;
+      const mock401Server = http.createServer((_req, res) => {
+        serverHits += 1;
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "Invalid API key" } }));
+      });
+      await new Promise<void>((resolve) => mock401Server.listen(0, "127.0.0.1", () => resolve()));
+      const addr = mock401Server.address();
+      const mockPort = typeof addr === "object" && addr ? addr.port : 0;
+
+      try {
+        const consHome = makeTempHome();
+        const consStore = new HeadraceStore(consHome);
+        consStore.initDirs();
+        process.env.HEADRACE_TEST_CONSOLIDATE_KEY = "sk-test-local-only";
+        const now = Date.now();
+        consStore.savePool([
+          {
+            id: "sub-401",
+            label: "Expiring Sub 401",
+            provider: "openai",
+            planName: "pro",
+            billingKind: "subscription",
+            adapterKind: "openai_compat",
+            baseUrl: `http://127.0.0.1:${mockPort}`,
+            apiKeyEnvVar: "HEADRACE_TEST_CONSOLIDATE_KEY",
+            models: ["gpt-5.4", "gpt-5.3-codex"],
+            maxConcurrency: 2,
+            activeTasks: 0,
+            minPacingMs: 0,
+            zeroDataRetention: false,
+            allowedTrustTiers: ["public", "private"],
+            health: "healthy",
+            reliabilityScore: 0.99,
+            quota: {
+              capturedAt: new Date(now).toISOString(),
+              source: "manual",
+              windows: [
+                {
+                  kind: "burst_5h",
+                  remainingFraction: 0.95,
+                  windowDurationMs: 5 * 60 * 60 * 1000,
+                  resetsAt: new Date(now + 4 * 60 * 60 * 1000).toISOString(),
+                },
+                {
+                  kind: "weekly",
+                  remainingFraction: 0.95,
+                  windowDurationMs: 7 * 24 * 60 * 60 * 1000,
+                  resetsAt: new Date(now + 24 * 60 * 60 * 1000).toISOString(),
+                },
+              ],
+            },
+          },
+        ]);
+        const hive = new HiveMemoryStore(consStore);
+        await hive.post(
+          {
+            workspaceId: "cons-ws",
+            kind: "fact",
+            title: "Billing idempotency note 1",
+            summary: "Use transactional unique event id check.",
+            verificationStatus: "verified",
+            trustTier: "private",
+            provenance: { origin: "agent", agentId: "agent-a" },
+          },
+          now,
+        );
+        await hive.post(
+          {
+            workspaceId: "cons-ws",
+            kind: "fact",
+            title: "Billing idempotency note 2",
+            summary: "Reject duplicate Stripe events cleanly.",
+            verificationStatus: "verified",
+            trustTier: "private",
+            provenance: { origin: "agent", agentId: "agent-b" },
+          },
+          now + 10,
+        );
+
+        const consRes = await execCli([
+          "hive",
+          "consolidate",
+          "--home",
+          consHome,
+          "--workspace",
+          "cons-ws",
+          "--mode",
+          "spillover",
+          "--json",
+        ]);
+        expect(consRes.code).toBe(0);
+        expect(serverHits).toBeGreaterThanOrEqual(1);
+        expect(consStore.loadAuthState()?.accounts["sub-401"]?.health).toBe("auth_expired");
+        expect(consStore.loadPool().find((a) => a.id === "sub-401")?.health).toBe("healthy");
+      } finally {
+        await new Promise<void>((resolve) => mock401Server.close(() => resolve()));
+      }
+    } finally {
+      if (prevCodexBin === undefined) {
+        Reflect.deleteProperty(process.env, "HEADRACE_CODEX_BIN");
+      } else {
+        process.env.HEADRACE_CODEX_BIN = prevCodexBin;
+      }
+      if (prevTestKey === undefined) {
+        Reflect.deleteProperty(process.env, "HEADRACE_TEST_CONSOLIDATE_KEY");
+      } else {
+        process.env.HEADRACE_TEST_CONSOLIDATE_KEY = prevTestKey;
+      }
+    }
   });
 });

@@ -1402,5 +1402,89 @@ describe("@headrace/core v0.5.0 persistent auth, trajectory routing, hybrid RRF 
     );
     expect(sb2.granted).toBe(true);
     expect(sb2.conflicts).toEqual([]);
+
+    // 4. Without resetAtMs, an untouched sibling saving first must NOT beat a concurrent dirty sibling's earlier lockout
+    const noResetHome = makeTempHome("hr-v05-noreset-");
+    const noResetStore = new HeadraceStore(noResetHome);
+    noResetStore.initDirs();
+    const poolA = createDemoPool(NOW);
+    const poolB = createDemoPool(NOW);
+    const accA = poolA[0];
+    const accB = poolB[0];
+    if (!accA || !accB) throw new Error("Missing demo account for untouched-sibling test");
+
+    const gwA = new AuthBroker({ lockDir: noResetStore.locksDir });
+    gwA.recordError(
+      accA,
+      { accountId: accA.id, provider: accA.provider, httpStatus: 401, message: "401 on gwA" },
+      NOW + 1_005,
+    );
+    expect(accA.health).toBe("auth_expired");
+
+    // Untouched sibling B writes at NOW + 1_100 (newer file updatedAt) before gwA flushes at NOW + 1_255
+    const siblingB = new AuthBroker({ lockDir: noResetStore.locksDir });
+    await siblingB.saveToStore(noResetStore, [accB], undefined, NOW + 1_100);
+    expect(noResetStore.loadAuthState()?.accounts[accA.id]?.health).toBeUndefined();
+    expect(noResetStore.loadAuthState()?.accounts[accA.id]?.stateUpdatedAtMs).toBe(0);
+
+    await gwA.saveToStore(noResetStore, [accA], undefined, NOW + 1_255);
+    expect(noResetStore.loadAuthState()?.accounts[accA.id]?.health).toBe("auth_expired");
+
+    // 5. Multi-reset cycle + hydrateState preserving non-empty windows when saved.quota.windows is []
+    const multiBroker = new AuthBroker({ lockDir: noResetStore.locksDir });
+    await multiBroker.resetAccountsInStore(noResetStore, [accA.id], NOW + 2_000);
+    const afterR1Pool = createDemoPool(NOW + 2_000);
+    const afterR1Acc = afterR1Pool[0];
+    if (!afterR1Acc) throw new Error("Missing afterR1Acc");
+    const gwPostR1 = new AuthBroker({ lockDir: noResetStore.locksDir });
+    gwPostR1.loadFromStore(noResetStore, afterR1Pool, undefined, NOW + 2_100);
+    gwPostR1.recordError(
+      afterR1Acc,
+      { accountId: afterR1Acc.id, provider: afterR1Acc.provider, httpStatus: 401, message: "r1" },
+      NOW + 2_200,
+    );
+    await gwPostR1.saveToStore(noResetStore, [afterR1Acc], undefined, NOW + 2_200);
+    expect(noResetStore.loadAuthState()?.accounts[accA.id]?.health).toBe("auth_expired");
+
+    // Second reset at NOW + 3_000: gwPostR1 is now stale and must be blocked; re-hydrating clears its stale state
+    await multiBroker.resetAccountsInStore(noResetStore, [accA.id], NOW + 3_000);
+    await gwPostR1.refreshAccount(
+      afterR1Acc,
+      async () => ({ refreshed: false, errorMessage: "stale after r2" }),
+      NOW + 3_500,
+    );
+    await gwPostR1.saveToStore(noResetStore, [afterR1Acc], undefined, NOW + 3_500);
+    expect(noResetStore.loadAuthState()?.accounts[accA.id]).toBeUndefined();
+
+    // Empty saved.quota.windows must NEVER wipe non-empty account.quota.windows during hydrateState
+    const keepWinAcc = createDemoPool(NOW + 4_000)[0];
+    if (!keepWinAcc) throw new Error("Missing keepWinAcc");
+    const beforeWinCount = keepWinAcc.quota.windows.length;
+    expect(beforeWinCount).toBeGreaterThan(0);
+    const hydBroker = new AuthBroker({ lockDir: noResetStore.locksDir });
+    hydBroker.hydrateState(
+      [keepWinAcc],
+      {
+        schemaVersion: 1,
+        updatedAt: new Date(NOW + 5_000).toISOString(),
+        accounts: {
+          [keepWinAcc.id]: {
+            consecutiveFailures: 0,
+            consecutiveSuccesses: 0,
+            circuitHalfOpen: false,
+            stateUpdatedAtMs: 0,
+            quota: {
+              capturedAt: new Date(NOW + 5_000).toISOString(),
+              source: "cli_rpc",
+              windows: [],
+            },
+          },
+        },
+        providerOutages: {},
+      },
+      undefined,
+      NOW + 5_000,
+    );
+    expect(keepWinAcc.quota.windows.length).toBe(beforeWinCount);
   });
 });

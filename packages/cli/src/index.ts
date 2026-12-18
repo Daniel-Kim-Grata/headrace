@@ -522,7 +522,15 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
     const sub = positionals[1] ?? "status";
     if (sub === "demo") {
       const demo = createDemoPool(nowMs);
-      store.savePool(demo);
+      store.initDirs();
+      await withVaultLock(
+        store.locksDir,
+        "pool-state",
+        async () => {
+          store.savePool(demo);
+        },
+        { timeoutMs: 5_000 },
+      );
       const existingAuth = store.loadAuthState();
       const idsToReset = [
         ...new Set([...demo.map((a) => a.id), ...Object.keys(existingAuth?.accounts ?? {})]),
@@ -654,9 +662,19 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         },
       };
 
-      const pool = store.loadPool().filter((a) => a.id !== id);
-      pool.push(record);
-      store.savePool(pool);
+      store.initDirs();
+      let totalAccounts = 0;
+      await withVaultLock(
+        store.locksDir,
+        "pool-state",
+        async () => {
+          const pool = store.loadPool().filter((a) => a.id !== id);
+          pool.push(record);
+          totalAccounts = pool.length;
+          store.savePool(pool);
+        },
+        { timeoutMs: 5_000 },
+      );
       await new AuthBroker({ lockDir: store.locksDir }).resetAccountsInStore(
         store,
         [record.id],
@@ -664,7 +682,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       );
 
       if (asJson) {
-        io.stdout(JSON.stringify({ added: record, totalAccounts: pool.length }, null, 2));
+        io.stdout(JSON.stringify({ added: record, totalAccounts }, null, 2));
       } else {
         io.stdout(
           `Registered account '${record.id}' (${record.adapterKind}, models=${record.models.join(",")}, zdr=${String(record.zeroDataRetention)}) in ${store.poolPath}`,
@@ -733,21 +751,27 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
             store.locksDir,
             "pool-state",
             async () => {
+              if (!fs.existsSync(store.poolPath)) return;
               const diskPool = store.loadPool();
-              if (!diskPool) return;
+              if (diskPool.length === 0) return;
+              let changed = false;
               for (const [accId, update] of probedUpdates) {
                 const target = diskPool.find((a) => a.id === accId);
                 if (!target) continue;
                 if (update.quota) {
                   target.quota = mergeQuotaSnapshot(target.quota, update.quota);
+                  changed = true;
                 }
                 const prevMs = target.lastProbedAt ? Date.parse(target.lastProbedAt) : Number.NaN;
                 const nextMs = Date.parse(update.lastProbedAt);
                 if (!Number.isFinite(prevMs) || (Number.isFinite(nextMs) && nextMs >= prevMs)) {
                   target.lastProbedAt = update.lastProbedAt;
+                  changed = true;
                 }
               }
-              store.savePool(diskPool);
+              if (changed) {
+                store.savePool(diskPool);
+              }
             },
             { timeoutMs: 5_000 },
           );
@@ -1174,11 +1198,13 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           probedQuota?: AccountRecord["quota"],
           probedAtIso?: string,
         ): Promise<void> => {
+          store.initDirs();
           await withVaultLock(
             store.locksDir,
             "pool-state",
             async () => {
-              const diskPool = store.loadPool() ?? pool;
+              const loadedPool = store.loadPool();
+              const diskPool = loadedPool.length > 0 ? loadedPool : pool;
               const target = diskPool.find((a) => a.id === account.id);
               if (target) {
                 target.health = "healthy";
@@ -1189,7 +1215,11 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
                   target.quota = mergeQuotaSnapshot(target.quota, probedQuota);
                 }
                 if (probedAtIso) {
-                  target.lastProbedAt = probedAtIso;
+                  const prevMs = target.lastProbedAt ? Date.parse(target.lastProbedAt) : Number.NaN;
+                  const nextMs = Date.parse(probedAtIso);
+                  if (!Number.isFinite(prevMs) || (Number.isFinite(nextMs) && nextMs >= prevMs)) {
+                    target.lastProbedAt = probedAtIso;
+                  }
                 }
               }
               store.savePool(diskPool);
@@ -1960,30 +1990,32 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
             }
           }
 
-          // Persist updated health/quota to pool.json AFTER `finally` has reset `activeTasks`,
-          // merging against a freshly loaded pool under lock so concurrent `pool add`/`auth login`
-          // edits are preserved and transient `activeTasks > 0` is never written to disk.
-          if (touchedAccountUpdates.size > 0 && fs.existsSync(store.poolPath)) {
+          // Selectively merge ONLY newly observed quota updates onto a freshly loaded pool.json
+          // under lock — runtime health, reliability, cooldowns, and unsupportedModels live
+          // exclusively in auth-state.json (saved above with resetAtMs & recency protection) so
+          // transient lockouts never bake into pool.json or clobber concurrent `auth login`/`disabled`.
+          const quotaUpdates = [...touchedAccountUpdates.entries()].filter(([, u]) =>
+            Boolean(u.updatedQuota),
+          );
+          if (quotaUpdates.length > 0 && fs.existsSync(store.poolPath)) {
             try {
               await withVaultLock(
                 store.locksDir,
                 "pool-state",
                 async () => {
+                  if (!fs.existsSync(store.poolPath)) return;
                   const diskPool = store.loadPool();
-                  if (!diskPool) return;
-                  for (const [accId, update] of touchedAccountUpdates) {
+                  if (diskPool.length === 0) return;
+                  let changed = false;
+                  for (const [accId, update] of quotaUpdates) {
                     const target = diskPool.find((a) => a.id === accId);
-                    if (!target) continue;
-                    target.health = update.account.health;
-                    target.reliabilityScore = update.account.reliabilityScore;
-                    target.cooldownUntil = update.account.cooldownUntil;
-                    target.lastHealthMessage = update.account.lastHealthMessage;
-                    target.unsupportedModels = update.account.unsupportedModels;
-                    if (update.updatedQuota) {
-                      target.quota = mergeQuotaSnapshot(target.quota, update.updatedQuota);
-                    }
+                    if (!target || !update.updatedQuota) continue;
+                    target.quota = mergeQuotaSnapshot(target.quota, update.updatedQuota);
+                    changed = true;
                   }
-                  store.savePool(diskPool);
+                  if (changed) {
+                    store.savePool(diskPool);
+                  }
                 },
                 { timeoutMs: 5_000 },
               );
