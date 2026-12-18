@@ -5,7 +5,7 @@ All notable changes to Headrace are documented in this file.
 ## [0.4.1] - 2026-12-18
 
 ### Added
-- **Interactive Hive Blackboard & Memory Dashboard Panel (`@headrace/gateway`)**: Added a dark-mode, strictly DOM-safe (`createElement`/`textContent`, zero `innerHTML`) Hive panel to `/` supporting live workspace discovery, scope & trust-tier filtered BM25 search, quick blackboard posting, inline Verify / Promote-to-Memory / Reject controls, one-click Auto Consolidation, and Handoff Capsule compilation — plus clean `401`/error banners when gateway token auth is enabled.
+- **Interactive Hive Blackboard & Memory Dashboard Panel (`@headrace/gateway`)**: Added a dark-mode, strictly DOM-safe (`createElement`/`textContent`, zero `innerHTML`) Hive panel to `/` supporting live workspace discovery, scope & trust-tier filtered BM25 search, quick blackboard posting, inline Verify / Promote-to-Memory / Reject controls (gating Reject strictly to unverified/quarantined blackboard entries), one-click Auto Consolidation, Handoff Capsule compilation, and resilient network/error handling via `fetchJsonSafe`.
 - **Canonical Workspace Version Constant (`@headrace/core`)**: Exported `HEADRACE_VERSION` from `@headrace/core` and wired it across `@headrace/adapters`, `@headrace/gateway`, and `@headrace/cli` with a workspace sync test to prevent version drift.
 - **Open-Source Documentation, Examples & Community Templates**:
   - Added [`docs/HIVE_MEMORY.md`](docs/HIVE_MEMORY.md) specifying the Hive Blackboard, quarantine, BM25 retrieval, adversarial Context Compiler isolation, Handoff Capsules, and spillover consolidation architecture.

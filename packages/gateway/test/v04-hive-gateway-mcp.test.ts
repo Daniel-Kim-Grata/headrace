@@ -109,7 +109,8 @@ describe("Gateway v0.4.0 Hive REST API (/v1/hive/*) & Native Hive MCP Tools (/mc
     expect(health.version).toBe(HEADRACE_VERSION);
     expect(health.hiveWorkspaces).toBe(0);
 
-    // Dashboard renders interactive Hive panel strictly without unsafe innerHTML
+    // Dashboard renders interactive Hive panel strictly without unsafe innerHTML,
+    // routes requests through fetchJsonSafe, and gates Reject to unverified blackboard records.
     const dashRes = await fetch(`${gw.url}/`);
     expect(dashRes.status).toBe(200);
     const dashHtml = await dashRes.text();
@@ -117,6 +118,8 @@ describe("Gateway v0.4.0 Hive REST API (/v1/hive/*) & Native Hive MCP Tools (/mc
     expect(dashHtml).toContain('id="hive-card"');
     expect(dashHtml).toContain('id="hive-consolidate-btn"');
     expect(dashHtml).toContain('id="hive-handoff-btn"');
+    expect(dashHtml).toContain("async function fetchJsonSafe");
+    expect(dashHtml).toContain('r.scope === "blackboard" && r.verificationStatus !== "verified"');
     expect(dashHtml).not.toContain("innerHTML");
 
     // 1. POST /v1/hive/blackboard (trusted verified contract + regulated secret + sandbox quarantined write)

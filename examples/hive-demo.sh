@@ -13,8 +13,10 @@ if [[ ! -f "${CLI}" ]]; then
   (cd "${REPO_ROOT}" && npm run build)
 fi
 
-TMP_HOME="$(mktemp -d "${TMPDIR:-/tmp}/headrace-demo-XXXXXX")"
-trap 'rm -rf "${TMP_HOME}"' EXIT
+TMP_BASE="${TMPDIR:-/tmp}"
+TMP_BASE="${TMP_BASE%/}"
+TMP_HOME="$(mktemp -d "${TMP_BASE}/headrace-demo-XXXXXX")"
+trap 'rm -rf "${TMP_HOME}"' EXIT INT TERM
 export HEADRACE_HOME="${TMP_HOME}"
 
 WORKSPACE="demo-payments"

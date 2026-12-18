@@ -359,6 +359,12 @@ export function renderDashboardHtml(): string {
       banner.style.display = "block";
     }
 
+    function hideAuthBanner() {
+      const banner = document.getElementById("auth-banner");
+      banner.textContent = "";
+      banner.style.display = "none";
+    }
+
     function extractApiError(payload, status) {
       if (payload && typeof payload === "object") {
         if (typeof payload.error === "string") return payload.error;
@@ -367,19 +373,43 @@ export function renderDashboardHtml(): string {
       return "Request failed (HTTP " + status + ")";
     }
 
+    async function fetchJsonSafe(url, init) {
+      try {
+        const res = await fetch(url, init);
+        const data = await res.json().catch(() => null);
+        if (!res.ok) {
+          return { ok: false, status: res.status, data, error: extractApiError(data, res.status) };
+        }
+        if (data === null) {
+          return { ok: false, status: res.status, data: null, error: "Invalid JSON response (HTTP " + res.status + ")" };
+        }
+        return { ok: true, status: res.status, data, error: null };
+      } catch (err) {
+        return {
+          ok: false,
+          status: 0,
+          data: null,
+          error: "Network error reaching Headrace gateway: " + (err && err.message ? err.message : String(err)),
+        };
+      }
+    }
+
     async function loadPool() {
-      const [res, savingsRes] = await Promise.all([fetch("/api/pool/status"), fetch("/api/savings")]);
-      if (res.status === 401) {
+      const [poolRes, savingsRes] = await Promise.all([
+        fetchJsonSafe("/api/pool/status"),
+        fetchJsonSafe("/api/savings"),
+      ]);
+      if (poolRes.status === 401) {
         showAuthBanner("Gateway authentication is enabled. Send requests with Authorization: Bearer <token> or use 'headrace' CLI.");
         return false;
       }
-      if (!res.ok) {
-        const errBody = await res.json().catch(() => null);
-        showAuthBanner(extractApiError(errBody, res.status));
+      if (!poolRes.ok) {
+        showAuthBanner(poolRes.error);
         return false;
       }
-      const data = await res.json();
-      const savings = savingsRes.ok ? await savingsRes.json() : null;
+      hideAuthBanner();
+      const data = poolRes.data;
+      const savings = savingsRes.ok ? savingsRes.data : null;
       const kpis = document.getElementById("kpis");
       kpis.replaceChildren();
       const items = [
@@ -473,16 +503,16 @@ export function renderDashboardHtml(): string {
         preset: document.getElementById("route-preset").value,
         weight: document.getElementById("route-weight").value,
       };
-      const res = await fetch("/api/route/explain", {
+      const res = await fetchJsonSafe("/api/route/explain", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(payload),
       });
-      const data = await res.json();
       if (!res.ok) {
-        document.getElementById("route-output").textContent = extractApiError(data, res.status);
+        document.getElementById("route-output").textContent = res.error;
         return;
       }
+      const data = res.data;
       const lines = [data.explanation, ""];
       lines.push("RANKED CANDIDATES:");
       for (const c of data.rankedCandidates.slice(0, 6)) {
@@ -506,18 +536,18 @@ export function renderDashboardHtml(): string {
     async function runCompose() {
       const goal = document.getElementById("compose-goal").value;
       const packId = document.getElementById("compose-pack").value || undefined;
-      const res = await fetch("/api/compose", {
+      const res = await fetchJsonSafe("/api/compose", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ goal, packId }),
       });
-      const plan = await res.json();
       const out = document.getElementById("compose-output");
       out.replaceChildren();
       if (!res.ok) {
-        out.append(el("div", "out", extractApiError(plan, res.status)));
+        out.append(el("div", "out", res.error));
         return;
       }
+      const plan = res.data;
       out.append(el("div", "acc-sub", "Pack: " + plan.packName + " (" + plan.packId + ") · Cross-family diversity: " + (plan.inventory.hasCrossFamilyDiversity ? "ON" : "OFF")));
       const spacer = el("div");
       spacer.style.height = "10px";
@@ -556,21 +586,21 @@ export function renderDashboardHtml(): string {
       const maxTrustTier = document.getElementById("hive-trust").value;
       const query = document.getElementById("hive-query").value.trim() || undefined;
       const includeQuarantined = document.getElementById("hive-quarantined").checked;
-      const res = await fetch("/v1/hive/memory/query", {
+      const res = await fetchJsonSafe("/v1/hive/memory/query", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ workspaceId, scope, maxTrustTier, query, includeQuarantined, limit: 20 }),
       });
-      const data = await res.json();
       const summaryEl = document.getElementById("hive-summary");
       const out = document.getElementById("hive-output");
       summaryEl.replaceChildren();
       out.replaceChildren();
 
       if (!res.ok) {
-        out.append(el("div", "out", extractApiError(data, res.status)));
+        out.append(el("div", "out", res.error));
         return;
       }
+      const data = res.data;
 
       const s = data.summary;
       if (s) {
@@ -624,18 +654,28 @@ export function renderDashboardHtml(): string {
         const actions = el("div", "hive-actions");
         if (r.verificationStatus !== "verified") {
           const verifyBtn = el("button", "secondary small", "Verify");
-          verifyBtn.addEventListener("click", () => promoteHiveRecord(workspaceId, r.id, false, r.trustTier));
+          verifyBtn.addEventListener("click", () => {
+            void promoteHiveRecord(workspaceId, r.id, false, r.trustTier);
+          });
           actions.append(verifyBtn);
         }
         if (r.scope === "blackboard") {
           const memBtn = el("button", "secondary small", "Promote -> Memory");
-          memBtn.addEventListener("click", () => promoteHiveRecord(workspaceId, r.id, true, r.trustTier));
+          memBtn.addEventListener("click", () => {
+            void promoteHiveRecord(workspaceId, r.id, true, r.trustTier);
+          });
           actions.append(memBtn);
         }
-        const rejectBtn = el("button", "danger small", "Reject");
-        rejectBtn.addEventListener("click", () => rejectHiveRecord(workspaceId, r.id, r.trustTier));
-        actions.append(rejectBtn);
-        card.append(actions);
+        if (r.scope === "blackboard" && r.verificationStatus !== "verified") {
+          const rejectBtn = el("button", "danger small", "Reject");
+          rejectBtn.addEventListener("click", () => {
+            void rejectHiveRecord(workspaceId, r.id, r.trustTier);
+          });
+          actions.append(rejectBtn);
+        }
+        if (actions.childElementCount > 0) {
+          card.append(actions);
+        }
 
         out.append(card);
       }
@@ -644,31 +684,31 @@ export function renderDashboardHtml(): string {
     async function promoteHiveRecord(workspaceId, recordId, toMemory, maxTrustTier) {
       const payload = { workspaceId, recordId, maxTrustTier: maxTrustTier || "private" };
       if (toMemory) payload.targetScope = "memory";
-      const res = await fetch("/v1/hive/blackboard/promote", {
+      const res = await fetchJsonSafe("/v1/hive/blackboard/promote", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(payload),
       });
-      const data = await res.json();
       if (!res.ok) {
-        showHiveAction("Promote error: " + extractApiError(data, res.status));
+        showHiveAction("Promote error: " + res.error);
         return;
       }
+      const data = res.data;
       showHiveAction("Promoted " + data.record.id + " -> " + data.record.scope + ":" + data.record.kind + " (" + data.record.verificationStatus + ")");
       await Promise.all([loadPool(), runHiveQuery()]);
     }
 
     async function rejectHiveRecord(workspaceId, recordId, maxTrustTier) {
-      const res = await fetch("/v1/hive/blackboard/reject", {
+      const res = await fetchJsonSafe("/v1/hive/blackboard/reject", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ workspaceId, recordId, maxTrustTier: maxTrustTier || "private", reason: "Rejected via dashboard" }),
       });
-      const data = await res.json();
       if (!res.ok) {
-        showHiveAction("Reject error: " + extractApiError(data, res.status));
+        showHiveAction("Reject error: " + res.error);
         return;
       }
+      const data = res.data;
       showHiveAction("Rejected " + data.record.id + " (status=" + data.record.status + ")");
       await Promise.all([loadPool(), runHiveQuery()]);
     }
@@ -687,21 +727,23 @@ export function renderDashboardHtml(): string {
       const relatedFiles = rawFiles
         ? rawFiles.split(",").map(s => s.trim()).filter(Boolean)
         : undefined;
-      const res = await fetch("/v1/hive/blackboard", {
+      const res = await fetchJsonSafe("/v1/hive/blackboard", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ workspaceId, kind, trustTier, title, summary, relatedFiles }),
       });
-      const data = await res.json();
       if (!res.ok) {
-        showHiveAction("Post error: " + extractApiError(data, res.status));
+        showHiveAction("Post error: " + res.error);
         return;
       }
+      const data = res.data;
       document.getElementById("hive-post-title").value = "";
       document.getElementById("hive-post-summary").value = "";
       document.getElementById("hive-post-files").value = "";
-      if (trustTier === "regulated") {
-        document.getElementById("hive-trust").value = "regulated";
+      const tierRank = { public: 0, private: 1, regulated: 2 };
+      const trustSelect = document.getElementById("hive-trust");
+      if ((tierRank[trustTier] || 0) > (tierRank[trustSelect.value] || 0)) {
+        trustSelect.value = trustTier;
       }
       showHiveAction((data.deduplicated ? "Confirmed existing " : "Posted ") + data.record.id + " to '" + workspaceId + "' (" + data.record.verificationStatus + ")");
       await Promise.all([loadPool(), runHiveQuery()]);
@@ -709,22 +751,22 @@ export function renderDashboardHtml(): string {
 
     async function runHiveConsolidate() {
       const workspaceId = currentHiveWorkspace();
-      const res = await fetch("/v1/hive/consolidate", {
+      const res = await fetchJsonSafe("/v1/hive/consolidate", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ workspaceId, mode: "auto" }),
       });
-      const data = await res.json();
       if (!res.ok) {
-        showHiveAction("Consolidate error: " + extractApiError(data, res.status));
+        showHiveAction("Consolidate error: " + res.error);
         return;
       }
+      const data = res.data;
       const lines = [
         "HIVE CONSOLIDATION (" + data.workspaceId + ", mode=" + data.mode + ")",
         "  Expired pruned:       " + data.expiredPruned,
         "  DAG outcomes added:   " + data.dagOutcomesIngested,
         "  Auto-promoted to mem: " + data.autoPromotedCount,
-        "  Spillover LLM ran:    " + String(data.llmConsolidationRan) + (data.spilloverAccountId ? " via " + data.spilloverAccountId + "/" + data.spilloverModelId : ""),
+        "  Spillover LLM ran:    " + String(data.llmConsolidationRan) + (data.llmConsolidationRan && data.spilloverAccountId ? " via " + data.spilloverAccountId + "/" + data.spilloverModelId : ""),
         "  LLM memories created: " + data.llmMemoriesCreated + " (rescued tokens: " + data.rescuedTokens + ")",
       ];
       if (data.llmSkippedReason) lines.push("  Note: " + data.llmSkippedReason);
@@ -736,28 +778,31 @@ export function renderDashboardHtml(): string {
       const workspaceId = currentHiveWorkspace();
       const goal = document.getElementById("hive-query").value.trim() || undefined;
       const maxTrustTier = document.getElementById("hive-trust").value;
-      const res = await fetch("/v1/hive/handoff", {
+      const res = await fetchJsonSafe("/v1/hive/handoff", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ workspaceId, goal, maxTrustTier }),
       });
-      const data = await res.json();
       if (!res.ok) {
-        showHiveAction("Handoff error: " + extractApiError(data, res.status));
+        showHiveAction("Handoff error: " + res.error);
         return;
       }
-      showHiveAction(data.resumePrompt);
+      showHiveAction(res.data.resumePrompt);
     }
 
-    document.getElementById("route-btn").addEventListener("click", runRoute);
-    document.getElementById("compose-btn").addEventListener("click", runCompose);
-    document.getElementById("hive-search-btn").addEventListener("click", runHiveQuery);
-    document.getElementById("hive-post-btn").addEventListener("click", postHiveRecord);
-    document.getElementById("hive-consolidate-btn").addEventListener("click", runHiveConsolidate);
-    document.getElementById("hive-handoff-btn").addEventListener("click", runHiveHandoff);
-    loadPool().then((ok) => {
-      if (ok) return Promise.all([runRoute(), runCompose(), runHiveQuery()]);
-    });
+    document.getElementById("route-btn").addEventListener("click", () => { void runRoute(); });
+    document.getElementById("compose-btn").addEventListener("click", () => { void runCompose(); });
+    document.getElementById("hive-search-btn").addEventListener("click", () => { void runHiveQuery(); });
+    document.getElementById("hive-post-btn").addEventListener("click", () => { void postHiveRecord(); });
+    document.getElementById("hive-consolidate-btn").addEventListener("click", () => { void runHiveConsolidate(); });
+    document.getElementById("hive-handoff-btn").addEventListener("click", () => { void runHiveHandoff(); });
+    loadPool()
+      .then((ok) => {
+        if (ok) return Promise.all([runRoute(), runCompose(), runHiveQuery()]);
+      })
+      .catch((err) => {
+        showAuthBanner("Dashboard initialization failed: " + (err && err.message ? err.message : String(err)));
+      });
   </script>
 </body>
 </html>`;

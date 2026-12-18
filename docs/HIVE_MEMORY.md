@@ -51,7 +51,7 @@ flowchart LR
 `resolveWorkspaceId(cwd)` (`packages/core/src/hiveMemory.ts`) anchors every local directory to `git rev-parse --git-common-dir` when inside a git repository, then formats `<sanitized-basename>-<sha256-prefix-8>`.
 
 - **Parallel worktrees share one hive**: Tier 0 read-only worktrees, feature worktrees, and the primary checkout all resolve to the same `workspaceId` without exposing absolute host filesystem paths over HTTP or MCP.
-- **Crash-safe private storage**: Snapshots are stored under `$HEADRACE_HOME/state/hive/<workspaceId>.json` (`0700` dirs, `0600` files, `O_NOFOLLOW`, `O_EXCL` atomic temp rename) serialized by cross-process `withVaultLock(locksDir, "hive-<workspaceId>")`.
+- **Crash-safe private storage**: Snapshots are stored under `$HEADRACE_HOME/state/hive/<workspaceId>.json` (`0700` dirs, `0600` files, `O_NOFOLLOW`, `O_EXCL` atomic temp rename) serialized by cross-process hashed lock keys (`hiveWorkspaceWriteLockKey` / `hiveWorkspaceConsolidateLockKey` via `withVaultLock`).
 
 ---
 
@@ -90,13 +90,13 @@ Every record belongs to one of two scopes:
 
 `compileStageContext()` (`packages/core/src/contextCompiler.ts`) powers `executeComposedPlan()` in `@headrace/sandboxes`:
 
-1. **Deterministic token budgeting**: Derives a stage context budget from the target model's context window (clamped to `400..16,000` tokens) and deterministically compacts oversized upstream stage outputs (`compactTextToCharBudget()`) while preserving opening context, high-signal error/verdict/path lines, closing conclusions, and a `run:<runId>/<stageId>` pointer.
+1. **Deterministic token budgeting**: Derives a stage context budget from the target model's context window (auto-derived budgets clamp to `400..12,000` tokens; explicit overrides clamp to `400..16,000`) and deterministically compacts oversized upstream stage outputs (`compactTextToCharBudget()`) while preserving opening context, high-signal error/verdict/path lines, closing conclusions, and a `run:<runId>/<stageId>` pointer.
 2. **Priority injection**: Injects `failed_attempt`, `known_pitfall`, `interface_contract`, and `architecture_invariant` entries ahead of general notes so agents do not repeat dead ends across branches or retries.
 3. **Strict Cross-Family Adversarial Isolation (`isIsolatedFromAdversarialReview`)**: When a DAG stage defines `crossFamilyReviewOf` (e.g., Claude reviewing Codex's implementation), the Context Compiler automatically **withholds**:
-   - All records authored by the reviewed stage or the author's model family/account,
+   - All records authored by the reviewed stage, the author's model family/account, or unattributed provenance,
    - Persuasive rationale and narrative kinds (`decision`, `handoff_note`, `open_question`), and
    - Any unverified claims.
-   Only objective verified constraints (`interface_contract`, `architecture_invariant`, `known_pitfall`, `domain_rule`) and SHA-256 `evidencePackId`-backed `artifact_ref` entries pass through, preserving genuine reviewer independence.
+   Only independently authored, verified records (objective facts, constraints, pitfalls, patterns, and verified `evidencePackId`-backed `artifact_ref` pointers from non-reviewed stages) pass through, preserving genuine reviewer independence.
 4. **Sticky ZDR taint tracking**: If a stage reads a `requireZeroDataRetention` Hive record, the stage's output and downstream dependencies inherit sticky ZDR taint and replan onto ZDR-capable accounts automatically.
 
 ---
