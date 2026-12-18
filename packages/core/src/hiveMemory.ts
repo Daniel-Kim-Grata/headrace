@@ -901,19 +901,15 @@ export class HiveMemoryStore {
     if (!HIVE_RECORD_KINDS.has(input.kind)) {
       throw new HiveValidationError(`Invalid hive record kind: '${String(input.kind)}'`);
     }
-    const title = redactPotentialSecrets(input.title.slice(0, MAX_TITLE_CHARS + 512))
-      .trim()
-      .slice(0, MAX_TITLE_CHARS);
-    const summary = redactPotentialSecrets(input.summary.slice(0, MAX_SUMMARY_CHARS + 2_048))
-      .trim()
-      .slice(0, MAX_SUMMARY_CHARS);
+    // Always redact full input BEFORE truncating so real-world JWTs, long URL creds,
+    // or tokens following a multi-KB PEM block can never bypass secret redaction.
+    const title = redactPotentialSecrets(input.title).trim().slice(0, MAX_TITLE_CHARS);
+    const summary = redactPotentialSecrets(input.summary).trim().slice(0, MAX_SUMMARY_CHARS);
     if (!title || !summary) {
       throw new HiveValidationError("Hive record requires non-empty 'title' and 'summary'.");
     }
     const redactedDetails =
-      typeof input.details === "string"
-        ? redactPotentialSecrets(input.details.slice(0, MAX_DETAILS_CHARS + 4_096)).trim()
-        : "";
+      typeof input.details === "string" ? redactPotentialSecrets(input.details).trim() : "";
     const details =
       redactedDetails.length > 0 ? redactedDetails.slice(0, MAX_DETAILS_CHARS) : undefined;
     const relatedFiles = sanitizeRelatedFiles(input.relatedFiles);
@@ -1371,7 +1367,7 @@ export class HiveMemoryStore {
     const nowMs = options.nowMs ?? Date.now();
     const cleanReason =
       typeof options.reason === "string" && options.reason.trim().length > 0
-        ? redactPotentialSecrets(options.reason.slice(0, 1_024)).trim().slice(0, 300)
+        ? redactPotentialSecrets(options.reason).trim().slice(0, 300)
         : undefined;
     return this.withWorkspaceWrite(
       safeWorkspaceId,

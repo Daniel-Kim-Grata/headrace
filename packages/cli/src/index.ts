@@ -44,6 +44,7 @@ import {
   createDemoPool,
   effectiveHealthState,
   listWorkflowPacks,
+  mergeQuotaSnapshot,
   probeHostCapabilities,
   resolveWorkspaceId,
   routeTask,
@@ -697,7 +698,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           if (probe.ok) {
             const doneMs = Date.now();
             if (probe.quota.windows.length > 0) {
-              account.quota = probe.quota;
+              account.quota = mergeQuotaSnapshot(account.quota, probe.quota);
               trajectoryTracker.recordSnapshot(account.id, account.quota, doneMs);
             }
             account.lastProbedAt = new Date(doneMs).toISOString();
@@ -1131,8 +1132,8 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         const adapters = new AdapterRegistry(undefined, { headraceHome: homeOverride });
         const probe = await adapters.probeQuota(account);
         if (probe.ok) {
-          const probeDoneMs = Date.now();
-          account.quota = probe.quota;
+          const probeDoneMs = Math.max(Date.now(), loginDoneMs + 1);
+          account.quota = mergeQuotaSnapshot(account.quota, probe.quota);
           account.lastProbedAt = new Date(probeDoneMs).toISOString();
           const tracker = new QuotaTrajectoryTracker();
           tracker.recordSnapshot(account.id, account.quota, probeDoneMs);
@@ -1290,11 +1291,6 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
             signal,
           }),
         );
-        try {
-          await authBroker.saveToStore(store, pool, trajectoryTracker, Date.now());
-        } catch {
-          // Best-effort auth-state persistence.
-        }
         if (asJson) {
           io.stdout(JSON.stringify(report, null, 2));
         } else {
@@ -1312,6 +1308,12 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       } catch (err) {
         io.stderr(err instanceof Error ? err.message : String(err));
         return 1;
+      } finally {
+        try {
+          await authBroker.saveToStore(store, pool, trajectoryTracker, Date.now());
+        } catch {
+          // Best-effort auth-state persistence.
+        }
       }
     }
 
@@ -1334,11 +1336,6 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
             force: flags.force === true,
           }),
         );
-        try {
-          await authBroker.saveToStore(store, pool, trajectoryTracker, Date.now());
-        } catch {
-          // Best-effort auth-state persistence.
-        }
         if (asJson) {
           io.stdout(JSON.stringify(report, null, 2));
         } else {
@@ -1361,6 +1358,12 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       } catch (err) {
         io.stderr(err instanceof Error ? err.message : String(err));
         return 1;
+      } finally {
+        try {
+          await authBroker.saveToStore(store, pool, trajectoryTracker, Date.now());
+        } catch {
+          // Best-effort auth-state persistence.
+        }
       }
     }
 
@@ -1380,12 +1383,12 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
 
     let limit: number | undefined;
     if (flags.limit !== undefined) {
-      const parsedLimit = Number(flags.limit);
-      if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 100) {
-        io.stderr("Flag '--limit' must be an integer between 1 and 100.");
+      const limitRes = parseStrictIntFlag(flags.limit, "limit", 1, 100);
+      if (!limitRes.ok) {
+        io.stderr(limitRes.error);
         return 1;
       }
-      limit = parsedLimit;
+      limit = limitRes.value;
     }
 
     const parseCsvKinds = ():
@@ -1717,12 +1720,12 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
     if (sub === "handoff") {
       let tokenBudget: number | undefined;
       if (flags.budget !== undefined) {
-        const parsedBudget = Number(flags.budget);
-        if (!Number.isInteger(parsedBudget) || parsedBudget < 400 || parsedBudget > 6000) {
-          io.stderr("Flag '--budget' must be an integer token budget between 400 and 6000.");
+        const budgetRes = parseStrictIntFlag(flags.budget, "budget", 400, 6000);
+        if (!budgetRes.ok) {
+          io.stderr(budgetRes.error);
           return 1;
         }
-        tokenBudget = parsedBudget;
+        tokenBudget = budgetRes.value;
       }
       const sessionId = typeof flags.session === "string" ? flags.session.trim() : undefined;
       const goalOverride =
@@ -1737,7 +1740,10 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           : sessionId || explicitWorkspace
             ? undefined
             : process.cwd();
-      const pool = loadOrCreatePool(store, nowMs);
+      const { pool, authBroker, trajectoryTracker, customModels } = loadHydratedPoolContext(
+        store,
+        nowMs,
+      );
 
       try {
         const workspaceId = explicitWorkspace
@@ -1753,7 +1759,14 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           maxTrustTier: trustRes.value,
           requireZeroDataRetention: flags["zero-retention"] === true,
           tokenBudget,
-          routerOptions: { observations: store.loadObservations() },
+          routerOptions: {
+            observations: store.loadObservations(),
+            workspaceId,
+            customModelCatalog: customModels.models,
+            customBenchmarkPriors: customModels.benchmarkPriors,
+            trajectories: trajectoryTracker.forecastPool(pool, nowMs),
+            providerHealthMultipliers: authBroker.getProviderHealthMultipliers(nowMs),
+          },
           recordOnBlackboard: flags.record === true,
           requireSession: Boolean(sessionId && !goalOverride),
           nowMs,
@@ -1797,29 +1810,6 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           { account: AccountRecord; updatedQuota?: AccountRecord["quota"] }
         >();
 
-        const mergeQuotaByWindowKind = (
-          base: AccountRecord["quota"],
-          incoming: AccountRecord["quota"],
-        ): AccountRecord["quota"] => {
-          const baseMs = Date.parse(base.capturedAt);
-          const incMs = Date.parse(incoming.capturedAt);
-          if (Number.isFinite(baseMs) && Number.isFinite(incMs) && incMs < baseMs) {
-            return base;
-          }
-          const byKind = new Map(base.windows.map((w) => [w.kind, w]));
-          for (const w of incoming.windows) {
-            byKind.set(w.kind, w);
-          }
-          return {
-            capturedAt: incoming.capturedAt,
-            source: incoming.source,
-            windows: [...byKind.values()],
-            ...(incoming.limitReached !== undefined || base.limitReached !== undefined
-              ? { limitReached: incoming.limitReached ?? base.limitReached }
-              : {}),
-          };
-        };
-
         const report = await consolidateHiveMemory({
           workspaceId,
           hiveStore,
@@ -1849,7 +1839,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
               const doneMs = Date.now();
               if (res.ok) {
                 if (res.response.updatedQuota) {
-                  account.quota = mergeQuotaByWindowKind(account.quota, res.response.updatedQuota);
+                  account.quota = mergeQuotaSnapshot(account.quota, res.response.updatedQuota);
                   trajectoryTracker.recordSnapshot(account.id, account.quota, doneMs);
                 }
                 authBroker.recordSuccess(account, doneMs);
@@ -1903,7 +1893,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
                   target.lastHealthMessage = update.account.lastHealthMessage;
                   target.unsupportedModels = update.account.unsupportedModels;
                   if (update.updatedQuota) {
-                    target.quota = mergeQuotaByWindowKind(target.quota, update.updatedQuota);
+                    target.quota = mergeQuotaSnapshot(target.quota, update.updatedQuota);
                   }
                 }
                 store.savePool(diskPool);
@@ -2428,10 +2418,19 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
   }
 
   if (cmd === "radar") {
-    const pool = loadOrCreatePool(store, nowMs);
+    const { pool, authBroker, trajectoryTracker, customModels } = loadHydratedPoolContext(
+      store,
+      nowMs,
+    );
     const report = scanStalledSessions(pool, {
       nowMs,
-      routerOptions: { observations: store.loadObservations() },
+      routerOptions: {
+        observations: store.loadObservations(),
+        customModelCatalog: customModels.models,
+        customBenchmarkPriors: customModels.benchmarkPriors,
+        trajectories: trajectoryTracker.forecastPool(pool, nowMs),
+        providerHealthMultipliers: authBroker.getProviderHealthMultipliers(nowMs),
+      },
     });
 
     if (asJson) {
@@ -2492,12 +2491,12 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
   if (cmd === "serve") {
     let port = 7842;
     if (flags.port !== undefined) {
-      const parsedPort = Number(flags.port);
-      if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
-        io.stderr(`Invalid '--port' value '${String(flags.port)}': expected integer in 0..65535.`);
+      const portRes = parseStrictIntFlag(flags.port, "port", 0, 65535);
+      if (!portRes.ok) {
+        io.stderr(portRes.error);
         return 1;
       }
-      port = parsedPort;
+      port = portRes.value;
     }
     const host = typeof flags.host === "string" ? flags.host : "127.0.0.1";
     let authToken = typeof flags["auth-token"] === "string" ? flags["auth-token"] : undefined;

@@ -34,6 +34,7 @@ import {
   effectiveHealthState,
   isIsolatedFromAdversarialReview,
   lookupModelSpec,
+  mergeQuotaSnapshot,
   peekVaultLockRecord,
   reclaimVaultLockIf,
   recordEmpiricalOutcome,
@@ -676,14 +677,7 @@ export async function executeComposedPlan(
             }
             authBroker.recordSuccess(account, completedNow);
             if (result.response.updatedQuota) {
-              const candMs = Date.parse(result.response.updatedQuota.capturedAt);
-              const currMs = Date.parse(account.quota.capturedAt);
-              if (!Number.isFinite(currMs) || (Number.isFinite(candMs) && candMs >= currMs)) {
-                account.quota = {
-                  ...result.response.updatedQuota,
-                  windows: result.response.updatedQuota.windows.map((w) => ({ ...w })),
-                };
-              }
+              account.quota = mergeQuotaSnapshot(account.quota, result.response.updatedQuota);
               trajectoryTracker.recordSnapshot(
                 account.id,
                 result.response.updatedQuota,
@@ -990,14 +984,7 @@ export async function executeComposedPlan(
             if (res.ok) {
               authBroker.recordSuccess(acc, doneMs);
               if (res.response.updatedQuota) {
-                const candMs = Date.parse(res.response.updatedQuota.capturedAt);
-                const currMs = Date.parse(acc.quota.capturedAt);
-                if (!Number.isFinite(currMs) || (Number.isFinite(candMs) && candMs >= currMs)) {
-                  acc.quota = {
-                    ...res.response.updatedQuota,
-                    windows: res.response.updatedQuota.windows.map((w) => ({ ...w })),
-                  };
-                }
+                acc.quota = mergeQuotaSnapshot(acc.quota, res.response.updatedQuota);
                 trajectoryTracker.recordSnapshot(acc.id, res.response.updatedQuota, doneMs);
               }
               return {

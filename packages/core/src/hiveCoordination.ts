@@ -39,7 +39,8 @@ import { withVaultLock } from "./vaultLock.js";
 const MAX_COORD_FILE_BYTES = 4 * 1024 * 1024; // 4 MiB safety cap
 const MAX_ACTIVE_TRUSTED_LEASES = 128;
 const MAX_ACTIVE_QUARANTINED_LEASES = 32;
-const MAX_SIGNALS_RING = 256;
+const MAX_TRUSTED_SIGNALS_RING = 256;
+const MAX_QUARANTINED_SIGNALS_RING = 64;
 const MIN_LEASE_TTL_MS = 30_000;
 const DEFAULT_LEASE_TTL_MS = 10 * 60_000; // 10 minutes
 const MAX_LEASE_TTL_MS = 2 * 60 * 60_000; // 2 hours
@@ -181,6 +182,12 @@ export interface HiveLeaseListOptions {
   maxTrustTier?: TrustTier;
   allowZeroDataRetention?: boolean;
   includeQuarantined?: boolean;
+}
+
+function trimPartitionedSignals(signals: HiveSignal[]): HiveSignal[] {
+  const trusted = signals.filter((s) => !s.quarantined).slice(-MAX_TRUSTED_SIGNALS_RING);
+  const quarantined = signals.filter((s) => s.quarantined).slice(-MAX_QUARANTINED_SIGNALS_RING);
+  return [...trusted, ...quarantined].sort((a, b) => a.seq - b.seq);
 }
 
 function readBoundedCoordJson(filePath: string, safeId: string): HiveCoordinationSnapshot {
@@ -332,14 +339,15 @@ export class HiveCoordinationStore {
       hiveWorkspaceCoordLockKey(safeId),
       async () => {
         const snapshot = this.loadSnapshot(safeId);
-        // Reap expired leases and signals automatically on every write (never silently evict live leases).
+        // Reap expired leases and signals automatically on every write (never silently evict live leases,
+        // and partition trusted vs quarantined signals so untrusted sandboxes can never evict host signals).
         snapshot.leases = snapshot.leases.filter((l) => !isLeaseExpired(l, nowMs));
-        snapshot.signals = snapshot.signals
-          .filter((s) => !isSignalExpired(s, nowMs))
-          .slice(-MAX_SIGNALS_RING);
+        snapshot.signals = trimPartitionedSignals(
+          snapshot.signals.filter((s) => !isSignalExpired(s, nowMs)),
+        );
 
         const result = await fn(snapshot);
-        snapshot.signals = snapshot.signals.slice(-MAX_SIGNALS_RING);
+        snapshot.signals = trimPartitionedSignals(snapshot.signals);
         snapshot.updatedAt = new Date(nowMs).toISOString();
         writeJsonAtomic(this.coordPath(safeId), snapshot);
         return result;
@@ -365,17 +373,14 @@ export class HiveCoordinationStore {
         "Scope lease requires at least one valid repo-relative path in 'scopePaths'.",
       );
     }
-    const intent = redactPotentialSecrets(input.intent.slice(0, MAX_INTENT_CHARS + 256))
-      .trim()
-      .slice(0, MAX_INTENT_CHARS);
+    // Redact full string BEFORE truncating so long JWTs / URL credentials can never bypass redaction.
+    const intent = redactPotentialSecrets(input.intent).trim().slice(0, MAX_INTENT_CHARS);
     if (!intent) {
       throw new HiveValidationError("Scope lease requires a non-empty 'intent'.");
     }
     const expectedDeliverable =
       typeof input.expectedDeliverable === "string" && input.expectedDeliverable.trim()
-        ? redactPotentialSecrets(input.expectedDeliverable.slice(0, MAX_INTENT_CHARS + 256))
-            .trim()
-            .slice(0, MAX_INTENT_CHARS)
+        ? redactPotentialSecrets(input.expectedDeliverable).trim().slice(0, MAX_INTENT_CHARS)
         : undefined;
     const origin: HiveSourceOrigin = input.origin ?? "agent";
     if (!VALID_ORIGINS.has(origin)) {
@@ -399,12 +404,12 @@ export class HiveCoordinationStore {
       (snapshot) => {
         // Asymmetric quarantine partitioning:
         // - Trusted host claims NEVER conflict with or get blocked by quarantined sandbox leases.
-        // - Quarantined sandbox claims respect other sandbox leases plus trusted leases strictly
-        //   within the sandbox's own trustTier & ZDR ceiling (never probing higher-tier leases).
+        // - Quarantined sandbox claims ONLY check active leases (host or sandbox) strictly within
+        //   their own trustTier & ZDR ceiling (never probing higher-tier/ZDR leases).
         const conflicts: HiveLeaseConflict[] = [];
         for (const active of snapshot.leases) {
           if (!quarantined && active.quarantined) continue;
-          if (quarantined && !active.quarantined) {
+          if (quarantined) {
             if (
               !isTrustTierAllowed(active.trustTier, trustTier) ||
               ((active.requireZeroDataRetention || active.trustTier === "regulated") && !requireZdr)
@@ -412,7 +417,14 @@ export class HiveCoordinationStore {
               continue;
             }
           }
-          if (active.agentId === agentId && active.quarantined === quarantined) continue;
+          if (
+            active.agentId === agentId &&
+            active.quarantined === quarantined &&
+            active.trustTier === trustTier &&
+            Boolean(active.requireZeroDataRetention) === requireZdr
+          ) {
+            continue;
+          }
           if (mode === "shared_read" && active.mode === "shared_read") continue;
           const overlapping = findOverlappingPaths(scopePaths, active.scopePaths);
           if (overlapping.length > 0) {
@@ -420,11 +432,18 @@ export class HiveCoordinationStore {
               isTrustTierAllowed(active.trustTier, trustTier) &&
               ((!active.requireZeroDataRetention && active.trustTier !== "regulated") ||
                 requireZdr);
+            // When the active lease is higher trust/ZDR, return ONLY the caller's own requested
+            // paths that overlap so child paths from regulated/ZDR leases are never disclosed.
+            const safeOverlappingPaths = canViewConflictDetails
+              ? overlapping
+              : scopePaths
+                  .filter((a) => active.scopePaths.some((b) => scopePathsOverlap(a, b)))
+                  .sort();
             conflicts.push({
               leaseId: canViewConflictDetails ? active.leaseId : "restricted",
               ownerAgentId: canViewConflictDetails ? active.agentId : "restricted",
               mode: active.mode,
-              overlappingPaths: overlapping,
+              overlappingPaths: safeOverlappingPaths,
               intent: canViewConflictDetails ? active.intent : "[restricted trust/ZDR lease]",
               expiresAt: active.expiresAt,
             });
@@ -435,12 +454,15 @@ export class HiveCoordinationStore {
           return { granted: false, renewed: false, lease: null, conflicts };
         }
 
-        // Idempotent renewal if same agent re-claims the exact same normalized scopePaths within the same quarantine partition.
+        // Idempotent renewal requires matching (agentId, quarantined, trustTier, requireZdr, scopePaths)
+        // so a lower-tier/non-ZDR caller can never downgrade a regulated/ZDR lease or inherit its metadata.
         const scopeKey = scopePaths.join("\0");
         const existing = snapshot.leases.find(
           (l) =>
             l.agentId === agentId &&
             l.quarantined === quarantined &&
+            l.trustTier === trustTier &&
+            Boolean(l.requireZeroDataRetention) === requireZdr &&
             l.scopePaths.join("\0") === scopeKey,
         );
         if (existing) {
@@ -451,8 +473,6 @@ export class HiveCoordinationStore {
           existing.runId = input.runId ? input.runId.trim().slice(0, 80) : existing.runId;
           existing.stageId = input.stageId ? input.stageId.trim().slice(0, 80) : existing.stageId;
           existing.modelFamily = input.modelFamily ?? existing.modelFamily;
-          existing.trustTier = trustTier;
-          existing.requireZeroDataRetention = requireZdr ? true : undefined;
           existing.updatedAt = nowIso;
           existing.expiresAt = expiresAt;
           return { granted: true, renewed: true, lease: { ...existing }, conflicts };
@@ -546,7 +566,7 @@ export class HiveCoordinationStore {
     origin?: HiveSourceOrigin;
     force?: boolean;
     nowMs?: number;
-  }): Promise<{ released: boolean; leaseId: string }> {
+  }): Promise<{ released: boolean; leaseId: string; releasedLease?: HiveScopeLease }> {
     const safeWorkspaceId = assertSafeWorkspaceId(options.workspaceId);
     const safeLeaseId = assertSafeRecordId(options.leaseId);
     const agentId = options.agentId ? assertSafeAgentId(options.agentId, "agentId") : undefined;
@@ -579,7 +599,11 @@ export class HiveCoordinationStore {
           );
         }
         snapshot.leases.splice(idx, 1);
-        return { released: true, leaseId: safeLeaseId };
+        return {
+          released: true,
+          leaseId: safeLeaseId,
+          releasedLease: { ...existing, scopePaths: [...existing.scopePaths] },
+        };
       },
       nowMs,
     );
@@ -621,9 +645,8 @@ export class HiveCoordinationStore {
     }
     const fromAgentId = assertSafeAgentId(input.fromAgentId, "fromAgentId");
     const toAgentId = input.toAgentId ? assertSafeAgentId(input.toAgentId, "toAgentId") : undefined;
-    const summary = redactPotentialSecrets(input.summary.slice(0, MAX_SIGNAL_SUMMARY_CHARS + 512))
-      .trim()
-      .slice(0, MAX_SIGNAL_SUMMARY_CHARS);
+    // Redact full string BEFORE truncating so long JWTs / multi-KB PEM blocks never leak trailing secrets.
+    const summary = redactPotentialSecrets(input.summary).trim().slice(0, MAX_SIGNAL_SUMMARY_CHARS);
     if (!summary) {
       throw new HiveValidationError("Hive signal requires a non-empty 'summary'.");
     }
@@ -633,6 +656,9 @@ export class HiveCoordinationStore {
     }
     const requireZdr = input.requireZeroDataRetention === true || trustTier === "regulated";
     const origin: HiveSourceOrigin = input.origin ?? "agent";
+    if (!VALID_ORIGINS.has(origin)) {
+      throw new HiveValidationError(`Invalid signal origin '${String(origin)}'.`);
+    }
     const quarantined = origin === "sandbox";
     const scopeFiles = sanitizeRelatedFiles(input.scopeFiles);
     const refRecordId = input.refRecordId ? assertSafeRecordId(input.refRecordId) : undefined;

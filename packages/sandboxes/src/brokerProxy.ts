@@ -37,6 +37,7 @@ import {
   computeHiveContentHash,
   effectiveHealthState,
   isIsolatedFromAdversarialReview,
+  mergeQuotaSnapshot,
   redactPotentialSecrets,
   resolveHeadraceHome,
   routeTask,
@@ -656,14 +657,7 @@ export async function startSandboxBrokerProxy(
           if (result.ok) {
             authBroker.recordSuccess(account, doneNow);
             if (result.response.updatedQuota) {
-              const candMs = Date.parse(result.response.updatedQuota.capturedAt);
-              const currMs = Date.parse(account.quota.capturedAt);
-              if (!Number.isFinite(currMs) || (Number.isFinite(candMs) && candMs >= currMs)) {
-                account.quota = {
-                  ...result.response.updatedQuota,
-                  windows: result.response.updatedQuota.windows.map((w) => ({ ...w })),
-                };
-              }
+              account.quota = mergeQuotaSnapshot(account.quota, result.response.updatedQuota);
               options.trajectoryTracker?.recordSnapshot(
                 account.id,
                 result.response.updatedQuota,
@@ -888,8 +882,7 @@ export async function startSandboxBrokerProxy(
         // current-request redacted fields rather than merged details/tags from prior posts.
         const submittedDetails =
           typeof body.details === "string"
-            ? redactPotentialSecrets(body.details.slice(0, 20_096)).trim().slice(0, 16_000) ||
-              undefined
+            ? redactPotentialSecrets(body.details).trim().slice(0, 16_000) || undefined
             : undefined;
         const submittedTags = Array.isArray(body.tags)
           ? sanitizeTags(body.tags.filter((t): t is string => typeof t === "string"))
@@ -978,16 +971,34 @@ export async function startSandboxBrokerProxy(
           },
           nowFn(),
         );
-        const { scrubText, scrubLease } = createSandboxAccountScrubber(options.accounts);
+        const { scrubText } = createSandboxAccountScrubber(options.accounts);
         const safeConflicts = claim.conflicts.map((c) => ({
           ...c,
           ownerAgentId: scrubText(c.ownerAgentId) ?? c.ownerAgentId,
           intent: scrubText(c.intent) ?? c.intent,
         }));
+        // Do NOT run host-pool `scrubLease`/`scrubText` over the sandbox's own newly submitted
+        // lease intent (prevents echoed-redaction dictionary probing of pooled account IDs/labels).
         sendJson(res, claim.granted ? (claim.renewed ? 200 : 201) : 409, {
           granted: claim.granted,
           renewed: claim.renewed,
-          lease: claim.lease ? scrubLease(claim.lease) : null,
+          lease: claim.lease
+            ? {
+                leaseId: claim.lease.leaseId,
+                workspaceId: claim.lease.workspaceId,
+                origin: claim.lease.origin,
+                quarantined: claim.lease.quarantined,
+                trustTier: claim.lease.trustTier,
+                ...(claim.lease.requireZeroDataRetention ? { requireZeroDataRetention: true } : {}),
+                agentId: claim.lease.agentId,
+                mode: claim.lease.mode,
+                scopePaths: [...claim.lease.scopePaths],
+                intent: claim.lease.intent,
+                createdAt: claim.lease.createdAt,
+                updatedAt: claim.lease.updatedAt,
+                expiresAt: claim.lease.expiresAt,
+              }
+            : null,
           conflicts: safeConflicts,
         });
         return;
@@ -1029,13 +1040,14 @@ export async function startSandboxBrokerProxy(
         }
         hiveRequestsUsed += 1;
 
-        if (typeof body.leaseId !== "string" || !body.leaseId.trim()) {
+        const rawLeaseId = typeof body.leaseId === "string" ? body.leaseId.trim() : "";
+        if (!rawLeaseId || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$/.test(rawLeaseId)) {
           sendJson(res, 400, {
-            error: { type: "invalid_request_error", message: "Field 'leaseId' is required." },
+            error: { type: "invalid_request_error", message: "Invalid or missing 'leaseId'." },
           });
           return;
         }
-        const leaseId = assertSafeRecordId(body.leaseId);
+        const leaseId = assertSafeRecordId(rawLeaseId);
         const released = await coordinationStore.releaseLease({
           workspaceId: hiveWorkspaceId,
           leaseId,
@@ -1044,7 +1056,7 @@ export async function startSandboxBrokerProxy(
           force: false,
           nowMs: nowFn(),
         });
-        sendJson(res, 200, released);
+        sendJson(res, 200, { released: released.released, leaseId: released.leaseId });
         return;
       }
 

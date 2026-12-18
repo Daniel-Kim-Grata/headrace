@@ -60,6 +60,7 @@ import {
   isTrustTierAllowed,
   listWorkflowPacks,
   lookupModelSpec,
+  mergeQuotaSnapshot,
   probeHostCapabilities,
   routeTask,
   sanitizeRelatedFiles,
@@ -432,24 +433,6 @@ function parseStrictHeaderEnum<T extends string>(
   return raw as T;
 }
 
-function mergeQuotaSnapshot(existing: QuotaSnapshot, incoming: QuotaSnapshot): QuotaSnapshot {
-  const existingMs = Date.parse(existing.capturedAt);
-  const incomingMs = Date.parse(incoming.capturedAt);
-  if (Number.isFinite(existingMs) && Number.isFinite(incomingMs) && incomingMs < existingMs) {
-    return existing;
-  }
-  const byKind = new Map(existing.windows.map((w) => [w.kind, w]));
-  for (const w of incoming.windows) {
-    byKind.set(w.kind, w);
-  }
-  return {
-    capturedAt: incoming.capturedAt,
-    source: incoming.source,
-    limitReached: incoming.limitReached ?? existing.limitReached,
-    windows: [...byKind.values()],
-  };
-}
-
 function setStickySession(map: Map<string, string>, sessionId: string, accountId: string): void {
   if (sessionId.length > MAX_SESSION_ID_LENGTH) return;
   if (map.has(sessionId)) {
@@ -733,7 +716,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     authPersistDirty = true;
     while (authPersistInFlight) {
       await authPersistInFlight;
-      if (!authPersistDirty) return;
+      if (!authPersistDirty && !authPersistInFlight) return;
     }
     const runLoop = async () => {
       while (authPersistDirty) {
@@ -794,7 +777,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           const refreshRes = await authBroker.refreshAccount(
             account,
             () => refreshFn(account),
-            nowFn(),
+            nowFn,
           );
           if (refreshRes.refreshed) {
             refreshed += 1;
@@ -1727,6 +1710,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       }
 
       if (method === "POST" && url.pathname === "/api/auth/probe") {
+        await readJsonBody(req);
         const probeResult = await probePoolNow();
         await persistAuthStateNow();
         sendJson(res, 200, {
@@ -2336,8 +2320,30 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         assertNoHostPathFields(body);
         const { workspaceId } = parseSafeHttpWorkspaceAndRepo(body);
         const agentId = parseStrictOptionalStringField(body.agentId, "agentId", 80);
-        // Allow pre-redaction buffer so secrets near the end of intent are redacted before truncation.
-        const intent = parseStrictOptionalStringField(body.intent, "intent", 496);
+        // Validate string without pre-redaction truncation so long JWTs / URL creds redact cleanly in coordStore.
+        if (body.intent !== undefined && typeof body.intent !== "string") {
+          throw httpError(400, "Field 'intent' must be a string.");
+        }
+        const intent = typeof body.intent === "string" ? body.intent.trim() : "";
+        if (intent.length > 65_536) {
+          throw httpError(400, "Field 'intent' exceeds maximum 65536 character length.");
+        }
+        if (
+          body.expectedDeliverable !== undefined &&
+          typeof body.expectedDeliverable !== "string"
+        ) {
+          throw httpError(400, "Field 'expectedDeliverable' must be a string.");
+        }
+        const expectedDeliverableRaw =
+          typeof body.expectedDeliverable === "string"
+            ? body.expectedDeliverable.trim() || undefined
+            : undefined;
+        if (expectedDeliverableRaw && expectedDeliverableRaw.length > 65_536) {
+          throw httpError(
+            400,
+            "Field 'expectedDeliverable' exceeds maximum 65536 character length.",
+          );
+        }
         const scopePaths = parseStrictStringArrayField(body.scopePaths, "scopePaths", 32);
         if (!agentId || !intent || !scopePaths || scopePaths.length === 0) {
           throw httpError(
@@ -2393,11 +2399,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             mode: mode as HiveLeaseMode,
             scopePaths,
             intent,
-            expectedDeliverable: parseStrictOptionalStringField(
-              body.expectedDeliverable,
-              "expectedDeliverable",
-              496,
-            ),
+            expectedDeliverable: expectedDeliverableRaw,
             ttlMs,
             allowConflict,
           },
@@ -2466,14 +2468,6 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         const leaseId = assertSafeRecordId(body.leaseId);
         const agentId = parseStrictOptionalStringField(body.agentId, "agentId", 80);
         const force = parseStrictOptionalBoolField(body.force, "force", false);
-        const priorLease = coordStore
-          .listActiveLeases(workspaceId, {
-            nowMs,
-            maxTrustTier: "regulated",
-            allowZeroDataRetention: true,
-            includeQuarantined: true,
-          })
-          .find((l) => l.leaseId === leaseId);
         const released = await coordStore.releaseLease({
           workspaceId,
           leaseId,
@@ -2487,12 +2481,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             action: "released",
             workspaceId,
             leaseId,
-            quarantined: priorLease?.quarantined,
-            trustTier: priorLease?.trustTier,
-            requireZeroDataRetention: priorLease?.requireZeroDataRetention,
+            quarantined: released.releasedLease?.quarantined,
+            trustTier: released.releasedLease?.trustTier,
+            requireZeroDataRetention: released.releasedLease?.requireZeroDataRetention,
           });
         }
-        sendJson(res, 200, released);
+        sendJson(res, 200, { released: released.released, leaseId: released.leaseId });
         return;
       }
 
@@ -2566,8 +2560,14 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           throw httpError(400, "Field 'kind' is required and must be a valid Hive signal kind.");
         }
         const fromAgentId = parseStrictOptionalStringField(body.fromAgentId, "fromAgentId", 80);
-        // Allow pre-redaction buffer so secrets near the end of summary are redacted before truncation.
-        const summary = parseStrictOptionalStringField(body.summary, "summary", 1_112);
+        // Validate string without pre-redaction truncation so long JWTs / multi-KB PEM keys redact cleanly.
+        if (body.summary !== undefined && typeof body.summary !== "string") {
+          throw httpError(400, "Field 'summary' must be a string.");
+        }
+        const summary = typeof body.summary === "string" ? body.summary.trim() : "";
+        if (summary.length > 65_536) {
+          throw httpError(400, "Field 'summary' exceeds maximum 65536 character length.");
+        }
         if (!fromAgentId || !summary) {
           throw httpError(400, "Fields 'fromAgentId' and 'summary' must be non-empty strings.");
         }

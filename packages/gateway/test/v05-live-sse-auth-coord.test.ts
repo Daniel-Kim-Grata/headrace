@@ -388,6 +388,14 @@ describe("@headrace/gateway v0.5.0 persistent auth, trajectories, proactive prob
       expect(catchUpText).not.toContain('"seq":5,');
       expect(catchUpText).toContain("Contract revision 6");
       expect(catchUpText).toContain("Contract revision 60");
+
+      // 4. POST /api/auth/probe enforces Content-Type: application/json (415 on text/plain)
+      const badCtProbe = await fetch(`${gw.url}/api/auth/probe`, {
+        method: "POST",
+        headers: { "content-type": "text/plain" },
+        body: "not-json",
+      });
+      expect(badCtProbe.status).toBe(415);
     } finally {
       await gw.close();
     }

@@ -415,14 +415,17 @@ export function compileStageContext(input: CompileStageContextInput): CompiledCo
         const refTag = sig.refRecordId ? ` ref:${sig.refRecordId}` : "";
         const summary = sliceUtf16Safe(sig.summary, 0, 120);
         if (
-          pushCoordLine(
+          !pushCoordLine(
             `- [signal#${sig.seq}:${sig.kind}] ${sig.fromAgentId}${filesTag}: ${summary}${refTag}`,
           )
         ) {
-          includedSignalSeqs.push(sig.seq);
-          if (sigRequiresZdr) {
-            includedZeroDataRetentionRecord = true;
-          }
+          // Stop on first budget-clipped signal so `includedSignalSeqs` is always a contiguous FIFO prefix
+          // and callers advancing a monotonic cursor never skip over an unread signal.
+          break;
+        }
+        includedSignalSeqs.push(sig.seq);
+        if (sigRequiresZdr) {
+          includedZeroDataRetentionRecord = true;
         }
       }
 

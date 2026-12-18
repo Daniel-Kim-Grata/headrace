@@ -1182,8 +1182,29 @@ export async function handleMcpJsonRpcRequest(
         }
         const { workspaceId } = parseMcpWorkspaceAndRepo(args);
         const agentId = parseMcpOptionalString(args.agentId, "agentId", 80);
-        // Allow pre-redaction buffer so secrets near the end of intent are fully redacted before truncation.
-        const intent = parseMcpOptionalString(args.intent, "intent", 496);
+        // Validate string without pre-redaction truncation so long JWTs / URL creds redact cleanly in coordStore.
+        if (args.intent !== undefined && typeof args.intent !== "string") {
+          throw new McpParamError("MCP parameter 'intent' must be a string.");
+        }
+        const intent = typeof args.intent === "string" ? args.intent.trim() : "";
+        if (intent.length > 65_536) {
+          throw new McpParamError("MCP parameter 'intent' exceeds maximum 65536 character length.");
+        }
+        if (
+          args.expectedDeliverable !== undefined &&
+          typeof args.expectedDeliverable !== "string"
+        ) {
+          throw new McpParamError("MCP parameter 'expectedDeliverable' must be a string.");
+        }
+        const expectedDeliverableRaw =
+          typeof args.expectedDeliverable === "string"
+            ? args.expectedDeliverable.trim() || undefined
+            : undefined;
+        if (expectedDeliverableRaw && expectedDeliverableRaw.length > 65_536) {
+          throw new McpParamError(
+            "MCP parameter 'expectedDeliverable' exceeds maximum 65536 character length.",
+          );
+        }
         const scopePaths = parseMcpStringArray(args.scopePaths, "scopePaths", 32);
         if (!agentId || !intent || !scopePaths || scopePaths.length === 0) {
           throw new McpParamError(
@@ -1218,11 +1239,7 @@ export async function handleMcpJsonRpcRequest(
             mode,
             scopePaths,
             intent,
-            expectedDeliverable: parseMcpOptionalString(
-              args.expectedDeliverable,
-              "expectedDeliverable",
-              496,
-            ),
+            expectedDeliverable: expectedDeliverableRaw,
             ttlMs,
             allowConflict,
           },
@@ -1250,14 +1267,6 @@ export async function handleMcpJsonRpcRequest(
           );
         }
         const leaseId = assertSafeRecordId(leaseIdRaw);
-        const priorLease = coordStore
-          .listActiveLeases(workspaceId, {
-            nowMs: ctx.nowMs,
-            maxTrustTier: "regulated",
-            allowZeroDataRetention: true,
-            includeQuarantined: true,
-          })
-          .find((l) => l.leaseId === leaseId);
         const released = await coordStore.releaseLease({
           workspaceId,
           leaseId,
@@ -1270,12 +1279,12 @@ export async function handleMcpJsonRpcRequest(
             action: "released",
             workspaceId,
             leaseId,
-            quarantined: priorLease?.quarantined,
-            trustTier: priorLease?.trustTier,
-            requireZeroDataRetention: priorLease?.requireZeroDataRetention,
+            quarantined: released.releasedLease?.quarantined,
+            trustTier: released.releasedLease?.trustTier,
+            requireZeroDataRetention: released.releasedLease?.requireZeroDataRetention,
           });
         }
-        payload = released;
+        payload = { released: released.released, leaseId: released.leaseId };
       } else if (toolName === "headrace_hive_signal") {
         if (Object.hasOwn(args, "cwd") || Object.hasOwn(args, "repoDir")) {
           throw new McpParamError("Host filesystem paths are not accepted over MCP.");
@@ -1286,8 +1295,16 @@ export async function handleMcpJsonRpcRequest(
           throw new McpParamError("Tool 'headrace_hive_signal' requires string 'kind'.");
         }
         const fromAgentId = parseMcpOptionalString(args.fromAgentId, "fromAgentId", 80);
-        // Allow pre-redaction buffer so secrets near the end of summary are fully redacted before truncation.
-        const summary = parseMcpOptionalString(args.summary, "summary", 1_112);
+        // Validate string without pre-redaction truncation so long JWTs / multi-KB PEM keys redact cleanly.
+        if (args.summary !== undefined && typeof args.summary !== "string") {
+          throw new McpParamError("MCP parameter 'summary' must be a string.");
+        }
+        const summary = typeof args.summary === "string" ? args.summary.trim() : "";
+        if (summary.length > 65_536) {
+          throw new McpParamError(
+            "MCP parameter 'summary' exceeds maximum 65536 character length.",
+          );
+        }
         if (!fromAgentId || !summary) {
           throw new McpParamError(
             "Tool 'headrace_hive_signal' requires non-empty 'fromAgentId' and 'summary'.",

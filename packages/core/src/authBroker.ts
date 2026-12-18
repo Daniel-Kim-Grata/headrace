@@ -239,6 +239,34 @@ function isFresherQuota(candidate: QuotaSnapshot, current: QuotaSnapshot): boole
   return candMs >= currMs;
 }
 
+/**
+ * Merges a partial or full incoming `QuotaSnapshot` into an existing account snapshot
+ * by `QuotaWindow.kind`, preserving untouched horizons (e.g. `weekly`/`monthly`/`credits`
+ * when an HTTP header only reports `burst_5h`) and ignoring stale out-of-order snapshots.
+ */
+export function mergeQuotaSnapshot(
+  existing: QuotaSnapshot,
+  incoming: QuotaSnapshot,
+): QuotaSnapshot {
+  const existingMs = Date.parse(existing.capturedAt);
+  const incomingMs = Date.parse(incoming.capturedAt);
+  if (Number.isFinite(existingMs) && Number.isFinite(incomingMs) && incomingMs < existingMs) {
+    return existing;
+  }
+  const byKind = new Map(existing.windows.map((w) => [w.kind, { ...w }]));
+  for (const w of incoming.windows) {
+    byKind.set(w.kind, { ...w });
+  }
+  return {
+    capturedAt: incoming.capturedAt,
+    source: incoming.source,
+    ...(incoming.limitReached !== undefined || existing.limitReached !== undefined
+      ? { limitReached: incoming.limitReached ?? existing.limitReached }
+      : {}),
+    windows: [...byKind.values()],
+  };
+}
+
 const PRESERVE_ON_REFRESH_STATES: ReadonlySet<AccountHealthState> = new Set([
   "disabled",
   "throttled_burst",
@@ -308,12 +336,15 @@ export class AuthBroker {
   async refreshAccount(
     account: AccountRecord,
     refreshFn: () => Promise<RefreshResult>,
-    nowMs?: number,
+    nowMs?: number | (() => number),
   ): Promise<RefreshResult> {
     const existing = this.inFlightRefreshes.get(account.id);
     if (existing) {
       return existing;
     }
+
+    const resolveNowMs = (): number =>
+      typeof nowMs === "function" ? nowMs() : (nowMs ?? Date.now());
 
     const previousState = account.health;
     account.health = "auth_refreshing";
@@ -323,7 +354,7 @@ export class AuthBroker {
         this.lockDir ? this.runUnderRefreshLock(this.lockDir, account.id, refreshFn) : refreshFn(),
       )
       .then((result): RefreshResult => {
-        const resolvedNowMs = nowMs ?? Date.now();
+        const resolvedNowMs = resolveNowMs();
         const currentState = account.health;
         if (result.refreshed) {
           if (currentState === "disabled" || previousState === "disabled") {
@@ -361,7 +392,7 @@ export class AuthBroker {
         return result;
       })
       .catch((err): RefreshResult => {
-        const resolvedNowMs = nowMs ?? Date.now();
+        const resolvedNowMs = resolveNowMs();
         const message = err instanceof Error ? err.message : String(err);
         if (err instanceof VaultLockTimeoutError || err instanceof RefreshLockUnavailableError) {
           // Another process is still refreshing this account. That is contention, not an
@@ -994,6 +1025,16 @@ export class AuthBroker {
         const existing = store.loadAuthState();
         const fresh = this.exportState(accounts, trajectoryTracker, nowMs);
 
+        const mergedResetAtMs: Record<string, number> = Object.create(null);
+        if (existing?.resetAtMs && typeof existing.resetAtMs === "object") {
+          for (const key of Object.keys(existing.resetAtMs)) {
+            const ts = existing.resetAtMs[key];
+            if (typeof ts === "number" && Number.isFinite(ts) && ts > 0) {
+              mergedResetAtMs[key] = ts;
+            }
+          }
+        }
+
         const mergedAccounts: Record<string, PersistedAccountAuthState> = Object.create(null);
         if (existing?.accounts && typeof existing.accounts === "object") {
           for (const key of Object.keys(existing.accounts)) {
@@ -1009,14 +1050,22 @@ export class AuthBroker {
         for (const id of Object.keys(fresh.accounts)) {
           const freshEntry = fresh.accounts[id];
           if (!freshEntry) continue;
+          const isDirty = this.dirtyAccounts.has(id);
+          const freshTs = freshEntry.stateUpdatedAtMs ?? 0;
+          const resetTs = Object.hasOwn(mergedResetAtMs, id) ? mergedResetAtMs[id] : undefined;
+
+          // Respect cross-process reset watermarks (auth login / pool add / pool demo) so a
+          // long-running sibling process never resurrects stale pre-reset lockouts or counters.
+          if (resetTs !== undefined && (!isDirty || freshTs <= resetTs)) {
+            continue;
+          }
+
           const existEntry = Object.hasOwn(mergedAccounts, id) ? mergedAccounts[id] : undefined;
           if (!existEntry) {
             mergedAccounts[id] = freshEntry;
             continue;
           }
 
-          const isDirty = this.dirtyAccounts.has(id);
-          const freshTs = freshEntry.stateUpdatedAtMs ?? 0;
           const existTs =
             typeof existEntry.stateUpdatedAtMs === "number" &&
             Number.isFinite(existEntry.stateUpdatedAtMs)
@@ -1038,8 +1087,8 @@ export class AuthBroker {
           const bestQuota =
             freshEntry.quota && existEntry.quota
               ? isFresherQuota(freshEntry.quota, existEntry.quota)
-                ? freshEntry.quota
-                : existEntry.quota
+                ? mergeQuotaSnapshot(existEntry.quota, freshEntry.quota)
+                : mergeQuotaSnapshot(freshEntry.quota, existEntry.quota)
               : (freshEntry.quota ?? existEntry.quota);
           const newerIso = (a?: string, b?: string): string | undefined => {
             if (!a) return b;
@@ -1075,10 +1124,13 @@ export class AuthBroker {
         const mergedOutages: Partial<Record<ProviderKind, PersistedProviderOutageEvent[]>> =
           Object.create(null);
         for (const provider of VALID_PROVIDERS) {
-          const combined = [
-            ...(existing?.providerOutages?.[provider] ?? []),
-            ...(fresh.providerOutages[provider] ?? []),
-          ];
+          const existOutages = Array.isArray(existing?.providerOutages?.[provider])
+            ? existing.providerOutages[provider]
+            : [];
+          const freshOutages = Array.isArray(fresh.providerOutages[provider])
+            ? fresh.providerOutages[provider]
+            : [];
+          const combined = [...existOutages, ...freshOutages];
           const seen = new Set<string>();
           const deduped: PersistedProviderOutageEvent[] = [];
           for (const ev of combined) {
@@ -1092,6 +1144,12 @@ export class AuthBroker {
             ) {
               continue;
             }
+            const evResetTs = Object.hasOwn(mergedResetAtMs, ev.accountId)
+              ? mergedResetAtMs[ev.accountId]
+              : undefined;
+            if (evResetTs !== undefined && ev.atMs <= evResetTs) {
+              continue;
+            }
             const key = `${ev.accountId}:${ev.atMs}`;
             if (seen.has(key)) continue;
             seen.add(key);
@@ -1103,9 +1161,43 @@ export class AuthBroker {
           }
         }
 
+        // Strip any pre-reset trajectory samples from `fresh.trajectories` before merging.
+        let filteredFreshTrajectories = fresh.trajectories;
+        if (fresh.trajectories && Object.keys(mergedResetAtMs).length > 0) {
+          const nextFresh: NonNullable<PersistedAuthState["trajectories"]> = Object.create(null);
+          for (const accId of Object.keys(fresh.trajectories)) {
+            const byWin = fresh.trajectories[accId];
+            if (!byWin) continue;
+            const accResetTs = Object.hasOwn(mergedResetAtMs, accId)
+              ? mergedResetAtMs[accId]
+              : undefined;
+            if (accResetTs === undefined) {
+              nextFresh[accId] = byWin;
+              continue;
+            }
+            const keptByWin: Partial<
+              Record<keyof typeof byWin, (typeof byWin)[keyof typeof byWin]>
+            > = Object.create(null);
+            let anyKept = false;
+            for (const wk of Object.keys(byWin) as Array<keyof typeof byWin>) {
+              const samples = byWin[wk];
+              if (!Array.isArray(samples)) continue;
+              const postReset = samples.filter((s) => s.timestampMs > accResetTs);
+              if (postReset.length > 0) {
+                keptByWin[wk] = postReset;
+                anyKept = true;
+              }
+            }
+            if (anyKept) {
+              nextFresh[accId] = keptByWin;
+            }
+          }
+          filteredFreshTrajectories = nextFresh;
+        }
+
         const mergedTrajectories = mergeTrajectoryHistories(
           existing?.trajectories,
-          fresh.trajectories,
+          filteredFreshTrajectories,
         );
 
         store.saveAuthState({
@@ -1116,6 +1208,7 @@ export class AuthBroker {
           ...(Object.keys(mergedTrajectories).length > 0
             ? { trajectories: mergedTrajectories }
             : {}),
+          ...(Object.keys(mergedResetAtMs).length > 0 ? { resetAtMs: mergedResetAtMs } : {}),
         });
 
         for (const id of Object.keys(fresh.accounts)) {
@@ -1129,7 +1222,8 @@ export class AuthBroker {
   /**
    * Clears persisted runtime auth lockouts, failure counters, provider outage events,
    * and quota trajectories for specific account IDs (e.g. after `headrace auth login`,
-   * `pool add`, or `pool demo`).
+   * `pool add`, or `pool demo`) and records a reset watermark so concurrent sibling
+   * processes cannot resurrect pre-reset lockouts.
    */
   async resetAccountsInStore(
     store: HeadraceStore,
@@ -1149,21 +1243,35 @@ export class AuthBroker {
       "auth-state",
       async () => {
         const existing = store.loadAuthState();
-        if (!existing) return;
+
+        const nextResetAtMs: Record<string, number> = Object.create(null);
+        if (existing?.resetAtMs && typeof existing.resetAtMs === "object") {
+          for (const key of Object.keys(existing.resetAtMs)) {
+            const ts = existing.resetAtMs[key];
+            if (typeof ts === "number" && Number.isFinite(ts) && ts > 0) {
+              nextResetAtMs[key] = ts;
+            }
+          }
+        }
+        for (const id of idSet) {
+          const prev = Object.hasOwn(nextResetAtMs, id) ? (nextResetAtMs[id] ?? 0) : 0;
+          nextResetAtMs[id] = Math.max(prev, nowMs);
+        }
 
         const nextAccounts: Record<string, PersistedAccountAuthState> = Object.create(null);
-        for (const key of Object.keys(existing.accounts ?? {})) {
+        for (const key of Object.keys(existing?.accounts ?? {})) {
           if (idSet.has(key)) continue;
-          const val = existing.accounts[key];
+          const val = existing?.accounts[key];
           if (val) nextAccounts[key] = val;
         }
 
         const nextOutages: Partial<Record<ProviderKind, PersistedProviderOutageEvent[]>> =
           Object.create(null);
         for (const provider of VALID_PROVIDERS) {
-          const filtered = (existing.providerOutages?.[provider] ?? []).filter(
-            (e) => e && !idSet.has(e.accountId),
-          );
+          const list = Array.isArray(existing?.providerOutages?.[provider])
+            ? existing.providerOutages[provider]
+            : [];
+          const filtered = list.filter((e) => e && !idSet.has(e.accountId));
           if (filtered.length > 0) {
             nextOutages[provider] = filtered;
           }
@@ -1171,7 +1279,7 @@ export class AuthBroker {
 
         const nextTrajectories: NonNullable<PersistedAuthState["trajectories"]> =
           Object.create(null);
-        if (existing.trajectories && typeof existing.trajectories === "object") {
+        if (existing?.trajectories && typeof existing.trajectories === "object") {
           for (const key of Object.keys(existing.trajectories)) {
             if (idSet.has(key)) continue;
             const val = existing.trajectories[key];
@@ -1185,6 +1293,7 @@ export class AuthBroker {
           accounts: nextAccounts,
           providerOutages: nextOutages,
           ...(Object.keys(nextTrajectories).length > 0 ? { trajectories: nextTrajectories } : {}),
+          resetAtMs: nextResetAtMs,
         });
       },
       { timeoutMs: 5_000 },

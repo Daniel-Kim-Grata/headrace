@@ -381,7 +381,8 @@ export function rankHiveRecordsHybrid(
     const overlap = computeFileOverlapFast(focusBaseFiles, focusDirs, feat);
     const fileBoost = overlap.exact * 1.2 + overlap.dir * 0.45;
 
-    const ageMs = Math.max(0, opts.nowMs - Date.parse(record.updatedAt));
+    const updatedAtMs = Date.parse(record.updatedAt);
+    const ageMs = Number.isFinite(updatedAtMs) ? Math.max(0, opts.nowMs - updatedAtMs) : 0;
     const ageDays = ageMs / DAY_MS;
     const halfLifeDays = record.scope === "memory" ? 90 : 14;
     const recencyMult = 0.65 + 0.35 * Math.exp((-Math.LN2 * ageDays) / halfLifeDays);

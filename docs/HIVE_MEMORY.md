@@ -76,7 +76,7 @@ Every record belongs to one of two scopes:
 
 ## 4. Hybrid RRF Retrieval (`HiveMemoryStore.query`)
 
-`HiveMemoryStore.query()` uses a generation-keyed LRU workspace index cache (`dev:ino:mtimeMs:size`, bypassed whenever `transformRecord` scrubbing is active) paired with `packages/core/src/hiveRag.ts` (**Hybrid Reciprocal Rank Fusion**):
+`HiveMemoryStore.query()` uses a single-fd nanosecond generation-keyed LRU workspace index cache (`dev:ino:mtimeNs:ctimeNs:size`, cloning returned records and bypassing raw cached features whenever `transformRecord` scrubbing is active) paired with `packages/core/src/hiveRag.ts` (**Hybrid Reciprocal Rank Fusion**):
 
 - **Code-aware tokenization & Okapi BM25** (`k1 = 1.2`, `b = 0.75`): Splits `camelCase`, `snake_case`, `kebab-case`, and repo paths (`packages/sandboxes/src/qaDrivers.ts`), weighting `title` (`3x`), `relatedFiles` + `tags` (`2x`), and `summary` + `details` (`1x`).
 - **Zero-dependency per-word character 3/4-gram fuzzy recall**: Activates additively for unmatched query terms (catching typos like `authBrokr` and partial symbols like `throttl` without introducing query-length normalization side channels).

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { AuthBroker, HeadraceStore } from "@headrace/core";
 import { afterEach, describe, expect, it } from "vitest";
 import { runCli } from "../src/index.js";
 
@@ -220,5 +221,54 @@ describe("@headrace/cli v0.5.0 auth health, trajectories, and hive coordination 
     expect(
       (JSON.parse(p2.out) as { record: { linkedRecordIds?: string[] } }).record.linkedRecordIds,
     ).toEqual([p1Id]);
+
+    // Strict integer validation rejects whitespace/hex/scientific strings on --limit, --budget, --port
+    expect(
+      (await execCli(["hive", "query", "--home", home, "--workspace", "cli-ws", "--limit", "0x10"]))
+        .code,
+    ).toBe(1);
+    expect(
+      (
+        await execCli([
+          "hive",
+          "handoff",
+          "--home",
+          home,
+          "--workspace",
+          "cli-ws",
+          "--budget",
+          "1e3",
+        ])
+      ).code,
+    ).toBe(1);
+    expect((await execCli(["serve", "--home", home, "--port", " "])).code).toBe(1);
+
+    // hive handoff hydrates auth-state.json so an auth_expired expiring-surplus account is NEVER recommended
+    const store = new HeadraceStore(home);
+    const loadedPool = store.loadPool();
+    const expiredAcc = loadedPool.find((a) => a.id === "codex-pro-2");
+    if (!expiredAcc) throw new Error("Expected codex-pro-2 in demo pool");
+    const broker = new AuthBroker({ lockDir: store.locksDir });
+    broker.recordError(
+      expiredAcc,
+      { accountId: expiredAcc.id, provider: expiredAcc.provider, httpStatus: 401, message: "401" },
+      Date.now(),
+    );
+    await broker.saveToStore(store, loadedPool, undefined, Date.now());
+
+    const handoff = await execCli([
+      "hive",
+      "handoff",
+      "--home",
+      home,
+      "--workspace",
+      "cli-ws",
+      "--goal",
+      "Resume backend work",
+      "--json",
+    ]);
+    expect(handoff.code).toBe(0);
+    const handoffJson = JSON.parse(handoff.out) as { recommendedAccountId?: string };
+    expect(handoffJson.recommendedAccountId).not.toBe("codex-pro-2");
   });
 });

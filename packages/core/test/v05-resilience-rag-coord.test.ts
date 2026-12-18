@@ -12,6 +12,7 @@ import {
   compileStageContext,
   computeEvalScore,
   createDemoPool,
+  mergeQuotaSnapshot,
   recordEmpiricalOutcome,
   routeTask,
 } from "../src/index.js";
@@ -844,5 +845,217 @@ describe("@headrace/core v0.5.0 persistent auth, trajectory routing, hybrid RRF 
       nowMs: NOW + 400,
     });
     expect(peerBDelta.signals.some((s) => s.summary.includes("DIRECTED_PRIVATE_TO_B"))).toBe(true);
+  });
+
+  it("prevents reset-watermark resurrection, lease trust downgrade, child-path disclosure, pre-redaction JWT bypass, and quarantined signal eviction", async () => {
+    const home = makeTempHome("headrace-v05-r2-");
+    const store = new HeadraceStore(home);
+
+    // 1. Reset watermark stops stale sibling saveToStore from resurrecting cleared lockouts/outages/trajectories
+    const poolA = createDemoPool(NOW);
+    const brokerA = new AuthBroker({ lockDir: store.locksDir });
+    const trackerA = new QuotaTrajectoryTracker();
+    const acc0 = poolA[0];
+    const acc1 = poolA[1];
+    if (!acc0 || !acc1) throw new Error("Expected demo accounts");
+    brokerA.recordError(
+      acc0,
+      { accountId: acc0.id, provider: acc0.provider, httpStatus: 401, message: "Expired" },
+      NOW + 1_000,
+    );
+    trackerA.recordPool(poolA, NOW + 1_000);
+    await brokerA.saveToStore(store, poolA, trackerA, NOW + 1_000);
+
+    // Sibling operator resets acc0 at NOW + 2_000 (e.g. `auth login` without successful probe)
+    await new AuthBroker({ lockDir: store.locksDir }).resetAccountsInStore(
+      store,
+      [acc0.id],
+      NOW + 2_000,
+    );
+
+    // Stale Process A mutates sibling acc1 and saves all accounts at NOW + 3_000
+    brokerA.recordError(
+      acc1,
+      {
+        accountId: acc1.id,
+        provider: acc1.provider,
+        httpStatus: 429,
+        message: "Burst",
+        retryAfterMs: 60_000,
+      },
+      NOW + 3_000,
+    );
+    await brokerA.saveToStore(store, poolA, trackerA, NOW + 3_000);
+
+    const postReloadPool = createDemoPool(NOW);
+    new AuthBroker({ lockDir: store.locksDir }).loadFromStore(
+      store,
+      postReloadPool,
+      undefined,
+      NOW + 3_500,
+    );
+    expect(postReloadPool[0]?.health).toBe("healthy");
+    expect(postReloadPool[1]?.health).toBe("throttled_burst");
+
+    // 2. mergeQuotaSnapshot preserves weekly window when partial burst_5h update arrives
+    const mergedQuota = mergeQuotaSnapshot(acc0.quota, {
+      capturedAt: new Date(NOW + 5_000).toISOString(),
+      source: "http_headers",
+      windows: [
+        {
+          kind: "burst_5h",
+          remainingFraction: 0.42,
+          windowDurationMs: 5 * HOUR_MS,
+          resetsAt: new Date(NOW + 4 * HOUR_MS).toISOString(),
+        },
+      ],
+    });
+    expect(mergedQuota.windows.some((w) => w.kind === "weekly")).toBe(true);
+    expect(mergedQuota.windows.find((w) => w.kind === "burst_5h")?.remainingFraction).toBe(0.42);
+
+    // 3. refreshAccount with clock callback evaluates completion timestamp AFTER async refresh finishes
+    let liveClock = NOW + 10_000;
+    const refreshBroker = new AuthBroker({ lockDir: store.locksDir });
+    const refreshAcc: AccountRecord = { ...acc0, id: "refresh-race-acc", health: "auth_expired" };
+    await refreshBroker.refreshAccount(
+      refreshAcc,
+      async () => {
+        liveClock += 5_000;
+        return { refreshed: true };
+      },
+      () => liveClock,
+    );
+    expect(refreshAcc.lastRefreshedAt).toBe(new Date(NOW + 15_000).toISOString());
+
+    // 4. HiveCoordinationStore: child-path non-disclosure, no trust downgrade on renewal, full-string JWT redaction, partitioned signal ring
+    const coord = new HiveCoordinationStore(store);
+    const ws = "r2-coord-ws";
+    const regLease = await coord.claimLease(
+      {
+        workspaceId: ws,
+        origin: "agent",
+        agentId: "phi-worker",
+        trustTier: "regulated",
+        requireZeroDataRetention: true,
+        scopePaths: ["packages/clinical/patient-phi-export.ts"],
+        intent: "Export HIPAA chart",
+        expectedDeliverable: "PHI_SECRET_DELIVERABLE_SCHEMA",
+      },
+      NOW,
+    );
+    expect(regLease.granted).toBe(true);
+
+    // Public caller claiming parent dir "packages" must NOT receive regulated child path
+    const pubParentClaim = await coord.claimLease(
+      {
+        workspaceId: ws,
+        origin: "agent",
+        agentId: "public-worker",
+        trustTier: "public",
+        scopePaths: ["packages"],
+        intent: "Docs update",
+      },
+      NOW + 100,
+    );
+    expect(pubParentClaim.granted).toBe(false);
+    expect(pubParentClaim.conflicts[0]?.overlappingPaths).toEqual(["packages"]);
+    expect(JSON.stringify(pubParentClaim.conflicts)).not.toContain("patient-phi-export.ts");
+
+    // Same agentId re-claiming exact path at lower trustTier must NOT downgrade regulated lease or inherit expectedDeliverable
+    const downgradeAttempt = await coord.claimLease(
+      {
+        workspaceId: ws,
+        origin: "agent",
+        agentId: "phi-worker",
+        trustTier: "public",
+        scopePaths: ["packages/clinical/patient-phi-export.ts"],
+        intent: "Public claim",
+      },
+      NOW + 200,
+    );
+    expect(downgradeAttempt.granted).toBe(false);
+    expect(coord.listActiveLeases(ws, { nowMs: NOW + 250, maxTrustTier: "public" })).toHaveLength(
+      0,
+    );
+
+    // Full-string redaction catches an 840-char RS256 JWT in lease intent and trailing ghp_ after multi-KB PEM in signal
+    const longJwt = `eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.${"a".repeat(480)}.${"b".repeat(340)}`;
+    const jwtClaim = await coord.claimLease(
+      {
+        workspaceId: ws,
+        origin: "agent",
+        agentId: "jwt-worker",
+        scopePaths: ["src/auth.ts"],
+        intent: `Verify token ${longJwt}`,
+      },
+      NOW + 300,
+    );
+    expect(jwtClaim.lease?.intent).toBe("Verify token [REDACTED]");
+
+    const pemThenGh = `-----BEGIN PRIVATE KEY-----\n${"X".repeat(1200)}\n-----END PRIVATE KEY-----\nghp_RealSecretToken1234567890123456`;
+    const secretSig = await coord.emitSignal(
+      {
+        workspaceId: ws,
+        kind: "blocker",
+        fromAgentId: "jwt-worker",
+        summary: pemThenGh,
+      },
+      NOW + 400,
+    );
+    expect(secretSig.signal.summary).not.toContain("ghp_");
+    expect(secretSig.signal.summary).not.toContain("PRIVATE KEY");
+
+    // Quarantined sandbox signal flood (80 signals) must NOT evict trusted host signals
+    for (let i = 0; i < 80; i += 1) {
+      await coord.emitSignal(
+        {
+          workspaceId: ws,
+          kind: "blocker",
+          origin: "sandbox",
+          fromAgentId: "sandbox-spammer",
+          summary: `Spam ${i}`,
+        },
+        NOW + 500 + i,
+      );
+    }
+    const postFlood = coord.pollDelta({ workspaceId: ws, sinceSeq: 0, nowMs: NOW + 1_000 });
+    expect(postFlood.signals.some((s) => s.signalId === secretSig.signal.signalId)).toBe(true);
+
+    // 5. Contiguous FIFO signal budget clipping in compileStageContext never skips an intermediate signal
+    const mkSig = (seq: number, summary: string) => ({
+      seq,
+      signalId: `sig_${seq}`,
+      workspaceId: ws,
+      kind: "contract_ready" as const,
+      origin: "agent" as const,
+      quarantined: false,
+      fromAgentId: "peer",
+      scopeFiles: [],
+      summary,
+      trustTier: "private" as const,
+      createdAt: new Date(NOW).toISOString(),
+      expiresAt: new Date(NOW + HOUR_MS).toISOString(),
+    });
+    const clippedPacket = compileStageContext({
+      goal: "Test contiguous signal clipping",
+      stage: {
+        id: "impl",
+        title: "Impl",
+        description: "Test",
+        taskClass: "backend_implementation",
+      },
+      dependencies: [],
+      tokenBudget: 400,
+      unreadSignals: [
+        mkSig(1, "A".repeat(120)),
+        mkSig(2, "B".repeat(120)),
+        mkSig(3, "C".repeat(120)),
+        mkSig(4, "D".repeat(120)),
+        mkSig(5, "tiny"),
+      ],
+    });
+    const seqs = clippedPacket.includedSignalSeqs ?? [];
+    // Included seqs must be strictly contiguous 1..k with zero gaps
+    expect(seqs).toEqual(seqs.map((_, idx) => idx + 1));
   });
 });

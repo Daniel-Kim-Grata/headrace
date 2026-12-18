@@ -164,7 +164,7 @@ export function assertSafeBrokerSocketPath(rawSocketPath: string, headraceHome?:
   // Verify $HEADRACE_HOME and $HEADRACE_HOME/run are non-symlink directories and require
   // the socket to reside directly inside $HEADRACE_HOME/run (blocking arbitrary host sockets
   // like /var/run/docker.sock or $SSH_AUTH_SOCK and symlinked home/run redirections).
-  const homeResolved = resolveHeadraceHome(headraceHome);
+  const homeResolved = path.resolve(resolveHeadraceHome(headraceHome));
   const homeStat = fs.lstatSync(homeResolved);
   if (homeStat.isSymbolicLink() || !homeStat.isDirectory()) {
     throw new Error(`Headrace home directory must be a non-symlink directory: ${homeResolved}`);

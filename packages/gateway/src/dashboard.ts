@@ -830,27 +830,42 @@ export function renderDashboardHtml(): string {
     async function loadHiveCoordination(workspaceId, maxTrustTier, includeQuarantined) {
       const reqSeq = ++hiveCoordSeq;
       const panel = document.getElementById("hive-coord-panel");
-      const qs = new URLSearchParams({
-        workspaceId,
-        maxTrustTier: maxTrustTier || "private",
-        allowZeroDataRetention: maxTrustTier === "regulated" ? "true" : "false",
-        includeQuarantined: includeQuarantined ? "true" : "false",
-        limit: "100",
-      });
-      const res = await fetchJsonSafe("/v1/hive/signals?" + qs.toString());
-      if (reqSeq !== hiveCoordSeq) return;
+      let sinceSeq = 0;
+      let latestSeq = 0;
+      let leases = [];
+      let signals = [];
+      for (let page = 0; page < 4; page += 1) {
+        const qs = new URLSearchParams({
+          workspaceId,
+          maxTrustTier: maxTrustTier || "private",
+          allowZeroDataRetention: maxTrustTier === "regulated" ? "true" : "false",
+          includeQuarantined: includeQuarantined ? "true" : "false",
+          sinceSeq: String(sinceSeq),
+          limit: "100",
+        });
+        const res = await fetchJsonSafe("/v1/hive/signals?" + qs.toString());
+        if (reqSeq !== hiveCoordSeq) return;
+        if (!res.ok) {
+          if (page === 0) panel.replaceChildren();
+          return;
+        }
+        const data = res.data;
+        leases = Array.isArray(data.activePeerLeases) ? data.activePeerLeases : [];
+        latestSeq = data.latestSeq || 0;
+        const pageSignals = Array.isArray(data.signals) ? data.signals : [];
+        signals = signals.concat(pageSignals);
+        const nextCursor = data.cursor || 0;
+        if (pageSignals.length < 100 || nextCursor >= latestSeq) break;
+        sinceSeq = Math.max(nextCursor, latestSeq - 100);
+      }
       panel.replaceChildren();
-      if (!res.ok) return;
-      const data = res.data;
-      const leases = Array.isArray(data.activePeerLeases) ? data.activePeerLeases : [];
-      const signals = Array.isArray(data.signals) ? data.signals : [];
       if (leases.length === 0 && signals.length === 0) return;
 
       const box = el("div", "dag-node");
       const head = el("div", "dag-head");
       head.append(
         el("strong", "", "Live Cross-Agent Coordination (Leases & Delta Bus)"),
-        el("span", "badge family", leases.length + " active leases · seq#" + (data.latestSeq || 0))
+        el("span", "badge family", leases.length + " active leases · seq#" + latestSeq)
       );
       box.append(head);
 

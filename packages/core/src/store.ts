@@ -135,8 +135,9 @@ export function resolveHeadraceHome(override?: string): string {
 }
 
 export function assertNotSymlink(targetPath: string): void {
+  const normalized = path.resolve(targetPath);
   try {
-    const stat = fs.lstatSync(targetPath);
+    const stat = fs.lstatSync(normalized);
     if (stat.isSymbolicLink()) {
       throw new Error(`Refusing to operate on symlinked path: ${targetPath}`);
     }

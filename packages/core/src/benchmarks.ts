@@ -393,6 +393,9 @@ export function computeEvalScore(
   let latencyWeightSum = 0;
 
   for (const obs of matching) {
+    if (!Number.isFinite(obs.trials) || obs.trials <= 0 || !Number.isFinite(obs.successes)) {
+      continue;
+    }
     const boundedSuccesses = Math.max(0, Math.min(obs.successes, obs.trials));
     let decay = 1;
     if (nowMs !== undefined && Number.isFinite(nowMs)) {
@@ -515,5 +518,6 @@ export function recordEmpiricalOutcome(
 }
 
 function clamp01(value: number): number {
+  if (!Number.isFinite(value)) return 0;
   return Math.max(0, Math.min(1, value));
 }

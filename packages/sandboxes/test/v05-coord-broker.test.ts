@@ -224,7 +224,7 @@ describe("@headrace/sandboxes v0.5.0 broker coordination, container socket mount
       );
       expect(hostAfterSandbox.granted).toBe(true);
 
-      // Regulated host lease is completely invisible (not even a 409 conflict oracle) to private sandbox
+      // Regulated host AND regulated sandbox leases are completely invisible to private sandbox
       await coord.claimLease(
         {
           workspaceId: ws,
@@ -236,6 +236,17 @@ describe("@headrace/sandboxes v0.5.0 broker coordination, container socket mount
         },
         NOW + 650,
       );
+      await coord.claimLease(
+        {
+          workspaceId: ws,
+          origin: "sandbox",
+          agentId: "sandbox-phi",
+          trustTier: "regulated",
+          scopePaths: ["packages/core/src/phi-sandbox.ts"],
+          intent: "Regulated sandbox secret work",
+        },
+        NOW + 655,
+      );
       const probeRegLease = await unixSocketJsonRequest(
         broker.socketPath,
         "POST",
@@ -245,6 +256,35 @@ describe("@headrace/sandboxes v0.5.0 broker coordination, container socket mount
       );
       expect(probeRegLease.status).toBe(201);
       expect(probeRegLease.json.conflicts).toEqual([]);
+
+      const probeRegSandboxLease = await unixSocketJsonRequest(
+        broker.socketPath,
+        "POST",
+        "/v1/hive/leases/claim",
+        broker.sandboxToken,
+        {
+          scopePaths: ["packages/core/src/phi-sandbox.ts"],
+          // Also verify NO echoed-redaction oracle on sandbox's own submitted intent
+          intent: "Self intent mentioning codex-pro-2",
+        },
+      );
+      expect(probeRegSandboxLease.status).toBe(201);
+      expect(probeRegSandboxLease.json.conflicts).toEqual([]);
+      expect((probeRegSandboxLease.json.lease as { intent: string }).intent).toBe(
+        "Self intent mentioning codex-pro-2",
+      );
+
+      // Malformed leaseId on /leases/release returns static error (no echoed-redaction oracle)
+      const badRelRes = await unixSocketJsonRequest(
+        broker.socketPath,
+        "POST",
+        "/v1/hive/leases/release",
+        broker.sandboxToken,
+        { leaseId: "bad codex-pro-2!" },
+      );
+      expect(badRelRes.status).toBe(400);
+      expect(JSON.stringify(badRelRes.json)).not.toContain("[•••]");
+      expect(JSON.stringify(badRelRes.json)).not.toContain("codex-pro-2");
 
       // Sandbox signal emit is unconditionally quarantined
       const emitRes = await unixSocketJsonRequest(

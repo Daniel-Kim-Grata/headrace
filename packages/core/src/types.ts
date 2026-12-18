@@ -221,6 +221,8 @@ export interface PersistedAuthState {
   accounts: Record<string, PersistedAccountAuthState>;
   providerOutages: Partial<Record<ProviderKind, PersistedProviderOutageEvent[]>>;
   trajectories?: Record<string, Partial<Record<QuotaWindowKind, QuotaTrajectorySample[]>>>;
+  /** Per-account reset watermarks (epoch ms) written by `resetAccountsInStore` to prevent stale sibling processes from resurrecting cleared lockouts. */
+  resetAtMs?: Record<string, number>;
 }
 
 export interface AccountAuthDiagnostics {
