@@ -539,7 +539,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         await new AuthBroker({ lockDir: store.locksDir }).resetAccountsInStore(
           store,
           idsToReset,
-          nowMs,
+          Date.now(),
         );
       }
       if (asJson) {
@@ -678,7 +678,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       await new AuthBroker({ lockDir: store.locksDir }).resetAccountsInStore(
         store,
         [record.id],
-        nowMs,
+        Date.now(),
       );
 
       if (asJson) {
@@ -747,6 +747,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       // concurrent `auth login` / `pool add` edits are never clobbered.
       if (probedUpdates.size > 0 && fs.existsSync(store.poolPath)) {
         try {
+          store.initDirs();
           await withVaultLock(
             store.locksDir,
             "pool-state",
@@ -759,8 +760,11 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
                 const target = diskPool.find((a) => a.id === accId);
                 if (!target) continue;
                 if (update.quota) {
-                  target.quota = mergeQuotaSnapshot(target.quota, update.quota);
-                  changed = true;
+                  const merged = mergeQuotaSnapshot(target.quota, update.quota);
+                  if (merged !== target.quota) {
+                    target.quota = merged;
+                    changed = true;
+                  }
                 }
                 const prevMs = target.lastProbedAt ? Date.parse(target.lastProbedAt) : Number.NaN;
                 const nextMs = Date.parse(update.lastProbedAt);
@@ -1222,7 +1226,9 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
                   }
                 }
               }
-              store.savePool(diskPool);
+              if (target || loadedPool.length === 0) {
+                store.savePool(diskPool);
+              }
             },
             { timeoutMs: 5_000 },
           );

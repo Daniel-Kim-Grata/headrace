@@ -1446,7 +1446,9 @@ describe("@headrace/core v0.5.0 persistent auth, trajectory routing, hybrid RRF 
     await gwPostR1.saveToStore(noResetStore, [afterR1Acc], undefined, NOW + 2_200);
     expect(noResetStore.loadAuthState()?.accounts[accA.id]?.health).toBe("auth_expired");
 
-    // Second reset at NOW + 3_000: gwPostR1 is now stale and must be blocked; re-hydrating clears its stale state
+    // Second reset at NOW + 3_000: gwPostR1 is now stale and must be blocked; re-hydrating clears
+    // its stale in-memory state cleanly across (a) absent entry + elapsed circuit_open,
+    // (b) post-reset quota-only overlay, and (c) post-auth-login entry with prior unsupportedModels.
     await multiBroker.resetAccountsInStore(noResetStore, [accA.id], NOW + 3_000);
     await gwPostR1.refreshAccount(
       afterR1Acc,
@@ -1455,6 +1457,123 @@ describe("@headrace/core v0.5.0 persistent auth, trajectory routing, hybrid RRF 
     );
     await gwPostR1.saveToStore(noResetStore, [afterR1Acc], undefined, NOW + 3_500);
     expect(noResetStore.loadAuthState()?.accounts[accA.id]).toBeUndefined();
+
+    // (a) Re-hydrate gwPostR1 with elapsed circuit_open & unsupportedModels when state.accounts omits accA:
+    // must clear in-memory health/cooldown/unsupportedModels so reconcileClock & saveToStore do NOT resurrect degraded!
+    afterR1Acc.health = "circuit_open";
+    afterR1Acc.cooldownUntil = new Date(NOW + 3_100).toISOString();
+    afterR1Acc.unsupportedModels = ["gpt-5.4"];
+    afterR1Acc.reliabilityScore = 0.25;
+    const rehydTransitions = gwPostR1.loadFromStore(
+      noResetStore,
+      [afterR1Acc],
+      undefined,
+      NOW + 3_600,
+    );
+    expect(rehydTransitions).toEqual([]);
+    expect(afterR1Acc.health).toBe("healthy");
+    expect(afterR1Acc.cooldownUntil).toBeUndefined();
+    expect(afterR1Acc.unsupportedModels).toBeUndefined();
+    expect(afterR1Acc.reliabilityScore).toBe(1);
+    await gwPostR1.saveToStore(noResetStore, [afterR1Acc], undefined, NOW + 3_650);
+    expect(noResetStore.loadAuthState()?.accounts[accA.id]?.health).toBeUndefined();
+
+    // (b) Re-hydrate a dirty stale broker when a post-reset quota-only overlay (stateUpdatedAtMs: 0) exists on disk
+    const overlayBroker = new AuthBroker({ lockDir: noResetStore.locksDir });
+    const staleOverlayAcc = createDemoPool(NOW + 3_700)[0];
+    if (!staleOverlayAcc) throw new Error("Missing staleOverlayAcc");
+    overlayBroker.loadFromStore(noResetStore, [staleOverlayAcc], undefined, NOW + 3_700);
+    overlayBroker.recordError(
+      staleOverlayAcc,
+      {
+        accountId: staleOverlayAcc.id,
+        provider: staleOverlayAcc.provider,
+        httpStatus: 401,
+        message: "pre-r3 expired",
+      },
+      NOW + 3_750,
+    );
+    expect(staleOverlayAcc.health).toBe("auth_expired");
+
+    await multiBroker.resetAccountsInStore(noResetStore, [staleOverlayAcc.id], NOW + 4_000);
+    // Post-reset probe writes a quota-only overlay (stateUpdatedAtMs: 0, health: undefined)
+    const probedOverlayAcc = createDemoPool(NOW + 4_000)[0];
+    if (!probedOverlayAcc) throw new Error("Missing probedOverlayAcc");
+    probedOverlayAcc.quota = {
+      capturedAt: new Date(NOW + 4_100).toISOString(),
+      source: "cli_rpc",
+      windows: [
+        {
+          kind: "burst_5h",
+          remainingFraction: 0.88,
+          windowDurationMs: 5 * HOUR_MS,
+          resetsAt: new Date(NOW + 5 * HOUR_MS).toISOString(),
+        },
+      ],
+    };
+    probedOverlayAcc.lastProbedAt = new Date(NOW + 4_100).toISOString();
+    await new AuthBroker({ lockDir: noResetStore.locksDir }).saveToStore(
+      noResetStore,
+      [probedOverlayAcc],
+      undefined,
+      NOW + 4_100,
+    );
+    expect(noResetStore.loadAuthState()?.accounts[staleOverlayAcc.id]?.health).toBeUndefined();
+
+    // Dirty stale broker re-hydrates against the quota-only overlay: must clear auth_expired & dirty flag!
+    overlayBroker.loadFromStore(noResetStore, [staleOverlayAcc], undefined, NOW + 4_200);
+    expect(staleOverlayAcc.health).toBe("healthy");
+    expect(
+      staleOverlayAcc.quota.windows.find((w) => w.kind === "burst_5h")?.remainingFraction,
+    ).toBe(0.88);
+    await overlayBroker.saveToStore(noResetStore, [staleOverlayAcc], undefined, NOW + 4_250);
+    expect(noResetStore.loadAuthState()?.accounts[staleOverlayAcc.id]?.health).toBeUndefined();
+
+    // (c) Re-hydrate a dirty stale broker holding unsupportedModels when post-auth-login entry exists on disk
+    staleOverlayAcc.unsupportedModels = ["legacy-model"];
+    overlayBroker.markAccountMutated(staleOverlayAcc.id, NOW + 4_300);
+    await multiBroker.resetAccountsInStore(noResetStore, [staleOverlayAcc.id], NOW + 5_000);
+    const loginAcc = createDemoPool(NOW + 5_000)[0];
+    if (!loginAcc) throw new Error("Missing loginAcc");
+    const loginBroker = new AuthBroker({ lockDir: noResetStore.locksDir });
+    loginBroker.loadFromStore(noResetStore, [loginAcc], undefined, NOW + 5_001);
+    loginBroker.markAccountMutated(loginAcc.id, NOW + 5_001);
+    await loginBroker.saveToStore(noResetStore, [loginAcc], undefined, NOW + 5_001);
+
+    overlayBroker.loadFromStore(noResetStore, [staleOverlayAcc], undefined, NOW + 5_100);
+    expect(staleOverlayAcc.unsupportedModels).toBeUndefined();
+    await overlayBroker.saveToStore(noResetStore, [staleOverlayAcc], undefined, NOW + 5_150);
+    expect(
+      noResetStore.loadAuthState()?.accounts[staleOverlayAcc.id]?.unsupportedModels,
+    ).toBeUndefined();
+
+    // Double-malformed mergeQuotaSnapshot deduplicates duplicate kinds keeping newest window capturedAt
+    const dedupMerged = mergeQuotaSnapshot(
+      { capturedAt: "bad-existing", source: "manual", windows: [] },
+      {
+        capturedAt: "bad-incoming",
+        source: "cli_rpc",
+        windows: [
+          {
+            kind: "burst_5h",
+            remainingFraction: 0.4,
+            windowDurationMs: 5 * HOUR_MS,
+            resetsAt: burstResetIso,
+            capturedAt: new Date(NOW + 1_000).toISOString(),
+          },
+          {
+            kind: "burst_5h",
+            remainingFraction: 0.7,
+            windowDurationMs: 5 * HOUR_MS,
+            resetsAt: burstResetIso,
+            capturedAt: new Date(NOW + 2_000).toISOString(),
+          },
+        ],
+      },
+    );
+    expect(dedupMerged.windows).toHaveLength(1);
+    expect(dedupMerged.windows[0]?.remainingFraction).toBe(0.7);
+    expect(dedupMerged.capturedAt).toBe(new Date(NOW + 2_000).toISOString());
 
     // Empty saved.quota.windows must NEVER wipe non-empty account.quota.windows during hydrateState
     const keepWinAcc = createDemoPool(NOW + 4_000)[0];

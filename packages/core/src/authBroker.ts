@@ -990,6 +990,17 @@ export class AuthBroker {
     };
   }
 
+  private hasPriorAccountState(id: string): boolean {
+    return (
+      (this.observedResetAtMs.get(id) ?? 0) > 0 ||
+      this.hydratedAtMs.has(id) ||
+      this.counters.has(id) ||
+      this.dirtyAccounts.has(id) ||
+      this.accountStateUpdatedAtMs.has(id) ||
+      this.accountStateOriginAtMs.has(id)
+    );
+  }
+
   /**
    * Hydrates persisted runtime auth state onto loaded `pool.json` accounts while
    * preserving operator `disabled` flags and preferring whichever quota snapshot
@@ -1001,38 +1012,73 @@ export class AuthBroker {
     trajectoryTracker?: QuotaTrajectoryTracker,
     nowMs = Date.now(),
   ): string[] {
+    const priorStateIds = new Set<string>();
     for (const account of accounts) {
+      if (this.hasPriorAccountState(account.id)) {
+        priorStateIds.add(account.id);
+      }
       this.hydratedAtMs.set(account.id, nowMs);
     }
+    return this.hydrateStateWithPrior(accounts, state, trajectoryTracker, nowMs, priorStateIds);
+  }
 
+  private hydrateStateWithPrior(
+    accounts: AccountRecord[],
+    state: PersistedAuthState | null | undefined,
+    trajectoryTracker: QuotaTrajectoryTracker | undefined,
+    nowMs: number,
+    priorStateIds: ReadonlySet<string>,
+  ): string[] {
     if (!state || state.schemaVersion !== 1 || !state.accounts) {
       return this.reconcileClock(accounts, nowMs);
     }
 
-    const advancedResets = new Set<string>();
+    const advancedResetTs = new Map<string, number>();
     if (state.resetAtMs && typeof state.resetAtMs === "object") {
       for (const key of Object.keys(state.resetAtMs)) {
         const ts = state.resetAtMs[key];
         if (typeof ts === "number" && Number.isFinite(ts) && ts > 0) {
           const prev = this.observedResetAtMs.get(key) ?? 0;
           if (ts > prev) {
-            advancedResets.add(key);
+            advancedResetTs.set(key, ts);
             this.observedResetAtMs.set(key, ts);
           }
         }
       }
     }
 
+    if (advancedResetTs.size > 0) {
+      for (const [provider, events] of this.providerOutages.entries()) {
+        const kept = events.filter((ev) => {
+          const rTs = advancedResetTs.get(ev.accountId);
+          return rTs === undefined || ev.atMs > rTs;
+        });
+        if (kept.length > 0) this.providerOutages.set(provider, kept);
+        else this.providerOutages.delete(provider);
+      }
+    }
+
     const fallbackStateTs = Date.parse(state.updatedAt);
 
     for (const account of accounts) {
-      if (!Object.hasOwn(state.accounts, account.id)) {
-        if (advancedResets.has(account.id)) {
-          this.counters.delete(account.id);
-          this.dirtyAccounts.delete(account.id);
-          this.accountStateUpdatedAtMs.delete(account.id);
-          this.accountStateOriginAtMs.delete(account.id);
+      if (advancedResetTs.has(account.id)) {
+        this.counters.delete(account.id);
+        this.dirtyAccounts.delete(account.id);
+        this.accountStateUpdatedAtMs.delete(account.id);
+        this.accountStateOriginAtMs.delete(account.id);
+        trajectoryTracker?.clearAccount(account.id);
+        if (priorStateIds.has(account.id)) {
+          if (account.health !== "disabled") {
+            account.health = "healthy";
+          }
+          account.reliabilityScore = 1;
+          account.cooldownUntil = undefined;
+          account.lastHealthMessage = undefined;
+          account.unsupportedModels = undefined;
         }
+      }
+
+      if (!Object.hasOwn(state.accounts, account.id)) {
         continue;
       }
       const saved = state.accounts[account.id];
@@ -1184,11 +1230,15 @@ export class AuthBroker {
     trajectoryTracker?: QuotaTrajectoryTracker,
     nowMs = Date.now(),
   ): string[] {
+    const priorStateIds = new Set<string>();
     for (const account of accounts) {
+      if (this.hasPriorAccountState(account.id)) {
+        priorStateIds.add(account.id);
+      }
       this.hydratedAtMs.set(account.id, nowMs);
     }
     const saved = store.loadAuthState();
-    return this.hydrateState(accounts, saved, trajectoryTracker, nowMs);
+    return this.hydrateStateWithPrior(accounts, saved, trajectoryTracker, nowMs, priorStateIds);
   }
 
   /**
