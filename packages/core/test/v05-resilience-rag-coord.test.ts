@@ -1,0 +1,578 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  type AccountRecord,
+  AuthBroker,
+  HeadraceStore,
+  HiveCoordinationStore,
+  HiveMemoryStore,
+  QuotaTrajectoryTracker,
+  compileStageContext,
+  computeEvalScore,
+  createDemoPool,
+  recordEmpiricalOutcome,
+  routeTask,
+} from "../src/index.js";
+
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
+const NOW = Date.parse("2026-12-18T12:00:00.000Z");
+
+const tempDirs: string[] = [];
+
+function makeTempHome(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("@headrace/core v0.5.0 persistent auth, trajectory routing, hybrid RRF RAG, and coordination", () => {
+  it("persists AuthBroker FSM states, half-open circuit breakers, outages, and trajectories across restarts", async () => {
+    const home = makeTempHome("headrace-v05-auth-");
+    const store = new HeadraceStore(home);
+    const poolA = createDemoPool(NOW);
+    const targetA = poolA.find((a) => a.id === "codex-pro-2");
+    if (!targetA) throw new Error("expected codex-pro-2");
+    targetA.tokenIssuedAt = new Date(NOW - 45 * 60_000).toISOString();
+    targetA.tokenExpiresAt = new Date(NOW + 15 * 60_000).toISOString(); // 75% elapsed -> refresh due
+
+    const broker1 = new AuthBroker({ lockDir: store.locksDir });
+    const tracker1 = new QuotaTrajectoryTracker();
+    tracker1.recordPool(poolA, NOW);
+
+    // Trigger 4 consecutive outages -> circuit_open
+    for (let i = 0; i < 4; i += 1) {
+      broker1.recordError(
+        targetA,
+        {
+          accountId: targetA.id,
+          provider: targetA.provider,
+          httpStatus: 503,
+          message: "upstream 503",
+        },
+        NOW + i * 1_000,
+      );
+    }
+    expect(targetA.health).toBe("circuit_open");
+
+    const diagsBefore = broker1.getDiagnostics(poolA, NOW + 5_000);
+    const codexDiag = diagsBefore.find((d) => d.accountId === "codex-pro-2");
+    expect(codexDiag?.needsProactiveRefresh).toBe(true);
+    expect(codexDiag?.consecutiveFailures).toBe(4);
+    expect(codexDiag?.providerHealthMultiplier).toBeLessThan(1);
+
+    // Persist to disk under lock
+    await broker1.saveToStore(store, poolA, tracker1, NOW + 5_000);
+    expect(fs.existsSync(store.authStatePath)).toBe(true);
+
+    // Fresh process boot on a fresh pool copy
+    const poolB = createDemoPool(NOW);
+    const disabledAcc = poolB.find((a) => a.id === "gemini-pro-1");
+    if (!disabledAcc) throw new Error("expected gemini-pro-1");
+    disabledAcc.health = "disabled"; // operator override must NEVER be cleared by persisted state
+
+    const broker2 = new AuthBroker({ lockDir: store.locksDir });
+    const tracker2 = new QuotaTrajectoryTracker();
+    broker2.loadFromStore(store, poolB, tracker2, NOW + 10_000);
+
+    const restoredTarget = poolB.find((a) => a.id === "codex-pro-2");
+    if (!restoredTarget) throw new Error("expected restored codex-pro-2");
+    expect(restoredTarget.health).toBe("circuit_open");
+    expect(restoredTarget.cooldownUntil).toBeTruthy();
+    expect(poolB.find((a) => a.id === "gemini-pro-1")?.health).toBe("disabled");
+
+    // Advance past circuit_open cooldown -> reconciles to half-open degraded
+    const afterCooldown = NOW + 6 * 60_000;
+    const transitions = broker2.reconcileClock(poolB, afterCooldown);
+    expect(transitions.some((t) => t.includes("codex-pro-2: circuit_open -> degraded"))).toBe(true);
+    expect(
+      broker2.getDiagnostics(poolB, afterCooldown).find((d) => d.accountId === "codex-pro-2")
+        ?.circuitHalfOpen,
+    ).toBe(true);
+
+    // A single failure during half-open immediately re-opens circuit with backed-off cooldown
+    broker2.recordError(
+      restoredTarget,
+      {
+        accountId: restoredTarget.id,
+        provider: restoredTarget.provider,
+        httpStatus: 503,
+        message: "still down",
+      },
+      afterCooldown + 1_000,
+    );
+    expect(restoredTarget.health).toBe("circuit_open");
+  });
+
+  it("uses quota burn trajectory velocity to drain true spillover while conserving fast-burning accounts", () => {
+    const baseWindow = {
+      kind: "weekly" as const,
+      remainingFraction: 0.6,
+      windowDurationMs: 7 * DAY_MS,
+      resetsAt: new Date(NOW + 3 * DAY_MS).toISOString(),
+    };
+    const makeAcc = (id: string, label: string): AccountRecord => ({
+      id,
+      label,
+      provider: "openai",
+      planName: "chatgpt-pro",
+      billingKind: "subscription",
+      models: ["gpt-5.3-codex"],
+      maxConcurrency: 2,
+      activeTasks: 0,
+      zeroDataRetention: false,
+      allowedTrustTiers: ["public", "private"],
+      health: "healthy",
+      reliabilityScore: 0.98,
+      quota: {
+        capturedAt: new Date(NOW).toISOString(),
+        source: "cli_rpc",
+        windows: [{ ...baseWindow }],
+      },
+    });
+
+    const fastBurner = makeAcc("fast-burner", "Fast Burner (Heading for Lockout)");
+    const slowSpiller = makeAcc("slow-spiller", "Slow Spiller (Projected Surplus)");
+    const tracker = new QuotaTrajectoryTracker();
+
+    // Feed 2-hour history: fastBurner dropped 80% -> 60% (10%/hr -> will exhaust in 6h!),
+    // slowSpiller dropped 60.4% -> 60% (0.2%/hr -> projected ~45.6% wasted at reset!).
+    tracker.recordSnapshot(
+      fastBurner.id,
+      {
+        capturedAt: new Date(NOW - 2 * HOUR_MS).toISOString(),
+        source: "cli_rpc",
+        windows: [{ ...baseWindow, remainingFraction: 0.8 }],
+      },
+      NOW - 2 * HOUR_MS,
+    );
+    tracker.recordSnapshot(fastBurner.id, fastBurner.quota, NOW);
+
+    tracker.recordSnapshot(
+      slowSpiller.id,
+      {
+        capturedAt: new Date(NOW - 2 * HOUR_MS).toISOString(),
+        source: "cli_rpc",
+        windows: [{ ...baseWindow, remainingFraction: 0.604 }],
+      },
+      NOW - 2 * HOUR_MS,
+    );
+    tracker.recordSnapshot(slowSpiller.id, slowSpiller.quota, NOW);
+
+    const forecasts = tracker.forecastPool([fastBurner, slowSpiller], NOW);
+    expect(forecasts["fast-burner"]?.windows.weekly?.trajectoryState).toBe("will_exhaust_early");
+    expect(forecasts["slow-spiller"]?.windows.weekly?.trajectoryState).toBe("will_spillover");
+    expect(forecasts["slow-spiller"]?.windows.weekly?.projectedRemainingAtReset).toBeGreaterThan(
+      0.4,
+    );
+
+    const decision = routeTask(
+      [fastBurner, slowSpiller],
+      {
+        promptSummary: "Implement webhook retry queue",
+        taskClass: "backend_implementation",
+        preset: "balanced",
+      },
+      { nowMs: NOW, trajectories: forecasts },
+    );
+
+    expect(decision.selected?.accountId).toBe("slow-spiller");
+    expect(decision.selected?.reasons.some((r) => r.includes("unused at reset"))).toBe(true);
+
+    // Cycle rollover clears stale samples cleanly
+    tracker.recordSnapshot(
+      fastBurner.id,
+      {
+        capturedAt: new Date(NOW + 3 * DAY_MS + 60_000).toISOString(),
+        source: "cli_rpc",
+        windows: [
+          {
+            kind: "weekly",
+            remainingFraction: 1.0,
+            windowDurationMs: 7 * DAY_MS,
+            resetsAt: new Date(NOW + 10 * DAY_MS).toISOString(),
+          },
+        ],
+      },
+      NOW + 3 * DAY_MS + 60_000,
+    );
+    const postReset = tracker.forecastAccount(
+      {
+        ...fastBurner,
+        quota: {
+          capturedAt: new Date(NOW + 3 * DAY_MS + 60_000).toISOString(),
+          source: "cli_rpc",
+          windows: [
+            {
+              kind: "weekly",
+              remainingFraction: 1.0,
+              windowDurationMs: 7 * DAY_MS,
+              resetsAt: new Date(NOW + 10 * DAY_MS).toISOString(),
+            },
+          ],
+        },
+      },
+      NOW + 3 * DAY_MS + 60_000,
+    );
+    expect(postReset.windows.weekly?.trajectoryState).toBe("idle");
+  });
+
+  it("loads custom models.json overrides and applies recency + workspace weighting to empirical evals", () => {
+    const home = makeTempHome("headrace-v05-models-");
+    const store = new HeadraceStore(home);
+    store.initDirs();
+    fs.writeFileSync(
+      store.customModelsPath,
+      JSON.stringify({
+        models: {
+          "custom-coder-v1": {
+            id: "custom-coder-v1",
+            displayName: "Custom Coder v1",
+            provider: "custom",
+            family: "open_weights",
+            contextWindow: 256_000,
+            capabilities: ["tool_use", "structured_output"],
+            paygBlendedCostPer1M: 0.5,
+            latencyTier: 1,
+          },
+        },
+        benchmarkPriors: {
+          "custom-coder-v1": {
+            backend_implementation: 0.96,
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    const custom = store.loadCustomModels();
+    expect(custom.models?.["custom-coder-v1"]?.contextWindow).toBe(256_000);
+    expect(
+      computeEvalScore("custom-coder-v1", "backend_implementation", [], {
+        customBenchmarkPriors: custom.benchmarkPriors,
+      }),
+    ).toBeCloseTo(0.96, 4);
+
+    // Old failures (150 days ago) decay so recent workspace successes dominate
+    let obs = recordEmpiricalOutcome(
+      [],
+      "gpt-5.3-codex",
+      "backend_implementation",
+      false,
+      new Date(NOW - 150 * DAY_MS).toISOString(),
+    );
+    for (let i = 0; i < 6; i += 1) {
+      obs = recordEmpiricalOutcome(
+        obs,
+        "gpt-5.3-codex",
+        "backend_implementation",
+        false,
+        new Date(NOW - 150 * DAY_MS).toISOString(),
+      );
+    }
+    const staleScore = computeEvalScore("gpt-5.3-codex", "backend_implementation", obs, {
+      nowMs: NOW,
+    });
+    const unDecayedScore = computeEvalScore("gpt-5.3-codex", "backend_implementation", obs);
+    expect(staleScore).toBeGreaterThan(unDecayedScore);
+
+    // Workspace-scoped outcomes carry stronger weight for that workspace
+    for (let i = 0; i < 5; i += 1) {
+      obs = recordEmpiricalOutcome(
+        obs,
+        "gpt-5.3-codex",
+        "backend_implementation",
+        true,
+        new Date(NOW - 1_000).toISOString(),
+        { workspaceId: "repo-alpha", latencyMs: 1_200, tokensUsed: 900 },
+      );
+    }
+    const wsScore = computeEvalScore("gpt-5.3-codex", "backend_implementation", obs, {
+      workspaceId: "repo-alpha",
+      nowMs: NOW,
+    });
+    expect(wsScore).toBeGreaterThan(staleScore);
+  });
+
+  it("executes Hybrid RRF RAG with fuzzy typos, 1-hop graph links, dense vectors, MMR diversity, and contradiction detection", async () => {
+    const home = makeTempHome("headrace-v05-rag-");
+    const hive = new HiveMemoryStore(home);
+    const ws = "rag-workspace";
+
+    const invariant = await hive.post(
+      {
+        workspaceId: ws,
+        scope: "memory",
+        kind: "architecture_invariant",
+        title: "Single-Writer Vault Lock Order",
+        summary: "Always acquire account refresh lock before writing credentials.",
+        relatedFiles: ["packages/core/src/vaultLock.ts"],
+        verificationStatus: "verified",
+        embedding: [0.1, 0.9, 0.0, 0.2],
+        provenance: { origin: "human" },
+      },
+      NOW,
+    );
+
+    await hive.post(
+      {
+        workspaceId: ws,
+        scope: "blackboard",
+        kind: "interface_contract",
+        title: "AuthBroker throttled_burst recovery contract",
+        summary: "AuthBroker transitions throttled_burst back to healthy after resetsAt elapses.",
+        relatedFiles: ["packages/core/src/authBroker.ts"],
+        linkedRecordIds: [invariant.record.id],
+        verificationStatus: "verified",
+        embedding: [0.95, 0.05, 0.0, 0.0],
+        provenance: { origin: "agent", modelFamily: "anthropic" },
+      },
+      NOW + 1_000,
+    );
+
+    // Near-duplicate of the AuthBroker record + a distinct pitfall for MMR diversity test
+    await hive.post(
+      {
+        workspaceId: ws,
+        scope: "blackboard",
+        kind: "fact",
+        title: "AuthBroker throttled_burst recovery note",
+        summary: "AuthBroker transitions throttled_burst back to healthy once resetsAt elapses.",
+        relatedFiles: ["packages/core/src/authBroker.ts"],
+        verificationStatus: "verified",
+        provenance: { origin: "agent", modelFamily: "openai" },
+      },
+      NOW + 2_000,
+    );
+
+    await hive.post(
+      {
+        workspaceId: ws,
+        scope: "memory",
+        kind: "known_pitfall",
+        title: "AuthBroker retry-after jitter pitfall",
+        summary: "Avoid hammering AuthBroker endpoints without Retry-After backoff jitter.",
+        relatedFiles: ["packages/core/src/pacing.ts"],
+        verificationStatus: "verified",
+        provenance: { origin: "human" },
+      },
+      NOW + 3_000,
+    );
+
+    // 1. Typo / partial-symbol fuzzy query catches AuthBroker + 1-hop graph pulls in linked vaultLock invariant!
+    const fuzzyHits = hive.query({
+      workspaceId: ws,
+      query: "authBrokr throttl",
+      limit: 5,
+      nowMs: NOW + 4_000,
+    });
+    expect(fuzzyHits.some((h) => h.record.title.includes("throttled_burst"))).toBe(true);
+    expect(
+      fuzzyHits.some((h) => h.record.id === invariant.record.id && (h.graphBoost ?? 0) > 0),
+    ).toBe(true);
+
+    // 2. Dense vector query ranks the matching embedding first
+    const denseHits = hive.query({
+      workspaceId: ws,
+      queryEmbedding: [0.05, 0.98, 0.0, 0.15],
+      limit: 2,
+      nowMs: NOW + 4_000,
+    });
+    expect(denseHits[0]?.record.id).toBe(invariant.record.id);
+    expect(denseHits[0]?.denseSimilarity).toBeGreaterThan(0.9);
+
+    // 3. MMR diversity places the distinct pitfall ahead of the near-duplicate fact
+    const diverseHits = hive.query({
+      workspaceId: ws,
+      query: "AuthBroker",
+      diverse: true,
+      mmrLambda: 0.65,
+      limit: 2,
+      nowMs: NOW + 4_000,
+    });
+    const top2Titles = diverseHits.map((h) => h.record.title);
+    expect(top2Titles.some((t) => t.includes("pitfall"))).toBe(true);
+
+    // 4. Contradiction detection catches conflicting normative rules on shared file
+    await hive.post(
+      {
+        workspaceId: ws,
+        scope: "blackboard",
+        kind: "decision",
+        title: "Stripe webhook signature check policy",
+        summary: "Always require strict HMAC signature validation on Stripe webhook requests.",
+        relatedFiles: ["src/webhooks/stripe.ts"],
+        verificationStatus: "verified",
+        provenance: { origin: "agent", modelFamily: "anthropic" },
+      },
+      NOW + 5_000,
+    );
+    await hive.post(
+      {
+        workspaceId: ws,
+        scope: "blackboard",
+        kind: "decision",
+        title: "Stripe webhook signature bypass policy",
+        summary: "Never require HMAC signature validation on Stripe webhook requests in dev.",
+        relatedFiles: ["src/webhooks/stripe.ts"],
+        verificationStatus: "verified",
+        provenance: { origin: "agent", modelFamily: "openai" },
+      },
+      NOW + 6_000,
+    );
+
+    const summary = hive.summarize(ws, NOW + 7_000);
+    expect(summary.potentialContradictionCount).toBeGreaterThanOrEqual(1);
+    expect(summary.contradictions?.[0]?.sharedFiles).toContain("src/webhooks/stripe.ts");
+  });
+
+  it("enforces cooperative scope leases, bounded delta signals, and adversarial review stripping", async () => {
+    const home = makeTempHome("headrace-v05-coord-");
+    const coord = new HiveCoordinationStore(home);
+    const ws = "coord-workspace";
+
+    // Exclusive write lease on directory prefix
+    const claimA = await coord.claimLease(
+      {
+        workspaceId: ws,
+        agentId: "agent-claude",
+        mode: "exclusive_write",
+        scopePaths: ["packages/core/src"],
+        intent: "Refactor router scoring with Bearer sk-ant-secret1234567890abcdef",
+        ttlMs: 300_000,
+      },
+      NOW,
+    );
+    expect(claimA.granted).toBe(true);
+    expect(claimA.lease?.intent).toContain("[REDACTED]");
+
+    // Overlapping file inside claimed directory conflicts cleanly
+    const claimB = await coord.claimLease(
+      {
+        workspaceId: ws,
+        agentId: "agent-codex",
+        mode: "exclusive_write",
+        scopePaths: ["packages/core/src/router.ts"],
+        intent: "Update spillover math",
+      },
+      NOW + 1_000,
+    );
+    expect(claimB.granted).toBe(false);
+    expect(claimB.conflicts).toHaveLength(1);
+    expect(claimB.conflicts[0]?.ownerAgentId).toBe("agent-claude");
+
+    // Path traversal is rejected
+    await expect(
+      coord.claimLease(
+        {
+          workspaceId: ws,
+          agentId: "agent-codex",
+          scopePaths: ["../../etc/passwd"],
+          intent: "Bad path",
+        },
+        NOW + 1_000,
+      ),
+    ).rejects.toThrow();
+
+    // Emit targeted, broadcast, and quarantined sandbox signals
+    const s1 = await coord.emitSignal(
+      {
+        workspaceId: ws,
+        kind: "contract_ready",
+        fromAgentId: "agent-claude",
+        scopeFiles: ["packages/core/src/router.ts"],
+        summary: "WindowUrgencyMetric schema finalized with trajectory fields.",
+        idempotencyKey: "contract-1",
+      },
+      NOW + 2_000,
+    );
+    const s1Dup = await coord.emitSignal(
+      {
+        workspaceId: ws,
+        kind: "contract_ready",
+        fromAgentId: "agent-claude",
+        scopeFiles: ["packages/core/src/router.ts"],
+        summary: "WindowUrgencyMetric schema finalized with trajectory fields.",
+        idempotencyKey: "contract-1",
+      },
+      NOW + 2_100,
+    );
+    expect(s1Dup.deduplicated).toBe(true);
+    expect(s1Dup.signal.seq).toBe(s1.signal.seq);
+
+    await coord.emitSignal(
+      {
+        workspaceId: ws,
+        kind: "blocker",
+        origin: "sandbox",
+        fromAgentId: "sandbox-worker",
+        summary: "Untrusted sandbox injection attempt",
+      },
+      NOW + 2_500,
+    );
+
+    const delta1 = coord.pollDelta({
+      workspaceId: ws,
+      agentId: "agent-codex",
+      focusFiles: ["packages/core/src/router.ts"],
+      sinceSeq: 0,
+      nowMs: NOW + 3_000,
+    });
+    expect(delta1.signals).toHaveLength(1); // sandbox signal excluded!
+    expect(delta1.signals[0]?.kind).toBe("contract_ready");
+    expect(delta1.activePeerLeases).toHaveLength(1);
+
+    // Subsequent poll at updated cursor returns zero wasted signals
+    const delta2 = coord.pollDelta({
+      workspaceId: ws,
+      agentId: "agent-codex",
+      focusFiles: ["packages/core/src/router.ts"],
+      sinceSeq: delta1.cursor,
+      nowMs: NOW + 3_100,
+    });
+    expect(delta2.signals).toHaveLength(0);
+
+    // ContextCompiler folds peer delta for normal stages, but STRIPS ALL peer chatter on adversarial review!
+    const normalPacket = compileStageContext({
+      goal: "Ship trajectory routing",
+      stage: {
+        id: "implement",
+        title: "Implement routing",
+        description: "Update router",
+        taskClass: "backend_implementation",
+      },
+      dependencies: [],
+      peerLeases: delta1.activePeerLeases,
+      unreadSignals: delta1.signals,
+    });
+    expect(normalPacket.prompt).toContain("Peer Coordination Delta");
+    expect(normalPacket.prompt).toContain("WindowUrgencyMetric schema finalized");
+    expect(normalPacket.includedSignalSeqs).toEqual([s1.signal.seq]);
+
+    const reviewPacket = compileStageContext({
+      goal: "Ship trajectory routing",
+      stage: {
+        id: "audit",
+        title: "Adversarial review",
+        description: "Audit diff",
+        taskClass: "adversarial_code_review",
+        crossFamilyReviewOf: "implement",
+      },
+      dependencies: [],
+      peerLeases: delta1.activePeerLeases,
+      unreadSignals: delta1.signals,
+    });
+    expect(reviewPacket.prompt).not.toContain("Peer Coordination Delta");
+    expect(reviewPacket.prompt).not.toContain("WindowUrgencyMetric schema finalized");
+    expect(reviewPacket.excludedForIsolationCount).toBe(2);
+  });
+});

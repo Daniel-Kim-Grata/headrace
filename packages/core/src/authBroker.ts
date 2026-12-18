@@ -1,18 +1,26 @@
 import { randomUUID } from "node:crypto";
+import type { HeadraceStore } from "./store.js";
+import type { QuotaTrajectoryTracker } from "./trajectory.js";
 import type {
+  AccountAuthDiagnostics,
   AccountHealthState,
   AccountRecord,
   AuthErrorSignal,
   ErrorClass,
   FailoverAction,
   HandoffCheckpoint,
+  PersistedAccountAuthState,
+  PersistedAuthState,
+  PersistedProviderOutageEvent,
   ProviderKind,
+  QuotaSnapshot,
 } from "./types.js";
 import {
   type VaultLockHandle,
   type VaultLockOptions,
   VaultLockTimeoutError,
   acquireVaultLock,
+  withVaultLock,
 } from "./vaultLock.js";
 
 const MIN_COOLDOWN_MS = 1_000;
@@ -183,6 +191,8 @@ function existingCooldownMs(account: AccountRecord): number {
 interface AccountRuntimeCounters {
   consecutiveFailures: number;
   consecutiveSuccesses: number;
+  circuitHalfOpen: boolean;
+  lastErrorAt?: number;
 }
 
 interface ProviderOutageEvent {
@@ -192,10 +202,39 @@ interface ProviderOutageEvent {
 
 export interface RefreshResult {
   refreshed: boolean;
+  tokenIssuedAt?: string;
   tokenExpiresAt?: string;
   errorMessage?: string;
   /** True when refresh did not run because another process held the account lock. */
   retryable?: boolean;
+}
+
+const VALID_HEALTH_STATES: ReadonlySet<AccountHealthState> = new Set([
+  "healthy",
+  "degraded",
+  "throttled_burst",
+  "throttled_weekly",
+  "auth_refreshing",
+  "auth_expired",
+  "circuit_open",
+  "disabled",
+]);
+
+const VALID_PROVIDERS: ReadonlySet<ProviderKind> = new Set([
+  "openai",
+  "anthropic",
+  "google",
+  "openrouter",
+  "local",
+  "custom",
+]);
+
+function isFresherQuota(candidate: QuotaSnapshot, current: QuotaSnapshot): boolean {
+  const candMs = Date.parse(candidate.capturedAt);
+  const currMs = Date.parse(current.capturedAt);
+  if (!Number.isFinite(candMs)) return false;
+  if (!Number.isFinite(currMs)) return true;
+  return candMs >= currMs;
 }
 
 const PRESERVE_ON_REFRESH_STATES: ReadonlySet<AccountHealthState> = new Set([
@@ -241,7 +280,7 @@ export class AuthBroker {
   private getCounters(accountId: string): AccountRuntimeCounters {
     let entry = this.counters.get(accountId);
     if (!entry) {
-      entry = { consecutiveFailures: 0, consecutiveSuccesses: 0 };
+      entry = { consecutiveFailures: 0, consecutiveSuccesses: 0, circuitHalfOpen: false };
       this.counters.set(accountId, entry);
     }
     return entry;
@@ -286,7 +325,11 @@ export class AuthBroker {
             account.cooldownUntil = undefined;
             const c = this.getCounters(account.id);
             c.consecutiveFailures = 0;
+            c.circuitHalfOpen = false;
           }
+          const refreshedIso = new Date().toISOString();
+          account.lastRefreshedAt = refreshedIso;
+          account.tokenIssuedAt = result.tokenIssuedAt ?? refreshedIso;
           account.tokenExpiresAt = result.tokenExpiresAt ?? account.tokenExpiresAt;
           account.lastHealthMessage = "OAuth session refreshed cleanly.";
         } else {
@@ -357,9 +400,10 @@ export class AuthBroker {
 
   needsProactiveRefresh(
     account: AccountRecord,
-    tokenIssuedAtIso: string | undefined,
+    tokenIssuedAtIso: string | undefined = account.tokenIssuedAt,
     nowMs = Date.now(),
   ): boolean {
+    if (account.health === "disabled" || account.health === "auth_refreshing") return false;
     if (!account.tokenExpiresAt) return false;
     const expMs = Date.parse(account.tokenExpiresAt);
     if (!Number.isFinite(expMs)) return false;
@@ -391,6 +435,9 @@ export class AuthBroker {
       } else if (account.health === "circuit_open") {
         account.health = "degraded";
         account.cooldownUntil = undefined;
+        const c = this.getCounters(account.id);
+        c.circuitHalfOpen = true;
+        c.consecutiveSuccesses = 0;
         account.lastHealthMessage = "Circuit breaker half-open; eligible for cautious probe.";
         transitions.push(`${account.id}: circuit_open -> degraded`);
       }
@@ -414,13 +461,16 @@ export class AuthBroker {
     ) {
       account.health = "healthy";
       account.cooldownUntil = undefined;
+      c.circuitHalfOpen = false;
       account.lastHealthMessage = "Recovered to healthy after successful completion.";
     } else if (account.health === "circuit_open" && !activeLockout) {
       account.health = "degraded";
       account.cooldownUntil = undefined;
+      c.circuitHalfOpen = true;
       account.lastHealthMessage = "Half-open probe succeeded; monitoring in degraded state.";
     } else if (account.health === "degraded" && c.consecutiveSuccesses >= 2) {
       account.health = "healthy";
+      c.circuitHalfOpen = false;
       account.lastHealthMessage = "Recovered to healthy after consecutive successes.";
     }
   }
@@ -576,6 +626,7 @@ export class AuthBroker {
     // provider_outage or network_transient
     c.consecutiveFailures += 1;
     c.consecutiveSuccesses = 0;
+    c.lastErrorAt = nowMs;
     account.reliabilityScore = Math.max(
       0.1,
       Math.round(account.reliabilityScore * 0.75 * 1000) / 1000,
@@ -590,12 +641,18 @@ export class AuthBroker {
       account.health === "auth_expired" ||
       account.health === "throttled_weekly";
 
-    if (c.consecutiveFailures >= CIRCUIT_FAILURE_THRESHOLD) {
-      const cooldownIso = new Date(nowMs + CIRCUIT_OPEN_COOLDOWN_MS).toISOString();
+    if (c.circuitHalfOpen || c.consecutiveFailures >= CIRCUIT_FAILURE_THRESHOLD) {
+      const backoffSteps = Math.max(0, c.consecutiveFailures - CIRCUIT_FAILURE_THRESHOLD);
+      const openDurationMs = Math.min(
+        30 * 60 * 1000,
+        CIRCUIT_OPEN_COOLDOWN_MS * 2 ** Math.min(backoffSteps, 3),
+      );
+      const cooldownIso = new Date(nowMs + openDurationMs).toISOString();
+      c.circuitHalfOpen = false;
       if (!lockedOut) {
         account.health = "circuit_open";
         const prevCooldown = existingCooldownMs(account);
-        if (prevCooldown < nowMs + CIRCUIT_OPEN_COOLDOWN_MS) {
+        if (prevCooldown < nowMs + openDurationMs) {
           account.cooldownUntil = cooldownIso;
         }
       }
@@ -646,6 +703,307 @@ export class AuthBroker {
       }
     }
     return multipliers;
+  }
+
+  /**
+   * Exports all runtime FSM state, cooldowns, circuit counters, active provider
+   * outage events, and optional quota trajectory history for crash-safe persistence.
+   */
+  exportState(
+    accounts: readonly AccountRecord[],
+    trajectoryTracker?: QuotaTrajectoryTracker,
+    nowMs = Date.now(),
+  ): PersistedAuthState {
+    const persistedAccounts: Record<string, PersistedAccountAuthState> = {};
+    for (const account of accounts) {
+      const c = this.counters.get(account.id);
+      // Never persist transient `auth_refreshing` across restarts; fall back to degraded
+      // so a crashed process never permanently pins an account in `auth_refreshing`.
+      const persistedHealth: AccountHealthState =
+        account.health === "auth_refreshing" ? "degraded" : account.health;
+      persistedAccounts[account.id] = {
+        health: persistedHealth,
+        reliabilityScore: account.reliabilityScore,
+        ...(account.cooldownUntil ? { cooldownUntil: account.cooldownUntil } : {}),
+        ...(account.lastHealthMessage ? { lastHealthMessage: account.lastHealthMessage } : {}),
+        ...(account.unsupportedModels && account.unsupportedModels.length > 0
+          ? { unsupportedModels: [...account.unsupportedModels] }
+          : {}),
+        ...(account.tokenIssuedAt ? { tokenIssuedAt: account.tokenIssuedAt } : {}),
+        ...(account.tokenExpiresAt ? { tokenExpiresAt: account.tokenExpiresAt } : {}),
+        ...(account.lastProbedAt ? { lastProbedAt: account.lastProbedAt } : {}),
+        ...(account.lastRefreshedAt ? { lastRefreshedAt: account.lastRefreshedAt } : {}),
+        quota: {
+          ...account.quota,
+          windows: account.quota.windows.map((w) => ({ ...w })),
+        },
+        consecutiveFailures: c?.consecutiveFailures ?? 0,
+        consecutiveSuccesses: c?.consecutiveSuccesses ?? 0,
+        circuitHalfOpen: c?.circuitHalfOpen ?? false,
+        ...(c?.lastErrorAt !== undefined ? { lastErrorAt: c.lastErrorAt } : {}),
+      };
+    }
+
+    const outages: Partial<Record<ProviderKind, PersistedProviderOutageEvent[]>> = {};
+    for (const [provider, events] of this.providerOutages.entries()) {
+      const recent = events
+        .filter((e) => nowMs - e.atMs <= PROVIDER_OUTAGE_WINDOW_MS)
+        .slice(-32)
+        .map((e) => ({ accountId: e.accountId, atMs: e.atMs }));
+      if (recent.length > 0) {
+        outages[provider] = recent;
+      }
+    }
+
+    const trajectories = trajectoryTracker?.exportHistory();
+
+    return {
+      schemaVersion: 1,
+      updatedAt: new Date(nowMs).toISOString(),
+      accounts: persistedAccounts,
+      providerOutages: outages,
+      ...(trajectories && Object.keys(trajectories).length > 0 ? { trajectories } : {}),
+    };
+  }
+
+  /**
+   * Hydrates persisted runtime auth state onto loaded `pool.json` accounts while
+   * preserving operator `disabled` flags and preferring whichever quota snapshot
+   * has the fresher `capturedAt` timestamp.
+   */
+  hydrateState(
+    accounts: AccountRecord[],
+    state: PersistedAuthState | null | undefined,
+    trajectoryTracker?: QuotaTrajectoryTracker,
+    nowMs = Date.now(),
+  ): string[] {
+    if (!state || state.schemaVersion !== 1 || !state.accounts) {
+      return this.reconcileClock(accounts, nowMs);
+    }
+
+    for (const account of accounts) {
+      if (!Object.hasOwn(state.accounts, account.id)) continue;
+      const saved = state.accounts[account.id];
+      if (!saved || typeof saved !== "object") continue;
+
+      if (
+        account.health !== "disabled" &&
+        typeof saved.health === "string" &&
+        VALID_HEALTH_STATES.has(saved.health) &&
+        saved.health !== "disabled" &&
+        saved.health !== "auth_refreshing"
+      ) {
+        account.health = saved.health;
+      }
+      if (
+        typeof saved.reliabilityScore === "number" &&
+        Number.isFinite(saved.reliabilityScore) &&
+        saved.reliabilityScore >= 0 &&
+        saved.reliabilityScore <= 1
+      ) {
+        account.reliabilityScore = saved.reliabilityScore;
+      }
+      if (typeof saved.cooldownUntil === "string") {
+        account.cooldownUntil = saved.cooldownUntil;
+      }
+      if (typeof saved.lastHealthMessage === "string") {
+        account.lastHealthMessage = saved.lastHealthMessage;
+      }
+      if (Array.isArray(saved.unsupportedModels)) {
+        const merged = new Set([
+          ...(account.unsupportedModels ?? []),
+          ...saved.unsupportedModels.filter((m): m is string => typeof m === "string"),
+        ]);
+        if (merged.size > 0) {
+          account.unsupportedModels = [...merged];
+        }
+      }
+      if (typeof saved.tokenIssuedAt === "string") {
+        account.tokenIssuedAt = saved.tokenIssuedAt;
+      }
+      if (typeof saved.tokenExpiresAt === "string") {
+        account.tokenExpiresAt = saved.tokenExpiresAt;
+      }
+      if (typeof saved.lastProbedAt === "string") {
+        account.lastProbedAt = saved.lastProbedAt;
+      }
+      if (typeof saved.lastRefreshedAt === "string") {
+        account.lastRefreshedAt = saved.lastRefreshedAt;
+      }
+      if (
+        saved.quota &&
+        typeof saved.quota === "object" &&
+        Array.isArray(saved.quota.windows) &&
+        isFresherQuota(saved.quota, account.quota)
+      ) {
+        account.quota = {
+          ...saved.quota,
+          windows: saved.quota.windows.map((w) => ({ ...w })),
+        };
+      }
+
+      this.counters.set(account.id, {
+        consecutiveFailures:
+          typeof saved.consecutiveFailures === "number" && saved.consecutiveFailures >= 0
+            ? Math.floor(saved.consecutiveFailures)
+            : 0,
+        consecutiveSuccesses:
+          typeof saved.consecutiveSuccesses === "number" && saved.consecutiveSuccesses >= 0
+            ? Math.floor(saved.consecutiveSuccesses)
+            : 0,
+        circuitHalfOpen: saved.circuitHalfOpen === true,
+        ...(typeof saved.lastErrorAt === "number" && Number.isFinite(saved.lastErrorAt)
+          ? { lastErrorAt: saved.lastErrorAt }
+          : {}),
+      });
+    }
+
+    if (state.providerOutages && typeof state.providerOutages === "object") {
+      for (const providerKey of Object.keys(state.providerOutages)) {
+        if (!VALID_PROVIDERS.has(providerKey as ProviderKind)) continue;
+        const provider = providerKey as ProviderKind;
+        const events = state.providerOutages[provider];
+        if (!Array.isArray(events)) continue;
+        const validEvents = events.filter((e): e is ProviderOutageEvent =>
+          Boolean(
+            e &&
+              typeof e === "object" &&
+              typeof e.accountId === "string" &&
+              typeof e.atMs === "number" &&
+              Number.isFinite(e.atMs) &&
+              nowMs - e.atMs <= PROVIDER_OUTAGE_WINDOW_MS,
+          ),
+        );
+        if (validEvents.length > 0) {
+          this.providerOutages.set(provider, validEvents.slice(-32));
+        }
+      }
+    }
+
+    if (trajectoryTracker && state.trajectories) {
+      trajectoryTracker.hydrateHistory(state.trajectories);
+    }
+
+    return this.reconcileClock(accounts, nowMs);
+  }
+
+  /**
+   * Loads persisted auth & trajectory state from `HeadraceStore` and hydrates
+   * the provided pool accounts in place.
+   */
+  loadFromStore(
+    store: HeadraceStore,
+    accounts: AccountRecord[],
+    trajectoryTracker?: QuotaTrajectoryTracker,
+    nowMs = Date.now(),
+  ): string[] {
+    const saved = store.loadAuthState();
+    return this.hydrateState(accounts, saved, trajectoryTracker, nowMs);
+  }
+
+  /**
+   * Persists current runtime auth state and trajectories atomically under a
+   * cross-process VaultLock, merging accounts absent from the current slice
+   * so partial CLI runs never wipe other pooled accounts' runtime state.
+   */
+  async saveToStore(
+    store: HeadraceStore,
+    accounts: readonly AccountRecord[],
+    trajectoryTracker?: QuotaTrajectoryTracker,
+    nowMs = Date.now(),
+  ): Promise<void> {
+    store.initDirs();
+    await withVaultLock(
+      store.locksDir,
+      "auth-state",
+      async () => {
+        const existing = store.loadAuthState();
+        const fresh = this.exportState(accounts, trajectoryTracker, nowMs);
+        const mergedAccounts: Record<string, PersistedAccountAuthState> = {
+          ...(existing?.accounts ?? {}),
+          ...fresh.accounts,
+        };
+        const mergedTrajectories = {
+          ...(existing?.trajectories ?? {}),
+          ...(fresh.trajectories ?? {}),
+        };
+        store.saveAuthState({
+          schemaVersion: 1,
+          updatedAt: fresh.updatedAt,
+          accounts: mergedAccounts,
+          providerOutages: fresh.providerOutages,
+          ...(Object.keys(mergedTrajectories).length > 0
+            ? { trajectories: mergedTrajectories }
+            : {}),
+        });
+      },
+      { timeoutMs: 5_000 },
+    );
+  }
+
+  /**
+   * Returns rich per-account auth & resilience diagnostics (effective FSM state,
+   * cooldown remaining, proactive token refresh readiness, circuit breaker state,
+   * and provider-wide outage dampening).
+   */
+  getDiagnostics(accounts: readonly AccountRecord[], nowMs = Date.now()): AccountAuthDiagnostics[] {
+    const providerMults = this.getProviderHealthMultipliers(nowMs);
+    return accounts.map((account) => {
+      const c = this.counters.get(account.id);
+      const cooldownMs = existingCooldownMs(account);
+      const cooldownRemainingMs = cooldownMs > nowMs ? cooldownMs - nowMs : 0;
+
+      let effectiveHealth: AccountHealthState = account.health;
+      if (
+        (account.health === "throttled_burst" || account.health === "throttled_weekly") &&
+        cooldownMs > 0 &&
+        cooldownMs <= nowMs
+      ) {
+        effectiveHealth = "healthy";
+      } else if (account.health === "circuit_open" && cooldownMs > 0 && cooldownMs <= nowMs) {
+        effectiveHealth = "degraded";
+      }
+
+      let tokenTtlFractionRemaining: number | null = null;
+      if (account.tokenExpiresAt) {
+        const expMs = Date.parse(account.tokenExpiresAt);
+        if (Number.isFinite(expMs)) {
+          if (nowMs >= expMs) {
+            tokenTtlFractionRemaining = 0;
+          } else {
+            const issuedMs = account.tokenIssuedAt ? Date.parse(account.tokenIssuedAt) : Number.NaN;
+            if (Number.isFinite(issuedMs) && expMs > issuedMs) {
+              tokenTtlFractionRemaining = Number(
+                Math.max(0, Math.min(1, (expMs - nowMs) / (expMs - issuedMs))).toFixed(4),
+              );
+            } else {
+              tokenTtlFractionRemaining = Number(
+                Math.max(0, Math.min(1, (expMs - nowMs) / (60 * 60_000))).toFixed(4),
+              );
+            }
+          }
+        }
+      }
+
+      return {
+        accountId: account.id,
+        label: account.label,
+        provider: account.provider,
+        configuredHealth: account.health,
+        effectiveHealth,
+        reliabilityScore: account.reliabilityScore,
+        consecutiveFailures: c?.consecutiveFailures ?? 0,
+        consecutiveSuccesses: c?.consecutiveSuccesses ?? 0,
+        circuitHalfOpen: c?.circuitHalfOpen ?? false,
+        cooldownRemainingMs,
+        needsProactiveRefresh: this.needsProactiveRefresh(account, account.tokenIssuedAt, nowMs),
+        tokenTtlFractionRemaining,
+        providerHealthMultiplier: providerMults[account.provider] ?? 1.0,
+        lastProbedAt: account.lastProbedAt,
+        lastRefreshedAt: account.lastRefreshedAt,
+        lastHealthMessage: account.lastHealthMessage,
+      };
+    });
   }
 }
 

@@ -8,12 +8,22 @@ import {
   type AccountRecord,
   AuthBroker,
   HIVE_BLACKBOARD_KINDS,
+  HIVE_LEASE_MODES,
+  HIVE_SIGNAL_KINDS,
   type HeadraceStore,
   type HiveBlackboardKind,
+  type HiveCoordinationStore,
+  type HiveLeaseMode,
   type HiveMemoryStore,
+  HiveNotFoundError,
   type HiveRecord,
   type HiveRecordKind,
+  type HiveScopeLease,
+  type HiveSignal,
+  type HiveSignalKind,
+  HiveValidationError,
   type ModelFamily,
+  type QuotaTrajectoryTracker,
   RequestPacer,
   type RoutingPreset,
   TRUST_TIER_RANK,
@@ -21,6 +31,7 @@ import {
   type TrustTier,
   UNAVAILABLE_HEALTH_STATES,
   acquireVaultLock,
+  assertSafeRecordId,
   assertSafeWorkspaceId,
   buildSpilloverLedgerEntry,
   effectiveHealthState,
@@ -69,6 +80,12 @@ export interface SandboxBrokerProxyOptions {
   preset?: RoutingPreset;
   /** Optional Hive store + workspace ID exposing zero-credential `/v1/hive/query` and quarantined `/v1/hive/post` to the sandbox. */
   hiveStore?: HiveMemoryStore;
+  /** Optional HiveCoordinationStore exposing trust-clamped leases & quarantined delta signals to the sandbox. */
+  coordinationStore?: HiveCoordinationStore;
+  /** Fixed sandbox agent identifier used for lease ownership & signal provenance. */
+  sandboxAgentId?: string;
+  /** Optional trajectory tracker supplying burn-velocity forecasts to sandbox completions. */
+  trajectoryTracker?: QuotaTrajectoryTracker;
   workspaceId?: string;
   /** Maximum Hive blackboard operations permitted for this sandbox session (default 100). */
   maxHiveRequests?: number;
@@ -103,7 +120,10 @@ function escapeRegExp(literal: string): string {
 }
 
 function createSandboxAccountScrubber(accounts: AccountRecord[]): {
+  scrubText: (text: string | undefined) => string | undefined;
   scrubRecord: (record: HiveRecord) => HiveRecord;
+  scrubSignal: (signal: HiveSignal) => HiveSignal;
+  scrubLease: (lease: HiveScopeLease) => HiveScopeLease;
 } {
   const rawTerms = [
     ...new Set(accounts.flatMap((a) => [a.id.trim(), a.label.trim()]).filter((s) => s.length >= 2)),
@@ -136,7 +156,20 @@ function createSandboxAccountScrubber(accounts: AccountRecord[]): {
     },
   });
 
-  return { scrubRecord };
+  const scrubSignal = (signal: HiveSignal): HiveSignal => ({
+    ...signal,
+    fromAgentId: scrubText(signal.fromAgentId) ?? signal.fromAgentId,
+    summary: scrubText(signal.summary) ?? signal.summary,
+  });
+
+  const scrubLease = (lease: HiveScopeLease): HiveScopeLease => ({
+    ...lease,
+    agentId: scrubText(lease.agentId) ?? lease.agentId,
+    intent: scrubText(lease.intent) ?? lease.intent,
+    expectedDeliverable: scrubText(lease.expectedDeliverable),
+  });
+
+  return { scrubText, scrubRecord, scrubSignal, scrubLease };
 }
 
 function isAuthorized(req: IncomingMessage, expectedToken: string): boolean {
@@ -243,9 +276,15 @@ export async function startSandboxBrokerProxy(
     );
   }
   const hiveStore = options.hiveStore;
-  const hiveWorkspaceId = hiveStore
-    ? assertSafeWorkspaceId(options.workspaceId ?? "default-workspace")
-    : undefined;
+  const coordinationStore = options.coordinationStore;
+  const hiveWorkspaceId =
+    hiveStore || coordinationStore
+      ? assertSafeWorkspaceId(options.workspaceId ?? "default-workspace")
+      : undefined;
+  const sandboxAgentId =
+    typeof options.sandboxAgentId === "string" && options.sandboxAgentId.trim()
+      ? options.sandboxAgentId.trim().slice(0, 64)
+      : `sandbox-${randomBytes(4).toString("hex")}`;
   const headraceHome = resolveHeadraceHome(options.headraceHome);
   const runDir = path.join(headraceHome, "run");
   const socketPath =
@@ -488,6 +527,7 @@ export async function startSandboxBrokerProxy(
             },
             {
               nowMs: tickNow,
+              trajectories: options.trajectoryTracker?.forecastPool(options.accounts, tickNow),
               providerHealthMultipliers: authBroker.getProviderHealthMultipliers(tickNow),
             },
           );
@@ -781,12 +821,265 @@ export async function startSandboxBrokerProxy(
         return;
       }
 
+      if (
+        coordinationStore &&
+        hiveWorkspaceId &&
+        method === "POST" &&
+        pathname === "/v1/hive/leases/claim"
+      ) {
+        if (hiveRequestsUsed >= maxHiveRequests) {
+          sendJson(res, 429, {
+            error: {
+              type: "sandbox_hive_budget_exceeded",
+              message: `Sandbox Hive budget exhausted (${maxHiveRequests}/${maxHiveRequests}).`,
+            },
+          });
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (hiveRequestsUsed >= maxHiveRequests) {
+          sendJson(res, 429, {
+            error: {
+              type: "sandbox_hive_budget_exceeded",
+              message: `Sandbox Hive budget exhausted (${maxHiveRequests}/${maxHiveRequests}).`,
+            },
+          });
+          return;
+        }
+        hiveRequestsUsed += 1;
+
+        const rawMode = typeof body.mode === "string" ? body.mode.trim() : "exclusive_write";
+        if (!HIVE_LEASE_MODES.has(rawMode as HiveLeaseMode)) {
+          sendJson(res, 400, {
+            error: { type: "invalid_request_error", message: `Invalid lease mode '${rawMode}'.` },
+          });
+          return;
+        }
+        const scopePaths = Array.isArray(body.scopePaths)
+          ? body.scopePaths.filter((p): p is string => typeof p === "string")
+          : [];
+        const intent = typeof body.intent === "string" ? body.intent : "";
+        const ttlMs =
+          typeof body.ttlMs === "number" && Number.isFinite(body.ttlMs) ? body.ttlMs : undefined;
+
+        const claim = await coordinationStore.claimLease(
+          {
+            workspaceId: hiveWorkspaceId,
+            agentId: sandboxAgentId,
+            mode: rawMode as HiveLeaseMode,
+            scopePaths,
+            intent,
+            ttlMs,
+            allowConflict: false,
+          },
+          nowFn(),
+        );
+        const { scrubText } = createSandboxAccountScrubber(options.accounts);
+        const safeConflicts = claim.conflicts.map((c) => ({
+          ...c,
+          ownerAgentId: scrubText(c.ownerAgentId) ?? c.ownerAgentId,
+          intent: scrubText(c.intent) ?? c.intent,
+        }));
+        sendJson(res, claim.granted ? (claim.renewed ? 200 : 201) : 409, {
+          granted: claim.granted,
+          renewed: claim.renewed,
+          lease: claim.lease,
+          conflicts: safeConflicts,
+        });
+        return;
+      }
+
+      if (
+        coordinationStore &&
+        hiveWorkspaceId &&
+        method === "POST" &&
+        pathname === "/v1/hive/leases/release"
+      ) {
+        if (hiveRequestsUsed >= maxHiveRequests) {
+          sendJson(res, 429, {
+            error: {
+              type: "sandbox_hive_budget_exceeded",
+              message: `Sandbox Hive budget exhausted (${maxHiveRequests}/${maxHiveRequests}).`,
+            },
+          });
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (hiveRequestsUsed >= maxHiveRequests) {
+          sendJson(res, 429, {
+            error: {
+              type: "sandbox_hive_budget_exceeded",
+              message: `Sandbox Hive budget exhausted (${maxHiveRequests}/${maxHiveRequests}).`,
+            },
+          });
+          return;
+        }
+        hiveRequestsUsed += 1;
+
+        if (typeof body.leaseId !== "string" || !body.leaseId.trim()) {
+          sendJson(res, 400, {
+            error: { type: "invalid_request_error", message: "Field 'leaseId' is required." },
+          });
+          return;
+        }
+        const leaseId = assertSafeRecordId(body.leaseId);
+        const released = await coordinationStore.releaseLease({
+          workspaceId: hiveWorkspaceId,
+          leaseId,
+          agentId: sandboxAgentId,
+          force: false,
+          nowMs: nowFn(),
+        });
+        sendJson(res, 200, released);
+        return;
+      }
+
+      if (
+        coordinationStore &&
+        hiveWorkspaceId &&
+        method === "POST" &&
+        pathname === "/v1/hive/signals/poll"
+      ) {
+        if (hiveRequestsUsed >= maxHiveRequests) {
+          sendJson(res, 429, {
+            error: {
+              type: "sandbox_hive_budget_exceeded",
+              message: `Sandbox Hive budget exhausted (${maxHiveRequests}/${maxHiveRequests}).`,
+            },
+          });
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (hiveRequestsUsed >= maxHiveRequests) {
+          sendJson(res, 429, {
+            error: {
+              type: "sandbox_hive_budget_exceeded",
+              message: `Sandbox Hive budget exhausted (${maxHiveRequests}/${maxHiveRequests}).`,
+            },
+          });
+          return;
+        }
+        hiveRequestsUsed += 1;
+
+        // Adversarial reviewers are strictly isolated from peer chatter and active peer leases.
+        if (options.adversarialIsolation) {
+          sendJson(res, 200, {
+            workspaceId: hiveWorkspaceId,
+            cursor: 0,
+            latestSeq: 0,
+            signals: [],
+            activePeerLeases: [],
+          });
+          return;
+        }
+
+        const sinceSeq =
+          typeof body.sinceSeq === "number" && Number.isInteger(body.sinceSeq) && body.sinceSeq >= 0
+            ? body.sinceSeq
+            : 0;
+        const focusFiles = Array.isArray(body.focusFiles)
+          ? body.focusFiles.filter((f): f is string => typeof f === "string").slice(0, 16)
+          : undefined;
+        const limit =
+          typeof body.limit === "number" && Number.isInteger(body.limit)
+            ? Math.max(1, Math.min(body.limit, 30))
+            : 15;
+        const { scrubSignal, scrubLease } = createSandboxAccountScrubber(options.accounts);
+        const delta = coordinationStore.pollDelta({
+          workspaceId: hiveWorkspaceId,
+          agentId: sandboxAgentId,
+          focusFiles,
+          sinceSeq,
+          maxTrustTier: trustTier,
+          allowZeroDataRetention: requireZeroDataRetention,
+          includeQuarantined: false,
+          limit,
+          nowMs: nowFn(),
+          transformSignal: scrubSignal,
+          transformLease: scrubLease,
+        });
+        sendJson(res, 200, delta);
+        return;
+      }
+
+      if (
+        coordinationStore &&
+        hiveWorkspaceId &&
+        method === "POST" &&
+        pathname === "/v1/hive/signals/emit"
+      ) {
+        if (hiveRequestsUsed >= maxHiveRequests) {
+          sendJson(res, 429, {
+            error: {
+              type: "sandbox_hive_budget_exceeded",
+              message: `Sandbox Hive budget exhausted (${maxHiveRequests}/${maxHiveRequests}).`,
+            },
+          });
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (hiveRequestsUsed >= maxHiveRequests) {
+          sendJson(res, 429, {
+            error: {
+              type: "sandbox_hive_budget_exceeded",
+              message: `Sandbox Hive budget exhausted (${maxHiveRequests}/${maxHiveRequests}).`,
+            },
+          });
+          return;
+        }
+        hiveRequestsUsed += 1;
+
+        const rawKind = typeof body.kind === "string" ? body.kind.trim() : "";
+        if (!HIVE_SIGNAL_KINDS.has(rawKind as HiveSignalKind)) {
+          sendJson(res, 400, {
+            error: {
+              type: "invalid_request_error",
+              message: `Invalid signal kind '${rawKind.slice(0, 48)}'.`,
+            },
+          });
+          return;
+        }
+        const summary = typeof body.summary === "string" ? body.summary : "";
+        const scopeFiles = Array.isArray(body.scopeFiles)
+          ? body.scopeFiles.filter((f): f is string => typeof f === "string").slice(0, 16)
+          : undefined;
+
+        const emitted = await coordinationStore.emitSignal(
+          {
+            workspaceId: hiveWorkspaceId,
+            kind: rawKind as HiveSignalKind,
+            origin: "sandbox",
+            fromAgentId: sandboxAgentId,
+            scopeFiles,
+            summary,
+            idempotencyKey:
+              typeof body.idempotencyKey === "string" ? body.idempotencyKey : undefined,
+            trustTier,
+            requireZeroDataRetention,
+          },
+          nowFn(),
+        );
+        sendJson(res, emitted.deduplicated ? 200 : 201, {
+          signal: {
+            seq: emitted.signal.seq,
+            signalId: emitted.signal.signalId,
+            kind: emitted.signal.kind,
+            quarantined: emitted.signal.quarantined,
+            createdAt: emitted.signal.createdAt,
+          },
+          deduplicated: emitted.deduplicated,
+        });
+        return;
+      }
+
       sendJson(res, 404, { error: `Unsupported sandbox broker route: ${method} ${pathname}` });
     } catch (err) {
-      const code =
+      let code =
         typeof (err as { statusCode?: unknown }).statusCode === "number"
           ? (err as { statusCode: number }).statusCode
           : 500;
+      if (err instanceof HiveValidationError) code = 400;
+      else if (err instanceof HiveNotFoundError) code = 404;
       const msg =
         code < 500 && err instanceof Error ? err.message : "Sandbox broker internal error.";
       sendJson(res, code, { error: msg });

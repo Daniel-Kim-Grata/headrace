@@ -255,6 +255,20 @@ export const DEFAULT_BENCHMARK_PRIORS: Record<string, Partial<Record<TaskClass, 
 };
 
 const DEFAULT_PRIOR_STRENGTH = 8;
+const EMPIRICAL_HALF_LIFE_MS = 30 * 24 * 60 * 60 * 1000; // 30-day recency decay
+const WORKSPACE_OBSERVATION_WEIGHT = 1.6;
+const LATENCY_SENSITIVE_CLASSES: ReadonlySet<TaskClass> = new Set([
+  "fast_indexing_grep",
+  "browser_e2e_qa",
+  "bug_triage_debugging",
+]);
+
+export interface EvalScoreOptions {
+  priorStrength?: number;
+  customBenchmarkPriors?: Record<string, Partial<Record<TaskClass, number>>>;
+  workspaceId?: string;
+  nowMs?: number;
+}
 
 function normalizeModelKey(modelId: string): string {
   const slashIdx = modelId.lastIndexOf("/");
@@ -322,35 +336,110 @@ export function lookupModelSpec(
   };
 }
 
+function lookupBenchmarkPrior(
+  modelId: string,
+  taskClass: TaskClass,
+  customPriors?: Record<string, Partial<Record<TaskClass, number>>>,
+): number {
+  const bareId = normalizeModelKey(modelId);
+  const sources = [
+    customPriors && Object.hasOwn(customPriors, modelId) ? customPriors[modelId] : undefined,
+    customPriors && Object.hasOwn(customPriors, bareId) ? customPriors[bareId] : undefined,
+    Object.hasOwn(DEFAULT_BENCHMARK_PRIORS, modelId)
+      ? DEFAULT_BENCHMARK_PRIORS[modelId]
+      : undefined,
+    Object.hasOwn(DEFAULT_BENCHMARK_PRIORS, bareId) ? DEFAULT_BENCHMARK_PRIORS[bareId] : undefined,
+  ];
+  for (const map of sources) {
+    if (map && Object.hasOwn(map, taskClass)) {
+      const score = map[taskClass];
+      if (typeof score === "number" && Number.isFinite(score)) {
+        return clamp01(score);
+      }
+    }
+  }
+  return 0.65;
+}
+
 /**
- * Beta-posterior empirical recalibration combining benchmark prior with
- * observed local verification pass/fail outcomes.
+ * Recency-decayed Beta-posterior empirical recalibration combining benchmark priors
+ * (including user `$HEADRACE_HOME/models.json` overrides) with workspace-weighted
+ * observed pass/fail outcomes and latency telemetry.
  */
 export function computeEvalScore(
   modelId: string,
   taskClass: TaskClass,
   observations: EmpiricalObservation[] = [],
-  priorStrength = DEFAULT_PRIOR_STRENGTH,
+  priorStrengthOrOptions: number | EvalScoreOptions = DEFAULT_PRIOR_STRENGTH,
 ): number {
-  const bareId = normalizeModelKey(modelId);
-  const exactPriors = Object.hasOwn(DEFAULT_BENCHMARK_PRIORS, modelId)
-    ? DEFAULT_BENCHMARK_PRIORS[modelId]
-    : undefined;
-  const barePriors = Object.hasOwn(DEFAULT_BENCHMARK_PRIORS, bareId)
-    ? DEFAULT_BENCHMARK_PRIORS[bareId]
-    : undefined;
-  const exactScore =
-    exactPriors && Object.hasOwn(exactPriors, taskClass) ? exactPriors[taskClass] : undefined;
-  const bareScore =
-    barePriors && Object.hasOwn(barePriors, taskClass) ? barePriors[taskClass] : undefined;
-  const prior =
-    typeof exactScore === "number" ? exactScore : typeof bareScore === "number" ? bareScore : 0.65;
-  const obs = observations.find((o) => o.modelId === modelId && o.taskClass === taskClass);
-  if (!obs || obs.trials <= 0) {
+  const opts: EvalScoreOptions =
+    typeof priorStrengthOrOptions === "number"
+      ? { priorStrength: priorStrengthOrOptions }
+      : priorStrengthOrOptions;
+  const priorStrength = opts.priorStrength ?? DEFAULT_PRIOR_STRENGTH;
+  const prior = lookupBenchmarkPrior(modelId, taskClass, opts.customBenchmarkPriors);
+
+  const matching = observations.filter(
+    (o) =>
+      o.modelId === modelId &&
+      o.taskClass === taskClass &&
+      o.trials > 0 &&
+      (!o.workspaceId || o.workspaceId === opts.workspaceId),
+  );
+  if (matching.length === 0) {
     return prior;
   }
-  const boundedSuccesses = Math.max(0, Math.min(obs.successes, obs.trials));
-  return clamp01((priorStrength * prior + boundedSuccesses) / (priorStrength + obs.trials));
+
+  const nowMs = opts.nowMs;
+  let weightedSuccesses = 0;
+  let weightedTrials = 0;
+  let latencyWeightedSum = 0;
+  let latencyWeightSum = 0;
+
+  for (const obs of matching) {
+    const boundedSuccesses = Math.max(0, Math.min(obs.successes, obs.trials));
+    let decay = 1;
+    if (nowMs !== undefined && Number.isFinite(nowMs)) {
+      const updatedMs = Date.parse(obs.updatedAt);
+      if (Number.isFinite(updatedMs) && nowMs > updatedMs) {
+        const ageMs = nowMs - updatedMs;
+        // Smooth exponential decay down to 0.15 floor so very old trials never freeze adaptation.
+        decay = 0.15 + 0.85 * Math.exp((-Math.LN2 * ageMs) / EMPIRICAL_HALF_LIFE_MS);
+      }
+    }
+    const scopeWeight =
+      opts.workspaceId && obs.workspaceId === opts.workspaceId ? WORKSPACE_OBSERVATION_WEIGHT : 1.0;
+    const weight = decay * scopeWeight;
+    weightedSuccesses += boundedSuccesses * weight;
+    weightedTrials += obs.trials * weight;
+
+    if (
+      typeof obs.avgLatencyMs === "number" &&
+      Number.isFinite(obs.avgLatencyMs) &&
+      obs.avgLatencyMs > 0
+    ) {
+      latencyWeightedSum += obs.avgLatencyMs * obs.trials * weight;
+      latencyWeightSum += obs.trials * weight;
+    }
+  }
+
+  let posterior = (priorStrength * prior + weightedSuccesses) / (priorStrength + weightedTrials);
+
+  // Subtle latency calibration for latency-sensitive workflows when real latency telemetry exists.
+  if (LATENCY_SENSITIVE_CLASSES.has(taskClass) && latencyWeightSum > 0) {
+    const avgLatencyMs = latencyWeightedSum / latencyWeightSum;
+    // <= 1.5s gets up to +0.025, >= 12s gets down to -0.025 (bounded so accuracy still dominates).
+    const latencyDelta = Math.max(-0.025, Math.min(0.025, (4_000 - avgLatencyMs) / 160_000));
+    posterior += latencyDelta;
+  }
+
+  return clamp01(posterior);
+}
+
+export interface RecordEmpiricalOutcomeExtra {
+  workspaceId?: string;
+  latencyMs?: number;
+  tokensUsed?: number;
 }
 
 export function recordEmpiricalOutcome(
@@ -359,13 +448,43 @@ export function recordEmpiricalOutcome(
   taskClass: TaskClass,
   passed: boolean,
   nowIso = new Date().toISOString(),
+  extra: RecordEmpiricalOutcomeExtra = {},
 ): EmpiricalObservation[] {
   const next = observations.map((o) => ({ ...o }));
-  const existing = next.find((o) => o.modelId === modelId && o.taskClass === taskClass);
+  const workspaceId = extra.workspaceId?.trim() || undefined;
+  const latencyMs =
+    typeof extra.latencyMs === "number" && Number.isFinite(extra.latencyMs) && extra.latencyMs > 0
+      ? Math.round(extra.latencyMs)
+      : undefined;
+  const tokensUsed =
+    typeof extra.tokensUsed === "number" &&
+    Number.isFinite(extra.tokensUsed) &&
+    extra.tokensUsed >= 0
+      ? Math.round(extra.tokensUsed)
+      : undefined;
+
+  const existing = next.find(
+    (o) =>
+      o.modelId === modelId &&
+      o.taskClass === taskClass &&
+      (o.workspaceId ?? undefined) === workspaceId,
+  );
   if (existing) {
     existing.trials += 1;
     if (passed) existing.successes += 1;
     existing.updatedAt = nowIso;
+    if (latencyMs !== undefined) {
+      existing.avgLatencyMs =
+        existing.avgLatencyMs !== undefined
+          ? Math.round(existing.avgLatencyMs * 0.75 + latencyMs * 0.25)
+          : latencyMs;
+    }
+    if (tokensUsed !== undefined) {
+      existing.avgTokensPerTask =
+        existing.avgTokensPerTask !== undefined
+          ? Math.round(existing.avgTokensPerTask * 0.75 + tokensUsed * 0.25)
+          : tokensUsed;
+    }
     return next;
   }
   next.push({
@@ -374,6 +493,9 @@ export function recordEmpiricalOutcome(
     trials: 1,
     successes: passed ? 1 : 0,
     updatedAt: nowIso,
+    ...(workspaceId ? { workspaceId } : {}),
+    ...(latencyMs !== undefined ? { avgLatencyMs: latencyMs } : {}),
+    ...(tokensUsed !== undefined ? { avgTokensPerTask: tokensUsed } : {}),
   });
   return next;
 }

@@ -2,6 +2,7 @@ import { computeEvalScore, lookupModelSpec } from "./benchmarks.js";
 import type {
   AccountHealthState,
   AccountRecord,
+  AccountTrajectoryForecast,
   CandidateEvaluation,
   DisqualifiedCandidate,
   EmpiricalObservation,
@@ -14,7 +15,9 @@ import type {
   RoutingPreset,
   RoutingRequest,
   RoutingWeights,
+  TaskClass,
   TaskWeight,
+  WindowTrajectoryForecast,
   WindowUrgencyMetric,
 } from "./types.js";
 
@@ -61,6 +64,12 @@ export interface RouterOptions {
   nowMs?: number;
   observations?: EmpiricalObservation[];
   customModelCatalog?: Record<string, ModelSpec>;
+  /** Optional user benchmark prior overrides loaded from `$HEADRACE_HOME/models.json`. */
+  customBenchmarkPriors?: Record<string, Partial<Record<TaskClass, number>>>;
+  /** Optional workspace ID for workspace-weighted empirical evaluation scoring. */
+  workspaceId?: string;
+  /** Optional per-account quota burn trajectory forecasts for spillover/exhaustion prediction. */
+  trajectories?: Record<string, AccountTrajectoryForecast>;
   /** Provider-wide outage health multipliers in [0.1, 1.0]. */
   providerHealthMultipliers?: Partial<Record<ProviderKind, number>>;
   /** Minimum headroom fraction before session stickiness yields. */
@@ -112,7 +121,11 @@ function round4(value: number): number {
  * treated consistently with `computeBurstHeadroomScore` as freshly reset
  * (100% remaining, neutral urgency 0.5).
  */
-export function computeWindowUrgency(window: QuotaWindow, nowMs = Date.now()): WindowUrgencyMetric {
+export function computeWindowUrgency(
+  window: QuotaWindow,
+  nowMs = Date.now(),
+  forecast?: WindowTrajectoryForecast,
+): WindowUrgencyMetric {
   const durationMs =
     Number.isFinite(window.windowDurationMs) && window.windowDurationMs > 0
       ? window.windowDurationMs
@@ -149,13 +162,21 @@ export function computeWindowUrgency(window: QuotaWindow, nowMs = Date.now()): W
       surplusFraction: 0,
       urgencyScore: 0,
       riskLevel: "exhausted",
+      ...(forecast
+        ? {
+            burnRateFractionPerHour: forecast.burnRateFractionPerHour,
+            projectedRemainingAtReset: 0,
+            projectedExhaustionHours: 0,
+            trajectoryState: "exhausted" as const,
+          }
+        : {}),
     };
   }
 
   const paceRatio = remainingFraction / timeRemainingFraction;
   const surplusFraction = Math.max(0, remainingFraction - rawTimeFraction);
   const logLogistic = 0.5 + 0.5 * Math.tanh(LOGISTIC_SLOPE * Math.log(Math.max(paceRatio, 0.01)));
-  const urgencyScore = clamp(logLogistic + 0.25 * surplusFraction, 0, 1);
+  let urgencyScore = clamp(logLogistic + 0.25 * surplusFraction, 0, 1);
 
   let riskLevel: WindowUrgencyMetric["riskLevel"] = "normal";
   if (paceRatio >= 1.85 && surplusFraction >= 0.25) {
@@ -164,6 +185,20 @@ export function computeWindowUrgency(window: QuotaWindow, nowMs = Date.now()): W
     riskLevel = "high";
   } else if (paceRatio < 0.7) {
     riskLevel = "conserve";
+  }
+
+  // Trajectory adjustment when real multi-sample burn velocity is observed:
+  // aggressively drain projected spillover while conserving accounts racing toward early lockout.
+  if (forecast && forecast.sampleCount >= 2) {
+    if (forecast.trajectoryState === "will_exhaust_early") {
+      urgencyScore = clamp(urgencyScore * 0.55, 0, 1);
+      riskLevel = "conserve";
+    } else if (forecast.trajectoryState === "will_spillover") {
+      urgencyScore = clamp(urgencyScore + 0.25 * forecast.projectedRemainingAtReset, 0, 1);
+      if (forecast.projectedRemainingAtReset >= 0.35 && riskLevel === "normal") {
+        riskLevel = "high";
+      }
+    }
   }
 
   return {
@@ -175,6 +210,17 @@ export function computeWindowUrgency(window: QuotaWindow, nowMs = Date.now()): W
     surplusFraction: round4(surplusFraction),
     urgencyScore: round4(urgencyScore),
     riskLevel,
+    ...(forecast
+      ? {
+          burnRateFractionPerHour: forecast.burnRateFractionPerHour,
+          projectedRemainingAtReset: forecast.projectedRemainingAtReset,
+          projectedExhaustionHours:
+            forecast.projectedExhaustionMs !== null
+              ? round4(forecast.projectedExhaustionMs / 3_600_000)
+              : null,
+          trajectoryState: forecast.trajectoryState,
+        }
+      : {}),
   };
 }
 
@@ -184,6 +230,7 @@ export function computeWindowUrgency(window: QuotaWindow, nowMs = Date.now()): W
 export function computeAccountSpilloverUrgency(
   account: AccountRecord,
   nowMs = Date.now(),
+  accountForecast?: AccountTrajectoryForecast,
 ): { score: number; metrics: WindowUrgencyMetric[] } {
   if (account.billingKind === "api_payg") {
     return { score: 0, metrics: [] };
@@ -192,7 +239,9 @@ export function computeAccountSpilloverUrgency(
     return { score: 0.2, metrics: [] };
   }
 
-  const metrics = account.quota.windows.map((w) => computeWindowUrgency(w, nowMs));
+  const metrics = account.quota.windows.map((w) =>
+    computeWindowUrgency(w, nowMs, accountForecast?.windows[w.kind]),
+  );
   if (metrics.length === 0) {
     return { score: 0.5, metrics: [] };
   }
@@ -232,6 +281,7 @@ export function computeBurstHeadroomScore(
   account: AccountRecord,
   weight: TaskWeight = "medium",
   nowMs = Date.now(),
+  accountForecast?: AccountTrajectoryForecast,
 ): { score: number; exhausted: boolean; burstRemaining: number } {
   const needed = Object.hasOwn(TASK_WEIGHT_BURST_NEED, weight)
     ? TASK_WEIGHT_BURST_NEED[weight]
@@ -262,8 +312,27 @@ export function computeBurstHeadroomScore(
   const concurrencyFactor =
     account.maxConcurrency > 0 ? 1 - 0.15 * (account.activeTasks / account.maxConcurrency) : 1;
 
+  // Velocity-aware burst protection: discount headroom if rapid burn is about to trip the 5h cap.
+  let velocityFactor = 1;
+  const burstForecast = accountForecast?.windows.burst_5h;
+  if (
+    burstForecast &&
+    burstForecast.sampleCount >= 2 &&
+    burstForecast.projectedExhaustionMs !== null
+  ) {
+    const horizonMs = weight === "heavy" ? 45 * 60_000 : weight === "medium" ? 20 * 60_000 : 0;
+    if (horizonMs > 0 && burstForecast.projectedExhaustionMs < horizonMs) {
+      const floor = weight === "heavy" ? 0.35 : 0.45;
+      velocityFactor = clamp(
+        floor + (1 - floor) * (burstForecast.projectedExhaustionMs / horizonMs),
+        floor,
+        1,
+      );
+    }
+  }
+
   return {
-    score: round4(clamp(Math.min(1, ratio) * concurrencyFactor, 0, 1)),
+    score: round4(clamp(Math.min(1, ratio) * concurrencyFactor * velocityFactor, 0, 1)),
     exhausted: false,
     burstRemaining: minWindow,
   };
@@ -389,7 +458,8 @@ export function routeTask(
       continue;
     }
 
-    const headroom = computeBurstHeadroomScore(account, weight, nowMs);
+    const accountForecast = options.trajectories?.[account.id];
+    const headroom = computeBurstHeadroomScore(account, weight, nowMs, accountForecast);
     if (headroom.exhausted) {
       disqualified.push({
         accountId: account.id,
@@ -420,7 +490,7 @@ export function routeTask(
       continue;
     }
 
-    const spillover = computeAccountSpilloverUrgency(account, nowMs);
+    const spillover = computeAccountSpilloverUrgency(account, nowMs, accountForecast);
     const providerMult = options.providerHealthMultipliers?.[account.provider] ?? 1;
     const baseHealth =
       (healthState === "degraded" ? 0.6 : 1) *
@@ -481,7 +551,11 @@ export function routeTask(
       }
 
       const evalScore = round4(
-        computeEvalScore(modelId, request.taskClass, options.observations ?? []),
+        computeEvalScore(modelId, request.taskClass, options.observations ?? [], {
+          customBenchmarkPriors: options.customBenchmarkPriors,
+          workspaceId: options.workspaceId,
+          nowMs,
+        }),
       );
       const cacheAffinity = isSticky ? 1 : isPreferredAccount ? 0.65 : 0;
       const modelPreferenceBonus =
@@ -503,12 +577,23 @@ export function routeTask(
         primaryUrgent &&
         (primaryUrgent.riskLevel === "critical" || primaryUrgent.riskLevel === "high")
       ) {
+        const spilloverNote =
+          primaryUrgent.trajectoryState === "will_spillover" &&
+          primaryUrgent.projectedRemainingAtReset !== undefined
+            ? `, projected ${Math.round(primaryUrgent.projectedRemainingAtReset * 100)}% unused at reset`
+            : "";
         reasons.push(
-          `${Math.round(primaryUrgent.remainingFraction * 100)}% ${primaryUrgent.kind} quota resets in ${formatDurationShort(primaryUrgent.timeToResetMs)} (${primaryUrgent.paceRatio.toFixed(2)}x drain urgency)`,
+          `${Math.round(primaryUrgent.remainingFraction * 100)}% ${primaryUrgent.kind} quota resets in ${formatDurationShort(primaryUrgent.timeToResetMs)} (${primaryUrgent.paceRatio.toFixed(2)}x drain urgency${spilloverNote})`,
         );
       } else if (primaryUrgent && primaryUrgent.riskLevel === "conserve") {
+        const exhaustNote =
+          primaryUrgent.trajectoryState === "will_exhaust_early" &&
+          primaryUrgent.projectedExhaustionHours !== null &&
+          primaryUrgent.projectedExhaustionHours !== undefined
+            ? `, burn trajectory ~${primaryUrgent.projectedExhaustionHours.toFixed(1)}h to exhaustion`
+            : "";
         reasons.push(
-          `conserving ${primaryUrgent.kind} pool (${Math.round(primaryUrgent.remainingFraction * 100)}% left, ${formatDurationShort(primaryUrgent.timeToResetMs)} until reset)`,
+          `conserving ${primaryUrgent.kind} pool (${Math.round(primaryUrgent.remainingFraction * 100)}% left, ${formatDurationShort(primaryUrgent.timeToResetMs)} until reset${exhaustNote})`,
         );
       }
       reasons.push(`eval(${request.taskClass})=${evalScore.toFixed(2)}`);
@@ -600,6 +685,7 @@ export function routeTask(
 export function summarizePoolSpillover(
   pool: AccountRecord[],
   nowMs = Date.now(),
+  trajectories?: Record<string, AccountTrajectoryForecast>,
 ): PoolSpilloverSummary {
   let healthyAccounts = 0;
   let degradedAccounts = 0;
@@ -615,7 +701,7 @@ export function summarizePoolSpillover(
     else if (state === "throttled_burst" || state === "throttled_weekly") throttledAccounts += 1;
     else if (state === "auth_expired") authExpiredAccounts += 1;
 
-    const spillover = computeAccountSpilloverUrgency(account, nowMs);
+    const spillover = computeAccountSpilloverUrgency(account, nowMs, trajectories?.[account.id]);
     const longWindows = spillover.metrics.filter(
       (m) =>
         m.kind === "weekly" || m.kind === "monthly" || m.kind === "credits" || m.kind === "daily",

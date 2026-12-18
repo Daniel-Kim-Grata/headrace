@@ -6,9 +6,13 @@ import { StringDecoder } from "node:string_decoder";
 import type {
   AccountRecord,
   AuditEntry,
+  CustomModelCatalogConfig,
   EmpiricalObservation,
+  ModelSpec,
+  PersistedAuthState,
   PersistedDagRun,
   SpilloverLedgerEntry,
+  TaskClass,
 } from "./types.js";
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -207,10 +211,13 @@ export class HeadraceStore {
   readonly homeDir: string;
   readonly poolPath: string;
   readonly observationsPath: string;
+  readonly customModelsPath: string;
+  readonly authStatePath: string;
   readonly auditPath: string;
   readonly ledgerPath: string;
   readonly runsDir: string;
   readonly hiveDir: string;
+  readonly hiveCoordDir: string;
   readonly vaultDir: string;
   readonly locksDir: string;
 
@@ -218,10 +225,13 @@ export class HeadraceStore {
     this.homeDir = resolveHeadraceHome(headraceHome);
     this.poolPath = path.join(this.homeDir, "pool.json");
     this.observationsPath = path.join(this.homeDir, "eval-overrides.json");
+    this.customModelsPath = path.join(this.homeDir, "models.json");
+    this.authStatePath = path.join(this.homeDir, "state", "auth-state.json");
     this.auditPath = path.join(this.homeDir, "state", "audit.ndjson");
     this.ledgerPath = path.join(this.homeDir, "state", "spillover-ledger.ndjson");
     this.runsDir = path.join(this.homeDir, "state", "runs");
     this.hiveDir = path.join(this.homeDir, "state", "hive");
+    this.hiveCoordDir = path.join(this.homeDir, "state", "hive-coord");
     this.vaultDir = path.join(this.homeDir, "vault", "accounts");
     this.locksDir = path.join(this.homeDir, "vault", "locks");
   }
@@ -231,6 +241,7 @@ export class HeadraceStore {
     ensurePrivateDir(path.join(this.homeDir, "state"));
     ensurePrivateDir(this.runsDir);
     ensurePrivateDir(this.hiveDir);
+    ensurePrivateDir(this.hiveCoordDir);
     ensurePrivateDir(path.join(this.homeDir, "run"));
     ensurePrivateDir(path.join(this.homeDir, "vault"));
     ensurePrivateDir(this.vaultDir);
@@ -254,6 +265,121 @@ export class HeadraceStore {
   saveObservations(observations: EmpiricalObservation[]): void {
     this.initDirs();
     writeJsonAtomic(this.observationsPath, observations);
+  }
+
+  loadAuthState(): PersistedAuthState | null {
+    const raw = readJsonIfExists<PersistedAuthState | null>(this.authStatePath, null);
+    if (
+      !raw ||
+      typeof raw !== "object" ||
+      Array.isArray(raw) ||
+      raw.schemaVersion !== 1 ||
+      !raw.accounts ||
+      typeof raw.accounts !== "object" ||
+      Array.isArray(raw.accounts)
+    ) {
+      return null;
+    }
+    return raw;
+  }
+
+  saveAuthState(state: PersistedAuthState): void {
+    this.initDirs();
+    writeJsonAtomic(this.authStatePath, state);
+  }
+
+  /**
+   * Loads optional user-overridable model specs and benchmark priors from
+   * `$HEADRACE_HOME/models.json`. Safely ignores malformed entries and prototype keys.
+   */
+  loadCustomModels(): CustomModelCatalogConfig {
+    let raw: unknown;
+    try {
+      raw = readJsonIfExists<unknown>(this.customModelsPath, null);
+    } catch {
+      return {};
+    }
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return {};
+    }
+    const obj = raw as Record<string, unknown>;
+    const models: Record<string, ModelSpec> = Object.create(null);
+    const benchmarkPriors: Record<string, Partial<Record<TaskClass, number>>> = Object.create(null);
+
+    if (obj.models && typeof obj.models === "object" && !Array.isArray(obj.models)) {
+      const rawModels = obj.models as Record<string, unknown>;
+      for (const key of Object.keys(rawModels)) {
+        if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+        const spec = rawModels[key];
+        if (!spec || typeof spec !== "object" || Array.isArray(spec)) continue;
+        const s = spec as Partial<ModelSpec>;
+        if (
+          typeof s.id === "string" &&
+          typeof s.displayName === "string" &&
+          typeof s.provider === "string" &&
+          typeof s.family === "string" &&
+          typeof s.contextWindow === "number" &&
+          Number.isFinite(s.contextWindow) &&
+          s.contextWindow > 0 &&
+          Array.isArray(s.capabilities) &&
+          typeof s.paygBlendedCostPer1M === "number" &&
+          Number.isFinite(s.paygBlendedCostPer1M) &&
+          s.paygBlendedCostPer1M >= 0
+        ) {
+          const latencyTier =
+            s.latencyTier === 1 ||
+            s.latencyTier === 2 ||
+            s.latencyTier === 3 ||
+            s.latencyTier === 4 ||
+            s.latencyTier === 5
+              ? s.latencyTier
+              : 3;
+          models[key] = {
+            id: s.id,
+            displayName: s.displayName,
+            provider: s.provider,
+            family: s.family,
+            contextWindow: Math.floor(s.contextWindow),
+            capabilities: s.capabilities.filter(
+              (c): c is ModelSpec["capabilities"][number] => typeof c === "string",
+            ),
+            paygBlendedCostPer1M: s.paygBlendedCostPer1M,
+            latencyTier,
+          };
+        }
+      }
+    }
+
+    if (
+      obj.benchmarkPriors &&
+      typeof obj.benchmarkPriors === "object" &&
+      !Array.isArray(obj.benchmarkPriors)
+    ) {
+      const rawPriors = obj.benchmarkPriors as Record<string, unknown>;
+      for (const modelKey of Object.keys(rawPriors)) {
+        if (modelKey === "__proto__" || modelKey === "constructor" || modelKey === "prototype") {
+          continue;
+        }
+        const classMap = rawPriors[modelKey];
+        if (!classMap || typeof classMap !== "object" || Array.isArray(classMap)) continue;
+        const cleaned: Partial<Record<TaskClass, number>> = Object.create(null);
+        for (const tc of Object.keys(classMap)) {
+          if (tc === "__proto__" || tc === "constructor" || tc === "prototype") continue;
+          const score = (classMap as Record<string, unknown>)[tc];
+          if (typeof score === "number" && Number.isFinite(score) && score >= 0 && score <= 1) {
+            cleaned[tc as TaskClass] = score;
+          }
+        }
+        if (Object.keys(cleaned).length > 0) {
+          benchmarkPriors[modelKey] = cleaned;
+        }
+      }
+    }
+
+    return {
+      ...(Object.keys(models).length > 0 ? { models } : {}),
+      ...(Object.keys(benchmarkPriors).length > 0 ? { benchmarkPriors } : {}),
+    };
   }
 
   appendAudit(entry: AuditEntry): void {

@@ -1,7 +1,7 @@
 {
   "name": "@headrace/core",
-  "version": "0.4.1",
-  "description": "Zero-dependency quota-pool router, auth reliability FSM, Auto-Composer DAG planner, Hive Blackboard & Consolidated Memory, Context Compiler, Handoff Capsules, and workflow packs for Headrace.",
+  "version": "0.5.0",
+  "description": "Zero-dependency trajectory-aware quota router, persistent auth reliability FSM, Auto-Composer DAG planner, Hybrid RRF Hive Memory, cooperative cross-agent coordination, Context Compiler, and workflow packs for Headrace.",
   "license": "Apache-2.0",
   "author": "Daniel Kim",
   "homepage": "https://github.com/Daniel-Kim-Grata/headrace#readme",

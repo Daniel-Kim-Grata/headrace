@@ -1,6 +1,6 @@
 {
   "name": "@headrace/sandboxes",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "Tier 0-5 sandbox execution drivers, scoped Unix-socket broker proxy with Hive isolation, SHA-256 QA Evidence Packs, and persistent resumable Auto-Composer DAG execution.",
   "license": "Apache-2.0",
   "author": "Daniel Kim",
@@ -26,8 +26,8 @@
     }
   },
   "dependencies": {
-    "@headrace/core": "0.4.1",
-    "@headrace/adapters": "0.4.1"
+    "@headrace/core": "0.5.0",
+    "@headrace/adapters": "0.5.0"
   },
   "files": ["dist", "LICENSE", "NOTICE"]
 }

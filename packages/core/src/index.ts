@@ -1,6 +1,7 @@
 export * from "./version.js";
 export * from "./types.js";
 export * from "./hiveTypes.js";
+export * from "./trajectory.js";
 export * from "./benchmarks.js";
 export * from "./router.js";
 export * from "./ledger.js";
@@ -12,7 +13,9 @@ export * from "./sandbox.js";
 export * from "./workflows.js";
 export * from "./composer.js";
 export * from "./store.js";
+export * from "./hiveRag.js";
 export * from "./hiveMemory.js";
+export * from "./hiveCoordination.js";
 export * from "./contextCompiler.js";
 export * from "./handoffCapsule.js";
 export * from "./consolidation.js";

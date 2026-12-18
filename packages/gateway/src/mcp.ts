@@ -4,18 +4,28 @@ import {
   type AuthBroker,
   type ComposedPlan,
   type ConsolidationCompleter,
+  type CustomModelCatalogConfig,
   HEADRACE_VERSION,
+  HIVE_LEASE_MODES,
   HIVE_RECORD_KINDS,
+  HIVE_SIGNAL_KINDS,
   HandoffSessionNotFoundError,
   type HeadraceStore,
+  HiveCoordinationStore,
+  type HiveLeaseMode,
   type HiveMemoryStore,
   HiveNotFoundError,
+  type HiveRecord,
   type HiveRecordKind,
   type HiveScope,
+  type HiveScopeLease,
+  type HiveSignal,
+  type HiveSignalKind,
   type HiveSourceOrigin,
   HiveValidationError,
   type HiveVerificationStatus,
   type ModelFamily,
+  QuotaTrajectoryTracker,
   type RadarReport,
   type RoutingPreset,
   type TaskClass,
@@ -36,6 +46,22 @@ import {
   summarizeStoreLedger,
 } from "@headrace/core";
 
+export type HiveLiveEvent =
+  | { type: "hive_signal"; workspaceId: string; signal: HiveSignal }
+  | {
+      type: "hive_lease";
+      action: "claimed" | "renewed" | "released";
+      workspaceId: string;
+      lease?: HiveScopeLease;
+      leaseId?: string;
+    }
+  | {
+      type: "hive_blackboard";
+      action: "posted" | "promoted" | "rejected";
+      workspaceId: string;
+      record: HiveRecord;
+    };
+
 export interface McpToolDefinition {
   name: string;
   description: string;
@@ -47,6 +73,10 @@ export interface McpContext {
   authBroker: AuthBroker;
   store: HeadraceStore;
   hiveStore: HiveMemoryStore;
+  coordStore?: HiveCoordinationStore;
+  trajectoryTracker?: QuotaTrajectoryTracker;
+  customModels?: CustomModelCatalogConfig;
+  onHiveEvent?: (event: HiveLiveEvent) => void;
   consolidationCompleter?: ConsolidationCompleter;
   radarScanRoots?: Array<{ tool: "claude" | "codex"; dir: string }>;
   headraceHome?: string;
@@ -194,6 +224,8 @@ export const HEADRACE_MCP_TOOLS: McpToolDefinition[] = [
         maxTrustTier: { type: "string", enum: [...VALID_TRUST_TIERS] },
         includeStale: { type: "boolean" },
         includeQuarantined: { type: "boolean" },
+        diverse: { type: "boolean" },
+        enableGraphExpansion: { type: "boolean" },
         limit: { type: "integer", minimum: 1, maximum: 100 },
       },
       additionalProperties: false,
@@ -219,6 +251,7 @@ export const HEADRACE_MCP_TOOLS: McpToolDefinition[] = [
           description: "Repo-relative paths with optional :line or :start-end anchors.",
         },
         tags: { type: "array", items: { type: "string" } },
+        linkedRecordIds: { type: "array", items: { type: "string" } },
         trustTier: { type: "string", enum: [...VALID_TRUST_TIERS] },
         requireZeroDataRetention: { type: "boolean" },
         verificationStatus: { type: "string", enum: [...VALID_HIVE_VERIFICATION] },
@@ -294,6 +327,105 @@ export const HEADRACE_MCP_TOOLS: McpToolDefinition[] = [
         minRecordsForLlm: { type: "integer", minimum: 1, maximum: 50 },
         allowPayg: { type: "boolean" },
         requireZeroDataRetention: { type: "boolean" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "headrace_routing_trajectories",
+    description:
+      "Return per-account quota burn velocity, projected remaining unused spillover at reset, and early exhaustion ETAs across all connected accounts.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "headrace_hive_claim",
+    description:
+      "Acquire or renew a cooperative TTL-bounded file/scope intent lease (`exclusive_write` or `shared_read`) to avoid parallel edit conflicts in zero LLM tokens.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspaceId: { type: "string" },
+        repoId: { type: "string" },
+        agentId: { type: "string" },
+        role: { type: "string" },
+        runId: { type: "string" },
+        stageId: { type: "string" },
+        mode: { type: "string", enum: [...HIVE_LEASE_MODES] },
+        scopePaths: { type: "array", items: { type: "string" } },
+        intent: { type: "string" },
+        expectedDeliverable: { type: "string" },
+        ttlMs: { type: "integer", minimum: 30000, maximum: 7200000 },
+        allowConflict: { type: "boolean" },
+      },
+      required: ["agentId", "scopePaths", "intent"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "headrace_hive_release",
+    description: "Release an active cooperative scope lease owned by an agent.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspaceId: { type: "string" },
+        repoId: { type: "string" },
+        leaseId: { type: "string" },
+        agentId: { type: "string" },
+      },
+      required: ["leaseId", "agentId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "headrace_hive_signal",
+    description:
+      "Emit a compact (<=600 char), typed, idempotent cross-agent coordination signal (blocker, contract_ready, file_conflict, handoff_ready, verification_result, question, answer).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspaceId: { type: "string" },
+        repoId: { type: "string" },
+        kind: { type: "string", enum: [...HIVE_SIGNAL_KINDS] },
+        origin: { type: "string", enum: [...VALID_HIVE_ORIGINS] },
+        fromAgentId: { type: "string" },
+        fromRole: { type: "string" },
+        fromModelFamily: { type: "string", enum: [...VALID_MODEL_FAMILIES] },
+        toAgentId: { type: "string" },
+        toRole: { type: "string" },
+        scopeFiles: { type: "array", items: { type: "string" } },
+        summary: { type: "string" },
+        refRecordId: { type: "string" },
+        refLeaseId: { type: "string" },
+        idempotencyKey: { type: "string" },
+        trustTier: { type: "string", enum: [...VALID_TRUST_TIERS] },
+        requireZeroDataRetention: { type: "boolean" },
+        ttlMs: { type: "integer", minimum: 60000, maximum: 604800000 },
+      },
+      required: ["kind", "fromAgentId", "summary"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "headrace_hive_poll",
+    description:
+      "Turn-boundary delta pull: return ONLY unseen peer signals (seq > sinceSeq) relevant to this agent/role/files plus currently active peer scope leases.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspaceId: { type: "string" },
+        repoId: { type: "string" },
+        agentId: { type: "string" },
+        role: { type: "string" },
+        focusFiles: { type: "array", items: { type: "string" } },
+        sinceSeq: { type: "integer", minimum: 0 },
+        maxTrustTier: { type: "string", enum: [...VALID_TRUST_TIERS] },
+        allowZeroDataRetention: { type: "boolean" },
+        includeQuarantined: { type: "boolean" },
+        limit: { type: "integer", minimum: 1, maximum: 100 },
       },
       additionalProperties: false,
     },
@@ -547,17 +679,25 @@ export async function handleMcpJsonRpcRequest(
 
     try {
       ctx.authBroker.reconcileClock(ctx.accounts, ctx.nowMs);
+      const coordStore = ctx.coordStore ?? new HiveCoordinationStore(ctx.store);
+      const trajectories = ctx.trajectoryTracker?.forecastPool(ctx.accounts, ctx.nowMs);
+      const customModels = ctx.customModels ?? ctx.store.loadCustomModels();
       let payload: unknown;
 
       if (toolName === "headrace_pool_status") {
         payload = {
-          summary: summarizePoolSpillover(ctx.accounts, ctx.nowMs),
+          summary: summarizePoolSpillover(ctx.accounts, ctx.nowMs, trajectories),
           accounts: ctx.accounts.map((account) => {
-            const spillover = computeAccountSpilloverUrgency(account, ctx.nowMs);
+            const spillover = computeAccountSpilloverUrgency(
+              account,
+              ctx.nowMs,
+              trajectories?.[account.id],
+            );
             return {
               account: ctx.projectSafeAccount(account),
               spilloverUrgency: spillover.score,
               windowUrgencies: spillover.metrics,
+              ...(trajectories?.[account.id] ? { trajectory: trajectories[account.id] } : {}),
             };
           }),
         };
@@ -609,6 +749,9 @@ export async function handleMcpJsonRpcRequest(
           {
             nowMs: ctx.nowMs,
             observations: ctx.store.loadObservations(),
+            customModelCatalog: customModels.models,
+            customBenchmarkPriors: customModels.benchmarkPriors,
+            trajectories,
             providerHealthMultipliers: ctx.authBroker.getProviderHealthMultipliers(ctx.nowMs),
           },
         );
@@ -646,6 +789,9 @@ export async function handleMcpJsonRpcRequest(
           requireZeroDataRetention: args.requireZeroDataRetention as boolean | undefined,
           headraceHome: ctx.headraceHome,
           observations: ctx.store.loadObservations(),
+          customModelCatalog: customModels.models,
+          customBenchmarkPriors: customModels.benchmarkPriors,
+          trajectories,
           providerHealthMultipliers: ctx.authBroker.getProviderHealthMultipliers(ctx.nowMs),
         });
         payload = projectSafeComposedPlan(plan);
@@ -684,6 +830,12 @@ export async function handleMcpJsonRpcRequest(
           "includeQuarantined",
           false,
         );
+        const diverse = parseMcpOptionalBool(args.diverse, "diverse", true);
+        const enableGraphExpansion = parseMcpOptionalBool(
+          args.enableGraphExpansion,
+          "enableGraphExpansion",
+          true,
+        );
         const limit = parseMcpOptionalInt(args.limit, "limit", 1, 100) ?? 15;
         const hits = ctx.hiveStore.query({
           workspaceId,
@@ -694,6 +846,8 @@ export async function handleMcpJsonRpcRequest(
           maxTrustTier,
           includeStale,
           includeQuarantined,
+          diverse,
+          enableGraphExpansion,
           limit,
           nowMs: ctx.nowMs,
         });
@@ -757,6 +911,14 @@ export async function handleMcpJsonRpcRequest(
         const commitSha = parseMcpOptionalString(args.commitSha, "commitSha", 40);
         const relatedFiles = parseMcpStringArray(args.relatedFiles, "relatedFiles", 32);
         const tags = parseMcpStringArray(args.tags, "tags", 20);
+        const rawLinks = parseMcpStringArray(args.linkedRecordIds, "linkedRecordIds", 16);
+        const linkedRecordIds = rawLinks?.map((linkId) => {
+          try {
+            return assertSafeRecordId(linkId);
+          } catch (e) {
+            throw new McpParamError(e instanceof Error ? e.message : "Invalid linkedRecordId.");
+          }
+        });
         const ttlMs = parseMcpOptionalInt(args.ttlMs, "ttlMs", 60_000, 365 * 24 * 60 * 60 * 1000);
         let supersedesId: string | undefined;
         if (args.supersedesId !== undefined) {
@@ -785,7 +947,7 @@ export async function handleMcpJsonRpcRequest(
         const effectiveVerification: HiveVerificationStatus =
           origin === "sandbox" ? "quarantined" : "unverified";
 
-        payload = await ctx.hiveStore.post(
+        const posted = await ctx.hiveStore.post(
           {
             workspaceId,
             repoId,
@@ -796,6 +958,7 @@ export async function handleMcpJsonRpcRequest(
             details: args.details as string | undefined,
             relatedFiles,
             tags,
+            linkedRecordIds,
             trustTier,
             requireZeroDataRetention,
             verificationStatus: effectiveVerification,
@@ -814,6 +977,13 @@ export async function handleMcpJsonRpcRequest(
           },
           ctx.nowMs,
         );
+        ctx.onHiveEvent?.({
+          type: "hive_blackboard",
+          action: "posted",
+          workspaceId,
+          record: posted.record,
+        });
+        payload = posted;
       } else if (toolName === "headrace_blackboard_read") {
         if (Object.hasOwn(args, "cwd") || Object.hasOwn(args, "repoDir")) {
           throw new McpParamError("Host filesystem paths are not accepted over MCP.");
@@ -965,6 +1135,194 @@ export async function handleMcpJsonRpcRequest(
           minRecordsForLlm,
           allowPayg,
           requireZeroDataRetention,
+          nowMs: ctx.nowMs,
+        });
+      } else if (toolName === "headrace_routing_trajectories") {
+        const tracker = ctx.trajectoryTracker ?? new QuotaTrajectoryTracker();
+        if (!ctx.trajectoryTracker) {
+          tracker.recordPool(ctx.accounts, ctx.nowMs);
+        }
+        const forecast = tracker.forecastPool(ctx.accounts, ctx.nowMs);
+        payload = {
+          capturedAt: new Date(ctx.nowMs).toISOString(),
+          summary: summarizePoolSpillover(ctx.accounts, ctx.nowMs, forecast),
+          trajectories: forecast,
+        };
+      } else if (toolName === "headrace_hive_claim") {
+        if (Object.hasOwn(args, "cwd") || Object.hasOwn(args, "repoDir")) {
+          throw new McpParamError("Host filesystem paths are not accepted over MCP.");
+        }
+        const { workspaceId } = parseMcpWorkspaceAndRepo(args);
+        const agentId = parseMcpOptionalString(args.agentId, "agentId", 80);
+        const intent = parseMcpOptionalString(args.intent, "intent", 240);
+        const scopePaths = parseMcpStringArray(args.scopePaths, "scopePaths", 32);
+        if (!agentId || !intent || !scopePaths || scopePaths.length === 0) {
+          throw new McpParamError(
+            "Tool 'headrace_hive_claim' requires non-empty 'agentId', 'scopePaths', and 'intent'.",
+          );
+        }
+        const mode = parseOptionalEnum(args.mode, HIVE_LEASE_MODES, "mode", "exclusive_write");
+        const ttlMs = parseMcpOptionalInt(args.ttlMs, "ttlMs", 30_000, 7_200_000);
+        const allowConflict = parseMcpOptionalBool(args.allowConflict, "allowConflict", false);
+        const claim = await coordStore.claimLease(
+          {
+            workspaceId,
+            agentId,
+            role: parseMcpOptionalString(args.role, "role", 64),
+            runId: parseMcpOptionalString(args.runId, "runId", 80),
+            stageId: parseMcpOptionalString(args.stageId, "stageId", 80),
+            mode,
+            scopePaths,
+            intent,
+            expectedDeliverable: parseMcpOptionalString(
+              args.expectedDeliverable,
+              "expectedDeliverable",
+              240,
+            ),
+            ttlMs,
+            allowConflict,
+          },
+          ctx.nowMs,
+        );
+        if (claim.granted && claim.lease) {
+          ctx.onHiveEvent?.({
+            type: "hive_lease",
+            action: claim.renewed ? "renewed" : "claimed",
+            workspaceId,
+            lease: claim.lease,
+          });
+        }
+        payload = claim;
+      } else if (toolName === "headrace_hive_release") {
+        if (Object.hasOwn(args, "cwd") || Object.hasOwn(args, "repoDir")) {
+          throw new McpParamError("Host filesystem paths are not accepted over MCP.");
+        }
+        const { workspaceId } = parseMcpWorkspaceAndRepo(args);
+        const leaseIdRaw = parseMcpOptionalString(args.leaseId, "leaseId", 96);
+        const agentId = parseMcpOptionalString(args.agentId, "agentId", 80);
+        if (!leaseIdRaw || !agentId) {
+          throw new McpParamError(
+            "Tool 'headrace_hive_release' requires non-empty 'leaseId' and 'agentId'.",
+          );
+        }
+        const leaseId = assertSafeRecordId(leaseIdRaw);
+        const released = await coordStore.releaseLease({
+          workspaceId,
+          leaseId,
+          agentId,
+          nowMs: ctx.nowMs,
+        });
+        if (released.released) {
+          ctx.onHiveEvent?.({
+            type: "hive_lease",
+            action: "released",
+            workspaceId,
+            leaseId,
+          });
+        }
+        payload = released;
+      } else if (toolName === "headrace_hive_signal") {
+        if (Object.hasOwn(args, "cwd") || Object.hasOwn(args, "repoDir")) {
+          throw new McpParamError("Host filesystem paths are not accepted over MCP.");
+        }
+        const { workspaceId } = parseMcpWorkspaceAndRepo(args);
+        const kind = parseOptionalEnum(args.kind, HIVE_SIGNAL_KINDS, "kind", "blocker");
+        if (typeof args.kind !== "string") {
+          throw new McpParamError("Tool 'headrace_hive_signal' requires string 'kind'.");
+        }
+        const fromAgentId = parseMcpOptionalString(args.fromAgentId, "fromAgentId", 80);
+        const summary = parseMcpOptionalString(args.summary, "summary", 600);
+        if (!fromAgentId || !summary) {
+          throw new McpParamError(
+            "Tool 'headrace_hive_signal' requires non-empty 'fromAgentId' and 'summary'.",
+          );
+        }
+        const origin = parseOptionalEnum(args.origin, VALID_HIVE_ORIGINS, "origin", "agent");
+        const trustTier = parseOptionalEnum(
+          args.trustTier,
+          VALID_TRUST_TIERS,
+          "trustTier",
+          "private",
+        );
+        const requireZeroDataRetention = parseMcpOptionalBool(
+          args.requireZeroDataRetention,
+          "requireZeroDataRetention",
+          false,
+        );
+        const fromModelFamily =
+          args.fromModelFamily !== undefined
+            ? parseOptionalEnum(
+                args.fromModelFamily,
+                VALID_MODEL_FAMILIES,
+                "fromModelFamily",
+                "openai",
+              )
+            : undefined;
+        const ttlMs = parseMcpOptionalInt(args.ttlMs, "ttlMs", 60_000, 604_800_000);
+        const refRecordIdRaw = parseMcpOptionalString(args.refRecordId, "refRecordId", 96);
+        const refLeaseIdRaw = parseMcpOptionalString(args.refLeaseId, "refLeaseId", 96);
+        const emitted = await coordStore.emitSignal(
+          {
+            workspaceId,
+            kind,
+            origin,
+            fromAgentId,
+            fromRole: parseMcpOptionalString(args.fromRole, "fromRole", 64),
+            fromModelFamily,
+            toAgentId: parseMcpOptionalString(args.toAgentId, "toAgentId", 80),
+            toRole: parseMcpOptionalString(args.toRole, "toRole", 64),
+            scopeFiles: parseMcpStringArray(args.scopeFiles, "scopeFiles", 32),
+            summary,
+            refRecordId: refRecordIdRaw ? assertSafeRecordId(refRecordIdRaw) : undefined,
+            refLeaseId: refLeaseIdRaw ? assertSafeRecordId(refLeaseIdRaw) : undefined,
+            idempotencyKey: parseMcpOptionalString(args.idempotencyKey, "idempotencyKey", 96),
+            trustTier,
+            requireZeroDataRetention,
+            ttlMs,
+          },
+          ctx.nowMs,
+        );
+        if (!emitted.deduplicated) {
+          ctx.onHiveEvent?.({
+            type: "hive_signal",
+            workspaceId,
+            signal: emitted.signal,
+          });
+        }
+        payload = emitted;
+      } else if (toolName === "headrace_hive_poll") {
+        if (Object.hasOwn(args, "cwd") || Object.hasOwn(args, "repoDir")) {
+          throw new McpParamError("Host filesystem paths are not accepted over MCP.");
+        }
+        const { workspaceId } = parseMcpWorkspaceAndRepo(args);
+        const sinceSeq = parseMcpOptionalInt(args.sinceSeq, "sinceSeq", 0, 1_000_000_000) ?? 0;
+        const maxTrustTier = parseOptionalEnum(
+          args.maxTrustTier,
+          VALID_TRUST_TIERS,
+          "maxTrustTier",
+          "private",
+        );
+        const allowZeroDataRetention = parseMcpOptionalBool(
+          args.allowZeroDataRetention,
+          "allowZeroDataRetention",
+          false,
+        );
+        const includeQuarantined = parseMcpOptionalBool(
+          args.includeQuarantined,
+          "includeQuarantined",
+          false,
+        );
+        const limit = parseMcpOptionalInt(args.limit, "limit", 1, 100) ?? 20;
+        payload = coordStore.pollDelta({
+          workspaceId,
+          agentId: parseMcpOptionalString(args.agentId, "agentId", 80),
+          role: parseMcpOptionalString(args.role, "role", 64),
+          focusFiles: parseMcpStringArray(args.focusFiles, "focusFiles", 32),
+          sinceSeq,
+          maxTrustTier,
+          allowZeroDataRetention,
+          includeQuarantined,
+          limit,
           nowMs: ctx.nowMs,
         });
       } else {

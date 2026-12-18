@@ -12,15 +12,20 @@ import {
   AuthBroker,
   type ConsolidationCompleter,
   HEADRACE_VERSION,
+  HIVE_LEASE_MODES,
   HIVE_MEMORY_KINDS,
   HIVE_RECORD_KINDS,
+  HIVE_SIGNAL_KINDS,
   HandoffSessionNotFoundError,
   HeadraceStore,
+  HiveCoordinationStore,
+  type HiveLeaseMode,
   type HiveMemoryKind,
   HiveMemoryStore,
   HiveNotFoundError,
   type HiveRecordKind,
   type HiveScope,
+  type HiveSignalKind,
   type HiveSourceOrigin,
   HiveValidationError,
   type HiveVerificationStatus,
@@ -28,7 +33,9 @@ import {
   type HostCapabilities,
   type ModelFamily,
   type QuotaSnapshot,
+  QuotaTrajectoryTracker,
   type RadarReport,
+  type RefreshResult,
   RequestPacer,
   type RoutingPreset,
   type RoutingRequest,
@@ -48,24 +55,30 @@ import {
   consolidateHiveMemory,
   createDemoPool,
   effectiveHealthState,
+  isTrustTierAllowed,
   listWorkflowPacks,
   lookupModelSpec,
   probeHostCapabilities,
   routeTask,
+  sanitizeRelatedFiles,
   scanStalledSessions,
+  scopePathsOverlap,
   summarizePoolSpillover,
   summarizeStoreLedger,
 } from "@headrace/core";
 import { renderDashboardHtml } from "./dashboard.js";
-import { handleMcpJsonRpcRequest, projectSafeComposedPlan } from "./mcp.js";
+import { type HiveLiveEvent, handleMcpJsonRpcRequest, projectSafeComposedPlan } from "./mcp.js";
 
 const SAFE_RUN_ID_REGEX = /^[a-zA-Z0-9._-]{1,96}$/;
 
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
 const MAX_STICKY_SESSIONS = 1000;
 const MAX_SESSION_ID_LENGTH = 128;
+const MAX_HIVE_SSE_SUBSCRIBERS = 64;
+const HIVE_SSE_HEARTBEAT_MS = 15_000;
 const PROBE_CACHE_TTL_MS = 30_000;
 const RADAR_CACHE_TTL_MS = 15_000;
+const AUTH_PERSIST_DEBOUNCE_MS = 250;
 
 const LOOPBACK_BIND_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
 
@@ -136,6 +149,12 @@ export interface GatewayOptions {
   radarScanRoots?: Array<{ tool: "claude" | "codex"; dir: string }>;
   /** Optional Bearer/API token required when binding non-loopback or when configured. */
   authToken?: string;
+  /** Persist AuthBroker runtime FSM & quota trajectories to `$HEADRACE_HOME/state/auth-state.json`. Defaults to true when `headraceHome` is provided or pool is loaded from disk. */
+  persistAuthState?: boolean;
+  /** Optional periodic zero-burn quota + proactive refresh interval in ms (0 disables). */
+  probeIntervalMs?: number;
+  /** Optional proactive OAuth refresh callback invoked when an account crosses 70% token TTL. */
+  refreshAccountFn?: (account: AccountRecord) => Promise<RefreshResult>;
   /** Optional deterministic clock provider for tests. */
   nowMs?: () => number;
 }
@@ -148,6 +167,10 @@ export interface RunningGateway {
   accounts: AccountRecord[];
   authBroker: AuthBroker;
   hiveStore: HiveMemoryStore;
+  coordStore: HiveCoordinationStore;
+  trajectoryTracker: QuotaTrajectoryTracker;
+  persistAuthStateNow(): Promise<void>;
+  probePoolNow(): Promise<{ probed: number; refreshed: number; transitions: string[] }>;
   close(): Promise<void>;
 }
 
@@ -664,6 +687,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
 
   const store = new HeadraceStore(options.headraceHome);
   const hiveStore = new HiveMemoryStore(store);
+  const coordStore = new HiveCoordinationStore(store);
+  const trajectoryTracker = new QuotaTrajectoryTracker();
   const nowFn = options.nowMs ?? (() => Date.now());
   const authBroker = options.authBroker ?? new AuthBroker({ lockDir: store.locksDir });
   const adapters =
@@ -672,7 +697,240 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
 
   const loaded = options.accounts ?? store.loadPool();
   const accounts: AccountRecord[] = loaded.length > 0 ? loaded : createDemoPool(nowFn());
+  const persistAuthState =
+    options.persistAuthState ?? Boolean(options.headraceHome || !options.accounts);
   const stickySessions = new Map<string, string>();
+
+  if (persistAuthState) {
+    try {
+      authBroker.loadFromStore(store, accounts, trajectoryTracker, nowFn());
+    } catch {
+      // Corrupt or unreadable auth-state must never prevent gateway boot; fresh state will overwrite cleanly.
+    }
+  }
+  trajectoryTracker.recordPool(accounts, nowFn());
+
+  // Debounced, serialized auth-state persistence so rapid failover bursts coalesce into clean atomic writes.
+  let authPersistTimer: ReturnType<typeof setTimeout> | null = null;
+  let authPersistInFlight: Promise<void> | null = null;
+  let authPersistDirty = false;
+  let closingGateway = false;
+
+  const persistAuthStateNow = async (): Promise<void> => {
+    if (!persistAuthState) return;
+    if (authPersistTimer) {
+      clearTimeout(authPersistTimer);
+      authPersistTimer = null;
+    }
+    authPersistDirty = true;
+    if (authPersistInFlight) {
+      await authPersistInFlight;
+      if (!authPersistDirty) return;
+    }
+    const runLoop = async () => {
+      while (authPersistDirty) {
+        authPersistDirty = false;
+        try {
+          await authBroker.saveToStore(store, accounts, trajectoryTracker, nowFn());
+        } catch {
+          // Best-effort persistence: never crash live request serving.
+        }
+      }
+    };
+    authPersistInFlight = runLoop().finally(() => {
+      authPersistInFlight = null;
+    });
+    await authPersistInFlight;
+  };
+
+  const scheduleAuthStatePersist = (): void => {
+    if (!persistAuthState || closingGateway) return;
+    authPersistDirty = true;
+    if (authPersistTimer) return;
+    authPersistTimer = setTimeout(() => {
+      authPersistTimer = null;
+      void persistAuthStateNow();
+    }, AUTH_PERSIST_DEBOUNCE_MS);
+    authPersistTimer.unref();
+  };
+
+  // Single-flight zero-burn quota + proactive auth refresh supervisor.
+  let probePoolInFlight: Promise<{
+    probed: number;
+    refreshed: number;
+    transitions: string[];
+  }> | null = null;
+
+  const probePoolNow = async (): Promise<{
+    probed: number;
+    refreshed: number;
+    transitions: string[];
+  }> => {
+    if (probePoolInFlight) return probePoolInFlight;
+    probePoolInFlight = (async () => {
+      const tickMs = nowFn();
+      const transitions = authBroker.reconcileClock(accounts, tickMs);
+      let probed = 0;
+      let refreshed = 0;
+
+      for (const account of accounts) {
+        if (closingGateway) break;
+        if (account.health === "disabled") continue;
+
+        const refreshFn = options.refreshAccountFn;
+        if (
+          refreshFn &&
+          authBroker.needsProactiveRefresh(account, account.tokenIssuedAt, nowFn())
+        ) {
+          const refreshRes = await authBroker.refreshAccount(account, () => refreshFn(account));
+          if (refreshRes.refreshed) {
+            refreshed += 1;
+          }
+        }
+
+        if (account.billingKind === "api_payg" || account.billingKind === "local_free") continue;
+        try {
+          const quotaRes = await adapters.probeQuota(account, 8_000);
+          if (quotaRes.ok) {
+            const doneMs = nowFn();
+            account.quota = mergeQuotaSnapshot(account.quota, quotaRes.quota);
+            account.lastProbedAt = new Date(doneMs).toISOString();
+            trajectoryTracker.recordSnapshot(account.id, account.quota, doneMs);
+            probed += 1;
+          }
+        } catch {
+          // Zero-burn probe errors are non-fatal; account keeps last known snapshot.
+        }
+      }
+
+      if (probed > 0 || refreshed > 0 || transitions.length > 0) {
+        scheduleAuthStatePersist();
+      }
+      return { probed, refreshed, transitions };
+    })().finally(() => {
+      probePoolInFlight = null;
+    });
+    return probePoolInFlight;
+  };
+
+  let backgroundProbeTimer: ReturnType<typeof setInterval> | null = null;
+  if (
+    typeof options.probeIntervalMs === "number" &&
+    Number.isFinite(options.probeIntervalMs) &&
+    options.probeIntervalMs >= 1_000
+  ) {
+    backgroundProbeTimer = setInterval(() => {
+      if (!closingGateway) {
+        void probePoolNow();
+      }
+    }, Math.floor(options.probeIntervalMs));
+    backgroundProbeTimer.unref();
+  }
+
+  // Zero-token real-time SSE hub for cross-agent coordination & blackboard updates.
+  interface HiveSseSubscriber {
+    res: ServerResponse;
+    workspaceId: string;
+    agentId?: string;
+    role?: string;
+    focusFiles: string[];
+    maxTrustTier: TrustTier;
+    allowZeroDataRetention: boolean;
+    includeQuarantined: boolean;
+  }
+  const hiveSseSubscribers = new Set<HiveSseSubscriber>();
+  let hiveSseHeartbeat: ReturnType<typeof setInterval> | null = null;
+
+  const ensureSseHeartbeat = () => {
+    if (hiveSseHeartbeat || hiveSseSubscribers.size === 0) return;
+    hiveSseHeartbeat = setInterval(() => {
+      for (const sub of [...hiveSseSubscribers]) {
+        if (sub.res.writableEnded || sub.res.destroyed) {
+          hiveSseSubscribers.delete(sub);
+          continue;
+        }
+        try {
+          sub.res.write(": keepalive\n\n");
+        } catch {
+          hiveSseSubscribers.delete(sub);
+        }
+      }
+      if (hiveSseSubscribers.size === 0 && hiveSseHeartbeat) {
+        clearInterval(hiveSseHeartbeat);
+        hiveSseHeartbeat = null;
+      }
+    }, HIVE_SSE_HEARTBEAT_MS);
+    hiveSseHeartbeat.unref();
+  };
+
+  const broadcastHiveEvent = (event: HiveLiveEvent): void => {
+    if (hiveSseSubscribers.size === 0) return;
+    for (const sub of [...hiveSseSubscribers]) {
+      if (sub.res.writableEnded || sub.res.destroyed) {
+        hiveSseSubscribers.delete(sub);
+        continue;
+      }
+      if (sub.workspaceId !== event.workspaceId) continue;
+
+      if (event.type === "hive_signal") {
+        const sig = event.signal;
+        if (sig.quarantined && !sub.includeQuarantined) continue;
+        if (!isTrustTierAllowed(sig.trustTier, sub.maxTrustTier)) continue;
+        if (sig.requireZeroDataRetention && !sub.allowZeroDataRetention) continue;
+        if (sub.agentId && sig.fromAgentId === sub.agentId) continue;
+        const hasScopedTarget = Boolean(sub.agentId || sub.role || sub.focusFiles.length > 0);
+        const matchesFocus =
+          sub.focusFiles.length > 0 &&
+          sig.scopeFiles.length > 0 &&
+          sub.focusFiles.some((f) => sig.scopeFiles.some((sf) => scopePathsOverlap(f, sf)));
+        const relevant =
+          (sub.agentId && sig.toAgentId === sub.agentId) ||
+          (sub.role && sig.toRole === sub.role) ||
+          matchesFocus ||
+          (!sig.toAgentId &&
+            !sig.toRole &&
+            (!hasScopedTarget ||
+              sig.kind === "blocker" ||
+              sig.kind === "contract_ready" ||
+              sig.kind === "file_conflict"));
+        if (!relevant) continue;
+        try {
+          sub.res.write(`id: ${sig.seq}\nevent: hive_signal\ndata: ${JSON.stringify(sig)}\n\n`);
+        } catch {
+          hiveSseSubscribers.delete(sub);
+        }
+      } else if (event.type === "hive_lease") {
+        try {
+          sub.res.write(
+            `event: hive_lease\ndata: ${JSON.stringify({
+              action: event.action,
+              workspaceId: event.workspaceId,
+              ...(event.lease ? { lease: event.lease } : {}),
+              ...(event.leaseId ? { leaseId: event.leaseId } : {}),
+            })}\n\n`,
+          );
+        } catch {
+          hiveSseSubscribers.delete(sub);
+        }
+      } else if (event.type === "hive_blackboard") {
+        const rec = event.record;
+        if (rec.verificationStatus === "quarantined" && !sub.includeQuarantined) continue;
+        if (!isTrustTierAllowed(rec.trustTier, sub.maxTrustTier)) continue;
+        if (rec.requireZeroDataRetention && !sub.allowZeroDataRetention) continue;
+        try {
+          sub.res.write(
+            `event: hive_blackboard\ndata: ${JSON.stringify({
+              action: event.action,
+              workspaceId: event.workspaceId,
+              record: rec,
+            })}\n\n`,
+          );
+        } catch {
+          hiveSseSubscribers.delete(sub);
+        }
+      }
+    }
+  };
 
   const summarizeHiveStatus = (atMs: number) => {
     const ids = hiveStore.listWorkspaces(50);
@@ -719,7 +977,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         authBroker.recordSuccess(account, doneMs);
         if (res.response.updatedQuota) {
           account.quota = mergeQuotaSnapshot(account.quota, res.response.updatedQuota);
+          trajectoryTracker.recordSnapshot(account.id, account.quota, doneMs);
         }
+        scheduleAuthStatePersist();
         return {
           ok: true,
           content: res.response.content,
@@ -732,6 +992,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         { ...res.error, modelId: res.error.modelId ?? modelId },
         doneMs,
       );
+      scheduleAuthStatePersist();
       return { ok: false, error: res.error.message };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -861,6 +1122,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         const tickNow = nowFn();
         authBroker.reconcileClock(accounts, tickNow);
 
+        const customModels = store.loadCustomModels();
         const decision = routeTask(
           accounts,
           {
@@ -879,6 +1141,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           {
             nowMs: tickNow,
             observations: store.loadObservations(),
+            customModelCatalog: customModels.models,
+            customBenchmarkPriors: customModels.benchmarkPriors,
+            trajectories: trajectoryTracker.forecastPool(accounts, tickNow),
             providerHealthMultipliers: authBroker.getProviderHealthMultipliers(tickNow),
           },
         );
@@ -1052,7 +1317,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           authBroker.recordSuccess(account, completedNow);
           if (result.response.updatedQuota) {
             account.quota = mergeQuotaSnapshot(account.quota, result.response.updatedQuota);
+            trajectoryTracker.recordSnapshot(account.id, account.quota, completedNow);
           }
+          scheduleAuthStatePersist();
           if (sessionId) {
             setStickySession(stickySessions, sessionId, account.id);
           }
@@ -1238,6 +1505,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           { ...result.error, modelId: result.error.modelId ?? selected.modelId },
           completedNow,
         );
+        scheduleAuthStatePersist();
         lastErrorMessage = failover.summary;
         try {
           store.appendAudit({
@@ -1366,20 +1634,61 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
 
       if (method === "GET" && url.pathname === "/api/pool/status") {
         const transitions = authBroker.reconcileClock(accounts, nowMs);
+        const trajectories = trajectoryTracker.forecastPool(accounts, nowMs);
         const enriched = accounts.map((account) => {
-          const spillover = computeAccountSpilloverUrgency(account, nowMs);
+          const spillover = computeAccountSpilloverUrgency(
+            account,
+            nowMs,
+            trajectories[account.id],
+          );
           return {
             account: projectSafeAccount(account),
             spilloverUrgency: spillover.score,
             windowUrgencies: spillover.metrics,
+            trajectory: trajectories[account.id],
           };
         });
         sendJson(res, 200, {
           transitions,
-          summary: summarizePoolSpillover(accounts, nowMs),
+          summary: summarizePoolSpillover(accounts, nowMs, trajectories),
           providerHealthMultipliers: authBroker.getProviderHealthMultipliers(nowMs),
+          authDiagnostics: authBroker.getDiagnostics(accounts, nowMs),
+          trajectories,
           accounts: enriched,
           hive: summarizeHiveStatus(nowMs),
+        });
+        return;
+      }
+
+      if (method === "GET" && url.pathname === "/api/auth/health") {
+        const transitions = authBroker.reconcileClock(accounts, nowMs);
+        sendJson(res, 200, {
+          persisted: persistAuthState,
+          transitions,
+          providerHealthMultipliers: authBroker.getProviderHealthMultipliers(nowMs),
+          diagnostics: authBroker.getDiagnostics(accounts, nowMs),
+        });
+        return;
+      }
+
+      if (method === "POST" && url.pathname === "/api/auth/probe") {
+        const probeResult = await probePoolNow();
+        await persistAuthStateNow();
+        sendJson(res, 200, {
+          ...probeResult,
+          diagnostics: authBroker.getDiagnostics(accounts, nowFn()),
+          trajectories: trajectoryTracker.forecastPool(accounts, nowFn()),
+        });
+        return;
+      }
+
+      if (method === "GET" && url.pathname === "/api/routing/trajectories") {
+        authBroker.reconcileClock(accounts, nowMs);
+        const trajectories = trajectoryTracker.forecastPool(accounts, nowMs);
+        sendJson(res, 200, {
+          capturedAt: new Date(nowMs).toISOString(),
+          summary: summarizePoolSpillover(accounts, nowMs, trajectories),
+          trajectories,
         });
         return;
       }
@@ -1521,6 +1830,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           authBroker,
           store,
           hiveStore,
+          coordStore,
+          trajectoryTracker,
+          customModels: store.loadCustomModels(),
+          onHiveEvent: broadcastHiveEvent,
           consolidationCompleter,
           radarScanRoots: options.radarScanRoots,
           headraceHome: options.headraceHome,
@@ -1576,9 +1889,13 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           requireZeroDataRetention,
         };
 
+        const customModels = store.loadCustomModels();
         const decision = routeTask(accounts, routingRequest, {
           nowMs,
           observations: store.loadObservations(),
+          customModelCatalog: customModels.models,
+          customBenchmarkPriors: customModels.benchmarkPriors,
+          trajectories: trajectoryTracker.forecastPool(accounts, nowMs),
           providerHealthMultipliers: authBroker.getProviderHealthMultipliers(nowMs),
         });
         sendJson(res, 200, decision);
@@ -1613,6 +1930,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         );
 
         authBroker.reconcileClock(accounts, nowMs);
+        const customModels = store.loadCustomModels();
         const plan = composeGoal(goal, accounts, {
           nowMs,
           packId,
@@ -1621,6 +1939,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           requireZeroDataRetention,
           headraceHome: options.headraceHome,
           observations: store.loadObservations(),
+          customModelCatalog: customModels.models,
+          customBenchmarkPriors: customModels.benchmarkPriors,
+          trajectories: trajectoryTracker.forecastPool(accounts, nowMs),
           providerHealthMultipliers: authBroker.getProviderHealthMultipliers(nowMs),
         });
         sendJson(res, 200, projectSafeComposedPlan(plan));
@@ -1748,6 +2069,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         const commitSha = parseStrictOptionalStringField(body.commitSha, "commitSha", 40);
         const relatedFiles = parseStrictStringArrayField(body.relatedFiles, "relatedFiles", 32);
         const tags = parseStrictStringArrayField(body.tags, "tags", 20);
+        const rawLinks = parseStrictStringArrayField(body.linkedRecordIds, "linkedRecordIds", 16);
+        const linkedRecordIds = rawLinks?.map((linkId) => assertSafeRecordId(linkId));
 
         let supersedesId: string | undefined;
         if (body.supersedesId !== undefined) {
@@ -1791,6 +2114,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             details: body.details as string | undefined,
             relatedFiles,
             tags,
+            linkedRecordIds,
             trustTier,
             requireZeroDataRetention,
             verificationStatus: effectiveVerification,
@@ -1809,6 +2133,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           },
           nowMs,
         );
+        broadcastHiveEvent({
+          type: "hive_blackboard",
+          action: "posted",
+          workspaceId,
+          record: posted.record,
+        });
         sendJson(res, posted.deduplicated ? 200 : 201, posted);
         return;
       }
@@ -1859,6 +2189,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           maxTrustTier,
           nowMs,
         });
+        broadcastHiveEvent({
+          type: "hive_blackboard",
+          action: "promoted",
+          workspaceId,
+          record,
+        });
         sendJson(res, 200, { record });
         return;
       }
@@ -1889,7 +2225,416 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           maxTrustTier,
           nowMs,
         });
+        broadcastHiveEvent({
+          type: "hive_blackboard",
+          action: "rejected",
+          workspaceId,
+          record,
+        });
         sendJson(res, 200, { record });
+        return;
+      }
+
+      if (method === "GET" && url.pathname === "/v1/hive/leases") {
+        const { workspaceId } = parseSafeHttpWorkspaceAndRepo({
+          workspaceId: url.searchParams.get("workspaceId"),
+          repoId: url.searchParams.get("repoId"),
+        });
+        const leases = coordStore.listActiveLeases(workspaceId, nowMs);
+        sendJson(res, 200, { workspaceId, leases });
+        return;
+      }
+
+      if (method === "POST" && url.pathname === "/v1/hive/leases/claim") {
+        const body = await readJsonBody(req);
+        assertNoHostPathFields(body);
+        const { workspaceId } = parseSafeHttpWorkspaceAndRepo(body);
+        const agentId = parseStrictOptionalStringField(body.agentId, "agentId", 80);
+        const intent = parseStrictOptionalStringField(body.intent, "intent", 240);
+        const scopePaths = parseStrictStringArrayField(body.scopePaths, "scopePaths", 32);
+        if (!agentId || !intent || !scopePaths || scopePaths.length === 0) {
+          throw httpError(
+            400,
+            "Fields 'agentId', 'scopePaths' (non-empty string[]), and 'intent' are required.",
+          );
+        }
+        const mode = parseStrictEnum(body.mode, HIVE_LEASE_MODES, "mode", "exclusive_write");
+        const allowConflict = parseStrictOptionalBoolField(
+          body.allowConflict,
+          "allowConflict",
+          false,
+        );
+        let ttlMs: number | undefined;
+        if (body.ttlMs !== undefined) {
+          if (
+            typeof body.ttlMs !== "number" ||
+            !Number.isInteger(body.ttlMs) ||
+            body.ttlMs < 30_000 ||
+            body.ttlMs > 7_200_000
+          ) {
+            throw httpError(400, "Field 'ttlMs' must be an integer between 30000 and 7200000.");
+          }
+          ttlMs = body.ttlMs;
+        }
+        const modelFamily =
+          body.modelFamily !== undefined
+            ? parseStrictEnum(body.modelFamily, VALID_MODEL_FAMILIES, "modelFamily", "openai")
+            : undefined;
+        const result = await coordStore.claimLease(
+          {
+            workspaceId,
+            agentId,
+            role: parseStrictOptionalStringField(body.role, "role", 64),
+            runId: parseStrictOptionalStringField(body.runId, "runId", 80),
+            stageId: parseStrictOptionalStringField(body.stageId, "stageId", 80),
+            modelFamily,
+            mode: mode as HiveLeaseMode,
+            scopePaths,
+            intent,
+            expectedDeliverable: parseStrictOptionalStringField(
+              body.expectedDeliverable,
+              "expectedDeliverable",
+              240,
+            ),
+            ttlMs,
+            allowConflict,
+          },
+          nowMs,
+        );
+        if (result.granted && result.lease) {
+          broadcastHiveEvent({
+            type: "hive_lease",
+            action: result.renewed ? "renewed" : "claimed",
+            workspaceId,
+            lease: result.lease,
+          });
+        }
+        sendJson(res, result.granted ? (result.renewed ? 200 : 201) : 409, result);
+        return;
+      }
+
+      if (method === "POST" && url.pathname === "/v1/hive/leases/renew") {
+        const body = await readJsonBody(req);
+        assertNoHostPathFields(body);
+        const { workspaceId } = parseSafeHttpWorkspaceAndRepo(body);
+        if (typeof body.leaseId !== "string" || !body.leaseId.trim()) {
+          throw httpError(400, "Field 'leaseId' is required.");
+        }
+        const leaseId = assertSafeRecordId(body.leaseId);
+        const agentId = parseStrictOptionalStringField(body.agentId, "agentId", 80);
+        if (!agentId) {
+          throw httpError(400, "Field 'agentId' is required.");
+        }
+        let ttlMs: number | undefined;
+        if (body.ttlMs !== undefined) {
+          if (
+            typeof body.ttlMs !== "number" ||
+            !Number.isInteger(body.ttlMs) ||
+            body.ttlMs < 30_000 ||
+            body.ttlMs > 7_200_000
+          ) {
+            throw httpError(400, "Field 'ttlMs' must be an integer between 30000 and 7200000.");
+          }
+          ttlMs = body.ttlMs;
+        }
+        const lease = await coordStore.renewLease({
+          workspaceId,
+          leaseId,
+          agentId,
+          ttlMs,
+          nowMs,
+        });
+        broadcastHiveEvent({
+          type: "hive_lease",
+          action: "renewed",
+          workspaceId,
+          lease,
+        });
+        sendJson(res, 200, { lease });
+        return;
+      }
+
+      if (method === "POST" && url.pathname === "/v1/hive/leases/release") {
+        const body = await readJsonBody(req);
+        assertNoHostPathFields(body);
+        const { workspaceId } = parseSafeHttpWorkspaceAndRepo(body);
+        if (typeof body.leaseId !== "string" || !body.leaseId.trim()) {
+          throw httpError(400, "Field 'leaseId' is required.");
+        }
+        const leaseId = assertSafeRecordId(body.leaseId);
+        const agentId = parseStrictOptionalStringField(body.agentId, "agentId", 80);
+        const force = parseStrictOptionalBoolField(body.force, "force", false);
+        const released = await coordStore.releaseLease({
+          workspaceId,
+          leaseId,
+          agentId,
+          force,
+          nowMs,
+        });
+        if (released.released) {
+          broadcastHiveEvent({
+            type: "hive_lease",
+            action: "released",
+            workspaceId,
+            leaseId,
+          });
+        }
+        sendJson(res, 200, released);
+        return;
+      }
+
+      if (method === "GET" && url.pathname === "/v1/hive/signals") {
+        const { workspaceId } = parseSafeHttpWorkspaceAndRepo({
+          workspaceId: url.searchParams.get("workspaceId"),
+          repoId: url.searchParams.get("repoId"),
+        });
+        const rawSince = url.searchParams.get("sinceSeq");
+        let sinceSeq = 0;
+        if (rawSince !== null) {
+          const parsed = Number(rawSince);
+          if (!Number.isInteger(parsed) || parsed < 0) {
+            throw httpError(400, "Query parameter 'sinceSeq' must be a non-negative integer.");
+          }
+          sinceSeq = parsed;
+        }
+        const maxTrustTier = parseStrictEnum(
+          url.searchParams.get("maxTrustTier") ?? undefined,
+          VALID_TRUST_TIERS,
+          "maxTrustTier",
+          "private",
+        );
+        const allowZeroDataRetention = parseStrictQueryBool(
+          url.searchParams.get("allowZeroDataRetention"),
+          "allowZeroDataRetention",
+          false,
+        );
+        const includeQuarantined = parseStrictQueryBool(
+          url.searchParams.get("includeQuarantined"),
+          "includeQuarantined",
+          false,
+        );
+        const rawFiles = url.searchParams.get("focusFiles");
+        const focusFiles = rawFiles
+          ? rawFiles
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined;
+        const rawLimit = url.searchParams.get("limit");
+        let limit = 25;
+        if (rawLimit !== null) {
+          const parsed = Number(rawLimit);
+          if (!Number.isInteger(parsed) || parsed < 1 || parsed > 100) {
+            throw httpError(400, "Query parameter 'limit' must be an integer between 1 and 100.");
+          }
+          limit = parsed;
+        }
+        const delta = coordStore.pollDelta({
+          workspaceId,
+          agentId: url.searchParams.get("agentId")?.trim() || undefined,
+          role: url.searchParams.get("role")?.trim() || undefined,
+          focusFiles,
+          sinceSeq,
+          maxTrustTier,
+          allowZeroDataRetention,
+          includeQuarantined,
+          limit,
+          nowMs,
+        });
+        sendJson(res, 200, delta);
+        return;
+      }
+
+      if (method === "POST" && url.pathname === "/v1/hive/signals") {
+        const body = await readJsonBody(req);
+        assertNoHostPathFields(body);
+        const { workspaceId } = parseSafeHttpWorkspaceAndRepo(body);
+        if (typeof body.kind !== "string" || !HIVE_SIGNAL_KINDS.has(body.kind as HiveSignalKind)) {
+          throw httpError(400, "Field 'kind' is required and must be a valid Hive signal kind.");
+        }
+        const fromAgentId = parseStrictOptionalStringField(body.fromAgentId, "fromAgentId", 80);
+        const summary = parseStrictOptionalStringField(body.summary, "summary", 600);
+        if (!fromAgentId || !summary) {
+          throw httpError(400, "Fields 'fromAgentId' and 'summary' must be non-empty strings.");
+        }
+        const origin = parseStrictEnum(body.origin, VALID_HIVE_ORIGINS, "origin", "agent");
+        const trustTier = parseStrictEnum(
+          body.trustTier,
+          VALID_TRUST_TIERS,
+          "trustTier",
+          "private",
+        );
+        const requireZeroDataRetention = parseStrictOptionalBoolField(
+          body.requireZeroDataRetention,
+          "requireZeroDataRetention",
+          false,
+        );
+        const fromModelFamily =
+          body.fromModelFamily !== undefined
+            ? parseStrictEnum(
+                body.fromModelFamily,
+                VALID_MODEL_FAMILIES,
+                "fromModelFamily",
+                "openai",
+              )
+            : undefined;
+        let ttlMs: number | undefined;
+        if (body.ttlMs !== undefined) {
+          if (
+            typeof body.ttlMs !== "number" ||
+            !Number.isInteger(body.ttlMs) ||
+            body.ttlMs < 60_000 ||
+            body.ttlMs > 604_800_000
+          ) {
+            throw httpError(400, "Field 'ttlMs' must be an integer between 60000 and 604800000.");
+          }
+          ttlMs = body.ttlMs;
+        }
+        const refRecordIdRaw = parseStrictOptionalStringField(body.refRecordId, "refRecordId", 96);
+        const refLeaseIdRaw = parseStrictOptionalStringField(body.refLeaseId, "refLeaseId", 96);
+        const emitted = await coordStore.emitSignal(
+          {
+            workspaceId,
+            kind: body.kind as HiveSignalKind,
+            origin,
+            fromAgentId,
+            fromRole: parseStrictOptionalStringField(body.fromRole, "fromRole", 64),
+            fromModelFamily,
+            runId: parseStrictOptionalStringField(body.runId, "runId", 80),
+            stageId: parseStrictOptionalStringField(body.stageId, "stageId", 80),
+            toAgentId: parseStrictOptionalStringField(body.toAgentId, "toAgentId", 80),
+            toRole: parseStrictOptionalStringField(body.toRole, "toRole", 64),
+            scopeFiles: parseStrictStringArrayField(body.scopeFiles, "scopeFiles", 32),
+            summary,
+            refRecordId: refRecordIdRaw ? assertSafeRecordId(refRecordIdRaw) : undefined,
+            refLeaseId: refLeaseIdRaw ? assertSafeRecordId(refLeaseIdRaw) : undefined,
+            idempotencyKey: parseStrictOptionalStringField(
+              body.idempotencyKey,
+              "idempotencyKey",
+              96,
+            ),
+            trustTier,
+            requireZeroDataRetention,
+            ttlMs,
+          },
+          nowMs,
+        );
+        if (!emitted.deduplicated) {
+          broadcastHiveEvent({
+            type: "hive_signal",
+            workspaceId,
+            signal: emitted.signal,
+          });
+        }
+        sendJson(res, emitted.deduplicated ? 200 : 201, emitted);
+        return;
+      }
+
+      if (method === "GET" && url.pathname === "/v1/hive/events") {
+        if (hiveSseSubscribers.size >= MAX_HIVE_SSE_SUBSCRIBERS) {
+          sendJson(res, 429, {
+            error: `Too many concurrent Hive SSE subscribers (limit ${MAX_HIVE_SSE_SUBSCRIBERS}).`,
+          });
+          return;
+        }
+        const { workspaceId } = parseSafeHttpWorkspaceAndRepo({
+          workspaceId: url.searchParams.get("workspaceId"),
+          repoId: url.searchParams.get("repoId"),
+        });
+        const maxTrustTier = parseStrictEnum(
+          url.searchParams.get("maxTrustTier") ?? undefined,
+          VALID_TRUST_TIERS,
+          "maxTrustTier",
+          "private",
+        );
+        const allowZeroDataRetention = parseStrictQueryBool(
+          url.searchParams.get("allowZeroDataRetention"),
+          "allowZeroDataRetention",
+          false,
+        );
+        const includeQuarantined = parseStrictQueryBool(
+          url.searchParams.get("includeQuarantined"),
+          "includeQuarantined",
+          false,
+        );
+        const headerLastId =
+          typeof req.headers["last-event-id"] === "string"
+            ? req.headers["last-event-id"].trim()
+            : null;
+        const rawSince = url.searchParams.get("sinceSeq") ?? headerLastId;
+        let sinceSeq = 0;
+        if (rawSince !== null && rawSince !== "") {
+          const parsed = Number(rawSince);
+          if (!Number.isInteger(parsed) || parsed < 0) {
+            throw httpError(400, "sinceSeq / Last-Event-ID must be a non-negative integer.");
+          }
+          sinceSeq = parsed;
+        }
+        const rawFiles = url.searchParams.get("focusFiles");
+        const focusFiles = sanitizeRelatedFiles(
+          rawFiles
+            ? rawFiles
+                .split(",")
+                .map((s) => s.trim())
+                .filter(Boolean)
+            : [],
+        );
+        const agentId = url.searchParams.get("agentId")?.trim() || undefined;
+        const role = url.searchParams.get("role")?.trim() || undefined;
+
+        res.writeHead(200, {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-cache, no-transform",
+          connection: "keep-alive",
+          "x-content-type-options": "nosniff",
+        });
+        res.write(`: connected workspace=${workspaceId}\n\n`);
+
+        const catchUp = coordStore.pollDelta({
+          workspaceId,
+          agentId,
+          role,
+          focusFiles,
+          sinceSeq,
+          maxTrustTier,
+          allowZeroDataRetention,
+          includeQuarantined,
+          limit: 50,
+          nowMs,
+        });
+        for (const sig of catchUp.signals) {
+          res.write(`id: ${sig.seq}\nevent: hive_signal\ndata: ${JSON.stringify(sig)}\n\n`);
+        }
+        res.write(
+          `event: hive_snapshot\ndata: ${JSON.stringify({
+            workspaceId,
+            cursor: catchUp.cursor,
+            latestSeq: catchUp.latestSeq,
+            activePeerLeases: catchUp.activePeerLeases,
+          })}\n\n`,
+        );
+
+        const sub: HiveSseSubscriber = {
+          res,
+          workspaceId,
+          agentId,
+          role,
+          focusFiles,
+          maxTrustTier,
+          allowZeroDataRetention,
+          includeQuarantined,
+        };
+        hiveSseSubscribers.add(sub);
+        ensureSseHeartbeat();
+        const cleanup = () => {
+          hiveSseSubscribers.delete(sub);
+          if (hiveSseSubscribers.size === 0 && hiveSseHeartbeat) {
+            clearInterval(hiveSseHeartbeat);
+            hiveSseHeartbeat = null;
+          }
+        };
+        req.once("close", cleanup);
+        res.once("close", cleanup);
         return;
       }
 
@@ -1939,6 +2684,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             "includeQuarantined",
             false,
           );
+          const diverse = parseStrictQueryBool(url.searchParams.get("diverse"), "diverse", true);
+          const enableGraphExpansion = parseStrictQueryBool(
+            url.searchParams.get("enableGraphExpansion"),
+            "enableGraphExpansion",
+            true,
+          );
           const rawLimit = url.searchParams.get("limit");
           let limit = 15;
           if (rawLimit !== null) {
@@ -1957,6 +2708,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             maxTrustTier,
             includeStale,
             includeQuarantined,
+            diverse,
+            enableGraphExpansion,
             limit,
             nowMs,
           });
@@ -1989,6 +2742,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           "includeQuarantined",
           false,
         );
+        const diverse = parseStrictOptionalBoolField(body.diverse, "diverse", true);
+        const enableGraphExpansion = parseStrictOptionalBoolField(
+          body.enableGraphExpansion,
+          "enableGraphExpansion",
+          true,
+        );
         let limit = 15;
         if (body.limit !== undefined) {
           if (
@@ -2010,6 +2769,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           maxTrustTier,
           includeStale,
           includeQuarantined,
+          diverse,
+          enableGraphExpansion,
           limit,
           nowMs,
         });
@@ -2333,9 +3094,35 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     accounts,
     authBroker,
     hiveStore,
+    coordStore,
+    trajectoryTracker,
+    persistAuthStateNow,
+    probePoolNow,
     async close() {
       if (closePromise) return closePromise;
+      closingGateway = true;
       closePromise = (async () => {
+        if (backgroundProbeTimer) {
+          clearInterval(backgroundProbeTimer);
+          backgroundProbeTimer = null;
+        }
+        if (authPersistTimer) {
+          clearTimeout(authPersistTimer);
+          authPersistTimer = null;
+        }
+        if (hiveSseHeartbeat) {
+          clearInterval(hiveSseHeartbeat);
+          hiveSseHeartbeat = null;
+        }
+        for (const sub of [...hiveSseSubscribers]) {
+          hiveSseSubscribers.delete(sub);
+          try {
+            if (!sub.res.writableEnded) sub.res.end();
+          } catch {
+            // Ignore write errors during shutdown.
+          }
+        }
+        await persistAuthStateNow();
         server.closeIdleConnections();
         await new Promise<void>((resolve, reject) => {
           server.close((err) => (err ? reject(err) : resolve()));

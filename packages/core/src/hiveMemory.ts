@@ -2,6 +2,13 @@ import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import {
+  type PrecomputedHiveFeatures,
+  detectHiveContradictions,
+  precomputeHiveFeatures,
+  rankHiveRecordsHybrid,
+  sanitizeEmbeddingVector,
+} from "./hiveRag.js";
 import type {
   HiveBlackboardKind,
   HiveMemoryKind,
@@ -553,51 +560,6 @@ function defaultScopeForKind(kind: HiveRecordKind): HiveScope {
   return HIVE_MEMORY_KINDS.has(kind as HiveMemoryKind) ? "memory" : "blackboard";
 }
 
-function computeFileOverlap(
-  focusFiles: string[],
-  recordFiles: string[],
-): {
-  exact: number;
-  dir: number;
-} {
-  if (focusFiles.length === 0 || recordFiles.length === 0) return { exact: 0, dir: 0 };
-  const recordBaseFiles = recordFiles.map(stripFileLineAnchor);
-  const recordSet = new Set(recordBaseFiles);
-  const recordDirs = new Set(
-    recordBaseFiles.map((f) => path.posix.dirname(f)).filter((d) => d !== "."),
-  );
-  let exact = 0;
-  let dir = 0;
-  for (const rawFocus of focusFiles) {
-    const f = stripFileLineAnchor(rawFocus);
-    if (recordSet.has(f)) {
-      exact += 1;
-    } else {
-      const d = path.posix.dirname(f);
-      if (d !== "." && recordDirs.has(d)) {
-        dir += 1;
-      }
-    }
-  }
-  return { exact, dir };
-}
-
-function kindPriorityMultiplier(kind: HiveRecordKind): number {
-  switch (kind) {
-    case "failed_attempt":
-    case "known_pitfall":
-    case "interface_contract":
-    case "architecture_invariant":
-      return 1.18;
-    case "build_test_quirk":
-    case "verified_pattern":
-    case "domain_rule":
-      return 1.1;
-    default:
-      return 1.0;
-  }
-}
-
 function isRecordExpired(record: HiveRecord, nowMs: number): boolean {
   if (record.status === "expired" || record.staleness === "expired") return true;
   if (!record.expiresAt) return false;
@@ -630,6 +592,14 @@ function trimWorkspaceRecords(records: HiveRecord[]): HiveRecord[] {
   ];
 }
 
+interface CachedWorkspaceIndex {
+  fileSig: string;
+  snapshot: HiveWorkspaceSnapshot;
+  featuresById: Map<string, PrecomputedHiveFeatures>;
+}
+
+const MAX_CACHED_WORKSPACES = 16;
+
 /**
  * Persistent, lock-protected, zero-dependency Hive Memory & Workspace Blackboard store.
  * Stores one atomic `0600` JSON snapshot per workspace under `$HEADRACE_HOME/state/hive/`.
@@ -638,6 +608,7 @@ export class HiveMemoryStore {
   readonly homeDir: string;
   readonly hiveDir: string;
   readonly locksDir: string;
+  private readonly readCache = new Map<string, CachedWorkspaceIndex>();
 
   constructor(headraceHomeOrStore?: string | HeadraceStore) {
     if (headraceHomeOrStore instanceof HeadraceStore) {
@@ -714,20 +685,34 @@ export class HiveMemoryStore {
               typeof r.summary === "string",
           ),
         )
-        .map((r) => ({
-          ...r,
-          repoId: typeof r.repoId === "string" && r.repoId ? r.repoId : safeId,
-          relatedFiles: Array.isArray(r.relatedFiles) ? sanitizeRelatedFiles(r.relatedFiles) : [],
-          tags: Array.isArray(r.tags) ? sanitizeTags(r.tags) : [],
-          trustTier:
-            typeof r.trustTier === "string" && Object.hasOwn(TRUST_TIER_RANK, r.trustTier)
-              ? r.trustTier
-              : "private",
-          provenance:
-            r.provenance && typeof r.provenance === "object" && !Array.isArray(r.provenance)
-              ? r.provenance
-              : { origin: "agent" },
-        })),
+        .map((r) => {
+          const cleanLinks = Array.isArray(r.linkedRecordIds)
+            ? r.linkedRecordIds
+                .filter(
+                  (id): id is string => typeof id === "string" && SAFE_RECORD_ID_REGEX.test(id),
+                )
+                .slice(0, 16)
+            : undefined;
+          const cleanEmbedding = sanitizeEmbeddingVector(r.embedding);
+          return {
+            ...r,
+            repoId: typeof r.repoId === "string" && r.repoId ? r.repoId : safeId,
+            relatedFiles: Array.isArray(r.relatedFiles) ? sanitizeRelatedFiles(r.relatedFiles) : [],
+            tags: Array.isArray(r.tags) ? sanitizeTags(r.tags) : [],
+            ...(cleanLinks && cleanLinks.length > 0
+              ? { linkedRecordIds: cleanLinks }
+              : { linkedRecordIds: undefined }),
+            ...(cleanEmbedding ? { embedding: cleanEmbedding } : { embedding: undefined }),
+            trustTier:
+              typeof r.trustTier === "string" && Object.hasOwn(TRUST_TIER_RANK, r.trustTier)
+                ? r.trustTier
+                : "private",
+            provenance:
+              r.provenance && typeof r.provenance === "object" && !Array.isArray(r.provenance)
+                ? r.provenance
+                : { origin: "agent" },
+          };
+        }),
     };
   }
 
@@ -756,6 +741,45 @@ export class HiveMemoryStore {
     return ids;
   }
 
+  private loadCachedWorkspaceForRead(safeId: string): CachedWorkspaceIndex {
+    this.assertSafeAncestors();
+    const filePath = this.workspacePath(safeId);
+    assertNotSymlink(filePath);
+    let fileSig = "missing";
+    try {
+      const st = fs.lstatSync(filePath);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        throw new Error(`Refusing to read non-regular hive file: ${filePath}`);
+      }
+      fileSig = `${st.dev}:${st.ino}:${st.mtimeMs}:${st.size}`;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw err;
+      }
+    }
+
+    const cached = this.readCache.get(safeId);
+    if (cached && cached.fileSig === fileSig) {
+      // Refresh LRU position.
+      this.readCache.delete(safeId);
+      this.readCache.set(safeId, cached);
+      return cached;
+    }
+
+    const snapshot = this.loadWorkspace(safeId);
+    const featuresById = new Map<string, PrecomputedHiveFeatures>();
+    for (const r of snapshot.records) {
+      featuresById.set(r.id, precomputeHiveFeatures(r, tokenizeForHive, stripFileLineAnchor));
+    }
+    const entry: CachedWorkspaceIndex = { fileSig, snapshot, featuresById };
+    this.readCache.set(safeId, entry);
+    if (this.readCache.size > MAX_CACHED_WORKSPACES) {
+      const oldest = this.readCache.keys().next().value;
+      if (oldest !== undefined) this.readCache.delete(oldest);
+    }
+    return entry;
+  }
+
   async withWorkspaceWrite<T>(
     workspaceId: string,
     fn: (snapshot: HiveWorkspaceSnapshot) => Promise<T> | T,
@@ -772,6 +796,7 @@ export class HiveMemoryStore {
         snapshot.records = trimWorkspaceRecords(snapshot.records);
         snapshot.updatedAt = new Date(nowMs).toISOString();
         writeJsonAtomic(this.workspacePath(safeId), snapshot);
+        this.readCache.delete(safeId);
         return result;
       },
       { timeoutMs: 10_000 },
@@ -829,6 +854,19 @@ export class HiveMemoryStore {
       SAFE_COMMIT_SHA_REGEX.test(input.provenance.commitSha.trim())
         ? input.provenance.commitSha.trim().toLowerCase()
         : undefined;
+
+    const linkedRecordIds: string[] = [];
+    if (!isSandboxOrigin && Array.isArray(input.linkedRecordIds)) {
+      for (const rawLink of input.linkedRecordIds) {
+        if (typeof rawLink !== "string" || !rawLink.trim()) continue;
+        const safeLink = assertSafeRecordId(rawLink);
+        if (!linkedRecordIds.includes(safeLink)) {
+          linkedRecordIds.push(safeLink);
+        }
+        if (linkedRecordIds.length >= 16) break;
+      }
+    }
+    const embedding = sanitizeEmbeddingVector(input.embedding);
 
     const contentHash = computeHiveContentHash({
       kind: input.kind,
@@ -945,6 +983,16 @@ export class HiveMemoryStore {
           );
           const mergedTags = new Set([...existing.tags, ...tags]);
           existing.tags = [...mergedTags].sort().slice(0, MAX_TAGS);
+          if (linkedRecordIds.length > 0) {
+            existing.linkedRecordIds = [
+              ...new Set([...(existing.linkedRecordIds ?? []), ...linkedRecordIds]),
+            ]
+              .filter((id) => id !== existing.id)
+              .slice(0, 16);
+          }
+          if (embedding && !existing.embedding) {
+            existing.embedding = embedding;
+          }
           if (upgradedVerification) {
             // Never elevate unreviewed `details` planted on a prior unverified record to "verified".
             existing.details = details;
@@ -1001,6 +1049,10 @@ export class HiveMemoryStore {
           confirmations: 1,
           supersedesId: validatedSupersedes[0],
           ...(validatedSupersedes.length > 0 ? { supersedesIds: validatedSupersedes } : {}),
+          ...(linkedRecordIds.length > 0
+            ? { linkedRecordIds: linkedRecordIds.filter((id) => id !== newId) }
+            : {}),
+          ...(embedding ? { embedding } : {}),
           createdAt: nowIso,
           updatedAt: nowIso,
           expiresAt: ttlMs ? new Date(nowMs + ttlMs).toISOString() : undefined,
@@ -1425,9 +1477,10 @@ export class HiveMemoryStore {
   }
 
   /**
-   * Code-aware BM25 + freshness + verification + focus-file search enforcing the
-   * trust-tier lattice (`maxTrustTier`, default `"private"`) and excluding quarantined
-   * sandbox writes unless explicitly requested.
+   * Hybrid Reciprocal Rank Fusion (RRF) search combining code-aware BM25,
+   * zero-dependency character n-gram similarity, optional dense embeddings,
+   * focus-file overlap, 1-hop knowledge graph expansion, and MMR diversity
+   * while strictly enforcing trust-tier, ZDR, quarantine, and adversarial filters.
    */
   query(options: HiveQueryOptions): HiveSearchHit[] {
     const safeWorkspaceId = assertSafeWorkspaceId(options.workspaceId);
@@ -1441,9 +1494,11 @@ export class HiveMemoryStore {
     const kindSet = options.kinds && options.kinds.length > 0 ? new Set(options.kinds) : null;
     const focusFiles = sanitizeRelatedFiles(options.focusFiles);
 
-    const snapshot = this.loadWorkspace(safeWorkspaceId);
+    const cached = this.loadCachedWorkspaceForRead(safeWorkspaceId);
     const eligible: HiveRecord[] = [];
-    for (const r of snapshot.records) {
+    const features: PrecomputedHiveFeatures[] = [];
+
+    for (const r of cached.snapshot.records) {
       const expired = isRecordExpired(r, nowMs);
       if (!includeInactive && (r.status !== "active" || expired)) continue;
       if (scope !== "all" && r.scope !== scope) continue;
@@ -1453,111 +1508,44 @@ export class HiveMemoryStore {
       if (!includeStale && r.staleness === "potentially_stale") continue;
       if (options.runId && r.provenance.runId !== options.runId) continue;
       if (options.filter && !options.filter(r)) continue;
-      eligible.push(options.transformRecord ? options.transformRecord(r) : r);
+
+      if (options.transformRecord) {
+        // Always compute fresh features on transformed records (e.g., sandbox account scrubber)
+        // so pre-scrubbed tokens/ngrams never leak into ranking or IDF.
+        const projected = options.transformRecord(r);
+        eligible.push(projected);
+        features.push(precomputeHiveFeatures(projected, tokenizeForHive, stripFileLineAnchor));
+      } else {
+        eligible.push(r);
+        features.push(
+          cached.featuresById.get(r.id) ??
+            precomputeHiveFeatures(r, tokenizeForHive, stripFileLineAnchor),
+        );
+      }
     }
 
     if (eligible.length === 0) return [];
 
-    const queryTerms = [
-      ...new Set(tokenizeForHive((options.query ?? "").slice(0, MAX_QUERY_CHARS))),
-    ].slice(0, MAX_QUERY_TERMS);
+    const queryText = (options.query ?? "").slice(0, MAX_QUERY_CHARS);
+    const queryTerms = [...new Set(tokenizeForHive(queryText))].slice(0, MAX_QUERY_TERMS);
 
-    // Build weighted token frequency maps per document for Okapi BM25.
-    const docTermFreqs: Array<Map<string, number>> = [];
-    const docLengths: number[] = [];
-    const docFreq = new Map<string, number>();
-
-    for (const r of eligible) {
-      const tf = new Map<string, number>();
-      const addWeighted = (tokens: string[], weight: number) => {
-        for (const t of tokens) {
-          tf.set(t, (tf.get(t) ?? 0) + weight);
-        }
-      };
-      addWeighted(tokenizeForHive(r.title), 3);
-      addWeighted(tokenizeForHive(`${r.relatedFiles.join(" ")} ${r.tags.join(" ")}`), 2);
-      addWeighted(tokenizeForHive(`${r.summary} ${r.details ?? ""}`), 1);
-
-      let totalLen = 0;
-      for (const [term, count] of tf.entries()) {
-        totalLen += count;
-        docFreq.set(term, (docFreq.get(term) ?? 0) + 1);
-      }
-      docTermFreqs.push(tf);
-      docLengths.push(Math.max(1, totalLen));
-    }
-
-    const avgDocLen =
-      docLengths.reduce((sum, len) => sum + len, 0) / Math.max(1, docLengths.length);
-    const totalDocs = eligible.length;
-    const k1 = 1.2;
-    const b = 0.75;
-
-    const hits: HiveSearchHit[] = [];
-    for (let i = 0; i < eligible.length; i += 1) {
-      const record = eligible[i];
-      const tf = docTermFreqs[i];
-      const docLen = docLengths[i] ?? 1;
-      if (!record || !tf) continue;
-
-      let bm25 = 0;
-      const matchedTerms: string[] = [];
-      for (const term of queryTerms) {
-        const f = tf.get(term) ?? 0;
-        if (f <= 0) continue;
-        matchedTerms.push(term);
-        const df = docFreq.get(term) ?? 0;
-        const idf = Math.log(1 + (totalDocs - df + 0.5) / (df + 0.5));
-        bm25 += idf * ((f * (k1 + 1)) / (f + k1 * (1 - b + b * (docLen / avgDocLen))));
-      }
-
-      const overlap = computeFileOverlap(focusFiles, record.relatedFiles);
-      const fileBoost = overlap.exact * 1.2 + overlap.dir * 0.45;
-
-      // When a non-empty query was supplied, skip records that match neither query terms nor focus files.
-      if (queryTerms.length > 0 && bm25 <= 0 && fileBoost <= 0) {
-        continue;
-      }
-
-      const ageMs = Math.max(0, nowMs - Date.parse(record.updatedAt));
-      const ageDays = ageMs / DAY_MS;
-      const halfLifeDays = record.scope === "memory" ? 90 : 14;
-      const recencyMult = 0.65 + 0.35 * Math.exp((-Math.LN2 * ageDays) / halfLifeDays);
-
-      const verMult =
-        record.verificationStatus === "verified"
-          ? 1.25
-          : record.verificationStatus === "quarantined"
-            ? 0.2
-            : 1.0;
-      const staleMult = record.staleness === "potentially_stale" ? 0.45 : 1.0;
-      const confirmMult = 1 + Math.min(0.3, Math.max(0, record.confirmations - 1) * 0.08);
-      const kindMult = kindPriorityMultiplier(record.kind);
-
-      const baseScore = queryTerms.length > 0 ? bm25 + fileBoost : 1.0 + fileBoost;
-      const score = Number(
-        (baseScore * recencyMult * verMult * staleMult * confirmMult * kindMult).toFixed(4),
-      );
-
-      hits.push({
-        record,
-        score,
-        matchedTerms,
-        fileOverlapCount: overlap.exact + overlap.dir,
-      });
-    }
-
-    hits.sort((a, b) => {
-      if (b.score !== a.score) return b.score - a.score;
-      return Date.parse(b.record.updatedAt) - Date.parse(a.record.updatedAt);
+    return rankHiveRecordsHybrid(eligible, features, {
+      queryText,
+      queryTerms,
+      queryEmbedding: options.queryEmbedding,
+      focusFiles,
+      limit,
+      nowMs,
+      diverse: options.diverse !== false,
+      mmrLambda: options.mmrLambda ?? 0.72,
+      enableGraphExpansion: options.enableGraphExpansion !== false,
+      stripLineAnchor: stripFileLineAnchor,
     });
-
-    return hits.slice(0, limit);
   }
 
   summarize(workspaceId: string, nowMs = Date.now()): HiveWorkspaceSummary {
     const safeWorkspaceId = assertSafeWorkspaceId(workspaceId);
-    const snapshot = this.loadWorkspace(safeWorkspaceId);
+    const snapshot = this.loadCachedWorkspaceForRead(safeWorkspaceId).snapshot;
     const byKind = new Map<string, number>();
 
     let activeBlackboardCount = 0;
@@ -1596,6 +1584,13 @@ export class HiveMemoryStore {
       byKindObj[k] = v;
     }
 
+    const contradictions = detectHiveContradictions(
+      snapshot.records,
+      tokenizeForHive,
+      stripFileLineAnchor,
+      nowMs,
+    );
+
     return {
       workspaceId: safeWorkspaceId,
       updatedAt: snapshot.records.length > 0 ? snapshot.updatedAt : null,
@@ -1609,6 +1604,8 @@ export class HiveMemoryStore {
       supersededCount,
       rejectedCount,
       expiredCount,
+      potentialContradictionCount: contradictions.length,
+      ...(contradictions.length > 0 ? { contradictions } : {}),
       byKind: { ...byKindObj },
     };
   }

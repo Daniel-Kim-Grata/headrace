@@ -221,14 +221,17 @@ export function renderDashboardHtml(): string {
       <h1>Headrace</h1>
       <span>Zero-Spillover AI Subscription Router, Auto-Composer &amp; Hive Memory</span>
     </div>
-    <div class="pill" id="endpoint-pill">v${HEADRACE_VERSION} · OpenAI + Anthropic SSE · MCP /mcp · Hive /v1/hive</div>
+    <div class="pill" id="endpoint-pill">v${HEADRACE_VERSION} · OpenAI + Anthropic SSE · MCP /mcp · Hive SSE /v1/hive/events</div>
   </header>
 
   <main>
     <div class="banner" id="auth-banner"></div>
 
     <section class="card">
-      <h2>Reservoir Pool &amp; Reset-Window Urgency</h2>
+      <div class="dag-head" style="margin-bottom:12px;">
+        <h2 style="margin:0;">Reservoir Pool, Burn Trajectories &amp; Auth Health</h2>
+        <button class="secondary small" id="probe-pool-btn">Probe Auth &amp; Quota</button>
+      </div>
       <div class="kpis" id="kpis"></div>
       <div style="height:14px"></div>
       <div class="pool-list" id="pool-list"></div>
@@ -334,6 +337,7 @@ export function renderDashboardHtml(): string {
       </details>
 
       <div class="hive-summary" id="hive-summary"></div>
+      <div id="hive-coord-panel" style="margin-bottom:14px;"></div>
       <div id="hive-output"></div>
       <div class="out" id="hive-action-out" style="display:none; margin-top:12px;"></div>
     </section>
@@ -443,7 +447,12 @@ export function renderDashboardHtml(): string {
         const mid1 = el("div");
         if (weekly) {
           const pct = Math.round(weekly.remainingFraction * 100);
-          mid1.append(el("div", "acc-sub", "Weekly: " + pct + "% left · resets " + fmtHours(weekly.timeToResetMs) + " (" + weekly.paceRatio.toFixed(2) + "x)"));
+          const trajNote = weekly.trajectoryState === "will_spillover" && weekly.projectedRemainingAtReset !== undefined
+            ? " · proj " + Math.round(weekly.projectedRemainingAtReset * 100) + "% spillover"
+            : weekly.trajectoryState === "will_exhaust_early" && weekly.projectedExhaustionHours !== null && weekly.projectedExhaustionHours !== undefined
+              ? " · burns out ~" + Number(weekly.projectedExhaustionHours).toFixed(1) + "h"
+              : "";
+          mid1.append(el("div", "acc-sub", "Weekly: " + pct + "% left · resets " + fmtHours(weekly.timeToResetMs) + " (" + weekly.paceRatio.toFixed(2) + "x)" + trajNote));
           const track = el("div", "bar-track");
           const fill = el("div", "bar-fill " + (weekly.riskLevel === "critical" || weekly.riskLevel === "high" ? "critical" : weekly.riskLevel));
           fill.style.width = pct + "%";
@@ -467,10 +476,25 @@ export function renderDashboardHtml(): string {
         }
 
         const right = el("div");
+        right.style.display = "flex";
+        right.style.flexDirection = "column";
+        right.style.gap = "4px";
+        right.style.alignItems = "flex-end";
         const stateCls = item.account.health === "healthy"
           ? (weekly && (weekly.riskLevel === "critical" || weekly.riskLevel === "high") ? "critical" : "healthy")
           : "throttled";
         right.append(el("span", "badge " + stateCls, item.account.health));
+        const diag = Array.isArray(data.authDiagnostics)
+          ? data.authDiagnostics.find(d => d.accountId === item.account.id)
+          : null;
+        if (diag && diag.needsProactiveRefresh) {
+          right.append(el("span", "badge critical", "refresh-due"));
+        } else if (diag && diag.circuitHalfOpen) {
+          right.append(el("span", "badge critical", "half-open"));
+        } else if (weekly && weekly.trajectoryState && weekly.trajectoryState !== "idle") {
+          const tCls = weekly.trajectoryState === "will_spillover" ? "critical" : weekly.trajectoryState === "will_exhaust_early" ? "throttled" : "family";
+          right.append(el("span", "badge " + tCls, weekly.trajectoryState));
+        }
 
         row.append(left, mid1, mid2, right);
         list.append(row);
@@ -612,7 +636,14 @@ export function renderDashboardHtml(): string {
           el("span", "badge " + (s.quarantinedCount > 0 ? "critical" : "family"), "quarantined: " + s.quarantinedCount),
           el("span", "badge " + (s.potentiallyStaleCount > 0 ? "critical" : "family"), "stale: " + s.potentiallyStaleCount)
         );
+        if (s.potentialContradictionCount > 0) {
+          summaryEl.append(
+            el("span", "badge throttled", "contradictions: " + s.potentialContradictionCount)
+          );
+        }
       }
+
+      void loadHiveCoordination(workspaceId, maxTrustTier, includeQuarantined);
 
       if (!data.hits || data.hits.length === 0) {
         out.append(el("div", "acc-sub", "No active Hive records found in '" + workspaceId + "'. Post a finding above or run 'headrace hive post'."));
@@ -790,6 +821,89 @@ export function renderDashboardHtml(): string {
       showHiveAction(res.data.resumePrompt);
     }
 
+    async function loadHiveCoordination(workspaceId, maxTrustTier, includeQuarantined) {
+      const panel = document.getElementById("hive-coord-panel");
+      const qs = new URLSearchParams({
+        workspaceId,
+        maxTrustTier: maxTrustTier || "private",
+        includeQuarantined: includeQuarantined ? "true" : "false",
+        limit: "8",
+      });
+      const res = await fetchJsonSafe("/v1/hive/signals?" + qs.toString());
+      panel.replaceChildren();
+      if (!res.ok) return;
+      const data = res.data;
+      const leases = Array.isArray(data.activePeerLeases) ? data.activePeerLeases : [];
+      const signals = Array.isArray(data.signals) ? data.signals : [];
+      if (leases.length === 0 && signals.length === 0) return;
+
+      const box = el("div", "dag-node");
+      const head = el("div", "dag-head");
+      head.append(
+        el("strong", "", "Live Cross-Agent Coordination (Leases & Delta Bus)"),
+        el("span", "badge family", leases.length + " active leases · seq#" + (data.latestSeq || 0))
+      );
+      box.append(head);
+
+      for (const l of leases.slice(0, 5)) {
+        const row = el("div", "dag-meta");
+        row.style.display = "flex";
+        row.style.justifyContent = "space-between";
+        row.style.alignItems = "center";
+        row.style.gap = "8px";
+        row.append(
+          el("span", "", "[lease:" + l.mode + "] " + l.agentId + " -> " + (l.scopePaths || []).join(", ") + " (" + l.intent + ")")
+        );
+        const relBtn = el("button", "danger small", "Release");
+        relBtn.addEventListener("click", () => {
+          void releaseHiveLease(workspaceId, l.leaseId);
+        });
+        row.append(relBtn);
+        box.append(row);
+      }
+
+      for (const sig of signals.slice(-5).reverse()) {
+        const files = sig.scopeFiles && sig.scopeFiles.length ? " [" + sig.scopeFiles.join(", ") + "]" : "";
+        box.append(
+          el("div", "dag-meta", "[sig#" + sig.seq + ":" + sig.kind + "] " + sig.fromAgentId + files + ": " + sig.summary)
+        );
+      }
+      panel.append(box);
+    }
+
+    async function releaseHiveLease(workspaceId, leaseId) {
+      const res = await fetchJsonSafe("/v1/hive/leases/release", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ workspaceId, leaseId, force: true }),
+      });
+      if (!res.ok) {
+        showHiveAction("Release lease error: " + res.error);
+        return;
+      }
+      showHiveAction("Released lease " + leaseId);
+      await runHiveQuery();
+    }
+
+    async function runPoolProbe() {
+      const btn = document.getElementById("probe-pool-btn");
+      btn.disabled = true;
+      btn.textContent = "Probing...";
+      const res = await fetchJsonSafe("/api/auth/probe", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      btn.disabled = false;
+      btn.textContent = "Probe Auth & Quota";
+      if (!res.ok) {
+        showAuthBanner("Pool probe failed: " + res.error);
+        return;
+      }
+      await loadPool();
+    }
+
+    document.getElementById("probe-pool-btn").addEventListener("click", () => { void runPoolProbe(); });
     document.getElementById("route-btn").addEventListener("click", () => { void runRoute(); });
     document.getElementById("compose-btn").addEventListener("click", () => { void runCompose(); });
     document.getElementById("hive-search-btn").addEventListener("click", () => { void runHiveQuery(); });

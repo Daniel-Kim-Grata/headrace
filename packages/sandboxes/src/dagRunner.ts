@@ -13,10 +13,14 @@ import {
   type EmpiricalObservation,
   type HandoffCapsule,
   type HeadraceStore,
+  HiveCoordinationStore,
   HiveMemoryStore,
+  type HiveScopeLease,
   type HiveSearchHit,
+  type HiveSignal,
   type ModelFamily,
   type PersistedDagRun,
+  QuotaTrajectoryTracker,
   RequestPacer,
   UNAVAILABLE_HEALTH_STATES,
   VaultLockTimeoutError,
@@ -85,6 +89,10 @@ export interface ExecuteDagOptions {
   cwd?: string;
   /** Optional HiveMemoryStore for ContextCompiler retrieval and automatic blackboard capture. */
   hiveStore?: HiveMemoryStore;
+  /** Optional HiveCoordinationStore for turn-boundary peer deltas and stage lifecycle signals. */
+  coordinationStore?: HiveCoordinationStore;
+  /** Optional QuotaTrajectoryTracker for burn-velocity-aware dynamic replanning. */
+  trajectoryTracker?: QuotaTrajectoryTracker;
   /** Override per-stage ContextCompiler token budget. */
   contextTokenBudget?: number;
   /** Automatically post stage completions and `failed_attempt` diagnostics to Hive Blackboard (default true when hiveStore/workspaceId is active). */
@@ -168,8 +176,15 @@ export async function executeComposedPlan(
   const hiveStore =
     options.hiveStore ??
     (options.store && resolvedWorkspaceId ? new HiveMemoryStore(options.store) : undefined);
+  const coordinationStore =
+    options.coordinationStore ??
+    (options.store && resolvedWorkspaceId ? new HiveCoordinationStore(options.store) : undefined);
+  const trajectoryTracker = options.trajectoryTracker ?? new QuotaTrajectoryTracker();
+  const customModels = options.store?.loadCustomModels() ?? {};
+  trajectoryTracker.recordPool(options.accounts, nowFn());
   const captureToBlackboard = options.captureToBlackboard !== false && Boolean(hiveStore);
   const captureHandoffOnFailure = options.captureHandoffOnFailure !== false && Boolean(hiveStore);
+  let coordSignalCursor = 0;
 
   let currentPlan = initialPlan;
   let observations = [...(options.observations ?? options.store?.loadObservations() ?? [])];
@@ -214,7 +229,7 @@ export async function executeComposedPlan(
       effectiveTrustTier === "regulated";
     if (captureToBlackboard && !hivePersistFailed) {
       try {
-        await hiveStore.post(
+        const failedPost = await hiveStore.post(
           {
             workspaceId: resolvedWorkspaceId,
             scope: "blackboard",
@@ -236,6 +251,26 @@ export async function executeComposedPlan(
           },
           params.atMs,
         );
+        if (coordinationStore) {
+          await coordinationStore.emitSignal(
+            {
+              workspaceId: resolvedWorkspaceId,
+              kind: "blocker",
+              origin: "dag",
+              fromAgentId: `dag:${runId}:${params.node.id}`,
+              fromRole: params.node.taskClass,
+              fromModelFamily: params.modelId ? lookupModelSpec(params.modelId).family : undefined,
+              runId,
+              stageId: params.node.id,
+              refRecordId: failedPost.record.id,
+              idempotencyKey: `${runId}:${params.node.id}:failed`,
+              trustTier: effectiveTrustTier,
+              requireZeroDataRetention: planRequireZdr,
+              summary: `Stage '${params.node.id}' blocked: ${redactPotentialSecrets(params.error).slice(0, 220)}`,
+            },
+            params.atMs,
+          );
+        }
       } catch {
         hivePersistFailed = true;
       }
@@ -371,6 +406,10 @@ export async function executeComposedPlan(
             currentPlan = replanRemainingNodes(planForReplan, completedIds, options.accounts, {
               nowMs: tickNow,
               observations,
+              customModelCatalog: customModels.models,
+              customBenchmarkPriors: customModels.benchmarkPriors,
+              workspaceId: resolvedWorkspaceId,
+              trajectories: trajectoryTracker.forecastPool(options.accounts, tickNow),
               providerHealthMultipliers: authBroker.getProviderHealthMultipliers(tickNow),
               excludeAccountIdsByStage: { [nodeId]: excludedAccountIds },
             });
@@ -455,6 +494,30 @@ export async function executeComposedPlan(
             }
           }
 
+          let peerLeases: HiveScopeLease[] | undefined;
+          let unreadSignals: HiveSignal[] | undefined;
+          let nextCoordCursor = coordSignalCursor;
+          if (coordinationStore && resolvedWorkspaceId && !liveNode.crossFamilyReviewOf) {
+            try {
+              const delta = coordinationStore.pollDelta({
+                workspaceId: resolvedWorkspaceId,
+                agentId: `dag:${runId}:${liveNode.id}`,
+                role: liveNode.taskClass,
+                sinceSeq: coordSignalCursor,
+                maxTrustTier: effectiveTrustTier,
+                allowZeroDataRetention: allowZdrHiveRecords,
+                includeQuarantined: false,
+                limit: 8,
+                nowMs: tickNow,
+              });
+              peerLeases = delta.activePeerLeases;
+              unreadSignals = delta.signals;
+              nextCoordCursor = delta.cursor;
+            } catch {
+              // Best-effort peer coordination delta; never block stage dispatch.
+            }
+          }
+
           const compiled = compileStageContext({
             goal: currentPlan.goal,
             runId,
@@ -477,6 +540,8 @@ export async function executeComposedPlan(
               };
             }),
             hiveHits,
+            peerLeases,
+            unreadSignals,
             reviewedAuthorFamily,
             reviewedAuthorAccountId,
             tokenBudget: options.contextTokenBudget,
@@ -500,6 +565,7 @@ export async function executeComposedPlan(
           let result: AdapterExecutionResult | null = null;
           let abortedDuringPacing = false;
           let skippedAfterWake = false;
+          let dispatchStartedMs = 0;
 
           try {
             let pacingFailed = false;
@@ -524,6 +590,7 @@ export async function executeComposedPlan(
                 lastError = `Account '${account.id}' became unavailable while waiting for pacing slot.`;
               } else {
                 dispatchAttempts += 1;
+                dispatchStartedMs = wakeNow;
                 try {
                   result = await options.adapters.complete(
                     account,
@@ -577,7 +644,15 @@ export async function executeComposedPlan(
           const completedNow = nowFn();
 
           if (result.ok) {
+            coordSignalCursor = Math.max(coordSignalCursor, nextCoordCursor);
             authBroker.recordSuccess(account, completedNow);
+            if (result.response.updatedQuota) {
+              trajectoryTracker.recordSnapshot(
+                account.id,
+                result.response.updatedQuota,
+                completedNow,
+              );
+            }
             if (options.store) {
               try {
                 options.store.appendLedgerEntry(
@@ -598,12 +673,20 @@ export async function executeComposedPlan(
               ? await options.verifyStage(liveNode, result.response.content)
               : true;
             const obsNowIso = new Date(completedNow).toISOString();
+            const stageLatencyMs =
+              dispatchStartedMs > 0 ? Math.max(1, completedNow - dispatchStartedMs) : undefined;
+            const obsExtra = {
+              ...(resolvedWorkspaceId ? { workspaceId: resolvedWorkspaceId } : {}),
+              ...(stageLatencyMs !== undefined ? { latencyMs: stageLatencyMs } : {}),
+              tokensUsed: result.response.usage.totalTokens,
+            };
             observations = recordEmpiricalOutcome(
               observations,
               selected.modelId,
               liveNode.taskClass,
               verified,
               obsNowIso,
+              obsExtra,
             );
             if (options.store && !observationsPersistFailed) {
               // Merge into fresh on-disk observations under lock so concurrent DAG runs
@@ -619,6 +702,7 @@ export async function executeComposedPlan(
                     liveNode.taskClass,
                     verified,
                     obsNowIso,
+                    obsExtra,
                   );
                   storeRef.saveObservations(merged);
                   observations = merged;
@@ -687,7 +771,7 @@ export async function executeComposedPlan(
               try {
                 const recordKind =
                   liveNode.taskClass === "architecture_planning" ? "interface_contract" : "fact";
-                await hiveStore.post(
+                const posted = await hiveStore.post(
                   {
                     workspaceId: resolvedWorkspaceId,
                     scope: "blackboard",
@@ -709,6 +793,29 @@ export async function executeComposedPlan(
                   },
                   completedNow,
                 );
+                if (coordinationStore) {
+                  await coordinationStore.emitSignal(
+                    {
+                      workspaceId: resolvedWorkspaceId,
+                      kind:
+                        liveNode.taskClass === "architecture_planning"
+                          ? "contract_ready"
+                          : "verification_result",
+                      origin: "dag",
+                      fromAgentId: `dag:${runId}:${liveNode.id}`,
+                      fromRole: liveNode.taskClass,
+                      fromModelFamily: lookupModelSpec(selected.modelId).family,
+                      runId,
+                      stageId: liveNode.id,
+                      refRecordId: posted.record.id,
+                      idempotencyKey: `${runId}:${liveNode.id}:completed`,
+                      trustTier: effectiveTrustTier,
+                      requireZeroDataRetention: stageZdrTainted,
+                      summary: `Stage '${liveNode.id}' (${liveNode.title}) completed (${selected.modelId}).`,
+                    },
+                    completedNow,
+                  );
+                }
               } catch {
                 hivePersistFailed = true;
               }
@@ -760,6 +867,10 @@ export async function executeComposedPlan(
           currentPlan = replanRemainingNodes(planForErrorReplan, completedIds, options.accounts, {
             nowMs: completedNow,
             observations,
+            customModelCatalog: customModels.models,
+            customBenchmarkPriors: customModels.benchmarkPriors,
+            workspaceId: resolvedWorkspaceId,
+            trajectories: trajectoryTracker.forecastPool(options.accounts, completedNow),
             providerHealthMultipliers: authBroker.getProviderHealthMultipliers(completedNow),
             excludeAccountIdsByStage: { [nodeId]: excludedAccountIds },
           });

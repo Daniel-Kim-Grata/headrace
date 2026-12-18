@@ -100,7 +100,12 @@ export interface AccountRecord {
   /** Last observed quota telemetry. */
   quota: QuotaSnapshot;
   /** Optional token TTL metadata for proactive pre-expiry refresh. */
+  tokenIssuedAt?: string;
   tokenExpiresAt?: string;
+  /** Last zero-burn probe timestamp (ISO-8601). */
+  lastProbedAt?: string;
+  /** Last successful proactive/reactive auth refresh timestamp (ISO-8601). */
+  lastRefreshedAt?: string;
   /** Last human-readable health note or error summary. */
   lastHealthMessage?: string;
 }
@@ -155,6 +160,91 @@ export interface RoutingRequest {
   requireZeroDataRetention?: boolean;
 }
 
+export type WindowTrajectoryState =
+  | "will_spillover"
+  | "on_pace"
+  | "will_exhaust_early"
+  | "exhausted"
+  | "idle";
+
+export interface QuotaTrajectorySample {
+  timestampMs: number;
+  remainingFraction: number;
+  resetsAt: string;
+}
+
+export interface WindowTrajectoryForecast {
+  kind: QuotaWindowKind;
+  sampleCount: number;
+  /** Observed burn velocity as fraction of window per hour (in [0, 1]). */
+  burnRateFractionPerHour: number;
+  /** Forecasted remaining fraction at window reset if current burn continues. */
+  projectedRemainingAtReset: number;
+  /** Forecasted time until 0% remaining at current burn rate, or null if idle/non-burning. */
+  projectedExhaustionMs: number | null;
+  trajectoryState: WindowTrajectoryState;
+}
+
+export interface AccountTrajectoryForecast {
+  accountId: string;
+  capturedAt: string;
+  windows: Partial<Record<QuotaWindowKind, WindowTrajectoryForecast>>;
+}
+
+export interface PersistedAccountAuthState {
+  health: AccountHealthState;
+  reliabilityScore: number;
+  cooldownUntil?: string;
+  lastHealthMessage?: string;
+  unsupportedModels?: string[];
+  tokenIssuedAt?: string;
+  tokenExpiresAt?: string;
+  lastProbedAt?: string;
+  lastRefreshedAt?: string;
+  quota?: QuotaSnapshot;
+  consecutiveFailures: number;
+  consecutiveSuccesses: number;
+  circuitHalfOpen: boolean;
+  lastErrorAt?: number;
+}
+
+export interface PersistedProviderOutageEvent {
+  accountId: string;
+  atMs: number;
+}
+
+export interface PersistedAuthState {
+  schemaVersion: 1;
+  updatedAt: string;
+  accounts: Record<string, PersistedAccountAuthState>;
+  providerOutages: Partial<Record<ProviderKind, PersistedProviderOutageEvent[]>>;
+  trajectories?: Record<string, Partial<Record<QuotaWindowKind, QuotaTrajectorySample[]>>>;
+}
+
+export interface AccountAuthDiagnostics {
+  accountId: string;
+  label: string;
+  provider: ProviderKind;
+  configuredHealth: AccountHealthState;
+  effectiveHealth: AccountHealthState;
+  reliabilityScore: number;
+  consecutiveFailures: number;
+  consecutiveSuccesses: number;
+  circuitHalfOpen: boolean;
+  cooldownRemainingMs: number;
+  needsProactiveRefresh: boolean;
+  tokenTtlFractionRemaining: number | null;
+  providerHealthMultiplier: number;
+  lastProbedAt?: string;
+  lastRefreshedAt?: string;
+  lastHealthMessage?: string;
+}
+
+export interface CustomModelCatalogConfig {
+  models?: Record<string, ModelSpec>;
+  benchmarkPriors?: Record<string, Partial<Record<TaskClass, number>>>;
+}
+
 export interface WindowUrgencyMetric {
   kind: QuotaWindowKind;
   remainingFraction: number;
@@ -164,6 +254,10 @@ export interface WindowUrgencyMetric {
   surplusFraction: number;
   urgencyScore: number;
   riskLevel: "critical" | "high" | "normal" | "conserve" | "exhausted";
+  burnRateFractionPerHour?: number;
+  projectedRemainingAtReset?: number;
+  projectedExhaustionHours?: number | null;
+  trajectoryState?: WindowTrajectoryState;
 }
 
 export interface CandidateScoreBreakdown {
@@ -446,6 +540,12 @@ export interface EmpiricalObservation {
   successes: number;
   trials: number;
   updatedAt: string;
+  /** Optional repo/workspace scope for workspace-calibrated eval weighting. */
+  workspaceId?: string;
+  /** Optional exponential moving average response latency in milliseconds. */
+  avgLatencyMs?: number;
+  /** Optional exponential moving average total tokens per completed task. */
+  avgTokensPerTask?: number;
 }
 
 export type StalledStopReason =

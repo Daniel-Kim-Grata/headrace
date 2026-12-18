@@ -1,0 +1,279 @@
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { AdapterRegistry, MockProviderAdapter } from "@headrace/adapters";
+import { createDemoPool } from "@headrace/core";
+import { afterEach, describe, expect, it } from "vitest";
+import { startGateway } from "../src/index.js";
+
+const NOW = Date.parse("2026-12-18T12:00:00.000Z");
+const tempDirs: string[] = [];
+
+function makeTempHome(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("@headrace/gateway v0.5.0 persistent auth, trajectories, proactive probe, MCP, and live SSE", () => {
+  it("persists auth failover state across gateway restarts and executes proactive refresh on POST /api/auth/probe", async () => {
+    const home = makeTempHome("headrace-gw-v05-auth-");
+    const pool1 = createDemoPool(NOW);
+    const codex = pool1.find((a) => a.id === "codex-pro-2");
+    if (!codex) throw new Error("expected codex-pro-2");
+    codex.tokenIssuedAt = new Date(NOW - 50 * 60_000).toISOString();
+    codex.tokenExpiresAt = new Date(NOW + 10 * 60_000).toISOString(); // > 70% elapsed
+
+    let refreshedCount = 0;
+    const gw1 = await startGateway({
+      port: 0,
+      headraceHome: home,
+      accounts: pool1,
+      adapters: new AdapterRegistry([new MockProviderAdapter()]),
+      refreshAccountFn: async () => {
+        refreshedCount += 1;
+        return {
+          refreshed: true,
+          tokenIssuedAt: new Date(NOW).toISOString(),
+          tokenExpiresAt: new Date(NOW + 3_600_000).toISOString(),
+        };
+      },
+      nowMs: () => NOW,
+    });
+
+    try {
+      // Trigger proactive refresh via POST /api/auth/probe
+      const probeRes = await fetch(`${gw1.url}/api/auth/probe`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      expect(probeRes.status).toBe(200);
+      const probeJson = (await probeRes.json()) as {
+        refreshed: number;
+        diagnostics: Array<{ accountId: string; needsProactiveRefresh: boolean }>;
+      };
+      expect(probeJson.refreshed).toBe(1);
+      expect(refreshedCount).toBe(1);
+      expect(
+        probeJson.diagnostics.find((d) => d.accountId === "codex-pro-2")?.needsProactiveRefresh,
+      ).toBe(false);
+
+      // Induce burst lockout on gemini-pro-1
+      const gemini = gw1.accounts.find((a) => a.id === "gemini-pro-1");
+      if (!gemini) throw new Error("expected gemini-pro-1");
+      gw1.authBroker.recordError(
+        gemini,
+        {
+          accountId: gemini.id,
+          provider: gemini.provider,
+          httpStatus: 429,
+          message: "5h rate limit exceeded",
+          retryAfterMs: 600_000,
+        },
+        NOW,
+      );
+    } finally {
+      await gw1.close();
+    }
+
+    // Boot a brand-new gateway on the same headraceHome and verify persisted auth state hydrated
+    const gw2 = await startGateway({
+      port: 0,
+      headraceHome: home,
+      accounts: createDemoPool(NOW),
+      adapters: new AdapterRegistry([new MockProviderAdapter()]),
+      nowMs: () => NOW + 10_000,
+    });
+    try {
+      const healthRes = await fetch(`${gw2.url}/api/auth/health`);
+      expect(healthRes.status).toBe(200);
+      const healthJson = (await healthRes.json()) as {
+        persisted: boolean;
+        diagnostics: Array<{ accountId: string; effectiveHealth: string }>;
+      };
+      expect(healthJson.persisted).toBe(true);
+      expect(
+        healthJson.diagnostics.find((d) => d.accountId === "gemini-pro-1")?.effectiveHealth,
+      ).toBe("throttled_burst");
+
+      const trajRes = await fetch(`${gw2.url}/api/routing/trajectories`);
+      expect(trajRes.status).toBe(200);
+      const trajJson = (await trajRes.json()) as { trajectories: Record<string, unknown> };
+      expect(Object.keys(trajJson.trajectories)).toContain("codex-pro-2");
+    } finally {
+      await gw2.close();
+    }
+  });
+
+  it("streams live Hive signals & lease updates over zero-token SSE (/v1/hive/events) and exposes MCP coordination tools", async () => {
+    const home = makeTempHome("headrace-gw-v05-sse-");
+    const gw = await startGateway({
+      port: 0,
+      headraceHome: home,
+      accounts: createDemoPool(NOW),
+      adapters: new AdapterRegistry([new MockProviderAdapter()]),
+      nowMs: () => NOW,
+    });
+
+    try {
+      // Open live SSE subscription for agent-codex on workspace "live-ws" (non-ZDR, non-quarantined)
+      const receivedEvents: string[] = [];
+      let sseReq: http.ClientRequest | null = null;
+
+      await new Promise<void>((resolveReady, rejectReady) => {
+        sseReq = http.get(
+          `${gw.url}/v1/hive/events?workspaceId=live-ws&agentId=agent-codex&maxTrustTier=private`,
+          (res) => {
+            if (res.statusCode !== 200) {
+              rejectReady(new Error(`Unexpected SSE status ${res.statusCode}`));
+              return;
+            }
+            res.setEncoding("utf8");
+            res.on("data", (chunk: string) => {
+              receivedEvents.push(chunk);
+              if (chunk.includes("event: hive_snapshot")) {
+                resolveReady();
+              }
+            });
+          },
+        );
+        sseReq.on("error", rejectReady);
+      });
+
+      // 1. Claim a lease via MCP -> subscriber should receive `hive_lease`
+      const mcpClaim = await fetch(`${gw.url}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "headrace_hive_claim",
+            arguments: {
+              workspaceId: "live-ws",
+              agentId: "agent-claude",
+              scopePaths: ["packages/gateway/src/server.ts"],
+              intent: "Add SSE coordination hub",
+            },
+          },
+        }),
+      });
+      expect(mcpClaim.status).toBe(200);
+      const claimBody = (await mcpClaim.json()) as {
+        result: { structuredContent: { granted: boolean; lease: { leaseId: string } } };
+      };
+      expect(claimBody.result.structuredContent.granted).toBe(true);
+      const leaseId = claimBody.result.structuredContent.lease.leaseId;
+
+      // 2. Emit a quarantined sandbox signal (must NOT be delivered to non-quarantined SSE subscriber)
+      const qSig = await fetch(`${gw.url}/v1/hive/signals`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          workspaceId: "live-ws",
+          kind: "blocker",
+          origin: "sandbox",
+          fromAgentId: "untrusted-box",
+          summary: "QUARANTINED_SECRET_PAYLOAD",
+        }),
+      });
+      expect(qSig.status).toBe(201);
+
+      // 3. Emit a trusted signal via MCP targeting agent-codex -> MUST arrive over SSE!
+      const mcpSig = await fetch(`${gw.url}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "headrace_hive_signal",
+            arguments: {
+              workspaceId: "live-ws",
+              kind: "contract_ready",
+              fromAgentId: "agent-claude",
+              toAgentId: "agent-codex",
+              summary: "SSE endpoint ready for E2E verification",
+            },
+          },
+        }),
+      });
+      expect(mcpSig.status).toBe(200);
+
+      // Wait briefly for SSE flush
+      await new Promise((r) => setTimeout(r, 120));
+      const allSseText = receivedEvents.join("");
+      expect(allSseText).toContain("event: hive_lease");
+      expect(allSseText).toContain("event: hive_signal");
+      expect(allSseText).toContain("SSE endpoint ready for E2E verification");
+      expect(allSseText).not.toContain("QUARANTINED_SECRET_PAYLOAD");
+
+      // 4. Poll & release via MCP + test trajectories tool
+      const mcpPoll = await fetch(`${gw.url}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: {
+            name: "headrace_hive_poll",
+            arguments: { workspaceId: "live-ws", agentId: "agent-codex", sinceSeq: 0 },
+          },
+        }),
+      });
+      const pollJson = (await mcpPoll.json()) as {
+        result: {
+          structuredContent: { signals: Array<{ summary: string }>; activePeerLeases: unknown[] };
+        };
+      };
+      expect(pollJson.result.structuredContent.signals).toHaveLength(1);
+      expect(pollJson.result.structuredContent.activePeerLeases).toHaveLength(1);
+
+      const mcpRel = await fetch(`${gw.url}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 4,
+          method: "tools/call",
+          params: {
+            name: "headrace_hive_release",
+            arguments: { workspaceId: "live-ws", leaseId, agentId: "agent-claude" },
+          },
+        }),
+      });
+      const relJson = (await mcpRel.json()) as {
+        result: { structuredContent: { released: boolean } };
+      };
+      expect(relJson.result.structuredContent.released).toBe(true);
+
+      const mcpTraj = await fetch(`${gw.url}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 5,
+          method: "tools/call",
+          params: { name: "headrace_routing_trajectories", arguments: {} },
+        }),
+      });
+      expect(mcpTraj.status).toBe(200);
+
+      (sseReq as http.ClientRequest | null)?.destroy();
+    } finally {
+      await gw.close();
+    }
+  });
+});

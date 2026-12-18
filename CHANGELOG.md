@@ -2,6 +2,30 @@
 
 All notable changes to Headrace are documented in this file.
 
+## [0.5.0] - 2026-12-18
+
+### Added
+- **Persistent Self-Healing Auth & Proactive Quota Supervision (`@headrace/core`, `@headrace/gateway`, `@headrace/cli`)**:
+  - `AuthBroker.exportState()`, `hydrateState()`, `loadFromStore()`, and `saveToStore()` persist runtime account health FSM states, cooldown timers, circuit-breaker counters (with half-open escalation & exponential backoff), provider-wide outage windows, refreshed quota snapshots, `tokenIssuedAt`/`tokenExpiresAt`, and quota trajectories to `$HEADRACE_HOME/state/auth-state.json` (`0600`, `O_NOFOLLOW`, atomic rename, cross-process `withVaultLock`). Transient `auth_refreshing` is never persisted across crashes and operator `disabled` flags are always preserved.
+  - `AuthBroker.getDiagnostics()` exposes effective FSM state, cooldown remaining, proactive token refresh readiness (`>= 70%` TTL elapsed), half-open circuit status, and provider health multipliers via `GET /api/auth/health` and `headrace auth health [--json]`.
+  - Gateway debounced serialized auth-state persistence (flushed cleanly on `close()`) plus optional background zero-burn quota + proactive refresh supervisor (`probeIntervalMs` / `headrace serve --probe-interval <sec>`, `POST /api/auth/probe`).
+- **Trajectory-Aware & Multi-Benchmark Model Routing (`@headrace/core`, `@headrace/gateway`, `@headrace/cli`)**:
+  - `QuotaTrajectoryTracker` (`packages/core/src/trajectory.ts`) maintains bounded per-account quota sample history (automatically resetting on cycle rollover) and computes recency-weighted burn velocity (`burnRateFractionPerHour`), `projectedRemainingAtReset`, `projectedExhaustionMs`, and `trajectoryState` (`will_spillover`, `on_pace`, `will_exhaust_early`, `exhausted`, `idle`).
+  - `routeTask()`, `computeWindowUrgency()`, and `computeBurstHeadroomScore()` integrate trajectory forecasts to aggressively drain true projected spillover while conserving accounts racing toward early burst/weekly exhaustion.
+  - `HeadraceStore.loadCustomModels()` loads user-overridable model specs and benchmark priors from `$HEADRACE_HOME/models.json`; `computeEvalScore()` and `recordEmpiricalOutcome()` now support 30-day exponential recency decay, `1.6x` workspace-calibrated weighting, and latency calibration on latency-sensitive task classes.
+  - Exposed via `GET /api/routing/trajectories`, MCP `headrace_routing_trajectories`, and `headrace pool trajectories [--json]`.
+- **Hybrid Reciprocal Rank Fusion (RRF) Collective Memory & RAG (`@headrace/core`)**:
+  - Dedicated zero-dependency `packages/core/src/hiveRag.ts` combining code-aware Okapi BM25, per-word character 3/4-gram fuzzy similarity (catching typos and partial identifiers without query-length side channels), optional pluggable dense embedding vectors (`embedding` / `queryEmbedding`), focus-file overlap, competition-ranked RRF, 1-hop knowledge graph expansion (`linkedRecordIds`, `supersedesIds`, shared `relatedFiles` strictly over post-filter eligible records), and Maximal Marginal Relevance (MMR) diversity re-ranking (`diverse`, `mmrLambda`).
+  - Generation-keyed LRU workspace index cache (`dev:ino:mtimeMs:size`) in `HiveMemoryStore` for sub-millisecond repeated queries while invalidating immediately on cross-process writes (and bypassing raw cached features when `transformRecord` account scrubbing is active).
+  - Deterministic contradiction detection (`detectHiveContradictions()`) surfacing conflicting active normative rules on shared `relatedFiles` in `HiveWorkspaceSummary` and the Dashboard UI.
+- **Non-Disruptive, Zero-Waste Cross-Agent Coordination (`@headrace/core`, `@headrace/sandboxes`, `@headrace/gateway`, `@headrace/cli`)**:
+  - `HiveCoordinationStore` (`$HEADRACE_HOME/state/hive-coord/<workspaceId>.json`, `0600`, `O_NOFOLLOW`, `hive-co-*` VaultLock) providing cooperative TTL-bounded scope intent leases (`exclusive_write` / `shared_read` with directory-prefix overlap conflict detection, path traversal rejection, and secret redaction) and a strictly bounded (`<= 600` chars), typed, idempotent, monotonic-`seq` delta signal bus (`blocker`, `contract_ready`, `file_conflict`, `handoff_ready`, `verification_result`, `question`, `answer`) with unconditional sandbox signal quarantine.
+  - Turn-boundary delta pull (`pollDelta({ sinceSeq, agentId, role, focusFiles })`) and zero-token real-time SSE hub (`GET /v1/hive/events`, capped at 64 subscribers, `Last-Event-ID` catch-up replay, trust/ZDR/quarantine filtering per subscriber, 15s keepalive, clean shutdown teardown).
+  - `compileStageContext()` folds compact unread peer signals and active peer leases into a <= 640-char **Peer Coordination Delta** block on normal DAG stages while **strictly stripping all peer chatter and leases** on `crossFamilyReviewOf` adversarial review stages.
+  - `startSandboxBrokerProxy()` adds trust-clamped, budget-counted `/v1/hive/leases/claim`, `/v1/hive/leases/release`, `/v1/hive/signals/poll` (returning empty under adversarial isolation), and quarantined `/v1/hive/signals/emit`.
+  - Tier 1 `buildContainerArgs()` / `runContainerWithBroker()` adds opt-in validated Unix-domain-socket broker proxy mounting (`--network=none` preserved, `HEADRACE_BROKER_TOKEN` redacted from evidence manifests).
+  - Added 5 MCP tools (`headrace_routing_trajectories`, `headrace_hive_claim`, `headrace_hive_release`, `headrace_hive_signal`, `headrace_hive_poll` — 15 total), Dashboard trajectory/auth/lease/contradiction views, and CLI subcommands (`headrace auth health`, `headrace pool trajectories`, `headrace hive claim|release|leases|signal|poll`).
+
 ## [0.4.1] - 2026-12-18
 
 ### Added

@@ -1,6 +1,12 @@
 import { lookupModelSpec } from "./benchmarks.js";
 import { isTrustTierAllowed } from "./hiveMemory.js";
-import type { CompiledContextPacket, HiveRecord, HiveSearchHit } from "./hiveTypes.js";
+import type {
+  CompiledContextPacket,
+  HiveRecord,
+  HiveScopeLease,
+  HiveSearchHit,
+  HiveSignal,
+} from "./hiveTypes.js";
 import type { ComposedNode, ModelFamily, TrustTier } from "./types.js";
 
 const DEFAULT_CONTEXT_TOKEN_BUDGET = 6_000;
@@ -24,6 +30,10 @@ export interface CompileStageContextInput {
   accountZeroDataRetention?: boolean;
   dependencies: StageDependencyInput[];
   hiveHits?: HiveSearchHit[];
+  /** Active peer scope leases (non-disruptive awareness; strictly stripped on adversarial review stages). */
+  peerLeases?: HiveScopeLease[];
+  /** Unseen compact peer coordination signals (piggybacked at turn boundaries; strictly stripped on adversarial review stages). */
+  unreadSignals?: HiveSignal[];
   /** Author model family of `stage.crossFamilyReviewOf`, used for adversarial isolation. */
   reviewedAuthorFamily?: ModelFamily;
   /** Author account ID of `stage.crossFamilyReviewOf`, used for adversarial isolation. */
@@ -330,9 +340,69 @@ export function compileStageContext(input: CompileStageContextInput): CompiledCo
 
   // 3. Filter and pack Hive Blackboard & Consolidated Memory hits within remaining budget.
   const includedRecordIds: string[] = [];
+  const includedSignalSeqs: number[] = [];
   const staleWarnings: string[] = [];
   let excludedForIsolationCount = 0;
   let excludedForTrustTierCount = 0;
+  let includedZeroDataRetentionRecord = false;
+
+  // 2.5. Non-disruptive Peer Coordination Delta (compact leases + unread signals).
+  // Strictly withheld on adversarial cross-family review stages so reviewers never see peer chatter.
+  const rawPeerLeases = input.peerLeases ?? [];
+  const rawUnreadSignals = input.unreadSignals ?? [];
+  if (adversarialIsolationActive) {
+    excludedForIsolationCount += rawPeerLeases.length + rawUnreadSignals.length;
+  } else if (rawPeerLeases.length > 0 || rawUnreadSignals.length > 0) {
+    const coordBudget = Math.min(640, charBudget - usedChars - 160);
+    if (coordBudget >= 96) {
+      const coordLines: string[] = [];
+      let coordChars = 0;
+      const pushCoordLine = (line: string): boolean => {
+        if (coordChars + line.length + 1 > coordBudget) return false;
+        coordLines.push(line);
+        coordChars += line.length + 1;
+        return true;
+      };
+
+      for (const lease of rawPeerLeases.slice(0, 3)) {
+        const paths = lease.scopePaths.slice(0, 3).join(", ");
+        const intent = sliceUtf16Safe(lease.intent, 0, 80);
+        pushCoordLine(`- [lease:${lease.mode}] ${lease.agentId} holds ${paths} (${intent})`);
+      }
+
+      for (const sig of rawUnreadSignals) {
+        if (sig.quarantined) continue;
+        if (
+          !isTrustTierAllowed(sig.trustTier, maxTrustTier) ||
+          (sig.requireZeroDataRetention === true && input.accountZeroDataRetention !== true)
+        ) {
+          excludedForTrustTierCount += 1;
+          continue;
+        }
+        if (includedSignalSeqs.length >= 4) break;
+        const filesTag =
+          sig.scopeFiles.length > 0 ? ` [${sig.scopeFiles.slice(0, 2).join(", ")}]` : "";
+        const refTag = sig.refRecordId ? ` ref:${sig.refRecordId}` : "";
+        const summary = sliceUtf16Safe(sig.summary, 0, 120);
+        if (
+          pushCoordLine(
+            `- [signal#${sig.seq}:${sig.kind}] ${sig.fromAgentId}${filesTag}: ${summary}${refTag}`,
+          )
+        ) {
+          includedSignalSeqs.push(sig.seq);
+          if (sig.requireZeroDataRetention === true || sig.trustTier === "regulated") {
+            includedZeroDataRetentionRecord = true;
+          }
+        }
+      }
+
+      if (coordLines.length > 0) {
+        const coordSection = `\nPeer Coordination Delta (avoid conflicting edits; no reply needed unless blocked):\n${coordLines.join("\n")}`;
+        sections.push(coordSection);
+        usedChars += coordSection.length;
+      }
+    }
+  }
 
   const filteredHits: HiveSearchHit[] = [];
   for (const hit of input.hiveHits ?? []) {
@@ -377,7 +447,6 @@ export function compileStageContext(input: CompileStageContextInput): CompiledCo
   ];
 
   const remainingForHive = charBudget - usedChars - 80;
-  let includedZeroDataRetentionRecord = false;
   if (orderedHits.length > 0 && remainingForHive >= 160) {
     const hiveLines: string[] = [];
     let hiveChars = 0;
@@ -414,6 +483,7 @@ export function compileStageContext(input: CompileStageContextInput): CompiledCo
     estimatedTokens: estimateContextTokens(prompt),
     tokenBudget,
     includedRecordIds,
+    ...(includedSignalSeqs.length > 0 ? { includedSignalSeqs } : {}),
     includedZeroDataRetentionRecord,
     compactedDependencies,
     excludedForIsolationCount,

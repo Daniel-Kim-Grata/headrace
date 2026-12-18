@@ -4,12 +4,20 @@ import os from "node:os";
 import path from "node:path";
 import { spawnCliProcess } from "@headrace/adapters";
 import { buildSandboxLaunchSpec, resolveHeadraceHome } from "@headrace/core";
+import { type SandboxBrokerProxyOptions, startSandboxBrokerProxy } from "./brokerProxy.js";
 import {
   type QaEvidenceManifest,
   type VerificationVerdict,
   writeEvidencePack,
 } from "./evidencePack.js";
 import { resolveSandboxTimeoutMs } from "./timeouts.js";
+
+export interface ContainerBrokerMount {
+  /** Host path to a private 0600 Unix domain socket created by `startSandboxBrokerProxy`. */
+  socketPath: string;
+  /** Short-lived random sandbox bearer token passed via env (redacted from evidence manifests). */
+  sandboxToken: string;
+}
 
 export interface ContainerRunOptions {
   /** Container runtime binary (default "docker", supports "podman"). */
@@ -20,6 +28,8 @@ export interface ContainerRunOptions {
   checkoutDir: string;
   /** Optional held-out assertions directory mounted read-only at /heldout. */
   heldOutDir?: string;
+  /** Optional zero-credential Unix-domain-socket broker mount while keeping --network=none. */
+  brokerProxy?: ContainerBrokerMount;
   /** Command argv executed inside the container (never shell-interpolated). */
   command: string[];
   commitSha?: string;
@@ -121,6 +131,49 @@ export function assertSafeContainerImage(image: string): string {
   return trimmed;
 }
 
+export function assertSafeBrokerSocketPath(rawSocketPath: string, headraceHome?: string): string {
+  if (!rawSocketPath || rawSocketPath.includes("\0") || rawSocketPath.includes(":")) {
+    throw new Error("Broker socket path cannot be empty or contain ':' or NUL bytes.");
+  }
+  const resolved = path.resolve(rawSocketPath);
+  const st = fs.lstatSync(resolved);
+  if (st.isSymbolicLink() || !st.isSocket()) {
+    throw new Error(`Broker socket path must be a non-symlink Unix domain socket: ${resolved}`);
+  }
+  const real = fs.realpathSync.native(resolved);
+  if (real.includes(":") || real.includes("\0")) {
+    throw new Error(`Refusing broker socket path containing ':' or NUL characters: ${real}`);
+  }
+  const parentReal = assertSafeMountPath(path.dirname(real), headraceHome);
+  if (process.platform !== "win32") {
+    const parentStat = fs.lstatSync(parentReal);
+    const ownedByUs = typeof process.getuid !== "function" || parentStat.uid === process.getuid();
+    if (!ownedByUs || (parentStat.mode & 0o022) !== 0) {
+      throw new Error(
+        `Broker socket directory '${parentReal}' must be owned by current user and not group/other-writable.`,
+      );
+    }
+  }
+  // Only allow sockets inside Headrace's own private run directory ($HEADRACE_HOME/run) so
+  // arbitrary host sockets (/var/run/docker.sock, $SSH_AUTH_SOCK, gpg-agent) can never be mounted.
+  const allowedRunDir = realpathOrResolved(path.join(resolveHeadraceHome(headraceHome), "run"));
+  const normAllowed = normalizeForComparison(allowedRunDir);
+  const normReal = normalizeForComparison(real);
+  const prefix = normAllowed.endsWith(path.sep) ? normAllowed : `${normAllowed}${path.sep}`;
+  if (!normReal.startsWith(prefix)) {
+    throw new Error(
+      `Refusing to mount Unix socket outside Headrace run directory (${allowedRunDir}): ${real}`,
+    );
+  }
+  return real;
+}
+
+function redactCommandSecrets(argv: string[]): string[] {
+  return argv.map((arg) =>
+    arg.startsWith("HEADRACE_BROKER_TOKEN=") ? "HEADRACE_BROKER_TOKEN=[REDACTED]" : arg,
+  );
+}
+
 /**
  * Compiles hardened Tier 1 rootless OCI container flags enforcing:
  * - --network=none
@@ -181,6 +234,25 @@ export function buildContainerArgs(options: ContainerRunOptions, containerName?:
   if (options.heldOutDir) {
     const heldOutReal = assertSafeMountPath(options.heldOutDir, options.headraceHome);
     args.push("-v", `${heldOutReal}:/heldout:ro`);
+  }
+
+  if (options.brokerProxy) {
+    const sockReal = assertSafeBrokerSocketPath(
+      options.brokerProxy.socketPath,
+      options.headraceHome,
+    );
+    const token = options.brokerProxy.sandboxToken.trim();
+    if (!token || /[\r\n\0]/.test(token)) {
+      throw new Error("Invalid brokerProxy.sandboxToken.");
+    }
+    args.push(
+      "-v",
+      `${sockReal}:/run/headrace/broker.sock:rw`,
+      "-e",
+      "HEADRACE_BROKER_SOCKET=/run/headrace/broker.sock",
+      "-e",
+      `HEADRACE_BROKER_TOKEN=${token}`,
+    );
   }
 
   args.push(image, ...options.command);
@@ -402,7 +474,7 @@ export async function runContainerVerification(
     verdict,
     exitCode,
     durationMs,
-    command: [binary, ...args],
+    command: redactCommandSecrets([binary, ...args]),
     stdout,
     stderr,
   });
@@ -415,4 +487,34 @@ export async function runContainerVerification(
     stderr,
     ...pack,
   };
+}
+
+/**
+ * End-to-end Tier 1 container execution paired with a dedicated, zero-credential
+ * Unix-domain-socket Auth Broker proxy. Guarantees deterministic broker teardown
+ * even if the container fails, times out, or is aborted.
+ */
+export async function runContainerWithBroker(
+  containerOptions: Omit<ContainerRunOptions, "brokerProxy">,
+  brokerOptions: SandboxBrokerProxyOptions,
+): Promise<SandboxExecutionResult & { brokerRequestsUsed: number }> {
+  const broker = await startSandboxBrokerProxy({
+    ...brokerOptions,
+    headraceHome: brokerOptions.headraceHome ?? containerOptions.headraceHome,
+  });
+  try {
+    const result = await runContainerVerification({
+      ...containerOptions,
+      brokerProxy: {
+        socketPath: broker.socketPath,
+        sandboxToken: broker.sandboxToken,
+      },
+    });
+    return {
+      ...result,
+      brokerRequestsUsed: broker.getRequestsUsed(),
+    };
+  } finally {
+    await broker.close();
+  }
 }

@@ -1,0 +1,632 @@
+import { createHash, randomBytes } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import {
+  HiveNotFoundError,
+  HiveValidationError,
+  TRUST_TIER_RANK,
+  assertSafeRecordId,
+  assertSafeWorkspaceId,
+  isTrustTierAllowed,
+  redactPotentialSecrets,
+  sanitizeRelatedFiles,
+  stripFileLineAnchor,
+} from "./hiveMemory.js";
+import type {
+  HiveCoordinationSnapshot,
+  HiveDeltaPollOptions,
+  HiveDeltaPollResult,
+  HiveLeaseClaimInput,
+  HiveLeaseClaimResult,
+  HiveLeaseConflict,
+  HiveLeaseMode,
+  HiveScopeLease,
+  HiveSignal,
+  HiveSignalEmitInput,
+  HiveSignalKind,
+  HiveSourceOrigin,
+} from "./hiveTypes.js";
+import {
+  HeadraceStore,
+  assertNotSymlink,
+  ensurePrivateDir,
+  resolveHeadraceHome,
+  writeJsonAtomic,
+} from "./store.js";
+import type { TrustTier } from "./types.js";
+import { withVaultLock } from "./vaultLock.js";
+
+const MAX_COORD_FILE_BYTES = 4 * 1024 * 1024; // 4 MiB safety cap
+const MAX_ACTIVE_LEASES = 128;
+const MAX_SIGNALS_RING = 256;
+const MIN_LEASE_TTL_MS = 30_000;
+const DEFAULT_LEASE_TTL_MS = 10 * 60_000; // 10 minutes
+const MAX_LEASE_TTL_MS = 2 * 60 * 60_000; // 2 hours
+const MIN_SIGNAL_TTL_MS = 60_000;
+const DEFAULT_SIGNAL_TTL_MS = 24 * 60 * 60_000; // 24 hours
+const MAX_SIGNAL_TTL_MS = 7 * 24 * 60 * 60_000; // 7 days
+const MAX_INTENT_CHARS = 240;
+const MAX_SIGNAL_SUMMARY_CHARS = 600;
+const SAFE_AGENT_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._:@/-]{0,79}$/;
+
+export const HIVE_SIGNAL_KINDS: ReadonlySet<HiveSignalKind> = new Set([
+  "blocker",
+  "contract_ready",
+  "file_conflict",
+  "handoff_ready",
+  "verification_result",
+  "question",
+  "answer",
+]);
+
+export const HIVE_LEASE_MODES: ReadonlySet<HiveLeaseMode> = new Set([
+  "exclusive_write",
+  "shared_read",
+]);
+
+const BROADCAST_PRIORITY_KINDS: ReadonlySet<HiveSignalKind> = new Set([
+  "blocker",
+  "contract_ready",
+  "file_conflict",
+]);
+
+export function assertSafeAgentId(raw: string, fieldName = "agentId"): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === "." || trimmed === ".." || !SAFE_AGENT_ID_REGEX.test(trimmed)) {
+    throw new HiveValidationError(
+      `Invalid ${fieldName} '${raw.slice(0, 80)}': must be 1-80 safe identifier chars.`,
+    );
+  }
+  return trimmed;
+}
+
+export function hiveWorkspaceCoordLockKey(workspaceId: string): string {
+  const safeId = assertSafeWorkspaceId(workspaceId);
+  const digest = createHash("sha256").update(safeId, "utf8").digest("hex").slice(0, 16);
+  return `hive-co-${safeId.slice(0, 40)}-${digest}`;
+}
+
+/**
+ * Checks whether two repo-relative scope paths overlap (exact match or parent/child directory prefix).
+ */
+export function scopePathsOverlap(pathA: string, pathB: string): boolean {
+  const a = stripFileLineAnchor(pathA).replace(/\/+$/, "");
+  const b = stripFileLineAnchor(pathB).replace(/\/+$/, "");
+  if (!a || !b) return false;
+  return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
+function findOverlappingPaths(pathsA: readonly string[], pathsB: readonly string[]): string[] {
+  const hits = new Set<string>();
+  for (const a of pathsA) {
+    for (const b of pathsB) {
+      if (scopePathsOverlap(a, b)) {
+        hits.add(a.length >= b.length ? a : b);
+      }
+    }
+  }
+  return [...hits].sort();
+}
+
+function isLeaseExpired(lease: HiveScopeLease, nowMs: number): boolean {
+  const exp = Date.parse(lease.expiresAt);
+  return !Number.isFinite(exp) || exp <= nowMs;
+}
+
+function isSignalExpired(signal: HiveSignal, nowMs: number): boolean {
+  const exp = Date.parse(signal.expiresAt);
+  return !Number.isFinite(exp) || exp <= nowMs;
+}
+
+function readBoundedCoordJson(filePath: string, safeId: string): HiveCoordinationSnapshot {
+  const fallback: HiveCoordinationSnapshot = {
+    schemaVersion: 1,
+    workspaceId: safeId,
+    updatedAt: new Date(0).toISOString(),
+    nextSeq: 1,
+    leases: [],
+    signals: [],
+  };
+  assertNotSymlink(filePath);
+  const flags =
+    fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+  let fd: number;
+  try {
+    fd = fs.openSync(filePath, flags);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return fallback;
+    throw err;
+  }
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) {
+      throw new Error(`Refusing to read non-regular hive coordination file: ${filePath}`);
+    }
+    if (st.size === 0) return fallback;
+    if (st.size > MAX_COORD_FILE_BYTES) {
+      throw new Error(`Hive coordination file exceeds ${MAX_COORD_FILE_BYTES} bytes: ${filePath}`);
+    }
+    const buf = Buffer.alloc(st.size);
+    let offset = 0;
+    while (offset < st.size) {
+      const n = fs.readSync(fd, buf, offset, st.size - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    const parsed = JSON.parse(buf.subarray(0, offset).toString("utf8")) as HiveCoordinationSnapshot;
+    if (!parsed || parsed.schemaVersion !== 1) return fallback;
+    const leases = Array.isArray(parsed.leases)
+      ? parsed.leases.filter((l): l is HiveScopeLease =>
+          Boolean(
+            l &&
+              typeof l === "object" &&
+              typeof l.leaseId === "string" &&
+              typeof l.agentId === "string" &&
+              Array.isArray(l.scopePaths),
+          ),
+        )
+      : [];
+    const signals = Array.isArray(parsed.signals)
+      ? parsed.signals.filter((s): s is HiveSignal =>
+          Boolean(
+            s &&
+              typeof s === "object" &&
+              typeof s.seq === "number" &&
+              typeof s.signalId === "string" &&
+              typeof s.summary === "string",
+          ),
+        )
+      : [];
+    const maxSeq = signals.reduce((m, s) => Math.max(m, s.seq), 0);
+    const nextSeq =
+      typeof parsed.nextSeq === "number" &&
+      Number.isInteger(parsed.nextSeq) &&
+      parsed.nextSeq > maxSeq
+        ? parsed.nextSeq
+        : maxSeq + 1;
+    return {
+      schemaVersion: 1,
+      workspaceId: safeId,
+      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : fallback.updatedAt,
+      nextSeq,
+      leases,
+      signals,
+    };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
+ * Non-disruptive, zero-waste cross-agent coordination store providing:
+ * 1. Cooperative TTL-bounded file/scope intent leases (preventing duplicate edits & merge conflicts in 0 LLM tokens),
+ * 2. Strictly bounded, typed, idempotent delta signals (preventing chatty ack loops & token burn),
+ * 3. Turn-boundary delta polling (`sinceSeq`) enforcing trust-tier, ZDR, and sandbox quarantine boundaries.
+ */
+export class HiveCoordinationStore {
+  readonly homeDir: string;
+  readonly coordDir: string;
+  readonly locksDir: string;
+
+  constructor(headraceHomeOrStore?: string | HeadraceStore) {
+    if (headraceHomeOrStore instanceof HeadraceStore) {
+      this.homeDir = headraceHomeOrStore.homeDir;
+      this.coordDir = headraceHomeOrStore.hiveCoordDir;
+      this.locksDir = headraceHomeOrStore.locksDir;
+    } else {
+      this.homeDir = resolveHeadraceHome(headraceHomeOrStore);
+      this.coordDir = path.join(this.homeDir, "state", "hive-coord");
+      this.locksDir = path.join(this.homeDir, "vault", "locks");
+    }
+  }
+
+  private initDirs(): void {
+    ensurePrivateDir(this.homeDir);
+    ensurePrivateDir(path.join(this.homeDir, "state"));
+    ensurePrivateDir(this.coordDir);
+    ensurePrivateDir(path.join(this.homeDir, "vault"));
+    ensurePrivateDir(this.locksDir);
+  }
+
+  private assertSafeAncestors(): void {
+    assertNotSymlink(this.homeDir);
+    assertNotSymlink(path.join(this.homeDir, "state"));
+    assertNotSymlink(this.coordDir);
+  }
+
+  coordPath(workspaceId: string): string {
+    const safeId = assertSafeWorkspaceId(workspaceId);
+    const target = path.join(this.coordDir, `${safeId}.json`);
+    const resolvedRoot = path.resolve(this.coordDir);
+    if (!path.resolve(target).startsWith(`${resolvedRoot}${path.sep}`)) {
+      throw new Error(`Coordination path escaped hive-coord directory: ${safeId}`);
+    }
+    return target;
+  }
+
+  loadSnapshot(workspaceId: string): HiveCoordinationSnapshot {
+    const safeId = assertSafeWorkspaceId(workspaceId);
+    this.assertSafeAncestors();
+    return readBoundedCoordJson(this.coordPath(safeId), safeId);
+  }
+
+  private async withCoordWrite<T>(
+    workspaceId: string,
+    fn: (snapshot: HiveCoordinationSnapshot) => Promise<T> | T,
+    nowMs = Date.now(),
+  ): Promise<T> {
+    const safeId = assertSafeWorkspaceId(workspaceId);
+    this.initDirs();
+    return withVaultLock(
+      this.locksDir,
+      hiveWorkspaceCoordLockKey(safeId),
+      async () => {
+        const snapshot = this.loadSnapshot(safeId);
+        // Reap expired leases and signals automatically on every write.
+        snapshot.leases = snapshot.leases
+          .filter((l) => !isLeaseExpired(l, nowMs))
+          .slice(-MAX_ACTIVE_LEASES);
+        snapshot.signals = snapshot.signals
+          .filter((s) => !isSignalExpired(s, nowMs))
+          .slice(-MAX_SIGNALS_RING);
+
+        const result = await fn(snapshot);
+        snapshot.leases = snapshot.leases.slice(-MAX_ACTIVE_LEASES);
+        snapshot.signals = snapshot.signals.slice(-MAX_SIGNALS_RING);
+        snapshot.updatedAt = new Date(nowMs).toISOString();
+        writeJsonAtomic(this.coordPath(safeId), snapshot);
+        return result;
+      },
+      { timeoutMs: 8_000 },
+    );
+  }
+
+  /**
+   * Claims a cooperative TTL-bounded scope lease on repo-relative paths.
+   * Rejects overlapping `exclusive_write` conflicts cleanly unless `allowConflict: true`.
+   */
+  async claimLease(input: HiveLeaseClaimInput, nowMs = Date.now()): Promise<HiveLeaseClaimResult> {
+    const safeWorkspaceId = assertSafeWorkspaceId(input.workspaceId);
+    const agentId = assertSafeAgentId(input.agentId, "agentId");
+    const mode: HiveLeaseMode = input.mode ?? "exclusive_write";
+    if (!HIVE_LEASE_MODES.has(mode)) {
+      throw new HiveValidationError(`Invalid lease mode '${String(mode)}'.`);
+    }
+    const scopePaths = sanitizeRelatedFiles(input.scopePaths);
+    if (scopePaths.length === 0) {
+      throw new HiveValidationError(
+        "Scope lease requires at least one valid repo-relative path in 'scopePaths'.",
+      );
+    }
+    const intent = redactPotentialSecrets(input.intent.slice(0, MAX_INTENT_CHARS + 256))
+      .trim()
+      .slice(0, MAX_INTENT_CHARS);
+    if (!intent) {
+      throw new HiveValidationError("Scope lease requires a non-empty 'intent'.");
+    }
+    const expectedDeliverable =
+      typeof input.expectedDeliverable === "string" && input.expectedDeliverable.trim()
+        ? redactPotentialSecrets(input.expectedDeliverable.slice(0, MAX_INTENT_CHARS + 256))
+            .trim()
+            .slice(0, MAX_INTENT_CHARS)
+        : undefined;
+    const ttlMs =
+      input.ttlMs !== undefined && Number.isFinite(input.ttlMs)
+        ? Math.max(MIN_LEASE_TTL_MS, Math.min(Math.floor(input.ttlMs), MAX_LEASE_TTL_MS))
+        : DEFAULT_LEASE_TTL_MS;
+    const nowIso = new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + ttlMs).toISOString();
+
+    return this.withCoordWrite(
+      safeWorkspaceId,
+      (snapshot) => {
+        const conflicts: HiveLeaseConflict[] = [];
+        for (const active of snapshot.leases) {
+          if (active.agentId === agentId) continue;
+          if (mode === "shared_read" && active.mode === "shared_read") continue;
+          const overlapping = findOverlappingPaths(scopePaths, active.scopePaths);
+          if (overlapping.length > 0) {
+            conflicts.push({
+              leaseId: active.leaseId,
+              ownerAgentId: active.agentId,
+              mode: active.mode,
+              overlappingPaths: overlapping,
+              intent: active.intent,
+              expiresAt: active.expiresAt,
+            });
+          }
+        }
+
+        if (conflicts.length > 0 && input.allowConflict !== true) {
+          return { granted: false, renewed: false, lease: null, conflicts };
+        }
+
+        // Idempotent renewal if same agent re-claims the exact same normalized scopePaths.
+        const scopeKey = scopePaths.join("\0");
+        const existing = snapshot.leases.find(
+          (l) => l.agentId === agentId && l.scopePaths.join("\0") === scopeKey,
+        );
+        if (existing) {
+          existing.mode = mode;
+          existing.intent = intent;
+          existing.expectedDeliverable = expectedDeliverable ?? existing.expectedDeliverable;
+          existing.role = input.role ? input.role.trim().slice(0, 64) : existing.role;
+          existing.runId = input.runId ? input.runId.trim().slice(0, 80) : existing.runId;
+          existing.stageId = input.stageId ? input.stageId.trim().slice(0, 80) : existing.stageId;
+          existing.modelFamily = input.modelFamily ?? existing.modelFamily;
+          existing.updatedAt = nowIso;
+          existing.expiresAt = expiresAt;
+          return { granted: true, renewed: true, lease: { ...existing }, conflicts };
+        }
+
+        const lease: HiveScopeLease = {
+          leaseId: `lease_${randomBytes(6).toString("hex")}`,
+          workspaceId: safeWorkspaceId,
+          agentId,
+          ...(input.role?.trim() ? { role: input.role.trim().slice(0, 64) } : {}),
+          ...(input.runId?.trim() ? { runId: input.runId.trim().slice(0, 80) } : {}),
+          ...(input.stageId?.trim() ? { stageId: input.stageId.trim().slice(0, 80) } : {}),
+          ...(input.modelFamily ? { modelFamily: input.modelFamily } : {}),
+          mode,
+          scopePaths,
+          intent,
+          ...(expectedDeliverable ? { expectedDeliverable } : {}),
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          expiresAt,
+        };
+        snapshot.leases.push(lease);
+        return { granted: true, renewed: false, lease: { ...lease }, conflicts };
+      },
+      nowMs,
+    );
+  }
+
+  /**
+   * Renews an active lease owned by `agentId`.
+   */
+  async renewLease(options: {
+    workspaceId: string;
+    leaseId: string;
+    agentId: string;
+    ttlMs?: number;
+    nowMs?: number;
+  }): Promise<HiveScopeLease> {
+    const safeWorkspaceId = assertSafeWorkspaceId(options.workspaceId);
+    const safeLeaseId = assertSafeRecordId(options.leaseId);
+    const agentId = assertSafeAgentId(options.agentId, "agentId");
+    const nowMs = options.nowMs ?? Date.now();
+    const ttlMs =
+      options.ttlMs !== undefined && Number.isFinite(options.ttlMs)
+        ? Math.max(MIN_LEASE_TTL_MS, Math.min(Math.floor(options.ttlMs), MAX_LEASE_TTL_MS))
+        : DEFAULT_LEASE_TTL_MS;
+
+    return this.withCoordWrite(
+      safeWorkspaceId,
+      (snapshot) => {
+        const lease = snapshot.leases.find((l) => l.leaseId === safeLeaseId);
+        if (!lease) {
+          throw new HiveNotFoundError(`Lease '${safeLeaseId}' not found or expired.`);
+        }
+        if (lease.agentId !== agentId) {
+          throw new HiveValidationError(
+            `Lease '${safeLeaseId}' is owned by '${lease.agentId}', not '${agentId}'.`,
+          );
+        }
+        lease.updatedAt = new Date(nowMs).toISOString();
+        lease.expiresAt = new Date(nowMs + ttlMs).toISOString();
+        return { ...lease };
+      },
+      nowMs,
+    );
+  }
+
+  /**
+   * Releases an active lease. When `agentId` is provided, verifies ownership unless `force: true`.
+   */
+  async releaseLease(options: {
+    workspaceId: string;
+    leaseId: string;
+    agentId?: string;
+    force?: boolean;
+    nowMs?: number;
+  }): Promise<{ released: boolean; leaseId: string }> {
+    const safeWorkspaceId = assertSafeWorkspaceId(options.workspaceId);
+    const safeLeaseId = assertSafeRecordId(options.leaseId);
+    const agentId = options.agentId ? assertSafeAgentId(options.agentId, "agentId") : undefined;
+    const nowMs = options.nowMs ?? Date.now();
+
+    return this.withCoordWrite(
+      safeWorkspaceId,
+      (snapshot) => {
+        const idx = snapshot.leases.findIndex((l) => l.leaseId === safeLeaseId);
+        if (idx < 0) {
+          return { released: false, leaseId: safeLeaseId };
+        }
+        const existing = snapshot.leases[idx];
+        if (!existing) {
+          return { released: false, leaseId: safeLeaseId };
+        }
+        if (agentId && !options.force && existing.agentId !== agentId) {
+          throw new HiveValidationError(
+            `Cannot release lease '${safeLeaseId}': owned by '${existing.agentId}', not '${agentId}'.`,
+          );
+        }
+        snapshot.leases.splice(idx, 1);
+        return { released: true, leaseId: safeLeaseId };
+      },
+      nowMs,
+    );
+  }
+
+  listActiveLeases(workspaceId: string, nowMs = Date.now()): HiveScopeLease[] {
+    const snapshot = this.loadSnapshot(workspaceId);
+    return snapshot.leases.filter((l) => !isLeaseExpired(l, nowMs)).map((l) => ({ ...l }));
+  }
+
+  /**
+   * Emits a compact, strictly typed, idempotent cross-agent coordination signal.
+   * Signals originating from `"sandbox"` are unconditionally quarantined.
+   */
+  async emitSignal(
+    input: HiveSignalEmitInput,
+    nowMs = Date.now(),
+  ): Promise<{ signal: HiveSignal; deduplicated: boolean }> {
+    const safeWorkspaceId = assertSafeWorkspaceId(input.workspaceId);
+    if (!HIVE_SIGNAL_KINDS.has(input.kind)) {
+      throw new HiveValidationError(`Invalid hive signal kind '${String(input.kind)}'.`);
+    }
+    const fromAgentId = assertSafeAgentId(input.fromAgentId, "fromAgentId");
+    const toAgentId = input.toAgentId ? assertSafeAgentId(input.toAgentId, "toAgentId") : undefined;
+    const summary = redactPotentialSecrets(input.summary.slice(0, MAX_SIGNAL_SUMMARY_CHARS + 512))
+      .trim()
+      .slice(0, MAX_SIGNAL_SUMMARY_CHARS);
+    if (!summary) {
+      throw new HiveValidationError("Hive signal requires a non-empty 'summary'.");
+    }
+    const trustTier: TrustTier = input.trustTier ?? "private";
+    if (!Object.hasOwn(TRUST_TIER_RANK, trustTier)) {
+      throw new HiveValidationError(`Invalid trustTier '${String(trustTier)}'.`);
+    }
+    const requireZdr = input.requireZeroDataRetention === true || trustTier === "regulated";
+    const origin: HiveSourceOrigin = input.origin ?? "agent";
+    const quarantined = origin === "sandbox";
+    const scopeFiles = sanitizeRelatedFiles(input.scopeFiles);
+    const refRecordId = input.refRecordId ? assertSafeRecordId(input.refRecordId) : undefined;
+    const refLeaseId = input.refLeaseId ? assertSafeRecordId(input.refLeaseId) : undefined;
+    const idempotencyKey =
+      typeof input.idempotencyKey === "string" && input.idempotencyKey.trim()
+        ? input.idempotencyKey.trim().slice(0, 96)
+        : undefined;
+    const ttlMs =
+      input.ttlMs !== undefined && Number.isFinite(input.ttlMs)
+        ? Math.max(MIN_SIGNAL_TTL_MS, Math.min(Math.floor(input.ttlMs), MAX_SIGNAL_TTL_MS))
+        : DEFAULT_SIGNAL_TTL_MS;
+    const nowIso = new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + ttlMs).toISOString();
+
+    return this.withCoordWrite(
+      safeWorkspaceId,
+      (snapshot) => {
+        if (idempotencyKey) {
+          const existing = snapshot.signals.find(
+            (s) =>
+              s.idempotencyKey === idempotencyKey &&
+              s.quarantined === quarantined &&
+              s.trustTier === trustTier &&
+              Boolean(s.requireZeroDataRetention) === requireZdr,
+          );
+          if (existing) {
+            return { signal: { ...existing }, deduplicated: true };
+          }
+        }
+
+        const seq = snapshot.nextSeq;
+        snapshot.nextSeq += 1;
+
+        const signal: HiveSignal = {
+          seq,
+          signalId: `sig_${randomBytes(6).toString("hex")}`,
+          workspaceId: safeWorkspaceId,
+          kind: input.kind,
+          origin,
+          quarantined,
+          fromAgentId,
+          ...(input.fromRole?.trim() ? { fromRole: input.fromRole.trim().slice(0, 64) } : {}),
+          ...(input.fromModelFamily ? { fromModelFamily: input.fromModelFamily } : {}),
+          ...(input.runId?.trim() ? { runId: input.runId.trim().slice(0, 80) } : {}),
+          ...(input.stageId?.trim() ? { stageId: input.stageId.trim().slice(0, 80) } : {}),
+          ...(toAgentId ? { toAgentId } : {}),
+          ...(input.toRole?.trim() ? { toRole: input.toRole.trim().slice(0, 64) } : {}),
+          scopeFiles,
+          summary,
+          ...(refRecordId ? { refRecordId } : {}),
+          ...(refLeaseId ? { refLeaseId } : {}),
+          ...(idempotencyKey ? { idempotencyKey } : {}),
+          trustTier,
+          ...(requireZdr ? { requireZeroDataRetention: true } : {}),
+          createdAt: nowIso,
+          expiresAt,
+        };
+
+        snapshot.signals.push(signal);
+        return { signal: { ...signal }, deduplicated: false };
+      },
+      nowMs,
+    );
+  }
+
+  /**
+   * Turn-boundary delta pull: returns ONLY unseen signals (`seq > sinceSeq`) relevant
+   * to the caller's agentId, role, or focusFiles (plus untargeted high-priority blockers/contracts),
+   * alongside currently active peer leases. Consumes zero tokens when no new delta exists.
+   */
+  pollDelta(options: HiveDeltaPollOptions): HiveDeltaPollResult {
+    const safeWorkspaceId = assertSafeWorkspaceId(options.workspaceId);
+    const nowMs = options.nowMs ?? Date.now();
+    const sinceSeq =
+      typeof options.sinceSeq === "number" &&
+      Number.isFinite(options.sinceSeq) &&
+      options.sinceSeq >= 0
+        ? Math.floor(options.sinceSeq)
+        : 0;
+    const maxTrustTier: TrustTier = options.maxTrustTier ?? "private";
+    const allowZdr = options.allowZeroDataRetention === true;
+    const includeQuarantined = options.includeQuarantined === true;
+    const limit = Math.max(1, Math.min(options.limit ?? 20, 100));
+    const focusFiles = sanitizeRelatedFiles(options.focusFiles);
+    const agentId = options.agentId?.trim() || undefined;
+    const role = options.role?.trim() || undefined;
+    const hasScopedTarget = Boolean(agentId || role || focusFiles.length > 0);
+
+    const snapshot = this.loadSnapshot(safeWorkspaceId);
+    const latestSeq = Math.max(0, snapshot.nextSeq - 1);
+
+    const matchedSignals: HiveSignal[] = [];
+    for (const sig of snapshot.signals) {
+      if (sig.seq <= sinceSeq) continue;
+      if (isSignalExpired(sig, nowMs)) continue;
+      if (sig.quarantined && !includeQuarantined) continue;
+      if (!isTrustTierAllowed(sig.trustTier, maxTrustTier)) continue;
+      if (sig.requireZeroDataRetention && !allowZdr) continue;
+      if (agentId && sig.fromAgentId === agentId) continue;
+
+      let relevant = false;
+      if (agentId && sig.toAgentId === agentId) {
+        relevant = true;
+      } else if (role && sig.toRole === role) {
+        relevant = true;
+      } else if (
+        focusFiles.length > 0 &&
+        sig.scopeFiles.length > 0 &&
+        findOverlappingPaths(focusFiles, sig.scopeFiles).length > 0
+      ) {
+        relevant = true;
+      } else if (!sig.toAgentId && !sig.toRole) {
+        relevant = !hasScopedTarget || BROADCAST_PRIORITY_KINDS.has(sig.kind);
+      }
+
+      if (!relevant) continue;
+      const projected = options.transformSignal ? options.transformSignal(sig) : { ...sig };
+      matchedSignals.push(projected);
+      if (matchedSignals.length >= limit) break;
+    }
+
+    const activePeerLeases = snapshot.leases
+      .filter((l) => !isLeaseExpired(l, nowMs) && (!agentId || l.agentId !== agentId))
+      .map((l) => (options.transformLease ? options.transformLease(l) : { ...l }));
+
+    const cursor =
+      matchedSignals.length > 0
+        ? (matchedSignals[matchedSignals.length - 1]?.seq ?? latestSeq)
+        : Math.max(sinceSeq, latestSeq);
+
+    return {
+      workspaceId: safeWorkspaceId,
+      cursor,
+      latestSeq,
+      signals: matchedSignals,
+      activePeerLeases,
+    };
+  }
+}

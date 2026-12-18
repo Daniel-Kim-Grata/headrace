@@ -74,15 +74,27 @@ Every record belongs to one of two scopes:
 
 ---
 
-## 4. Retrieval Ranking (`HiveMemoryStore.query`)
+## 4. Hybrid RRF Retrieval (`HiveMemoryStore.query`)
 
-`HiveMemoryStore.query()` combines:
+`HiveMemoryStore.query()` uses a generation-keyed LRU workspace index cache (`dev:ino:mtimeMs:size`, bypassed whenever `transformRecord` scrubbing is active) paired with `packages/core/src/hiveRag.ts` (**Hybrid Reciprocal Rank Fusion**):
 
-- **Code-aware tokenization**: Splits `camelCase`, `snake_case`, `kebab-case`, and repo paths (`packages/sandboxes/src/qaDrivers.ts`), weighting `title` (`3x`), `relatedFiles` + `tags` (`2x`), and `summary` + `details` (`1x`).
-- **Okapi BM25** (`k1 = 1.2`, `b = 0.75`) across eligible records.
-- **Focus-file overlap boost**: Exact repo-path match (`+1.2`) and same-directory match (`+0.45`).
-- **Exponential recency decay**: 14-day half-life for working blackboard notes, 90-day half-life for consolidated memory.
-- **Verification, confirmation & kind priority multipliers**: Verified entries (`1.25x`), high-signal operational kinds (`failed_attempt`, `known_pitfall`, `interface_contract`, `architecture_invariant`), confirmation counts, and a staleness discount (`0.45x` for `potentially_stale` records, still surfaced with an explicit warning).
+- **Code-aware tokenization & Okapi BM25** (`k1 = 1.2`, `b = 0.75`): Splits `camelCase`, `snake_case`, `kebab-case`, and repo paths (`packages/sandboxes/src/qaDrivers.ts`), weighting `title` (`3x`), `relatedFiles` + `tags` (`2x`), and `summary` + `details` (`1x`).
+- **Zero-dependency per-word character 3/4-gram fuzzy recall**: Activates additively for unmatched query terms (catching typos like `authBrokr` and partial symbols like `throttl` without introducing query-length normalization side channels).
+- **Optional pluggable dense embeddings**: Records and queries may carry bounded finite float vectors (`embedding` / `queryEmbedding`, `<= 2048` dims) fused via competition-ranked RRF.
+- **1-hop knowledge graph expansion**: Propagates bounded relevance boosts across strictly **post-filter eligible** records linked via `linkedRecordIds`, `supersedesIds`, or shared `relatedFiles` (never crossing trust-tier, ZDR, quarantine, or adversarial isolation boundaries).
+- **Maximal Marginal Relevance (MMR) diversity re-ranking**: Enabled by default (`mmrLambda = 0.72`) so near-duplicate notes do not crowd out distinct contracts or known pitfalls within top-K.
+- **Normative contradiction detection**: `detectHiveContradictions()` flags conflicting active directives sharing `relatedFiles` without supersession in `HiveWorkspaceSummary` and the Dashboard UI.
+
+---
+
+## 4.5 Non-Disruptive Cross-Agent Coordination (`HiveCoordinationStore`)
+
+To keep multi-agent swarms fast and token-efficient without chatty broadcast loops or parallel merge conflicts, `$HEADRACE_HOME/state/hive-coord/<workspaceId>.json` (`0600`, `O_NOFOLLOW`, hashed `hive-co-*` VaultLock) provides:
+
+- **Cooperative Scope Intent Leases (`exclusive_write` | `shared_read`)**: TTL-bounded repo-relative path claims detecting exact and parent/child directory prefix overlaps (`409 Conflict` on write collision) in zero LLM tokens.
+- **Bounded, Typed Delta Signal Bus**: Compact (`<= 600` chars), secret-redacted, idempotent, monotonic-`seq` signals (`blocker`, `contract_ready`, `file_conflict`, `handoff_ready`, `verification_result`, `question`, `answer`) with unconditional sandbox quarantine (`origin === "sandbox"` -> `quarantined: true`).
+- **Turn-Boundary Delta Pull & Zero-Token SSE (`GET /v1/hive/events`)**: Agents pull only unseen relevant deltas (`sinceSeq`) or subscribe over SSE (capped at 64 clients, `Last-Event-ID` catch-up, strict per-subscriber trust/ZDR/quarantine gating) instead of burning LLM turns polling.
+- **Adversarial Isolation**: `compileStageContext()` folds up to 640 chars of active peer leases and unread signals into normal DAG stages, and **strictly strips all peer chatter and leases** on `crossFamilyReviewOf` adversarial review stages.
 
 ---
 
@@ -138,6 +150,11 @@ When an agent stalls on a 5-hour burst limit (`429`), weekly quota cap, or expir
   - `headrace hive reject <recordId> [--reason "<why>"] [--json]`
   - `headrace hive handoff [--session <sessionId>] [--goal "<goal>"] [--budget <tokens>] [--record] [--json]`
   - `headrace hive consolidate [--mode auto|local|spillover] [--dry-run] [--allow-payg] [--json]`
+  - `headrace hive claim --agent <id> --paths <p1,p2> --intent "<msg>" [--mode exclusive_write|shared_read] [--ttl-sec <n>] [--json]`
+  - `headrace hive release <leaseId> [--agent <id>] [--force] [--json]`
+  - `headrace hive leases [--workspace <id>] [--json]`
+  - `headrace hive signal --kind <kind> --agent <from> --summary "<msg>" [--to <agent>] [--files <f1,f2>] [--json]`
+  - `headrace hive poll [--agent <id>] [--role <role>] [--files <f1,f2>] [--since <seq>] [--trust <tier>] [--json]`
 - **MCP (`POST /mcp`)**:
   - `headrace_memory_query`
   - `headrace_blackboard_post`
