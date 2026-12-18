@@ -309,8 +309,50 @@ describe("@headrace/sandboxes v0.5.0 broker coordination, container socket mount
       const signals = pollRes.json.signals as Array<{ summary: string }>;
       expect(signals).toHaveLength(1);
       expect(signals[0]?.summary).toBe("API contract frozen");
+
+      // Invalid lease mode truncates oversized reflected input to 48 chars
+      const badModeRes = await unixSocketJsonRequest(
+        broker.socketPath,
+        "POST",
+        "/v1/hive/leases/claim",
+        broker.sandboxToken,
+        { mode: "X".repeat(120), scopePaths: ["src/a.ts"], intent: "test" },
+      );
+      expect(badModeRes.status).toBe(400);
+      expect(
+        String((badModeRes.json.error as { message?: string })?.message ?? "").length,
+      ).toBeLessThan(90);
     } finally {
       await broker.close();
+    }
+
+    // Second sandbox session claiming a path held ONLY by sandbox-worker-1's quarantined lease
+    // must succeed without conflict or echoing Session 1's intent through host account scrubbing.
+    const broker2 = await startSandboxBrokerProxy({
+      headraceHome: home,
+      socketPath: path.join(home, "coord-2.sock"),
+      accounts: pool,
+      adapters: new AdapterRegistry([new MockProviderAdapter()]),
+      coordinationStore: coord,
+      workspaceId: ws,
+      sandboxAgentId: "sandbox-worker-2",
+      trustTier: "private",
+      nowMs: () => NOW + 700,
+    });
+    try {
+      const sb2Claim = await unixSocketJsonRequest(
+        broker2.socketPath,
+        "POST",
+        "/v1/hive/leases/claim",
+        broker2.sandboxToken,
+        { scopePaths: ["packages/core/src/phi-sandbox.ts"], intent: "Session 2 claim" },
+      );
+      expect(sb2Claim.status).toBe(201);
+      expect(sb2Claim.json.conflicts).toEqual([]);
+      expect(JSON.stringify(sb2Claim.json)).not.toContain("[•••]");
+      expect(JSON.stringify(sb2Claim.json)).not.toContain("codex-pro-2");
+    } finally {
+      await broker2.close();
     }
 
     // Adversarially isolated broker proxy returns ZERO peer signals and ZERO peer leases

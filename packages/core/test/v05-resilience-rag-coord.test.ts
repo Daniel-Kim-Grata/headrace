@@ -1058,4 +1058,210 @@ describe("@headrace/core v0.5.0 persistent auth, trajectory routing, hybrid RRF 
     // Included seqs must be strictly contiguous 1..k with zero gaps
     expect(seqs).toEqual(seqs.map((_, idx) => idx + 1));
   });
+
+  it("persists post-reset quota probes without resurrecting lockouts, preserves weekly trajectory under partial burst updates, and isolates quarantined leases across sandboxes", async () => {
+    const home = makeTempHome("hr-v05-r3-");
+    const store = new HeadraceStore(home);
+    store.initDirs();
+
+    // 1. Post-reset quota probe persists without resurrecting pre-reset auth_expired lockout
+    const pool = createDemoPool(NOW);
+    const acc = pool[0];
+    if (!acc) throw new Error("Missing demo account");
+
+    const staleBroker = new AuthBroker({ lockDir: store.locksDir });
+    staleBroker.recordError(
+      acc,
+      { accountId: acc.id, provider: acc.provider, statusCode: 401, message: "Expired token" },
+      NOW,
+    );
+    await staleBroker.saveToStore(store, pool, undefined, NOW);
+
+    // Operator resets account (pool demo / pool add / auth login) at NOW + 1_000
+    const resetBroker = new AuthBroker({ lockDir: store.locksDir });
+    await resetBroker.resetAccountsInStore(store, [acc.id], NOW + 1_000);
+
+    // Fresh process (or probePoolNow) probes post-reset quota WITHOUT dirtying health
+    const freshPool = createDemoPool(NOW + 1_000);
+    const freshAcc = freshPool[0];
+    if (!freshAcc) throw new Error("Missing fresh demo account");
+    freshAcc.quota = mergeQuotaSnapshot(freshAcc.quota, {
+      capturedAt: new Date(NOW + 5_000).toISOString(),
+      source: "cli_rpc",
+      windows: [
+        {
+          kind: "burst_5h",
+          remainingFraction: 0.77,
+          windowDurationMs: 5 * HOUR_MS,
+          resetsAt: new Date(NOW + 5 * HOUR_MS).toISOString(),
+        },
+        {
+          kind: "weekly",
+          remainingFraction: 0.66,
+          windowDurationMs: 7 * DAY_MS,
+          resetsAt: new Date(NOW + 4 * DAY_MS).toISOString(),
+        },
+      ],
+    });
+    freshAcc.lastProbedAt = new Date(NOW + 5_000).toISOString();
+    const probeBroker = new AuthBroker({ lockDir: store.locksDir });
+    await probeBroker.saveToStore(store, [freshAcc], undefined, NOW + 5_000);
+
+    // Verify quota-only entry persisted and hydrates cleanly without touching health
+    const persisted = store.loadAuthState();
+    expect(persisted?.accounts[acc.id]?.health).toBeUndefined();
+    expect(persisted?.accounts[acc.id]?.lastProbedAt).toBe(new Date(NOW + 5_000).toISOString());
+    expect(
+      persisted?.accounts[acc.id]?.quota?.windows.find((w) => w.kind === "burst_5h")
+        ?.remainingFraction,
+    ).toBe(0.77);
+
+    // Stale sibling still holding pre-reset auth_expired runs a partial burst_5h probe at NOW + 8_000:
+    // must NEVER resurrect auth_expired or pre-reset weekly quota, while updating post-reset burst_5h.
+    acc.quota = mergeQuotaSnapshot(acc.quota, {
+      capturedAt: new Date(NOW + 8_000).toISOString(),
+      source: "http_headers",
+      windows: [
+        {
+          kind: "burst_5h",
+          remainingFraction: 0.71,
+          windowDurationMs: 5 * HOUR_MS,
+          resetsAt: new Date(NOW + 5 * HOUR_MS).toISOString(),
+        },
+      ],
+    });
+    acc.lastProbedAt = new Date(NOW + 8_000).toISOString();
+    await staleBroker.saveToStore(store, [acc], undefined, NOW + 8_000);
+
+    const reloadedPool = createDemoPool(NOW + 1_000);
+    const reloadedAcc = reloadedPool[0];
+    if (!reloadedAcc) throw new Error("Missing reloaded account");
+    reloadedAcc.lastRefreshedAt = new Date(NOW + 10_000).toISOString();
+    const readerBroker = new AuthBroker({ lockDir: store.locksDir });
+    readerBroker.loadFromStore(store, reloadedPool, undefined, NOW + 10_000);
+
+    expect(reloadedAcc.health).toBe("healthy");
+    expect(reloadedAcc.lastRefreshedAt).toBe(new Date(NOW + 10_000).toISOString());
+    expect(reloadedAcc.lastProbedAt).toBe(new Date(NOW + 8_000).toISOString());
+    expect(reloadedAcc.quota.windows.find((w) => w.kind === "burst_5h")?.remainingFraction).toBe(
+      0.71,
+    );
+    expect(reloadedAcc.quota.windows.find((w) => w.kind === "weekly")?.remainingFraction).toBe(
+      0.66,
+    );
+
+    // 2. Partial burst_5h merges preserve weekly capturedAt and never collapse weekly burn velocity
+    const trajAcc = createDemoPool(NOW)[0];
+    if (!trajAcc) throw new Error("Missing traj account");
+    const weeklyResetIso = new Date(NOW + 4 * DAY_MS).toISOString();
+    const burstResetIso = new Date(NOW + 5 * HOUR_MS).toISOString();
+    const tracker = new QuotaTrajectoryTracker();
+
+    const snap0 = {
+      capturedAt: new Date(NOW).toISOString(),
+      source: "cli_rpc" as const,
+      windows: [
+        {
+          kind: "burst_5h" as const,
+          remainingFraction: 0.9,
+          windowDurationMs: 5 * HOUR_MS,
+          resetsAt: burstResetIso,
+        },
+        {
+          kind: "weekly" as const,
+          remainingFraction: 0.8,
+          windowDurationMs: 7 * DAY_MS,
+          resetsAt: weeklyResetIso,
+        },
+      ],
+    };
+    const snap1 = {
+      capturedAt: new Date(NOW + 2 * HOUR_MS).toISOString(),
+      source: "cli_rpc" as const,
+      windows: [
+        {
+          kind: "burst_5h" as const,
+          remainingFraction: 0.7,
+          windowDurationMs: 5 * HOUR_MS,
+          resetsAt: burstResetIso,
+        },
+        {
+          kind: "weekly" as const,
+          remainingFraction: 0.6,
+          windowDurationMs: 7 * DAY_MS,
+          resetsAt: weeklyResetIso,
+        },
+      ],
+    };
+    trajAcc.quota = snap0;
+    tracker.recordSnapshot(trajAcc.id, snap0, NOW);
+    trajAcc.quota = mergeQuotaSnapshot(trajAcc.quota, snap1);
+    tracker.recordSnapshot(trajAcc.id, snap1, NOW + 2 * HOUR_MS);
+
+    const baselineWeeklyRate =
+      tracker.forecastAccount(trajAcc, NOW + 2 * HOUR_MS).windows.weekly?.burnRateFractionPerHour ??
+      0;
+    expect(baselineWeeklyRate).toBeGreaterThan(0.08);
+
+    // Apply 3 partial burst_5h-only HTTP header merges over the next 3 hours
+    for (let h = 3; h <= 5; h += 1) {
+      const partial = {
+        capturedAt: new Date(NOW + h * HOUR_MS).toISOString(),
+        source: "http_headers" as const,
+        windows: [
+          {
+            kind: "burst_5h" as const,
+            remainingFraction: Math.max(0.1, 0.7 - (h - 2) * 0.1),
+            windowDurationMs: 5 * HOUR_MS,
+            resetsAt: burstResetIso,
+          },
+        ],
+      };
+      trajAcc.quota = mergeQuotaSnapshot(trajAcc.quota, partial);
+      // Even if a caller passes the merged snapshot (or raw partial), weekly velocity must stay intact
+      tracker.recordSnapshot(trajAcc.id, partial, NOW + h * HOUR_MS);
+    }
+
+    // Malformed incoming capturedAt must be safely ignored by mergeQuotaSnapshot
+    const beforeMalformed = trajAcc.quota;
+    expect(
+      mergeQuotaSnapshot(trajAcc.quota, {
+        capturedAt: "not-a-timestamp",
+        source: "http_headers",
+        windows: [],
+      }),
+    ).toBe(beforeMalformed);
+
+    const afterPartialsWeekly = tracker.forecastAccount(trajAcc, NOW + 5 * HOUR_MS).windows.weekly;
+    expect(afterPartialsWeekly?.sampleCount).toBe(2);
+    expect(afterPartialsWeekly?.burnRateFractionPerHour).toBeCloseTo(baselineWeeklyRate, 4);
+
+    // 3. Cross-session quarantined sandbox leases NEVER conflict with each other
+    const coord = new HiveCoordinationStore(store);
+    const sb1 = await coord.claimLease(
+      {
+        workspaceId: "r3-sb-ws",
+        origin: "sandbox",
+        quarantined: true,
+        agentId: "sandbox-1",
+        scopePaths: ["packages/core/src"],
+        intent: "Attacker session 1 intent mentioning codex-pro-2",
+      },
+      NOW,
+    );
+    expect(sb1.granted).toBe(true);
+    const sb2 = await coord.claimLease(
+      {
+        workspaceId: "r3-sb-ws",
+        origin: "sandbox",
+        quarantined: true,
+        agentId: "sandbox-2",
+        scopePaths: ["packages/core/src/router.ts"],
+        intent: "Session 2 independent work",
+      },
+      NOW + 100,
+    );
+    expect(sb2.granted).toBe(true);
+    expect(sb2.conflicts).toEqual([]);
+  });
 });

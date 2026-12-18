@@ -403,12 +403,14 @@ export class HiveCoordinationStore {
       safeWorkspaceId,
       (snapshot) => {
         // Asymmetric quarantine partitioning:
-        // - Trusted host claims NEVER conflict with or get blocked by quarantined sandbox leases.
-        // - Quarantined sandbox claims ONLY check active leases (host or sandbox) strictly within
-        //   their own trustTier & ZDR ceiling (never probing higher-tier/ZDR leases).
+        // - Active quarantined sandbox leases NEVER conflict with or leak intent to trusted host
+        //   callers OR other sandbox sessions (preventing cross-sandbox DoS, prompt injection, and
+        //   echoed-redaction probing while keeping quarantined leases inspectable by operators).
+        // - Quarantined sandbox claims still respect trusted host leases strictly within their own
+        //   trustTier & ZDR ceiling (never probing higher-tier/ZDR leases).
         const conflicts: HiveLeaseConflict[] = [];
         for (const active of snapshot.leases) {
-          if (!quarantined && active.quarantined) continue;
+          if (active.quarantined) continue;
           if (quarantined) {
             if (
               !isTrustTierAllowed(active.trustTier, trustTier) ||

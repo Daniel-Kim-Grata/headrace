@@ -795,7 +795,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             const doneMs = nowFn();
             account.quota = mergeQuotaSnapshot(account.quota, quotaRes.quota);
             account.lastProbedAt = new Date(doneMs).toISOString();
-            trajectoryTracker.recordSnapshot(account.id, account.quota, doneMs);
+            trajectoryTracker.recordSnapshot(account.id, quotaRes.quota, doneMs);
             probed += 1;
           }
         } catch {
@@ -1015,7 +1015,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         authBroker.recordSuccess(account, doneMs);
         if (res.response.updatedQuota) {
           account.quota = mergeQuotaSnapshot(account.quota, res.response.updatedQuota);
-          trajectoryTracker.recordSnapshot(account.id, account.quota, doneMs);
+          trajectoryTracker.recordSnapshot(account.id, res.response.updatedQuota, doneMs);
         }
         scheduleAuthStatePersist();
         return {
@@ -1355,7 +1355,11 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           authBroker.recordSuccess(account, completedNow);
           if (result.response.updatedQuota) {
             account.quota = mergeQuotaSnapshot(account.quota, result.response.updatedQuota);
-            trajectoryTracker.recordSnapshot(account.id, account.quota, completedNow);
+            trajectoryTracker.recordSnapshot(
+              account.id,
+              result.response.updatedQuota,
+              completedNow,
+            );
           }
           scheduleAuthStatePersist();
           if (sessionId) {
@@ -2711,7 +2715,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         let scanSeq = sinceSeq;
         let latestSeq = 0;
         let activePeerLeases: HiveScopeLease[] = [];
-        for (let page = 0; page < 6; page += 1) {
+        for (let page = 0; page < 4; page += 1) {
           const batch = coordStore.pollDelta({
             workspaceId,
             agentId,
@@ -2721,7 +2725,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             maxTrustTier,
             allowZeroDataRetention,
             includeQuarantined,
-            limit: 50,
+            limit: 100,
             nowMs,
           });
           latestSeq = batch.latestSeq;
@@ -2732,7 +2736,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           }
           catchUpSignals.push(...batch.signals);
           scanSeq = batch.cursor;
-          if (batch.signals.length < 50 || scanSeq >= latestSeq) break;
+          if (batch.signals.length < 100 || scanSeq >= latestSeq) break;
         }
 
         if (closingGateway) {

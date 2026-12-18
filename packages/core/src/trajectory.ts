@@ -239,7 +239,7 @@ export class QuotaTrajectoryTracker {
   recordSnapshot(accountId: string, quota: QuotaSnapshot, nowMs = Date.now()): void {
     if (!accountId || isUnsafeKey(accountId) || !quota || !Array.isArray(quota.windows)) return;
     const capturedMs = Date.parse(quota.capturedAt);
-    const sampleTimeMs = Number.isFinite(capturedMs) ? capturedMs : nowMs;
+    const fallbackTimeMs = Number.isFinite(capturedMs) ? capturedMs : nowMs;
 
     let byWindow = this.history.get(accountId);
     if (!byWindow) {
@@ -249,6 +249,9 @@ export class QuotaTrajectoryTracker {
 
     for (const w of quota.windows) {
       if (!VALID_WINDOW_KINDS.has(w.kind)) continue;
+      const winCapturedMs =
+        typeof w.capturedAt === "string" ? Date.parse(w.capturedAt) : Number.NaN;
+      const sampleTimeMs = Number.isFinite(winCapturedMs) ? winCapturedMs : fallbackTimeMs;
       const rem = clamp01(w.remainingFraction);
       const samples = byWindow.get(w.kind) ?? [];
       const prev = samples[samples.length - 1];
@@ -301,16 +304,18 @@ export class QuotaTrajectoryTracker {
 
   forecastAccount(account: AccountRecord, nowMs = Date.now()): AccountTrajectoryForecast {
     const byWindow = this.history.get(account.id);
-    const capturedMs = Date.parse(account.quota.capturedAt);
+    const snapshotCapturedMs = Date.parse(account.quota.capturedAt);
     const windows: Partial<Record<QuotaWindowKind, WindowTrajectoryForecast>> = {};
     for (const w of account.quota.windows) {
       const samples = byWindow?.get(w.kind) ?? [];
-      windows[w.kind] = forecastWindowTrajectory(
-        w,
-        samples,
-        nowMs,
-        Number.isFinite(capturedMs) ? capturedMs : undefined,
-      );
+      const winCapturedMs =
+        typeof w.capturedAt === "string" ? Date.parse(w.capturedAt) : Number.NaN;
+      const obsCapturedMs = Number.isFinite(winCapturedMs)
+        ? winCapturedMs
+        : Number.isFinite(snapshotCapturedMs)
+          ? snapshotCapturedMs
+          : undefined;
+      windows[w.kind] = forecastWindowTrajectory(w, samples, nowMs, obsCapturedMs);
     }
     return {
       accountId: account.id,

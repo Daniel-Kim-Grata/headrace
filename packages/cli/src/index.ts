@@ -699,7 +699,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
             const doneMs = Date.now();
             if (probe.quota.windows.length > 0) {
               account.quota = mergeQuotaSnapshot(account.quota, probe.quota);
-              trajectoryTracker.recordSnapshot(account.id, account.quota, doneMs);
+              trajectoryTracker.recordSnapshot(account.id, probe.quota, doneMs);
             }
             account.lastProbedAt = new Date(doneMs).toISOString();
             results.push({ accountId: account.id, ok: true, windows: probe.quota.windows.length });
@@ -1133,10 +1133,20 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         const probe = await adapters.probeQuota(account);
         if (probe.ok) {
           const probeDoneMs = Math.max(Date.now(), loginDoneMs + 1);
-          account.quota = mergeQuotaSnapshot(account.quota, probe.quota);
-          account.lastProbedAt = new Date(probeDoneMs).toISOString();
+          const rawCapturedMs = Date.parse(probe.quota.capturedAt);
+          const probeIso = new Date(probeDoneMs).toISOString();
+          const effectiveQuota =
+            !Number.isFinite(rawCapturedMs) || rawCapturedMs <= loginDoneMs
+              ? {
+                  ...probe.quota,
+                  capturedAt: probeIso,
+                  windows: probe.quota.windows.map((w) => ({ ...w, capturedAt: probeIso })),
+                }
+              : probe.quota;
+          account.quota = mergeQuotaSnapshot(account.quota, effectiveQuota);
+          account.lastProbedAt = probeIso;
           const tracker = new QuotaTrajectoryTracker();
-          tracker.recordSnapshot(account.id, account.quota, probeDoneMs);
+          tracker.recordSnapshot(account.id, effectiveQuota, probeDoneMs);
           authBroker.markAccountMutated(account.id, probeDoneMs);
           store.savePool(pool);
           await authBroker.saveToStore(store, [account], tracker, probeDoneMs);
@@ -1810,98 +1820,101 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           { account: AccountRecord; updatedQuota?: AccountRecord["quota"] }
         >();
 
-        const report = await consolidateHiveMemory({
-          workspaceId,
-          hiveStore,
-          store,
-          repoDir,
-          mode: modeRes.value,
-          dryRun: flags["dry-run"] === true,
-          allowPayg: flags["allow-payg"] === true,
-          maxTrustTier: trustRes.value,
-          requireZeroDataRetention: flags["zero-retention"] === true,
-          accounts: pool,
-          authBroker,
-          nowMs,
-          completer: async (accountId, modelId, messages, signal) => {
-            const account = pool.find((a) => a.id === accountId);
-            if (!account) return { ok: false, error: `Account '${accountId}' not found.` };
-            if (account.activeTasks >= account.maxConcurrency) {
-              return { ok: false, error: `Account '${accountId}' is at concurrency capacity.` };
-            }
-            account.activeTasks += 1;
-            try {
-              await pacer.waitForSlot(account, signal);
-              if (UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, Date.now()))) {
-                return { ok: false, error: `Account '${accountId}' became unavailable.` };
+        let report: Awaited<ReturnType<typeof consolidateHiveMemory>>;
+        try {
+          report = await consolidateHiveMemory({
+            workspaceId,
+            hiveStore,
+            store,
+            repoDir,
+            mode: modeRes.value,
+            dryRun: flags["dry-run"] === true,
+            allowPayg: flags["allow-payg"] === true,
+            maxTrustTier: trustRes.value,
+            requireZeroDataRetention: flags["zero-retention"] === true,
+            accounts: pool,
+            authBroker,
+            nowMs,
+            completer: async (accountId, modelId, messages, signal) => {
+              const account = pool.find((a) => a.id === accountId);
+              if (!account) return { ok: false, error: `Account '${accountId}' not found.` };
+              if (account.activeTasks >= account.maxConcurrency) {
+                return { ok: false, error: `Account '${accountId}' is at concurrency capacity.` };
               }
-              const res = await adapters.complete(account, { model: modelId, messages }, signal);
-              const doneMs = Date.now();
-              if (res.ok) {
-                if (res.response.updatedQuota) {
-                  account.quota = mergeQuotaSnapshot(account.quota, res.response.updatedQuota);
-                  trajectoryTracker.recordSnapshot(account.id, account.quota, doneMs);
+              account.activeTasks += 1;
+              try {
+                await pacer.waitForSlot(account, signal);
+                if (UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, Date.now()))) {
+                  return { ok: false, error: `Account '${accountId}' became unavailable.` };
                 }
-                authBroker.recordSuccess(account, doneMs);
-                touchedAccountUpdates.set(account.id, {
-                  account,
-                  updatedQuota: res.response.updatedQuota,
-                });
-                return {
-                  ok: true,
-                  content: res.response.content,
-                  promptTokens: res.response.usage.promptTokens,
-                  completionTokens: res.response.usage.completionTokens,
-                };
-              }
-              authBroker.recordError(account, { ...res.error, modelId }, doneMs);
-              touchedAccountUpdates.set(account.id, { account });
-              return { ok: false, error: res.error.message };
-            } catch (e) {
-              return { ok: false, error: e instanceof Error ? e.message : String(e) };
-            } finally {
-              account.activeTasks = Math.max(0, account.activeTasks - 1);
-            }
-          },
-        });
-
-        if (touchedAccountUpdates.size > 0) {
-          try {
-            await authBroker.saveToStore(store, pool, trajectoryTracker, Date.now());
-          } catch {
-            // Best-effort auth-state persistence.
-          }
-        }
-
-        // Persist updated health/quota to pool.json AFTER `finally` has reset `activeTasks`,
-        // merging against a freshly loaded pool under lock so concurrent `pool add`/`auth login`
-        // edits are preserved and transient `activeTasks > 0` is never written to disk.
-        if (touchedAccountUpdates.size > 0 && fs.existsSync(store.poolPath)) {
-          try {
-            await withVaultLock(
-              store.locksDir,
-              "pool-state",
-              async () => {
-                const diskPool = store.loadPool();
-                if (!diskPool) return;
-                for (const [accId, update] of touchedAccountUpdates) {
-                  const target = diskPool.find((a) => a.id === accId);
-                  if (!target) continue;
-                  target.health = update.account.health;
-                  target.reliabilityScore = update.account.reliabilityScore;
-                  target.cooldownUntil = update.account.cooldownUntil;
-                  target.lastHealthMessage = update.account.lastHealthMessage;
-                  target.unsupportedModels = update.account.unsupportedModels;
-                  if (update.updatedQuota) {
-                    target.quota = mergeQuotaSnapshot(target.quota, update.updatedQuota);
+                const res = await adapters.complete(account, { model: modelId, messages }, signal);
+                const doneMs = Date.now();
+                if (res.ok) {
+                  if (res.response.updatedQuota) {
+                    account.quota = mergeQuotaSnapshot(account.quota, res.response.updatedQuota);
+                    trajectoryTracker.recordSnapshot(account.id, res.response.updatedQuota, doneMs);
                   }
+                  authBroker.recordSuccess(account, doneMs);
+                  touchedAccountUpdates.set(account.id, {
+                    account,
+                    updatedQuota: res.response.updatedQuota,
+                  });
+                  return {
+                    ok: true,
+                    content: res.response.content,
+                    promptTokens: res.response.usage.promptTokens,
+                    completionTokens: res.response.usage.completionTokens,
+                  };
                 }
-                store.savePool(diskPool);
-              },
-              { timeoutMs: 5_000 },
-            );
-          } catch {
-            // Best-effort pool state save.
+                authBroker.recordError(account, { ...res.error, modelId }, doneMs);
+                touchedAccountUpdates.set(account.id, { account });
+                return { ok: false, error: res.error.message };
+              } catch (e) {
+                return { ok: false, error: e instanceof Error ? e.message : String(e) };
+              } finally {
+                account.activeTasks = Math.max(0, account.activeTasks - 1);
+              }
+            },
+          });
+        } finally {
+          if (touchedAccountUpdates.size > 0) {
+            try {
+              await authBroker.saveToStore(store, pool, trajectoryTracker, Date.now());
+            } catch {
+              // Best-effort auth-state persistence.
+            }
+          }
+
+          // Persist updated health/quota to pool.json AFTER `finally` has reset `activeTasks`,
+          // merging against a freshly loaded pool under lock so concurrent `pool add`/`auth login`
+          // edits are preserved and transient `activeTasks > 0` is never written to disk.
+          if (touchedAccountUpdates.size > 0 && fs.existsSync(store.poolPath)) {
+            try {
+              await withVaultLock(
+                store.locksDir,
+                "pool-state",
+                async () => {
+                  const diskPool = store.loadPool();
+                  if (!diskPool) return;
+                  for (const [accId, update] of touchedAccountUpdates) {
+                    const target = diskPool.find((a) => a.id === accId);
+                    if (!target) continue;
+                    target.health = update.account.health;
+                    target.reliabilityScore = update.account.reliabilityScore;
+                    target.cooldownUntil = update.account.cooldownUntil;
+                    target.lastHealthMessage = update.account.lastHealthMessage;
+                    target.unsupportedModels = update.account.unsupportedModels;
+                    if (update.updatedQuota) {
+                      target.quota = mergeQuotaSnapshot(target.quota, update.updatedQuota);
+                    }
+                  }
+                  store.savePool(diskPool);
+                },
+                { timeoutMs: 5_000 },
+              );
+            } catch {
+              // Best-effort pool state save.
+            }
           }
         }
 
@@ -2034,7 +2047,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           nowMs,
         });
         if (asJson) {
-          io.stdout(JSON.stringify(res, null, 2));
+          io.stdout(JSON.stringify({ released: res.released, leaseId: res.leaseId }, null, 2));
         } else {
           io.stdout(
             res.released

@@ -856,7 +856,7 @@ export function renderDashboardHtml(): string {
         signals = signals.concat(pageSignals);
         const nextCursor = data.cursor || 0;
         if (pageSignals.length < 100 || nextCursor >= latestSeq) break;
-        sinceSeq = Math.max(nextCursor, latestSeq - 100);
+        sinceSeq = nextCursor;
       }
       panel.replaceChildren();
       if (leases.length === 0 && signals.length === 0) return;

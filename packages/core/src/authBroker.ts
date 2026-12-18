@@ -14,6 +14,7 @@ import type {
   PersistedProviderOutageEvent,
   ProviderKind,
   QuotaSnapshot,
+  QuotaWindow,
 } from "./types.js";
 import {
   type VaultLockHandle,
@@ -231,6 +232,18 @@ const VALID_PROVIDERS: ReadonlySet<ProviderKind> = new Set([
 
 const VALID_WINDOW_KINDS = new Set(["burst_5h", "daily", "weekly", "monthly", "credits"]);
 
+function validIso(v: unknown): string | undefined {
+  return typeof v === "string" && Number.isFinite(Date.parse(v)) ? v : undefined;
+}
+
+function newerIso(a?: string, b?: string): string | undefined {
+  const va = validIso(a);
+  const vb = validIso(b);
+  if (!va) return vb;
+  if (!vb) return va;
+  return Date.parse(va) >= Date.parse(vb) ? va : vb;
+}
+
 function isFresherQuota(candidate: QuotaSnapshot, current: QuotaSnapshot): boolean {
   const candMs = Date.parse(candidate.capturedAt);
   const currMs = Date.parse(current.capturedAt);
@@ -242,7 +255,8 @@ function isFresherQuota(candidate: QuotaSnapshot, current: QuotaSnapshot): boole
 /**
  * Merges a partial or full incoming `QuotaSnapshot` into an existing account snapshot
  * by `QuotaWindow.kind`, preserving untouched horizons (e.g. `weekly`/`monthly`/`credits`
- * when an HTTP header only reports `burst_5h`) and ignoring stale out-of-order snapshots.
+ * when an HTTP header only reports `burst_5h`) along with each window's real `capturedAt`,
+ * and ignoring malformed or stale out-of-order snapshots.
  */
 export function mergeQuotaSnapshot(
   existing: QuotaSnapshot,
@@ -250,12 +264,32 @@ export function mergeQuotaSnapshot(
 ): QuotaSnapshot {
   const existingMs = Date.parse(existing.capturedAt);
   const incomingMs = Date.parse(incoming.capturedAt);
-  if (Number.isFinite(existingMs) && Number.isFinite(incomingMs) && incomingMs < existingMs) {
+  if (!Number.isFinite(incomingMs)) {
     return existing;
   }
-  const byKind = new Map(existing.windows.map((w) => [w.kind, { ...w }]));
+  if (Number.isFinite(existingMs) && incomingMs < existingMs) {
+    return existing;
+  }
+  const byKind = new Map<QuotaWindow["kind"], QuotaWindow>();
+  for (const w of existing.windows) {
+    const carriedCapturedAt = validIso(w.capturedAt) ?? validIso(existing.capturedAt);
+    byKind.set(w.kind, {
+      ...w,
+      ...(carriedCapturedAt ? { capturedAt: carriedCapturedAt } : {}),
+    });
+  }
   for (const w of incoming.windows) {
-    byKind.set(w.kind, { ...w });
+    const incomingWinCapturedAt = validIso(w.capturedAt) ?? incoming.capturedAt;
+    const prev = byKind.get(w.kind);
+    const prevMs = prev ? Date.parse(prev.capturedAt ?? existing.capturedAt) : Number.NaN;
+    const nextMs = Date.parse(incomingWinCapturedAt);
+    if (prev && Number.isFinite(prevMs) && Number.isFinite(nextMs) && nextMs < prevMs) {
+      continue;
+    }
+    byKind.set(w.kind, {
+      ...w,
+      capturedAt: incomingWinCapturedAt,
+    });
   }
   return {
     capturedAt: incoming.capturedAt,
@@ -892,17 +926,21 @@ export class AuthBroker {
           account.unsupportedModels = [...merged];
         }
       }
-      if (typeof saved.tokenIssuedAt === "string") {
-        account.tokenIssuedAt = saved.tokenIssuedAt;
+      const bestTokenIssuedAt = newerIso(saved.tokenIssuedAt, account.tokenIssuedAt);
+      if (bestTokenIssuedAt) {
+        account.tokenIssuedAt = bestTokenIssuedAt;
       }
-      if (typeof saved.tokenExpiresAt === "string") {
-        account.tokenExpiresAt = saved.tokenExpiresAt;
+      const bestTokenExpiresAt = newerIso(saved.tokenExpiresAt, account.tokenExpiresAt);
+      if (bestTokenExpiresAt) {
+        account.tokenExpiresAt = bestTokenExpiresAt;
       }
-      if (typeof saved.lastProbedAt === "string") {
-        account.lastProbedAt = saved.lastProbedAt;
+      const bestLastProbedAt = newerIso(saved.lastProbedAt, account.lastProbedAt);
+      if (bestLastProbedAt) {
+        account.lastProbedAt = bestLastProbedAt;
       }
-      if (typeof saved.lastRefreshedAt === "string") {
-        account.lastRefreshedAt = saved.lastRefreshedAt;
+      const bestLastRefreshedAt = newerIso(saved.lastRefreshedAt, account.lastRefreshedAt);
+      if (bestLastRefreshedAt) {
+        account.lastRefreshedAt = bestLastRefreshedAt;
       }
       if (
         saved.quota &&
@@ -927,12 +965,16 @@ export class AuthBroker {
               w.windowDurationMs > 0 &&
               typeof w.resetsAt === "string",
           )
-          .map((w) => ({ ...w }));
+          .map((w) => {
+            const { capturedAt: rawCap, ...rest } = w;
+            const validCap = validIso(rawCap);
+            return validCap ? { ...rest, capturedAt: validCap } : rest;
+          });
         if (validWindows.length > 0 || saved.quota.windows.length === 0) {
-          account.quota = {
-            ...saved.quota,
-            windows: validWindows,
-          };
+          account.quota =
+            validWindows.length > 0
+              ? mergeQuotaSnapshot(account.quota, { ...saved.quota, windows: validWindows })
+              : { ...saved.quota, windows: validWindows };
         }
       }
 
@@ -1054,13 +1096,69 @@ export class AuthBroker {
           const freshTs = freshEntry.stateUpdatedAtMs ?? 0;
           const resetTs = Object.hasOwn(mergedResetAtMs, id) ? mergedResetAtMs[id] : undefined;
 
+          const existEntry = Object.hasOwn(mergedAccounts, id) ? mergedAccounts[id] : undefined;
+
           // Respect cross-process reset watermarks (auth login / pool add / pool demo) so a
           // long-running sibling process never resurrects stale pre-reset lockouts or counters.
+          // Still persist genuinely post-reset quota probes (`capturedAt > resetTs`) and
+          // `lastProbedAt > resetTs` as quota-only overlays without copying pre-reset health.
           if (resetTs !== undefined && (!isDirty || freshTs <= resetTs)) {
+            const freshQuotaMs = freshEntry.quota
+              ? Date.parse(freshEntry.quota.capturedAt)
+              : Number.NaN;
+            const postResetWindows =
+              freshEntry.quota && Number.isFinite(freshQuotaMs) && freshQuotaMs > resetTs
+                ? freshEntry.quota.windows.filter((w) => {
+                    const wMs = Date.parse(w.capturedAt ?? freshEntry.quota?.capturedAt ?? "");
+                    return Number.isFinite(wMs) && wMs > resetTs;
+                  })
+                : [];
+            const postResetQuota: QuotaSnapshot | undefined =
+              freshEntry.quota && postResetWindows.length > 0
+                ? {
+                    ...freshEntry.quota,
+                    windows: postResetWindows.map((w) => ({ ...w })),
+                  }
+                : undefined;
+            const freshProbedMs = freshEntry.lastProbedAt
+              ? Date.parse(freshEntry.lastProbedAt)
+              : Number.NaN;
+            const hasPostResetProbe = Number.isFinite(freshProbedMs) && freshProbedMs > resetTs;
+
+            if (!postResetQuota && !hasPostResetProbe) {
+              continue;
+            }
+
+            if (existEntry) {
+              const bestQuota =
+                postResetQuota && existEntry.quota
+                  ? isFresherQuota(postResetQuota, existEntry.quota)
+                    ? mergeQuotaSnapshot(existEntry.quota, postResetQuota)
+                    : mergeQuotaSnapshot(postResetQuota, existEntry.quota)
+                  : (postResetQuota ?? existEntry.quota);
+              const bestProbedAt = hasPostResetProbe
+                ? newerIso(freshEntry.lastProbedAt, existEntry.lastProbedAt)
+                : existEntry.lastProbedAt;
+              mergedAccounts[id] = {
+                ...existEntry,
+                ...(bestQuota ? { quota: bestQuota } : {}),
+                ...(bestProbedAt ? { lastProbedAt: bestProbedAt } : {}),
+              };
+            } else {
+              mergedAccounts[id] = {
+                consecutiveFailures: 0,
+                consecutiveSuccesses: 0,
+                circuitHalfOpen: false,
+                stateUpdatedAtMs: 0,
+                ...(postResetQuota ? { quota: postResetQuota } : {}),
+                ...(hasPostResetProbe && freshEntry.lastProbedAt
+                  ? { lastProbedAt: freshEntry.lastProbedAt }
+                  : {}),
+              };
+            }
             continue;
           }
 
-          const existEntry = Object.hasOwn(mergedAccounts, id) ? mergedAccounts[id] : undefined;
           if (!existEntry) {
             mergedAccounts[id] = freshEntry;
             continue;
@@ -1090,15 +1188,6 @@ export class AuthBroker {
                 ? mergeQuotaSnapshot(existEntry.quota, freshEntry.quota)
                 : mergeQuotaSnapshot(freshEntry.quota, existEntry.quota)
               : (freshEntry.quota ?? existEntry.quota);
-          const newerIso = (a?: string, b?: string): string | undefined => {
-            if (!a) return b;
-            if (!b) return a;
-            const am = Date.parse(a);
-            const bm = Date.parse(b);
-            if (!Number.isFinite(am)) return b;
-            if (!Number.isFinite(bm)) return a;
-            return am >= bm ? a : b;
-          };
 
           mergedAccounts[id] = {
             ...primary,

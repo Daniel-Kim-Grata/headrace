@@ -943,7 +943,10 @@ export async function startSandboxBrokerProxy(
         const rawMode = typeof body.mode === "string" ? body.mode.trim() : "exclusive_write";
         if (!HIVE_LEASE_MODES.has(rawMode as HiveLeaseMode)) {
           sendJson(res, 400, {
-            error: { type: "invalid_request_error", message: `Invalid lease mode '${rawMode}'.` },
+            error: {
+              type: "invalid_request_error",
+              message: `Invalid lease mode '${rawMode.slice(0, 48)}'.`,
+            },
           });
           return;
         }

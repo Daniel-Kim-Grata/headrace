@@ -24,6 +24,8 @@ export interface QuotaWindow {
   windowDurationMs: number;
   /** ISO-8601 timestamp when the window resets or credits expire. */
   resetsAt: string;
+  /** Optional per-window observation timestamp preserved across partial snapshot merges. */
+  capturedAt?: string;
   /** Optional raw remaining units (e.g., USD credits or tokens). */
   remainingUnits?: number;
   /** Optional total capacity units for the window. */
@@ -192,8 +194,8 @@ export interface AccountTrajectoryForecast {
 }
 
 export interface PersistedAccountAuthState {
-  health: AccountHealthState;
-  reliabilityScore: number;
+  health?: AccountHealthState;
+  reliabilityScore?: number;
   cooldownUntil?: string;
   lastHealthMessage?: string;
   unsupportedModels?: string[];
