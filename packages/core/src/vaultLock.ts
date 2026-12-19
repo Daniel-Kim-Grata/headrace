@@ -308,6 +308,7 @@ export async function acquireVaultLock(
   // Consecutive polls that found the lock file present but impossible to open; a single
   // transient failure on the last poll must not be reported as a permanent condition.
   let openErrorStreak = 0;
+  let reclaimRetries = 0;
 
   while (true) {
     assertNotSymlink(lockPath);
@@ -393,6 +394,7 @@ export async function acquireVaultLock(
     if (isStale) {
       const targetToken = inspected.record?.ownerToken;
       const targetIno = inspected.ino;
+      let unlinkedStale = false;
       withReclaimGuard(lockPath, () => {
         const recheck = readLockRecord(lockPath);
         const matchesObserved =
@@ -406,6 +408,7 @@ export async function acquireVaultLock(
         if (matchesObserved) {
           try {
             fs.unlinkSync(lockPath);
+            unlinkedStale = true;
           } catch (err) {
             const code = (err as NodeJS.ErrnoException).code;
             if (code === "ENOENT") return;
@@ -426,6 +429,10 @@ export async function acquireVaultLock(
           }
         }
       });
+      if (unlinkedStale && reclaimRetries < 2) {
+        reclaimRetries += 1;
+        continue;
+      }
     }
 
     if (Date.now() >= deadline) {

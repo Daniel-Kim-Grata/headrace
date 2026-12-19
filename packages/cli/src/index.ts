@@ -37,7 +37,7 @@ import {
   type WorkflowPackId,
   assertSafeRecordId,
   assertSafeWorkspaceId,
-  auditSpilloverLedger,
+  auditStoreLedger,
   buildHandoffCapsule,
   classifyProviderError,
   composeGoal,
@@ -2394,7 +2394,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
   if (cmd === "savings") {
     if (flags.audit === true) {
       const pool = store.loadPool();
-      const report = auditSpilloverLedger(store.iterateLedgerEntries(), {
+      const report = auditStoreLedger(store, {
         accounts: pool.length > 0 ? pool : undefined,
         nowMs,
       });
@@ -2680,6 +2680,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       return 1;
     }
     const readBoundedJson = (filePath: string): unknown => {
+      const maxBytes = 4 * 1024 * 1024;
       const fd = fs.openSync(
         filePath,
         fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
@@ -2689,10 +2690,22 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         if (!st.isFile()) {
           throw new Error(`'${filePath}' is not a regular file.`);
         }
-        if (st.size > 4 * 1024 * 1024) {
+        if (st.size > maxBytes) {
           throw new Error(`'${filePath}' exceeds 4 MiB limit.`);
         }
-        return JSON.parse(fs.readFileSync(fd, "utf8"));
+        const chunks: Buffer[] = [];
+        let total = 0;
+        const buf = Buffer.alloc(64 * 1024);
+        while (true) {
+          const n = fs.readSync(fd, buf, 0, buf.length, null);
+          if (n <= 0) break;
+          total += n;
+          if (total > maxBytes) {
+            throw new Error(`'${filePath}' exceeds 4 MiB limit.`);
+          }
+          chunks.push(Buffer.from(buf.subarray(0, n)));
+        }
+        return JSON.parse(Buffer.concat(chunks, total).toString("utf8"));
       } finally {
         fs.closeSync(fd);
       }
@@ -2748,7 +2761,8 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           name: string,
         ): number | undefined => {
           if (raw === undefined) return undefined;
-          const n = typeof raw === "string" ? Number(raw) : Number.NaN;
+          const trimmed = typeof raw === "string" ? raw.trim() : "";
+          const n = /^(?:0(?:\.\d+)?|1(?:\.0+)?)$/.test(trimmed) ? Number(trimmed) : Number.NaN;
           if (!Number.isFinite(n) || n < 0 || n > 1) {
             throw new Error(`Flag '--${name}' must be a number in [0, 1].`);
           }

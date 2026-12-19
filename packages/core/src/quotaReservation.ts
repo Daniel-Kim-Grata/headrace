@@ -248,10 +248,15 @@ export class QuotaReservationBook {
 
   snapshot(nowMs = Date.now()): Record<string, AccountReservationSummary> {
     this.sweepExpired(nowMs);
-    const out: Record<string, AccountReservationSummary> = {};
+    const out: Record<string, AccountReservationSummary> = Object.create(null) as Record<
+      string,
+      AccountReservationSummary
+    >;
     for (const [accountId, bucket] of this.byAccount.entries()) {
       if (bucket.size === 0) continue;
-      const reservedByWindow: Partial<Record<QuotaWindowKind, number>> = {};
+      const reservedByWindow: Partial<Record<QuotaWindowKind, number>> = Object.create(
+        null,
+      ) as Partial<Record<QuotaWindowKind, number>>;
       for (const kind of VALID_WINDOW_KINDS) {
         const sum = this.getReservedFraction(accountId, kind, nowMs);
         if (sum > 0) {

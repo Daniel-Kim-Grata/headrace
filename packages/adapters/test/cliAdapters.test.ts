@@ -356,9 +356,30 @@ describe("Isolated-vault Codex, Claude, and Gemini CLI adapters", () => {
       completionTokens: 9,
     });
 
-    // Cumulative 8 MiB fallback byte cap prevents worst-case synchronous JSON.parse blowups
-    const giantFakeBraces = `${Array.from({ length: 16 }, () => `{\n${"x".repeat(600_000)}\n}`).join("\n")}\n`;
+    // Cumulative 8 MiB fallback byte cap stops early rather than parsing >8 MiB of trailing blocks
+    const validEarlyPayload = JSON.stringify({ response: "early-payload-beyond-8mib-budget" });
+    const giantFakeBraces = `${validEarlyPayload}\n${Array.from({ length: 16 }, () => `{\n${"x".repeat(600_000)}\n}`).join("\n")}\n`;
     expect(parseGeminiJsonOutput(giantFakeBraces, "gemini-2.5-pro")).toEqual({});
+
+    // Exit 0 with stats-only JSON on stdout + structured error on stderr surfaces stderr error
+    const fakeGeminiStatsStderr = path.join(tmpDir, "fake-gemini-stats-stderr.mjs");
+    writeExecutable(
+      fakeGeminiStatsStderr,
+      `console.log(JSON.stringify({ stats: { models: { "gemini-2.5-pro": { tokens: { prompt: 5, candidates: 0 } } } } })); console.error(JSON.stringify({ error: { message: "Please set an Auth method" } }));`,
+    );
+    const geminiStatsStderrAdapter = new GeminiCliAdapter({
+      binary: fakeGeminiStatsStderr,
+      headraceHome: homeDir,
+      systemPoliciesDir: path.join(tmpDir, "no-sys-policies"),
+    });
+    const geminiStatsStderrRes = await geminiStatsStderrAdapter.complete(geminiAcc, {
+      model: "gemini-2.5-pro",
+      messages: [{ role: "user", content: "hi" }],
+    });
+    expect(geminiStatsStderrRes.ok).toBe(false);
+    if (!geminiStatsStderrRes.ok) {
+      expect(geminiStatsStderrRes.error.message).toBe("Please set an Auth method");
+    }
 
     // CRLF line endings + malformed stats.models shapes (null, array, negative, prototype keys)
     const crlfOutput =

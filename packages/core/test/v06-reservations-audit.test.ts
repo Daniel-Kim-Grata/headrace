@@ -1,14 +1,29 @@
-import { describe, expect, it } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
 import {
+  HeadraceStore,
   QuotaReservationBook,
   type SpilloverLedgerEntry,
   auditSpilloverLedger,
+  auditStoreLedger,
   buildSpilloverLedgerEntry,
+  computeAccountSpilloverUrgency,
+  computeBurstHeadroomScore,
   createDemoPool,
   routeTask,
 } from "../src/index.js";
 
 const NOW = Date.parse("2026-12-18T18:00:00.000Z");
+const tempHomes: string[] = [];
+
+afterEach(() => {
+  while (tempHomes.length > 0) {
+    const dir = tempHomes.pop();
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 describe("v0.6.0 pre-dispatch QuotaReservationBook and independent ledger auditor", () => {
   it("prevents concurrent thundering herd on a near-empty burst window without mutating accounts", () => {
@@ -218,5 +233,109 @@ describe("v0.6.0 pre-dispatch QuotaReservationBook and independent ledger audito
     expect(kinds.has("invalid_rescued_billing_kind")).toBe(true);
     expect(kinds.has("unknown_account")).toBe(true);
     expect(kinds.has("account_metadata_mismatch")).toBe(true);
+  });
+
+  it("enforces exact IEEE-754 BURST_HARD_FLOOR boundaries, rolled-over window urgency, sticky yielding, and strict raw-file auditStoreLedger", () => {
+    const pool = createDemoPool(NOW);
+    const acc = pool[0];
+    if (!acc) throw new Error("Missing demo account");
+
+    // 1. Exact IEEE-754 drift boundaries for light (0.05-0.03), medium (0.10-0.08), heavy (0.20-0.18)
+    for (const [rem, weight] of [
+      [0.05, "light"],
+      [0.1, "medium"],
+      [0.2, "heavy"],
+    ] as const) {
+      const book = new QuotaReservationBook();
+      acc.quota = {
+        capturedAt: new Date(NOW).toISOString(),
+        source: "cli_rpc",
+        windows: [
+          {
+            kind: "burst_5h",
+            remainingFraction: rem,
+            windowDurationMs: 5 * 3_600_000,
+            resetsAt: new Date(NOW + 2 * 3_600_000).toISOString(),
+          },
+        ],
+      };
+      book.reserveForTaskWeight(acc.id, weight, 60_000, NOW);
+      const hr = computeBurstHeadroomScore(acc, weight, NOW, undefined, book);
+      expect(hr.exhausted).toBe(true);
+      expect(hr.burstRemaining).toBe(0.02);
+    }
+
+    // 2. Rolled-over window (resetsAt <= nowMs) reflects post-reset reservations in urgency too
+    const rolledBook = new QuotaReservationBook();
+    const resetAtMs = NOW - 5_000;
+    acc.quota = {
+      capturedAt: new Date(NOW - 60_000).toISOString(),
+      source: "cli_rpc",
+      windows: [
+        {
+          kind: "burst_5h",
+          remainingFraction: 0.1,
+          windowDurationMs: 5 * 3_600_000,
+          resetsAt: new Date(resetAtMs).toISOString(),
+        },
+      ],
+    };
+    // Pre-reset reservation ignored; post-reset reservation (0.98) exhausts rolled-over window
+    rolledBook.reserve(acc.id, { burst_5h: 0.5 }, 60_000, resetAtMs - 1_000);
+    expect(
+      computeAccountSpilloverUrgency(acc, NOW, undefined, rolledBook).metrics[0]?.remainingFraction,
+    ).toBe(1);
+    rolledBook.reserve(acc.id, { burst_5h: 0.98 }, 60_000, resetAtMs + 1_000);
+    const rolledUrg = computeAccountSpilloverUrgency(acc, NOW, undefined, rolledBook);
+    expect(rolledUrg.metrics[0]?.remainingFraction).toBe(0.02);
+    expect(rolledUrg.metrics[0]?.riskLevel).toBe("exhausted");
+
+    // 3. Sticky affinity yields once active reservations push burst below stickyBurstFloor (0.12)
+    const stickyBook = new QuotaReservationBook();
+    acc.quota = {
+      capturedAt: new Date(NOW).toISOString(),
+      source: "cli_rpc",
+      windows: [
+        {
+          kind: "burst_5h",
+          remainingFraction: 0.15,
+          windowDurationMs: 5 * 3_600_000,
+          resetsAt: new Date(NOW + 2 * 3_600_000).toISOString(),
+        },
+      ],
+    };
+    stickyBook.reserveForTaskWeight(acc.id, "medium", 60_000, NOW); // 0.15 - 0.08 = 0.07 < 0.12
+    const stickyDec = routeTask(
+      [acc],
+      {
+        promptSummary: "Sticky check",
+        taskClass: "backend_implementation",
+        stickyAccountId: acc.id,
+      },
+      { nowMs: NOW, quotaReservations: stickyBook },
+    );
+    expect(stickyDec.selected?.breakdown.cacheAffinity).toBe(0);
+
+    // 4. auditStoreLedger catches corrupt JSON, oversized lines, non-object JSON, missing accountId,
+    // and enforces maxAnomalies truncation
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-audit-store-"));
+    tempHomes.push(home);
+    const store = new HeadraceStore(home);
+    store.initDirs();
+    fs.writeFileSync(
+      store.ledgerPath,
+      `${[
+        "NOT_JSON_AT_ALL",
+        JSON.stringify([1, 2, 3]),
+        JSON.stringify({ totalTokens: 10 }),
+        "x".repeat(300_000),
+      ].join("\n")}\n`,
+      { mode: 0o600 },
+    );
+    const fullAudit = auditStoreLedger(store, { maxAnomalies: 2, nowMs: NOW });
+    expect(fullAudit.valid).toBe(false);
+    expect(fullAudit.anomalyCount).toBe(4);
+    expect(fullAudit.anomalies).toHaveLength(2);
+    expect(fullAudit.truncatedAnomalies).toBe(true);
   });
 });

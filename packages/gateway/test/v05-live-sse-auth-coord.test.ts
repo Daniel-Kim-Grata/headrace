@@ -910,6 +910,70 @@ describe("@headrace/gateway v0.5.0 persistent auth, trajectories, proactive prob
       const probeRes = await gw.probePoolNow();
       expect(probeRes.probed).toBe(1);
       expect(probeCalledIds).toEqual([accB.id]);
+
+      // Failover from accA to accB releases accA's reservation before executing on accB
+      accA.health = "healthy";
+      accA.quota.windows[0] = {
+        kind: "burst_5h",
+        remainingFraction: 0.9,
+        windowDurationMs: 5 * 3_600_000,
+        resetsAt: new Date(NOW + 2 * 3_600_000).toISOString(),
+      };
+      let reservationsDuringFailover = -1;
+      const failGw = await startGateway({
+        host: "127.0.0.1",
+        port: 0,
+        headraceHome: makeTempHome("headrace-gw-v06-failover-res-"),
+        accounts: [structuredClone(accA), structuredClone(accB)],
+        adapters: new AdapterRegistry([
+          {
+            name: "failover-res-check",
+            supports: () => true,
+            complete: async (account, req) => {
+              if (account.id === accA.id) {
+                return {
+                  ok: false,
+                  error: {
+                    accountId: account.id,
+                    provider: account.provider,
+                    httpStatus: 429,
+                    message: "rate limited",
+                  },
+                };
+              }
+              reservationsDuringFailover = failGw.quotaReservations.activeCount(accA.id, NOW);
+              return {
+                ok: true,
+                response: {
+                  id: "chatcmpl_failover_ok",
+                  model: req.model,
+                  content: "recovered on B",
+                  finishReason: "stop",
+                  usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+                },
+              };
+            },
+            probeQuota: async (a) => ({ ok: true, quota: a.quota }),
+          },
+        ]),
+        nowMs: () => NOW,
+      });
+      try {
+        const failRes = await fetch(`${failGw.url}/v1/chat/completions`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-headrace-preset": "drain_first",
+          },
+          body: JSON.stringify({ model, messages: [{ role: "user", content: "failover test" }] }),
+        });
+        expect(failRes.status).toBe(200);
+        expect(failRes.headers.get("x-headrace-account")).toBe(accB.id);
+        expect(reservationsDuringFailover).toBe(0);
+        expect(failGw.quotaReservations.activeCount(undefined, NOW)).toBe(0);
+      } finally {
+        await failGw.close();
+      }
     } finally {
       await gw.close();
     }

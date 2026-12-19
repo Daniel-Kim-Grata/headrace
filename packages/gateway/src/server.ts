@@ -1106,12 +1106,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       return { ok: false, error: `Account '${accountId}' is at concurrency capacity.` };
     }
     account.activeTasks += 1;
-    const consolidationRes = quotaReservations.reserveForTaskWeight(
-      account.id,
-      "light",
-      120_000,
-      nowFn(),
-    );
+    const consolidationRes =
+      account.quota.windows.length > 0
+        ? quotaReservations.reserveForTaskWeight(account.id, "light", 300_000, nowFn())
+        : null;
     try {
       await pacer.waitForSlot(account, signal);
       if (UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, nowFn()))) {
@@ -1143,7 +1141,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     } finally {
-      quotaReservations.release(consolidationRes.id);
+      if (consolidationRes) quotaReservations.release(consolidationRes.id);
       account.activeTasks = Math.max(0, account.activeTasks - 1);
     }
   };
@@ -1308,12 +1306,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         // Reserve concurrency slot and estimated fractional quota synchronously BEFORE awaiting
         // RequestPacer so concurrent bursts never bypass maxConcurrency or thundering-herd a near-empty burst window.
         account.activeTasks += 1;
-        const quotaRes = quotaReservations.reserveForTaskWeight(
-          account.id,
-          weight,
-          120_000,
-          tickNow,
-        );
+        const quotaRes =
+          account.quota.windows.length > 0
+            ? quotaReservations.reserveForTaskWeight(account.id, weight, 300_000, tickNow)
+            : null;
         let result: AdapterExecutionResult | null = null;
         let skippedAfterWake = false;
         let sseCommitted = false;
@@ -1458,7 +1454,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             }
           }
         } finally {
-          quotaReservations.release(quotaRes.id);
+          if (quotaRes) quotaReservations.release(quotaRes.id);
           account.activeTasks = Math.max(0, account.activeTasks - 1);
         }
 
@@ -2001,6 +1997,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           hiveStore,
           coordStore,
           trajectoryTracker,
+          quotaReservations,
           customModels: store.loadCustomModels(),
           onHiveEvent: broadcastHiveEvent,
           consolidationCompleter,

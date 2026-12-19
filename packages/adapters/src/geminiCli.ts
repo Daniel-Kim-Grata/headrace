@@ -277,7 +277,8 @@ export function parseGeminiJsonOutput(raw: string, safeModel?: string): ParsedGe
         const e = endOffsets[ei];
         if (e === undefined || e <= s) continue;
         const sliceLen = e + 1 - s;
-        if (parsedBytes + sliceLen > MAX_FALLBACK_PARSE_BYTES) break outer;
+        if (parsedBytes >= MAX_FALLBACK_PARSE_BYTES) break outer;
+        if (parsedBytes + sliceLen > MAX_FALLBACK_PARSE_BYTES) continue;
         triedForStart += 1;
         attempts += 1;
         if (attempts > 48) break outer;
@@ -587,6 +588,23 @@ export class GeminiCliAdapter implements ProviderAdapter {
             message: parsed.errorText.slice(0, 400),
           },
         };
+      }
+      if (
+        parsed.content === undefined &&
+        (parsed.promptTokens !== undefined || parsed.completionTokens !== undefined)
+      ) {
+        const stderrErr = parseGeminiJsonOutput(proc.stderr, safeModel).errorText;
+        if (stderrErr) {
+          return {
+            ok: false,
+            error: {
+              accountId: account.id,
+              provider: account.provider,
+              modelId: safeModel,
+              message: stderrErr.slice(0, 400),
+            },
+          };
+        }
       }
 
       const content = parsed.content ?? rawStdout;

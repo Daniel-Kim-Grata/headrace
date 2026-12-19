@@ -25,6 +25,7 @@ import {
   HiveValidationError,
   type HiveVerificationStatus,
   type ModelFamily,
+  type QuotaReservationBook,
   QuotaTrajectoryTracker,
   type RadarReport,
   type RoutingPreset,
@@ -78,6 +79,7 @@ export interface McpContext {
   hiveStore: HiveMemoryStore;
   coordStore?: HiveCoordinationStore;
   trajectoryTracker?: QuotaTrajectoryTracker;
+  quotaReservations?: QuotaReservationBook;
   customModels?: CustomModelCatalogConfig;
   onHiveEvent?: (event: HiveLiveEvent) => void;
   consolidationCompleter?: ConsolidationCompleter;
@@ -761,6 +763,7 @@ export async function handleMcpJsonRpcRequest(
             customBenchmarkPriors: customModels.benchmarkPriors,
             trajectories,
             providerHealthMultipliers: ctx.authBroker.getProviderHealthMultipliers(ctx.nowMs),
+            quotaReservations: ctx.quotaReservations,
           },
         );
       } else if (toolName === "headrace_compose_goal") {

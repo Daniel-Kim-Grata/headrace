@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -23,13 +24,13 @@ export interface HostHeadroomSnapshot {
 }
 
 export interface HostHeadroomLockOptions {
-  /** Directory under `$HEADRACE_HOME/locks` for cross-process heavy-job serialization. */
+  /** Directory under `$HEADRACE_HOME/vault/locks` for cross-process heavy-job serialization. */
   lockDir: string;
-  /** Lock key (default `"host-heavy-job"`). */
+  /** Logical lock key (hashed into a disjoint `headroom-*` namespace; default `"host-heavy-job"`). */
   lockKey?: string;
   /** Max milliseconds to wait for an active heavy job before deferring (default `0` = non-blocking). */
   waitTimeoutMs?: number;
-  /** Stale lock age threshold in ms (default `3_600_000` = 1h; dead PIDs reclaim immediately). */
+  /** Stale lock age threshold in ms (default `3_600_000` = 1h; must be >= 1000; dead PIDs reclaim immediately). */
   staleMs?: number;
 }
 
@@ -87,7 +88,47 @@ export class HeadroomDeferredError extends Error {
   }
 }
 
-const heldStorage = new AsyncLocalStorage<boolean>();
+const heldLocksStorage = new AsyncLocalStorage<ReadonlySet<string>>();
+const LOCK_TOKEN_REGEX = /^[0-9a-f]{24}$/;
+
+/**
+ * Maps a logical heavy-job key into a disjoint `headroom-*` VaultLock namespace
+ * so headroom locks can never collide with auth/pool/hive/dag locks in a shared `locksDir`.
+ */
+export function buildHeadroomLockKey(rawKey?: string): string {
+  const normalized = rawKey?.trim() || "host-heavy-job";
+  const safePrefix = normalized.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 40) || "default";
+  const digest = createHash("sha256").update(normalized).digest("hex").slice(0, 16);
+  return `headroom-${safePrefix}-${digest}`;
+}
+
+function canonicalLockDir(rawDir: string): string {
+  const resolved = path.resolve(rawDir);
+  try {
+    return fs.realpathSync.native(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function buildHeadroomLockToken(lockDir: string, namespacedKey: string): string {
+  return createHash("sha256")
+    .update(`${canonicalLockDir(lockDir)}::${namespacedKey}`)
+    .digest("hex")
+    .slice(0, 24);
+}
+
+function parseHeldEnvTokens(raw: string | undefined): Set<string> {
+  const tokens = new Set<string>();
+  if (!raw) return tokens;
+  for (const part of raw.split(",")) {
+    const trimmed = part.trim().toLowerCase();
+    if (LOCK_TOKEN_REGEX.test(trimmed)) {
+      tokens.add(trimmed);
+    }
+  }
+  return tokens;
+}
 
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
@@ -297,14 +338,13 @@ function validateNonNegativeBound(name: string, value: number | undefined, max?:
   }
 }
 
-/**
- * Evaluates a `HostHeadroomSnapshot` against policy thresholds and returns an
- * explicit list of violations (empty when admitted).
- */
-export function evaluateHostHeadroom(
-  snapshot: HostHeadroomSnapshot,
-  policy: HostHeadroomPolicy = {},
-): HeadroomEvaluation {
+function validateHeadroomPolicyBounds(policy: HostHeadroomPolicy): {
+  minFreeDiskGb: number;
+  minFreeMemPercent: number;
+  maxSwapUsedPercent: number;
+  waitTimeoutMs: number;
+  staleMs: number;
+} {
   const minFreeDiskGb = policy.minFreeDiskGb ?? 2;
   const minFreeMemPercent = policy.minFreeMemPercent ?? 15;
   const maxSwapUsedPercent = policy.maxSwapUsedPercent ?? 85;
@@ -313,6 +353,33 @@ export function evaluateHostHeadroom(
   validateNonNegativeBound("minFreeMemMb", policy.minFreeMemMb);
   validateNonNegativeBound("maxSwapUsedPercent", maxSwapUsedPercent, 100);
   validateNonNegativeBound("maxLoadPerCpu", policy.maxLoadPerCpu);
+
+  const waitTimeoutMs = policy.serializeLock?.waitTimeoutMs ?? 0;
+  const staleMs = policy.serializeLock?.staleMs ?? 3_600_000;
+  if (policy.serializeLock) {
+    if (!policy.serializeLock.lockDir || !policy.serializeLock.lockDir.trim()) {
+      throw new Error("Invalid HostHeadroomPolicy.serializeLock.lockDir: must be non-empty.");
+    }
+    validateNonNegativeBound("serializeLock.waitTimeoutMs", waitTimeoutMs);
+    if (typeof staleMs !== "number" || !Number.isFinite(staleMs) || staleMs < 1_000) {
+      throw new Error(
+        "Invalid HostHeadroomPolicy.serializeLock.staleMs: must be a finite number >= 1000.",
+      );
+    }
+  }
+  return { minFreeDiskGb, minFreeMemPercent, maxSwapUsedPercent, waitTimeoutMs, staleMs };
+}
+
+/**
+ * Evaluates a `HostHeadroomSnapshot` against policy thresholds and returns an
+ * explicit list of violations (empty when admitted).
+ */
+export function evaluateHostHeadroom(
+  snapshot: HostHeadroomSnapshot,
+  policy: HostHeadroomPolicy = {},
+): HeadroomEvaluation {
+  const { minFreeDiskGb, minFreeMemPercent, maxSwapUsedPercent } =
+    validateHeadroomPolicyBounds(policy);
 
   const reasons: string[] = [];
 
@@ -368,29 +435,46 @@ export async function withHostHeadroomGate<T>(
   fn: (context: HostHeadroomGateContext) => Promise<T>,
   deps: HostHeadroomProbeDeps = {},
 ): Promise<T> {
+  // Validate all policy and lock bounds before touching locks or host probes.
+  const { waitTimeoutMs, staleMs } = validateHeadroomPolicyBounds(policy);
   const probeFn =
     deps.probe ?? ((p?: string) => probeHostHeadroom(p, deps.nowMs?.() ?? Date.now()));
-  const nested =
-    heldStorage.getStore() === true ||
-    (!policy.ignoreNestedEnv && process.env[HEADRACE_HEADROOM_HELD_ENV] === "1");
+
+  const inheritedHeld = new Set<string>(heldLocksStorage.getStore() ?? []);
+  if (!policy.ignoreNestedEnv) {
+    for (const tok of parseHeldEnvTokens(process.env[HEADRACE_HEADROOM_HELD_ENV])) {
+      inheritedHeld.add(tok);
+    }
+  }
 
   let lockHandle: VaultLockHandle | null = null;
-  if (policy.serializeLock && !nested) {
-    const lockKey = policy.serializeLock.lockKey?.trim() || "host-heavy-job";
-    try {
-      lockHandle = await acquireVaultLock(policy.serializeLock.lockDir, lockKey, {
-        timeoutMs: policy.serializeLock.waitTimeoutMs ?? 0,
-        staleMs: policy.serializeLock.staleMs ?? 3_600_000,
-      });
-    } catch (err) {
-      if (err instanceof VaultLockTimeoutError) {
-        const snap = probeFn(policy.targetPath);
-        throw new HeadroomDeferredError(
-          [`heavy-job serialization lock '${lockKey}' is held by another active workload`],
-          snap,
-        );
+  let nested = false;
+  let nextHeld: Set<string> = inheritedHeld;
+
+  if (policy.serializeLock) {
+    const rawKey = policy.serializeLock.lockKey?.trim() || "host-heavy-job";
+    const namespacedKey = buildHeadroomLockKey(rawKey);
+    const lockToken = buildHeadroomLockToken(policy.serializeLock.lockDir, namespacedKey);
+    if (inheritedHeld.has(lockToken)) {
+      nested = true;
+    } else {
+      try {
+        lockHandle = await acquireVaultLock(policy.serializeLock.lockDir, namespacedKey, {
+          timeoutMs: waitTimeoutMs,
+          staleMs,
+        });
+      } catch (err) {
+        if (err instanceof VaultLockTimeoutError) {
+          const snap = probeFn(policy.targetPath);
+          throw new HeadroomDeferredError(
+            [`heavy-job serialization lock '${rawKey}' is held by another active workload`],
+            snap,
+          );
+        }
+        throw err;
       }
-      throw err;
+      nextHeld = new Set(inheritedHeld);
+      nextHeld.add(lockToken);
     }
   }
 
@@ -400,12 +484,14 @@ export async function withHostHeadroomGate<T>(
     if (!evaluation.admitted) {
       throw new HeadroomDeferredError(evaluation.reasons, snapshot);
     }
+    const envOverlay: Record<string, string> =
+      nextHeld.size > 0 ? { [HEADRACE_HEADROOM_HELD_ENV]: [...nextHeld].join(",") } : {};
     const context: HostHeadroomGateContext = {
       snapshot,
       nested,
-      envOverlay: { [HEADRACE_HEADROOM_HELD_ENV]: "1" },
+      envOverlay,
     };
-    return await heldStorage.run(true, () => fn(context));
+    return await heldLocksStorage.run(nextHeld, () => fn(context));
   } finally {
     if (lockHandle) {
       try {

@@ -216,6 +216,8 @@ export function summarizeStoreLedger(
 }
 
 export type LedgerAuditAnomalyKind =
+  | "corrupt_line"
+  | "malformed_entry"
   | "invalid_timestamp"
   | "non_monotonic_timestamp"
   | "token_sum_mismatch"
@@ -252,18 +254,7 @@ export interface LedgerAuditReport {
   summary: SpilloverLedgerSummary;
 }
 
-/**
- * Independent Spillover Ledger auditor.
- *
- * Verifies observed ledger entries strictly from persisted facts without calling
- * the router or admission logic: checks timestamp validity & monotonicity, token
- * arithmetic, urgency bounds, PAYG avoided-cost invariants, rescued-spillover
- * billing eligibility, and optional pool metadata consistency.
- */
-export function auditSpilloverLedger(
-  entries: Iterable<SpilloverLedgerEntry>,
-  options: LedgerAuditOptions = {},
-): LedgerAuditReport {
+function createLedgerEntryAuditor(options: LedgerAuditOptions = {}) {
   const allowedSkewMs =
     typeof options.allowedClockSkewMs === "number" &&
     Number.isFinite(options.allowedClockSkewMs) &&
@@ -296,8 +287,8 @@ export function auditSpilloverLedger(
     }
   };
 
-  for (const entry of entries) {
-    const idx = checkedCount;
+  const inspectEntry = (entry: SpilloverLedgerEntry, indexOverride?: number): void => {
+    const idx = indexOverride ?? checkedCount;
     checkedCount += 1;
     acc.add(entry);
 
@@ -413,14 +404,107 @@ export function auditSpilloverLedger(
         );
       }
     }
-  }
+  };
 
-  return {
+  const countRawLine = (): void => {
+    checkedCount += 1;
+  };
+
+  const finish = (): LedgerAuditReport => ({
     valid: anomalyCount === 0,
     checkedCount,
     anomalyCount,
     truncatedAnomalies: anomalyCount > anomalies.length,
     anomalies,
     summary: acc.snapshot(options.nowMs ?? Date.now()),
-  };
+  });
+
+  return { inspectEntry, recordAnomaly, countRawLine, finish };
+}
+
+/**
+ * Independent Spillover Ledger auditor.
+ *
+ * Verifies observed ledger entries strictly from persisted facts without calling
+ * the router or admission logic: checks timestamp validity & monotonicity, token
+ * arithmetic, urgency bounds, PAYG avoided-cost invariants, rescued-spillover
+ * billing eligibility, and optional pool metadata consistency.
+ */
+export function auditSpilloverLedger(
+  entries: Iterable<SpilloverLedgerEntry>,
+  options: LedgerAuditOptions = {},
+): LedgerAuditReport {
+  const auditor = createLedgerEntryAuditor(options);
+  for (const entry of entries) {
+    auditor.inspectEntry(entry);
+  }
+  return auditor.finish();
+}
+
+/**
+ * Strict streaming raw-file ledger auditor for `HeadraceStore`: parses every
+ * NDJSON line in constant memory so corrupt JSON, truncated crash writes,
+ * oversized lines, non-regular files, and schema-invalid objects are always
+ * reported as explicit anomalies rather than silently skipped.
+ */
+export function auditStoreLedger(
+  store: HeadraceStore,
+  options: LedgerAuditOptions = {},
+): LedgerAuditReport {
+  const auditor = createLedgerEntryAuditor(options);
+
+  for (const ev of store.iterateRawLedgerLines()) {
+    if (ev.kind === "non_regular_file") {
+      auditor.recordAnomaly(0, "<ledger>", "corrupt_line", "Ledger path is not a regular file.");
+      break;
+    }
+    const lineIdx = ev.lineNumber - 1;
+    if (ev.kind === "oversized") {
+      auditor.countRawLine();
+      auditor.recordAnomaly(
+        lineIdx,
+        "<ledger>",
+        "corrupt_line",
+        `Line ${ev.lineNumber} exceeds maximum safe ledger line length.`,
+      );
+      continue;
+    }
+    let obj: unknown;
+    try {
+      obj = JSON.parse(ev.text);
+    } catch {
+      auditor.countRawLine();
+      auditor.recordAnomaly(
+        lineIdx,
+        "<ledger>",
+        "corrupt_line",
+        `Line ${ev.lineNumber} is not valid JSON.`,
+      );
+      continue;
+    }
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+      auditor.countRawLine();
+      auditor.recordAnomaly(
+        lineIdx,
+        "<ledger>",
+        "malformed_entry",
+        `Line ${ev.lineNumber} must be a JSON object.`,
+      );
+      continue;
+    }
+    const rec = obj as Record<string, unknown>;
+    if (typeof rec.accountId !== "string" || !rec.accountId.trim()) {
+      auditor.countRawLine();
+      auditor.recordAnomaly(
+        lineIdx,
+        "<missing>",
+        "malformed_entry",
+        `Line ${ev.lineNumber} is missing a non-empty string accountId.`,
+      );
+      continue;
+    }
+    auditor.inspectEntry(obj as SpilloverLedgerEntry, lineIdx);
+  }
+
+  return auditor.finish();
 }

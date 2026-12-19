@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import path from "node:path";
 import type { EmpiricalObservation, TaskClass } from "@headrace/core";
 
 export type BlindEvalGroundTruth = "defect" | "clean_control";
@@ -167,34 +168,65 @@ export function buildBlindEvalPacket(
     .map((t) => t.trim().toLowerCase())
     .filter((t) => t.length >= 3);
 
-  for (const c of cases) {
-    if (!c.id || !c.id.trim()) {
-      throw new BlindEvalValidationError("Every blind-eval case must have a non-empty id.");
+  for (let idx = 0; idx < cases.length; idx += 1) {
+    const c = cases[idx] as unknown;
+    if (!c || typeof c !== "object" || Array.isArray(c)) {
+      throw new BlindEvalValidationError(`Blind-eval case at index ${idx} must be a JSON object.`);
     }
-    if (seenIds.has(c.id)) {
-      throw new BlindEvalValidationError(`Duplicate blind-eval case id '${c.id}'.`);
-    }
-    seenIds.add(c.id);
-    if (c.groundTruth !== "defect" && c.groundTruth !== "clean_control") {
+    const rec = c as Record<string, unknown>;
+    if (typeof rec.id !== "string" || !rec.id.trim()) {
       throw new BlindEvalValidationError(
-        `Invalid groundTruth '${String(c.groundTruth)}' on case '${c.id}'.`,
+        `Blind-eval case at index ${idx} must have a non-empty string id.`,
       );
     }
+    const caseId = rec.id;
+    if (seenIds.has(caseId)) {
+      throw new BlindEvalValidationError(`Duplicate blind-eval case id '${caseId}'.`);
+    }
+    seenIds.add(caseId);
+    if (rec.groundTruth !== "defect" && rec.groundTruth !== "clean_control") {
+      throw new BlindEvalValidationError(
+        `Invalid groundTruth '${String(rec.groundTruth)}' on case '${caseId}'.`,
+      );
+    }
+    if (typeof rec.productFacts !== "string" || typeof rec.artifactContent !== "string") {
+      throw new BlindEvalValidationError(
+        `Case '${caseId}' must have string productFacts and artifactContent.`,
+      );
+    }
+    for (const optKey of [
+      "expectedDefectSummary",
+      "originalFilename",
+      "sourceLabel",
+      "chronology",
+    ] as const) {
+      if (rec[optKey] !== undefined && typeof rec[optKey] !== "string") {
+        throw new BlindEvalValidationError(
+          `Case '${caseId}' optional field '${optKey}' must be a string when present.`,
+        );
+      }
+    }
+    const typedCase = rec as unknown as BlindEvalCase;
     if (failOnLeak) {
-      const visible = `${c.productFacts}\n${c.artifactContent}`.toLowerCase();
-      const leakChecks = [
-        ...DEFAULT_FORBIDDEN_LEAK_TOKENS,
-        ...extraTokens,
-        ...(c.originalFilename && c.originalFilename.trim().length >= 4
-          ? [c.originalFilename.trim().toLowerCase()]
-          : []),
-        ...(c.sourceLabel && c.sourceLabel.trim().length >= 4
-          ? [c.sourceLabel.trim().toLowerCase()]
-          : []),
-      ];
+      const visible = `${typedCase.productFacts}\n${typedCase.artifactContent}`.toLowerCase();
+      const leakChecks = new Set<string>([...DEFAULT_FORBIDDEN_LEAK_TOKENS, ...extraTokens]);
+      const addMetaLeak = (val: string | undefined): void => {
+        const trimmed = val?.trim().toLowerCase();
+        if (trimmed && trimmed.length >= 4) {
+          leakChecks.add(trimmed);
+        }
+      };
+      addMetaLeak(typedCase.id);
+      addMetaLeak(typedCase.originalFilename);
+      if (typedCase.originalFilename) {
+        addMetaLeak(path.basename(typedCase.originalFilename.trim()));
+      }
+      addMetaLeak(typedCase.sourceLabel);
+      addMetaLeak(typedCase.chronology);
+
       for (const token of leakChecks) {
         if (visible.includes(token)) {
-          throw new BlindEvalLeakError(c.id, token);
+          throw new BlindEvalLeakError(caseId, token);
         }
       }
     }
@@ -265,8 +297,20 @@ export function gradeBlindEval(
     throw new BlindEvalValidationError("gate.maxFalsePositiveRate must be in [0, 1].");
   }
 
+  if (!Array.isArray(verdicts)) {
+    throw new BlindEvalValidationError("Verdicts must be an array.");
+  }
+
   const verdictByBlindId = new Map<string, BlindEvalVerdict>();
-  for (const v of verdicts) {
+  for (let idx = 0; idx < verdicts.length; idx += 1) {
+    const rawV = verdicts[idx] as unknown;
+    if (!rawV || typeof rawV !== "object" || Array.isArray(rawV)) {
+      throw new BlindEvalValidationError(`Verdict at index ${idx} must be a JSON object.`);
+    }
+    const v = rawV as Record<string, unknown>;
+    if (typeof v.blindId !== "string" || !v.blindId.trim()) {
+      throw new BlindEvalValidationError(`Verdict at index ${idx} must have a string blindId.`);
+    }
     if (!Object.hasOwn(packet.answerKey, v.blindId)) {
       throw new BlindEvalValidationError(`Unknown blindId '${v.blindId}' in verdicts.`);
     }
@@ -278,7 +322,21 @@ export function gradeBlindEval(
         `Invalid predicted label '${String(v.predicted)}' for '${v.blindId}'.`,
       );
     }
-    verdictByBlindId.set(v.blindId, v);
+    if (
+      v.confidence !== undefined &&
+      (typeof v.confidence !== "number" ||
+        !Number.isFinite(v.confidence) ||
+        v.confidence < 0 ||
+        v.confidence > 1)
+    ) {
+      throw new BlindEvalValidationError(
+        `Verdict confidence for '${v.blindId}' must be a finite number in [0, 1].`,
+      );
+    }
+    if (v.finding !== undefined && typeof v.finding !== "string") {
+      throw new BlindEvalValidationError(`Verdict finding for '${v.blindId}' must be a string.`);
+    }
+    verdictByBlindId.set(v.blindId, v as unknown as BlindEvalVerdict);
   }
 
   let defectCount = 0;
@@ -293,6 +351,7 @@ export function gradeBlindEval(
   const outcomes: BlindEvalCaseOutcome[] = [];
 
   for (const item of packet.blindItems) {
+    if (!Object.hasOwn(packet.answerKey, item.blindId)) continue;
     const truth = packet.answerKey[item.blindId];
     if (!truth) continue;
     if (truth.groundTruth === "defect") defectCount += 1;
@@ -404,7 +463,12 @@ export function blindEvalScorecardToObservation(
   },
 ): EmpiricalObservation {
   const trials = Math.max(1, scorecard.totalCases);
-  const calibratedRate = Math.max(0, Math.min(1, scorecard.f1 * (1 - scorecard.falsePositiveRate)));
+  const completionRatio =
+    scorecard.totalCases > 0 ? scorecard.gradedCases / scorecard.totalCases : 0;
+  const calibratedRate =
+    scorecard.gradedCases > 0
+      ? Math.max(0, Math.min(1, scorecard.f1 * (1 - scorecard.falsePositiveRate) * completionRatio))
+      : 0;
   const successes = round4(trials * calibratedRate);
   return {
     modelId: meta.modelId,

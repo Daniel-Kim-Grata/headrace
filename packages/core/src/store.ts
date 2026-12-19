@@ -456,6 +456,73 @@ export class HeadraceStore {
   }
 
   /**
+   * Streams raw NDJSON lines from the spillover ledger using `O_NOFOLLOW | O_NONBLOCK`
+   * so independent auditors can detect non-regular files, oversized lines, and corrupt JSON.
+   */
+  *iterateRawLedgerLines(): Generator<
+    | { kind: "line"; lineNumber: number; text: string }
+    | { kind: "oversized"; lineNumber: number }
+    | { kind: "non_regular_file" }
+  > {
+    assertNotSymlink(this.ledgerPath);
+    let fd: number;
+    try {
+      fd = fs.openSync(
+        this.ledgerPath,
+        fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
+      );
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw err;
+    }
+    try {
+      if (!fs.fstatSync(fd).isFile()) {
+        yield { kind: "non_regular_file" };
+        return;
+      }
+      const chunk = Buffer.alloc(64 * 1024);
+      const decoder = new StringDecoder("utf8");
+      let carry = "";
+      let skippingOversizedLine = false;
+      let position = 0;
+      let lineNumber = 0;
+      while (true) {
+        const bytesRead = fs.readSync(fd, chunk, 0, chunk.length, position);
+        if (bytesRead <= 0) break;
+        position += bytesRead;
+        carry += decoder.write(chunk.subarray(0, bytesRead));
+        const lines = carry.split("\n");
+        carry = lines.pop() ?? "";
+        for (const line of lines) {
+          lineNumber += 1;
+          if (skippingOversizedLine) {
+            skippingOversizedLine = false;
+            yield { kind: "oversized", lineNumber };
+            continue;
+          }
+          if (line.trim().length > 0) {
+            yield { kind: "line", lineNumber, text: line };
+          }
+        }
+        if (carry.length > MAX_LEDGER_LINE_CHARS) {
+          carry = "";
+          skippingOversizedLine = true;
+        }
+      }
+      carry += decoder.end();
+      if (skippingOversizedLine) {
+        lineNumber += 1;
+        yield { kind: "oversized", lineNumber };
+      } else if (carry.trim().length > 0) {
+        lineNumber += 1;
+        yield { kind: "line", lineNumber, text: carry };
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  /**
    * Streams every valid ledger entry from the start of the file in bounded chunks (constant
    * memory), for whole-history aggregation such as savings totals.
    */

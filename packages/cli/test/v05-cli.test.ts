@@ -694,6 +694,28 @@ if (process.argv[2] === "app-server") {
     expect(auditBad.code).toBe(1);
     expect(JSON.parse(auditBad.out).valid).toBe(false);
 
+    // Corrupt NDJSON / malformed lines MUST also fail savings --audit (never silently skipped!)
+    const corruptHome = makeTempHome();
+    expect((await execCli(["pool", "demo", "--home", corruptHome, "--json"])).code).toBe(0);
+    const corruptStore = new HeadraceStore(corruptHome);
+    corruptStore.initDirs();
+    fs.writeFileSync(
+      corruptStore.ledgerPath,
+      'CORRUPTED_JSON_LINE\n{"accountId":"codex-pro-2","totalTokens":"99999"}\n',
+      { mode: 0o600 },
+    );
+    const auditCorrupt = await execCli(["savings", "--audit", "--home", corruptHome, "--json"]);
+    expect(auditCorrupt.code).toBe(1);
+    const auditCorruptJson = JSON.parse(auditCorrupt.out) as {
+      valid: boolean;
+      anomalies: Array<{ kind: string }>;
+    };
+    expect(auditCorruptJson.valid).toBe(false);
+    expect(auditCorruptJson.anomalies.some((a) => a.kind === "corrupt_line")).toBe(true);
+    expect(auditCorruptJson.anomalies.some((a) => a.kind === "negative_or_non_finite_metric")).toBe(
+      true,
+    );
+
     // 3. eval blind generates stripped blind packet and grades verdicts strictly
     const fixturesPath = path.join(home, "fixtures.json");
     const verdictsPassPath = path.join(home, "verdicts-pass.json");
@@ -778,5 +800,22 @@ if (process.argv[2] === "app-server") {
     ]);
     expect(gradeFail.code).toBe(1);
     expect(JSON.parse(gradeFail.out).passedGate).toBe(false);
+
+    // Whitespace-only --min-recall MUST be rejected (never coerced to 0)
+    const badMinRecall = await execCli([
+      "eval",
+      "blind",
+      "--fixtures",
+      fixturesPath,
+      "--seed",
+      "cli-seed-1",
+      "--verdicts",
+      verdictsPassPath,
+      "--min-recall",
+      "   ",
+      "--json",
+    ]);
+    expect(badMinRecall.code).toBe(1);
+    expect(badMinRecall.err).toMatch(/--min-recall/);
   });
 });

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { computeEvalScore } from "@headrace/core";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   type BlindEvalCase,
@@ -11,6 +12,7 @@ import {
   type HostHeadroomSnapshot,
   blindEvalScorecardToObservation,
   buildBlindEvalPacket,
+  buildHeadroomLockKey,
   evaluateHostHeadroom,
   gradeBlindEval,
   parseDarwinMemoryPressure,
@@ -18,6 +20,7 @@ import {
   parseLinuxMeminfo,
   probeHostHeadroom,
   runContainerVerification,
+  runCreativeSensoryCheck,
   withHostHeadroomGate,
 } from "../src/index.js";
 
@@ -78,7 +81,7 @@ describe("v0.6.0 Host Headroom Admission Gate", () => {
     });
   });
 
-  it("evaluates headroom thresholds, defers retryably under pressure, serializes via VaultLock, and allows nested calls without deadlocking", async () => {
+  it("enforces headroom thresholds, disjoint lock namespaces, per-lock re-entrancy, dead-PID reclaim on waitTimeoutMs=0, and strict bound validation", async () => {
     const healthySnap: HostHeadroomSnapshot = {
       capturedAt: "2026-12-18T18:00:00.000Z",
       platform: "darwin",
@@ -95,6 +98,10 @@ describe("v0.6.0 Host Headroom Admission Gate", () => {
     };
 
     expect(evaluateHostHeadroom(healthySnap).admitted).toBe(true);
+
+    // Disjoint hashed namespace prevents colliding with auth-state/pool-state or punctuation twins
+    expect(buildHeadroomLockKey("auth-state")).toMatch(/^headroom-auth-state-[0-9a-f]{16}$/);
+    expect(buildHeadroomLockKey("gpu:0")).not.toBe(buildHeadroomLockKey("gpu/0"));
 
     const pressuredSnap: HostHeadroomSnapshot = {
       ...healthySnap,
@@ -115,10 +122,30 @@ describe("v0.6.0 Host Headroom Admission Gate", () => {
     expect(evalBad.admitted).toBe(false);
     expect(evalBad.reasons).toHaveLength(5);
 
-    // Invalid bounds fail fast
-    expect(() => evaluateHostHeadroom(healthySnap, { maxSwapUsedPercent: 150 })).toThrow(/<= 100/);
-
     const lockDir = makeTempDir("headrace-headroom-lock-");
+
+    // Invalid policy or lock bounds fail immediately BEFORE lock acquisition
+    expect(() => evaluateHostHeadroom(healthySnap, { maxSwapUsedPercent: 150 })).toThrow(/<= 100/);
+    await expect(
+      withHostHeadroomGate(
+        {
+          serializeLock: { lockDir, lockKey: "test-heavy", waitTimeoutMs: Number.NaN },
+          ignoreNestedEnv: true,
+        },
+        async () => "nope",
+        { probe: () => healthySnap },
+      ),
+    ).rejects.toThrow(/waitTimeoutMs/);
+    await expect(
+      withHostHeadroomGate(
+        {
+          serializeLock: { lockDir, lockKey: "test-heavy", staleMs: 0 },
+          ignoreNestedEnv: true,
+        },
+        async () => "nope",
+        { probe: () => healthySnap },
+      ),
+    ).rejects.toThrow(/staleMs/);
 
     // 1. Pressure deferral throws HeadroomDeferredError and releases lock cleanly
     await expect(
@@ -137,7 +164,26 @@ describe("v0.6.0 Host Headroom Admission Gate", () => {
       retryable: true,
     });
 
-    // Lock must be released after deferral -> next healthy call succeeds immediately!
+    // 2. Dead-PID stale lock is reclaimed immediately even when waitTimeoutMs === 0
+    const deadKey = buildHeadroomLockKey("dead-holder-test");
+    const deadLockPath = path.join(lockDir, `${deadKey}.lock`);
+    fs.writeFileSync(
+      deadLockPath,
+      JSON.stringify({ pid: 999_999_999, ownerToken: "crashed-owner", acquiredAtMs: Date.now() }),
+      { mode: 0o600 },
+    );
+    const afterDeadReclaim = await withHostHeadroomGate(
+      {
+        serializeLock: { lockDir, lockKey: "dead-holder-test", waitTimeoutMs: 0 },
+        ignoreNestedEnv: true,
+      },
+      async () => "reclaimed-immediately",
+      { probe: () => healthySnap },
+    );
+    expect(afterDeadReclaim).toBe("reclaimed-immediately");
+
+    // 3. Threshold-only (lockless) outer gate MUST NOT emit HEADRACE_HEADROOM_HELD or bypass inner locks,
+    // and distinct lock keys MUST NOT bypass each other!
     let releaseOuter!: () => void;
     const outerEntered = new Promise<void>((resolve) => {
       releaseOuter = resolve;
@@ -149,26 +195,26 @@ describe("v0.6.0 Host Headroom Admission Gate", () => {
 
     const outerPromise = withHostHeadroomGate(
       {
-        serializeLock: { lockDir, lockKey: "test-heavy", waitTimeoutMs: 0 },
+        serializeLock: { lockDir, lockKey: "lock-a", waitTimeoutMs: 0 },
         ignoreNestedEnv: true,
       },
       async (ctx) => {
         expect(ctx.nested).toBe(false);
-        expect(ctx.envOverlay[HEADRACE_HEADROOM_HELD_ENV]).toBe("1");
+        expect(ctx.envOverlay[HEADRACE_HEADROOM_HELD_ENV]).toMatch(/^[0-9a-f]{24}$/);
 
-        // Nested call in the same async context MUST NOT deadlock on the same lock
-        const nestedRes = await withHostHeadroomGate(
+        // Same lock key nested in same async context -> nested=true, no deadlock
+        const sameKeyRes = await withHostHeadroomGate(
           {
-            serializeLock: { lockDir, lockKey: "test-heavy", waitTimeoutMs: 0 },
+            serializeLock: { lockDir, lockKey: "lock-a", waitTimeoutMs: 0 },
             ignoreNestedEnv: true,
           },
           async (innerCtx) => {
             expect(innerCtx.nested).toBe(true);
-            return "nested-ok";
+            return "same-key-nested-ok";
           },
           { probe: () => healthySnap },
         );
-        expect(nestedRes).toBe("nested-ok");
+        expect(sameKeyRes).toBe("same-key-nested-ok");
 
         releaseOuter();
         await outerHold;
@@ -179,14 +225,41 @@ describe("v0.6.0 Host Headroom Admission Gate", () => {
 
     await outerEntered;
 
-    // Sibling concurrent caller (outside nested AsyncLocalStorage) MUST defer with HeadroomDeferredError
+    // A lockless outer gate wrapping lock-a MUST still contend on lock-a (no bypass!)
+    await expect(
+      withHostHeadroomGate(
+        { minFreeDiskGb: 2, ignoreNestedEnv: true },
+        async (locklessCtx) => {
+          expect(locklessCtx.envOverlay).toEqual({});
+          return withHostHeadroomGate(
+            {
+              serializeLock: { lockDir, lockKey: "lock-a", waitTimeoutMs: 0 },
+              ignoreNestedEnv: true,
+            },
+            async () => "should-not-bypass",
+            { probe: () => healthySnap },
+          );
+        },
+        { probe: () => healthySnap },
+      ),
+    ).rejects.toBeInstanceOf(HeadroomDeferredError);
+
+    // An outer gate holding distinct key lock-b wrapping lock-a MUST ALSO contend on lock-a!
     await expect(
       withHostHeadroomGate(
         {
-          serializeLock: { lockDir, lockKey: "test-heavy", waitTimeoutMs: 0 },
+          serializeLock: { lockDir, lockKey: "lock-b", waitTimeoutMs: 0 },
           ignoreNestedEnv: true,
         },
-        async () => "sibling-should-defer",
+        async () =>
+          withHostHeadroomGate(
+            {
+              serializeLock: { lockDir, lockKey: "lock-a", waitTimeoutMs: 0 },
+              ignoreNestedEnv: true,
+            },
+            async () => "distinct-key-should-not-bypass",
+            { probe: () => healthySnap },
+          ),
         { probe: () => healthySnap },
       ),
     ).rejects.toBeInstanceOf(HeadroomDeferredError);
@@ -202,11 +275,10 @@ describe("v0.6.0 Host Headroom Admission Gate", () => {
     expect(live.memoryFreePercent).toBeLessThanOrEqual(100);
   });
 
-  it("defers runContainerVerification before spawning runtime when headroomGate rejects", async () => {
-    const tmp = makeTempDir("headrace-container-gate-");
+  it("defers container and creative runners before spawning binaries when headroomGate rejects", async () => {
+    const tmp = makeTempDir("headrace-runner-gate-");
     const checkoutDir = path.join(tmp, "repo");
     fs.mkdirSync(checkoutDir, { recursive: true });
-    // Impossible free disk threshold (1000 TiB) guarantees immediate HeadroomDeferredError without spawning docker
     await expect(
       runContainerVerification({
         runtimeBinary: "/nonexistent/docker-must-not-run",
@@ -222,41 +294,57 @@ describe("v0.6.0 Host Headroom Admission Gate", () => {
       code: "host_headroom_deferred",
       retryable: true,
     });
+
+    const dummyVideo = path.join(tmp, "clip.mp4");
+    fs.writeFileSync(dummyVideo, "fake-mp4");
+    await expect(
+      runCreativeSensoryCheck({
+        binary: "/nonexistent/ffmpeg-must-not-run",
+        inputVideoPath: dummyVideo,
+        headroomGate: {
+          minFreeDiskGb: 1_000_000,
+          ignoreNestedEnv: true,
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "host_headroom_deferred",
+      retryable: true,
+    });
   });
 });
 
 describe("v0.6.0 Blind-Control QA Evaluator Harness", () => {
   const sampleCases: BlindEvalCase[] = [
     {
-      id: "deckline-bug-1",
+      id: "counter-bug-1",
       groundTruth: "defect",
       expectedDefectSummary: "Card layout teaches wrong count",
-      originalFilename: "deckline_broken_before.png",
+      originalFilename: "fixtures/counter_before.png",
       sourceLabel: "bug-screen-1",
       chronology: "2026-12-10-before",
-      productFacts: "Hi-Lo counter displays +1 for 2-6 and -1 for 10-A.",
-      artifactContent: "Header shows card 10 labeled +1 in green badge.",
+      productFacts: "Score badge displays +1 for low values and -1 for high values.",
+      artifactContent: "Header shows high card labeled +1 in green badge.",
     },
     {
-      id: "deckline-clean-1",
+      id: "counter-clean-1",
       groundTruth: "clean_control",
-      originalFilename: "deckline_fixed_after.png",
+      originalFilename: "fixtures/counter_after.png",
       sourceLabel: "clean-screen-1",
       chronology: "2026-12-12-after",
-      productFacts: "Hi-Lo counter displays +1 for 2-6 and -1 for 10-A.",
-      artifactContent: "Header shows card 10 labeled -1 in red badge.",
+      productFacts: "Score badge displays +1 for low values and -1 for high values.",
+      artifactContent: "Header shows high card labeled -1 in red badge.",
     },
     {
-      id: "smallproofs-bug-2",
+      id: "video-caption-bug-2",
       groundTruth: "defect",
       expectedDefectSummary: "Spoken latch vs visible CATCH mismatch",
-      originalFilename: "toaster_v1_err.mp4",
+      originalFilename: "media/clip_v1_err.mp4",
       productFacts: "On-screen callout labels must match spoken narration terminology.",
       artifactContent: "Narration says 'spring latch releases' while diagram points to 'CATCH'.",
     },
   ];
 
-  it("shuffles deterministically, strips hidden metadata, rejects answer leaks, and grades recall/FP strictly", () => {
+  it("shuffles deterministically, strips metadata, rejects runtime type/leak errors, and penalizes ungraded controls in observations", () => {
     const p1 = buildBlindEvalPacket(sampleCases, {
       seed: "seed-alpha",
       taskPrompt: "Report defect or clean_control strictly from productFacts.",
@@ -272,25 +360,48 @@ describe("v0.6.0 Blind-Control QA Evaluator Harness", () => {
 
     // Zero hidden keys or metadata in reviewer-facing blindItems
     const serialized = JSON.stringify(p1.blindItems);
-    expect(serialized).not.toContain("deckline-bug-1");
-    expect(serialized).not.toContain("deckline_broken_before.png");
+    expect(serialized).not.toContain("counter-bug-1");
+    expect(serialized).not.toContain("counter_before.png");
     expect(serialized).not.toContain("groundTruth");
     expect(serialized).not.toContain("2026-12-10-before");
 
-    // Fail-closed leak detection catches filename or groundTruth token leakage
+    // Fail-closed leak detection catches filename basename, chronology, and case id leakage
     const firstCase = sampleCases[0];
     if (!firstCase) throw new Error("Missing first sample case");
+    expect(() =>
+      buildBlindEvalPacket(
+        [{ ...firstCase, artifactContent: "Rendered from counter_before.png showing badge." }],
+        { seed: "s", taskPrompt: "Review" },
+      ),
+    ).toThrow(BlindEvalLeakError);
+    expect(() =>
+      buildBlindEvalPacket(
+        [{ ...firstCase, artifactContent: "Captured on 2026-12-10-before during QA." }],
+        { seed: "s", taskPrompt: "Review" },
+      ),
+    ).toThrow(BlindEvalLeakError);
+    expect(() =>
+      buildBlindEvalPacket([{ ...firstCase, artifactContent: "Fixture counter-bug-1 output." }], {
+        seed: "s",
+        taskPrompt: "Review",
+      }),
+    ).toThrow(BlindEvalLeakError);
+
+    // Runtime type validation rejects non-string artifactContent / non-string blindId array coercion
     expect(() =>
       buildBlindEvalPacket(
         [
           {
             ...firstCase,
-            artifactContent: "Screenshot from deckline_broken_before.png shows badge.",
+            artifactContent: { hidden: "clean_control" } as unknown as string,
           },
         ],
         { seed: "s", taskPrompt: "Review" },
       ),
-    ).toThrow(BlindEvalLeakError);
+    ).toThrow(BlindEvalValidationError);
+    expect(() =>
+      gradeBlindEval(p1, [{ blindId: ["item-01"] as unknown as string, predicted: "defect" }]),
+    ).toThrow(BlindEvalValidationError);
 
     // Perfect verdicts pass default strict gate (recall=1, fpRate=0)
     const perfectVerdicts = p1.blindItems.map((item) => {
@@ -315,6 +426,38 @@ describe("v0.6.0 Blind-Control QA Evaluator Harness", () => {
     expect(obs.trials).toBe(3);
     expect(obs.successes).toBe(3);
 
+    // Ungraded clean control MUST scale down observation successes (never award 100%)
+    const defectOnlyVerdicts = perfectVerdicts.filter(
+      (v) => p1.answerKey[v.blindId]?.groundTruth === "defect",
+    );
+    const ungradedControlCard = gradeBlindEval(p1, defectOnlyVerdicts);
+    expect(ungradedControlCard.passedGate).toBe(false);
+    expect(ungradedControlCard.ungradedBlindIds).toHaveLength(1);
+    const partialObs = blindEvalScorecardToObservation(ungradedControlCard, {
+      modelId: "partial-reviewer",
+      taskClass: "multimodal_creative_review",
+    });
+    expect(partialObs.successes).toBeLessThan(partialObs.trials);
+    expect(partialObs.successes).toBe(2);
+
+    // Empty verdicts on an all-clean-control suite MUST produce 0 successes (never 100%)
+    const cleanCase = sampleCases[1];
+    if (!cleanCase) throw new Error("Missing clean sample case");
+    const cleanOnlyPacket = buildBlindEvalPacket([cleanCase], {
+      seed: "clean-only",
+      taskPrompt: "Review",
+    });
+    const emptyCard = gradeBlindEval(cleanOnlyPacket, []);
+    expect(emptyCard.passedGate).toBe(false);
+    const emptyObs = blindEvalScorecardToObservation(emptyCard, {
+      modelId: "empty-reviewer",
+      taskClass: "multimodal_creative_review",
+    });
+    expect(emptyObs.successes).toBe(0);
+    expect(
+      computeEvalScore("claude-opus-4-6", "multimodal_creative_review", [obs]),
+    ).toBeGreaterThan(computeEvalScore("empty-reviewer", "multimodal_creative_review", [emptyObs]));
+
     // One false positive on clean control fails strict gate and drops calibrated observation successes
     const fpVerdicts = p1.blindItems.map((item) => ({
       blindId: item.blindId,
@@ -323,7 +466,7 @@ describe("v0.6.0 Blind-Control QA Evaluator Harness", () => {
     const fpCard = gradeBlindEval(p1, fpVerdicts);
     expect(fpCard.passedGate).toBe(false);
     expect(fpCard.falsePositiveRate).toBe(1);
-    expect(fpCard.falsePositiveIds).toEqual(["deckline-clean-1"]);
+    expect(fpCard.falsePositiveIds).toEqual(["counter-clean-1"]);
     const fpObs = blindEvalScorecardToObservation(fpCard, {
       modelId: "sloppy-model",
       taskClass: "multimodal_creative_review",
@@ -331,10 +474,7 @@ describe("v0.6.0 Blind-Control QA Evaluator Harness", () => {
     expect(fpObs.trials).toBe(3);
     expect(fpObs.successes).toBe(0);
 
-    // Missing verdict fails closed; unknown/duplicate blindId throws validation error
-    const partialCard = gradeBlindEval(p1, perfectVerdicts.slice(0, 2));
-    expect(partialCard.passedGate).toBe(false);
-    expect(partialCard.ungradedBlindIds).toHaveLength(1);
+    // Unknown/duplicate blindId throws validation error
     expect(() => gradeBlindEval(p1, [{ blindId: "item-99", predicted: "defect" }])).toThrow(
       BlindEvalValidationError,
     );

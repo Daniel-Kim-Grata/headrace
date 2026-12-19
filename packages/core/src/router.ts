@@ -128,14 +128,18 @@ export function computeWindowUrgency(
   window: QuotaWindow,
   nowMs = Date.now(),
   forecast?: WindowTrajectoryForecast,
+  reservedFraction = 0,
 ): WindowUrgencyMetric {
   const durationMs =
     Number.isFinite(window.windowDurationMs) && window.windowDurationMs > 0
       ? window.windowDurationMs
       : DEFAULT_DURATION_BY_KIND[window.kind];
+  const safeReserved =
+    Number.isFinite(reservedFraction) && reservedFraction > 0 ? clamp(reservedFraction, 0, 1) : 0;
 
   const resetMs = Date.parse(window.resetsAt);
-  if (Number.isFinite(resetMs) && resetMs <= nowMs) {
+  const rolledOver = Number.isFinite(resetMs) && resetMs <= nowMs;
+  if (rolledOver && safeReserved <= 0) {
     return {
       kind: window.kind,
       remainingFraction: 1,
@@ -148,11 +152,18 @@ export function computeWindowUrgency(
     };
   }
 
-  const remainingFraction = Number.isFinite(window.remainingFraction)
-    ? clamp(window.remainingFraction, 0, 1)
-    : 0;
-  const timeToResetMs = Number.isFinite(resetMs) ? Math.max(0, resetMs - nowMs) : durationMs;
-  const rawTimeFraction = clamp(timeToResetMs / durationMs, 0, 1);
+  const baseRemaining = rolledOver
+    ? 1
+    : Number.isFinite(window.remainingFraction)
+      ? clamp(window.remainingFraction, 0, 1)
+      : 0;
+  const remainingFraction = round4(clamp(baseRemaining - safeReserved, 0, 1));
+  const timeToResetMs = rolledOver
+    ? durationMs
+    : Number.isFinite(resetMs)
+      ? Math.max(0, resetMs - nowMs)
+      : durationMs;
+  const rawTimeFraction = rolledOver ? 1 : clamp(timeToResetMs / durationMs, 0, 1);
   const timeRemainingFraction = Math.max(MIN_TIME_FRACTION, rawTimeFraction);
 
   if (remainingFraction <= BURST_HARD_FLOOR) {
@@ -243,12 +254,19 @@ export function computeAccountSpilloverUrgency(
     return { score: 0.2, metrics: [] };
   }
 
-  const effectiveAccount = quotaReservations
-    ? quotaReservations.applyToAccount(account, nowMs)
-    : account;
-  const metrics = effectiveAccount.quota.windows.map((w) =>
-    computeWindowUrgency(w, nowMs, accountForecast?.windows[w.kind]),
-  );
+  const metrics = account.quota.windows.map((w) => {
+    const resetMs = Date.parse(w.resetsAt);
+    const rolledOver = Number.isFinite(resetMs) && resetMs <= nowMs;
+    const reserved = quotaReservations
+      ? quotaReservations.getReservedFraction(
+          account.id,
+          w.kind,
+          nowMs,
+          rolledOver ? resetMs : undefined,
+        )
+      : 0;
+    return computeWindowUrgency(w, nowMs, accountForecast?.windows[w.kind], reserved);
+  });
   if (metrics.length === 0) {
     return { score: 0.5, metrics: [] };
   }
@@ -316,7 +334,7 @@ export function computeBurstHeadroomScore(
           rolledOver ? resetMs : undefined,
         )
       : 0;
-    const remaining = clamp(baseRemaining - reserved, 0, 1);
+    const remaining = round4(clamp(baseRemaining - reserved, 0, 1));
     if (remaining < minWindow) {
       minWindow = remaining;
       reservedOnTightest = reserved;
