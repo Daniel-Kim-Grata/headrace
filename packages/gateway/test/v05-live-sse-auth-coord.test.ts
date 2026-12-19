@@ -471,11 +471,13 @@ describe("@headrace/gateway v0.5.0 persistent auth, trajectories, proactive prob
       await gwHeal.close();
     }
 
-    // Case B: Without refreshAccountFn -> transitions to auth_expired once and persists without repeat degradation
+    // Case B: Without refreshAccountFn -> transitions to auth_expired once, persists, and does NOT
+    // re-record or mutate stateUpdatedAtMs / lastHealthMessage on subsequent probes!
     const home2 = makeTempHome("headrace-gw-probe-expire-");
     const acc2 = createDemoPool(NOW)[0];
     if (!acc2) throw new Error("Missing second demo account");
-    signedIn = false;
+    let expireClock = NOW + 1_000;
+    let expireErrMsg = "codex account authentication required to read rate limits";
     const gwExpire = await startGateway({
       headraceHome: home2,
       port: 0,
@@ -484,9 +486,10 @@ describe("@headrace/gateway v0.5.0 persistent auth, trajectories, proactive prob
         {
           ...fakeProbeAdapter,
           supports: (a) => a.id === acc2.id,
+          probeQuota: async () => ({ ok: false, error: expireErrMsg }),
         },
       ]),
-      nowMs: () => NOW + 1_000,
+      nowMs: () => expireClock,
     });
     try {
       const r1 = await fetch(`${gwExpire.url}/api/auth/probe`, {
@@ -498,20 +501,179 @@ describe("@headrace/gateway v0.5.0 persistent auth, trajectories, proactive prob
       const b1 = (await r1.json()) as { transitions: string[] };
       expect(b1.transitions.some((t) => t.includes("-> auth_expired"))).toBe(true);
       expect(acc2.health).toBe("auth_expired");
-      const scoreAfterFirst = acc2.reliabilityScore;
+      const msgAfterFirst = acc2.lastHealthMessage;
+      // Flush debounced persistence via short wait before second probe
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      const tsAfterFirst = new HeadraceStore(home2).loadAuthState()?.accounts[acc2.id]
+        ?.stateUpdatedAtMs;
+      expect(tsAfterFirst).toBe(NOW + 1_000);
 
-      // Second probe on already-auth_expired account must NOT keep degrading reliabilityScore
+      // Advance clock and change error message: already-auth_expired guard must skip recordError
+      expireClock = NOW + 6_000;
+      expireErrMsg = "Not logged in · Please run /login";
       const r2 = await fetch(`${gwExpire.url}/api/auth/probe`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: "{}",
       });
       expect(r2.status).toBe(200);
-      expect(acc2.reliabilityScore).toBe(scoreAfterFirst);
+      const b2 = (await r2.json()) as { transitions: string[] };
+      expect(b2.transitions).toEqual([]);
+      expect(acc2.lastHealthMessage).toBe(msgAfterFirst);
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      expect(new HeadraceStore(home2).loadAuthState()?.accounts[acc2.id]?.stateUpdatedAtMs).toBe(
+        tsAfterFirst,
+      );
     } finally {
       await gwExpire.close();
     }
     const persisted = new HeadraceStore(home2).loadAuthState();
     expect(persisted?.accounts[acc2.id]?.health).toBe("auth_expired");
+
+    // Case C: Self-heal refresh resolves { refreshed: true } yet retryProbe STILL returns auth_expired
+    // -> must quarantine as auth_expired and NEVER enter an infinite refresh loop on tick 2!
+    const home3 = makeTempHome("headrace-gw-probe-retry-fail-");
+    const acc3 = createDemoPool(NOW)[0];
+    if (!acc3) throw new Error("Missing third demo account");
+    let healCallsC = 0;
+    const gwRetryFail = await startGateway({
+      headraceHome: home3,
+      port: 0,
+      accounts: [acc3],
+      adapters: new AdapterRegistry([
+        {
+          ...fakeProbeAdapter,
+          supports: (a) => a.id === acc3.id,
+          probeQuota: async () => ({
+            ok: false,
+            error: "codex account authentication required to read rate limits",
+          }),
+        },
+      ]),
+      nowMs: () => NOW + 2_000,
+      refreshAccountFn: async () => {
+        healCallsC += 1;
+        return { refreshed: true };
+      },
+    });
+    try {
+      const r1 = await fetch(`${gwRetryFail.url}/api/auth/probe`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      expect(r1.status).toBe(200);
+      const b1 = (await r1.json()) as { refreshed: number; transitions: string[] };
+      expect(b1.refreshed).toBe(1);
+      expect(b1.transitions.some((t) => t.includes("-> auth_expired"))).toBe(true);
+      expect(acc3.health).toBe("auth_expired");
+
+      // Tick 2 must NOT re-call refreshAccountFn
+      const r2 = await fetch(`${gwRetryFail.url}/api/auth/probe`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      expect(r2.status).toBe(200);
+      expect(healCallsC).toBe(1);
+    } finally {
+      await gwRetryFail.close();
+    }
+    expect(new HeadraceStore(home3).loadAuthState()?.accounts[acc3.id]?.health).toBe(
+      "auth_expired",
+    );
+
+    // Case D: Terminal self-heal failure transitions to auth_expired and does not re-call refreshAccountFn
+    const home4 = makeTempHome("headrace-gw-probe-term-fail-");
+    const acc4 = createDemoPool(NOW)[0];
+    if (!acc4) throw new Error("Missing fourth demo account");
+    let healCallsD = 0;
+    const gwTermFail = await startGateway({
+      headraceHome: home4,
+      port: 0,
+      accounts: [acc4],
+      adapters: new AdapterRegistry([
+        {
+          ...fakeProbeAdapter,
+          supports: (a) => a.id === acc4.id,
+          probeQuota: async () => ({ ok: false, error: "Not logged in · Please run /login" }),
+        },
+      ]),
+      nowMs: () => NOW + 3_000,
+      refreshAccountFn: async () => {
+        healCallsD += 1;
+        return { refreshed: false, errorMessage: "refresh token revoked" };
+      },
+    });
+    try {
+      const r1 = await fetch(`${gwTermFail.url}/api/auth/probe`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      expect(r1.status).toBe(200);
+      const b1 = (await r1.json()) as { transitions: string[] };
+      expect(b1.transitions.some((t) => t.includes("-> auth_expired"))).toBe(true);
+      expect(acc4.health).toBe("auth_expired");
+      await fetch(`${gwTermFail.url}/api/auth/probe`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      expect(healCallsD).toBe(1);
+    } finally {
+      await gwTermFail.close();
+    }
+    expect(new HeadraceStore(home4).loadAuthState()?.accounts[acc4.id]?.health).toBe(
+      "auth_expired",
+    );
+
+    // Case E: Retryable lock contention on BOTH proactive refresh (refreshDeferred) and self-heal
+    // must keep prior healthy state instead of quarantining as auth_expired
+    const home5 = makeTempHome("headrace-gw-probe-defer-");
+    const acc5a = createDemoPool(NOW)[0];
+    const acc5b = createDemoPool(NOW)[1];
+    if (!acc5a || !acc5b) throw new Error("Missing fifth demo accounts");
+    // acc5a has expired tokenExpiresAt -> proactive refresh triggers first and returns retryable: true
+    acc5a.tokenIssuedAt = new Date(NOW - 3_600_000).toISOString();
+    acc5a.tokenExpiresAt = new Date(NOW - 1_000).toISOString();
+    // acc5b has no tokenExpiresAt -> self-heal triggers on probe auth_expired and returns retryable: true
+    acc5b.tokenIssuedAt = undefined;
+    acc5b.tokenExpiresAt = undefined;
+    const gwDefer = await startGateway({
+      headraceHome: home5,
+      port: 0,
+      accounts: [acc5a, acc5b],
+      adapters: new AdapterRegistry([
+        {
+          ...fakeProbeAdapter,
+          supports: (a) => a.id === acc5a.id || a.id === acc5b.id,
+          probeQuota: async () => ({
+            ok: false,
+            error: "codex account authentication required to read rate limits",
+          }),
+        },
+      ]),
+      nowMs: () => NOW + 4_000,
+      refreshAccountFn: async () => ({
+        refreshed: false,
+        retryable: true,
+        errorMessage: "refresh lock busy",
+      }),
+    });
+    try {
+      const r = await fetch(`${gwDefer.url}/api/auth/probe`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      expect(r.status).toBe(200);
+      const b = (await r.json()) as { transitions: string[] };
+      expect(b.transitions).toEqual([]);
+      expect(acc5a.health).toBe("healthy");
+      expect(acc5b.health).toBe("healthy");
+    } finally {
+      await gwDefer.close();
+    }
   });
 });

@@ -458,6 +458,18 @@ if (process.argv[2] === "app-server") {
         "auth_expired",
       );
       expect(signedOutStore.loadPool()[0]?.health).toBe("healthy");
+
+      // Disabled account in pool.json must NEVER be mutated to auth_expired in auth-state.json on probe
+      const disPool = signedOutStore.loadPool();
+      if (!disPool[0]) throw new Error("Missing codex-signedout");
+      disPool.push({ ...structuredClone(disPool[0]), id: "codex-disabled", health: "disabled" });
+      signedOutStore.savePool(disPool);
+      const soProbeRes2 = await execCli(["pool", "probe", "--home", signedOutHome, "--json"]);
+      expect(soProbeRes2.code).toBe(0);
+      expect(signedOutStore.loadAuthState()?.accounts["codex-disabled"]?.health).toBeUndefined();
+      expect(signedOutStore.loadPool().find((a) => a.id === "codex-disabled")?.health).toBe(
+        "disabled",
+      );
       process.env.HEADRACE_CODEX_BIN = fakeCodexPath;
 
       // 3. `auth login` fallback when pool.json is absent during persistLoginToPool MUST save the

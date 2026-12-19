@@ -8,6 +8,7 @@ import {
   type CompletionMessage,
 } from "@headrace/adapters";
 import {
+  type AccountHealthState,
   type AccountRecord,
   AuthBroker,
   type ConsolidationCompleter,
@@ -753,6 +754,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     transitions: string[];
   }> | null = null;
 
+  const isActiveHealthForProbeError = (health: AccountHealthState): boolean =>
+    health !== "disabled" && health !== "auth_expired" && health !== "auth_refreshing";
+
   const probePoolNow = async (): Promise<{
     probed: number;
     refreshed: number;
@@ -777,6 +781,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           refreshFn &&
           authBroker.needsProactiveRefresh(account, account.tokenIssuedAt, nowFn())
         ) {
+          const prevHealth = account.health;
           attemptedProactiveRefresh = true;
           const refreshRes = await authBroker.refreshAccount(
             account,
@@ -791,7 +796,11 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           } else {
             // Persist terminal auth_expired transitions too, not just successes.
             authStateChanged = true;
+            if (account.health !== prevHealth) {
+              transitions.push(`${account.id}: ${prevHealth} -> ${account.health}`);
+            }
           }
+          if (closingGateway) break;
         }
 
         if (account.billingKind === "api_payg" || account.billingKind === "local_free") continue;
@@ -803,55 +812,84 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             account.lastProbedAt = new Date(doneMs).toISOString();
             trajectoryTracker.recordSnapshot(account.id, quotaRes.quota, doneMs);
             probed += 1;
-          } else if (
-            account.health !== "auth_expired" &&
-            classifyProviderError({
-              accountId: account.id,
-              provider: account.provider,
-              message: quotaRes.error,
-            }) === "auth_expired"
-          ) {
-            // Zero-burn probe detected an expired/signed-out session before live traffic hit it:
-            // attempt self-healing refresh once if configured, otherwise quarantine as auth_expired.
-            const prevHealth = account.health;
-            if (refreshFn && !attemptedProactiveRefresh) {
-              const healRes = await authBroker.refreshAccount(
-                account,
-                () => refreshFn(account),
-                nowFn,
-              );
-              if (healRes.refreshed) {
-                refreshed += 1;
-                authStateChanged = true;
-                if (!closingGateway) {
-                  const retryProbe = await adapters.probeQuota(account, 8_000);
-                  if (retryProbe.ok) {
-                    const retryMs = nowFn();
-                    account.quota = mergeQuotaSnapshot(account.quota, retryProbe.quota);
-                    account.lastProbedAt = new Date(retryMs).toISOString();
-                    trajectoryTracker.recordSnapshot(account.id, retryProbe.quota, retryMs);
-                    probed += 1;
+          } else {
+            if (closingGateway) break;
+            const canActOnProbeAuthErr = isActiveHealthForProbeError(account.health);
+            if (
+              canActOnProbeAuthErr &&
+              classifyProviderError({
+                accountId: account.id,
+                provider: account.provider,
+                message: quotaRes.error,
+              }) === "auth_expired"
+            ) {
+              // Zero-burn probe detected an expired/signed-out session before live traffic hit it:
+              // attempt self-healing refresh once if configured, otherwise quarantine as auth_expired.
+              const prevHealth = account.health;
+              if (refreshFn && !attemptedProactiveRefresh) {
+                const healRes = await authBroker.refreshAccount(
+                  account,
+                  () => refreshFn(account),
+                  nowFn,
+                );
+                if (healRes.refreshed) {
+                  refreshed += 1;
+                  authStateChanged = true;
+                  if (!closingGateway) {
+                    const retryProbe = await adapters.probeQuota(account, 8_000);
+                    if (retryProbe.ok) {
+                      const retryMs = nowFn();
+                      account.quota = mergeQuotaSnapshot(account.quota, retryProbe.quota);
+                      account.lastProbedAt = new Date(retryMs).toISOString();
+                      trajectoryTracker.recordSnapshot(account.id, retryProbe.quota, retryMs);
+                      probed += 1;
+                    } else if (
+                      !closingGateway &&
+                      isActiveHealthForProbeError(account.health) &&
+                      classifyProviderError({
+                        accountId: account.id,
+                        provider: account.provider,
+                        message: retryProbe.error,
+                      }) === "auth_expired"
+                    ) {
+                      // Refresh resolved ok, yet the provider still rejects the vault as unauthenticated:
+                      // quarantine as auth_expired to prevent infinite refresh loops.
+                      const postHealHealth = account.health;
+                      authBroker.recordError(
+                        account,
+                        {
+                          accountId: account.id,
+                          provider: account.provider,
+                          message: retryProbe.error,
+                        },
+                        nowFn(),
+                      );
+                      authStateChanged = true;
+                      if (account.health !== postHealHealth) {
+                        transitions.push(`${account.id}: ${postHealHealth} -> ${account.health}`);
+                      }
+                    }
+                  }
+                } else if (!healRes.retryable) {
+                  authStateChanged = true;
+                  if (account.health !== prevHealth) {
+                    transitions.push(`${account.id}: ${prevHealth} -> ${account.health}`);
                   }
                 }
-              } else if (!healRes.retryable) {
+              } else if (!refreshDeferred) {
+                authBroker.recordError(
+                  account,
+                  {
+                    accountId: account.id,
+                    provider: account.provider,
+                    message: quotaRes.error,
+                  },
+                  nowFn(),
+                );
                 authStateChanged = true;
                 if (account.health !== prevHealth) {
                   transitions.push(`${account.id}: ${prevHealth} -> ${account.health}`);
                 }
-              }
-            } else if (!refreshDeferred) {
-              authBroker.recordError(
-                account,
-                {
-                  accountId: account.id,
-                  provider: account.provider,
-                  message: quotaRes.error,
-                },
-                nowFn(),
-              );
-              authStateChanged = true;
-              if (account.health !== prevHealth) {
-                transitions.push(`${account.id}: ${prevHealth} -> ${account.health}`);
               }
             }
           }

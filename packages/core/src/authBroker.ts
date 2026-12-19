@@ -546,6 +546,14 @@ export class AuthBroker {
           account.tokenExpiresAt = result.tokenExpiresAt ?? account.tokenExpiresAt;
           account.lastHealthMessage = "OAuth session refreshed cleanly.";
           this.markDerivedStateTransition(account.id, resolvedNowMs);
+        } else if (result.retryable) {
+          // Transient/retryable deferral (e.g. lock contention or transient refresh outage):
+          // restore prior state instead of locking out the account as auth_expired.
+          if (account.health === "auth_refreshing") {
+            account.health = previousState;
+          }
+          account.lastHealthMessage =
+            result.errorMessage ?? "Token refresh deferred; retryable error.";
         } else {
           account.health =
             currentState === "disabled" || previousState === "disabled"

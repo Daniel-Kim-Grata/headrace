@@ -238,18 +238,47 @@ describe("Isolated-vault Codex, Claude, and Gemini CLI adapters", () => {
       }
     }
 
-    // Gemini CLI 0.46+ structured JSON errors on stderr/stdout (even with leading info lines or exit 0)
+    // Gemini CLI 0.46+ structured JSON errors on stderr/stdout (even with leading braced log lines,
+    // multi-JSON streams, or exit 0), without false-matching inline JSON inside plain-text prose
     const parsedErr = parseGeminiJsonOutput(
-      'Loaded cached credentials.\n{\n  "session_id": "abc",\n  "error": {\n    "type": "Error",\n    "message": "Please set an Auth method in your settings.json"\n  }\n}',
+      'Loaded config {mode: headless}\n{\n  "session_id": "abc",\n  "error": {\n    "type": "Error",\n    "message": "Please set an Auth method in your settings.json"\n  }\n}',
       "gemini-2.5-pro",
     );
     expect(parsedErr.errorText).toBe("Please set an Auth method in your settings.json");
+    const parsedMulti = parseGeminiJsonOutput(
+      '{"debug": true}\n{"session_id": "abc", "error": {"type": "Error", "message": "Authentication required"}}',
+      "gemini-2.5-pro",
+    );
+    expect(parsedMulti.errorText).toBe("Authentication required");
     expect(parseGeminiJsonOutput("Hello {world}!", "gemini-2.5-pro")).toEqual({});
+    expect(
+      parseGeminiJsonOutput(
+        'Example error: {"error": {"message": "Not logged in"}}',
+        "gemini-2.5-pro",
+      ),
+    ).toEqual({});
+    expect(parseGeminiJsonOutput('Sample: {"response": "ok"} end', "gemini-2.5-pro")).toEqual({});
+    const deepPrettyErr = parseGeminiJsonOutput(
+      `[warn] {init}\n${JSON.stringify(
+        {
+          session_id: "deep-1",
+          error: {
+            type: "Error",
+            message: "Please set an Auth method",
+            details: Array.from({ length: 12 }, (_, idx) => ({ item: idx, nested: { ok: false } })),
+          },
+        },
+        null,
+        2,
+      )}\n{"telemetry":"done"}`,
+      "gemini-2.5-pro",
+    );
+    expect(deepPrettyErr.errorText).toBe("Please set an Auth method");
 
     const fakeGeminiErr = path.join(tmpDir, "fake-gemini-err.mjs");
     writeExecutable(
       fakeGeminiErr,
-      `console.error(JSON.stringify({ session_id: "s1", error: { type: "Error", message: "Please set an Auth method in your settings.json" } }, null, 2)); process.exit(41);`,
+      `console.error("Loaded config {mode: headless}\\n" + JSON.stringify({ session_id: "s1", error: { type: "Error", message: "Please set an Auth method in your settings.json" } }, null, 2)); process.exit(41);`,
     );
     const geminiErrAcc: AccountRecord = {
       ...geminiAcc,
@@ -288,6 +317,27 @@ describe("Isolated-vault Codex, Claude, and Gemini CLI adapters", () => {
     expect(geminiExit0Res.ok).toBe(false);
     if (!geminiExit0Res.ok) {
       expect(geminiExit0Res.error.message).toBe("Quota exceeded");
+    }
+
+    // Gemini exit 0 with empty stdout + structured JSON error on stderr surfaces that error (not empty_response)
+    const fakeGeminiStderrErr = path.join(tmpDir, "fake-gemini-stderr-err.mjs");
+    writeExecutable(
+      fakeGeminiStderrErr,
+      `console.error(JSON.stringify({ error: { message: "Please set an Auth method" } }));`,
+    );
+    const geminiStderrAdapter = new GeminiCliAdapter({
+      binary: fakeGeminiStderrErr,
+      headraceHome: homeDir,
+      systemPoliciesDir: path.join(tmpDir, "no-sys-policies"),
+    });
+    const geminiStderrRes = await geminiStderrAdapter.complete(geminiErrAcc, {
+      model: "gemini-2.5-pro",
+      messages: [{ role: "user", content: "hi" }],
+    });
+    expect(geminiStderrRes.ok).toBe(false);
+    if (!geminiStderrRes.ok) {
+      expect(geminiStderrRes.error.localCode).toBeUndefined();
+      expect(geminiStderrRes.error.message).toBe("Please set an Auth method");
     }
   });
 });

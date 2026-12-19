@@ -169,12 +169,55 @@ export function parseGeminiJsonOutput(raw: string, safeModel?: string): ParsedGe
     }
   };
 
+  const hasRecognizedGeminiKey = (obj: Record<string, unknown>): boolean =>
+    Object.hasOwn(obj, "response") ||
+    Object.hasOwn(obj, "text") ||
+    Object.hasOwn(obj, "error") ||
+    Object.hasOwn(obj, "stats");
+
   let parsed = tryParse(trimmed);
   if (!parsed) {
-    const firstBrace = trimmed.indexOf("{");
-    const lastBrace = trimmed.lastIndexOf("}");
-    if (firstBrace >= 0 && lastBrace > firstBrace) {
-      parsed = tryParse(trimmed.slice(firstBrace, lastBrace + 1));
+    // Only consider top-level (column-0) JSON objects so leading braced log lines, multi-JSON
+    // streams, and deeply nested pretty-printed JSON payloads parse cleanly while inline JSON
+    // snippets inside plain-text assistant prose are never misclassified or truncated.
+    const startOffsets: number[] = [];
+    const endOffsets: number[] = [];
+    let offset = 0;
+    const lines = trimmed.split(/\r?\n/);
+    for (let idx = 0; idx < lines.length; idx += 1) {
+      const line = lines[idx] ?? "";
+      const trimEnd = line.trimEnd();
+      if (line.startsWith("{")) {
+        startOffsets.push(offset);
+        if (trimEnd.endsWith("}")) {
+          endOffsets.push(offset + trimEnd.length - 1);
+        }
+      } else if (trimEnd === "}") {
+        endOffsets.push(offset + trimEnd.length - 1);
+      }
+      offset += line.length + 1;
+      if (trimmed[offset - 1] === "\r" && trimmed[offset] === "\n") {
+        offset += 1;
+      }
+    }
+
+    const recentStarts = startOffsets.slice(-8);
+    const recentEnds = endOffsets.slice(-8);
+    let attempts = 0;
+    outer: for (let si = recentStarts.length - 1; si >= 0; si -= 1) {
+      const s = recentStarts[si];
+      if (s === undefined) continue;
+      for (let ei = recentEnds.length - 1; ei >= 0; ei -= 1) {
+        const e = recentEnds[ei];
+        if (e === undefined || e <= s) continue;
+        attempts += 1;
+        if (attempts > 24) break outer;
+        const cand = tryParse(trimmed.slice(s, e + 1));
+        if (cand && hasRecognizedGeminiKey(cand)) {
+          parsed = cand;
+          break outer;
+        }
+      }
     }
   }
   if (!parsed) return {};
@@ -197,18 +240,39 @@ export function parseGeminiJsonOutput(raw: string, safeModel?: string): ParsedGe
 
   let promptTokens: number | undefined;
   let completionTokens: number | undefined;
-  if (safeModel && parsed.stats && typeof parsed.stats === "object") {
+  if (
+    safeModel &&
+    parsed.stats &&
+    typeof parsed.stats === "object" &&
+    !Array.isArray(parsed.stats)
+  ) {
     const models = (
       parsed.stats as {
-        models?: Record<string, { tokens?: { prompt?: unknown; candidates?: unknown } }>;
+        models?: unknown;
       }
     ).models;
-    const modelStats =
-      models && Object.hasOwn(models, safeModel) ? models[safeModel]?.tokens : undefined;
-    if (typeof modelStats?.prompt === "number" && Number.isFinite(modelStats.prompt)) {
+    const modelEntry =
+      models &&
+      typeof models === "object" &&
+      !Array.isArray(models) &&
+      Object.hasOwn(models, safeModel)
+        ? (models as Record<string, { tokens?: { prompt?: unknown; candidates?: unknown } }>)[
+            safeModel
+          ]
+        : undefined;
+    const modelStats = modelEntry?.tokens;
+    if (
+      typeof modelStats?.prompt === "number" &&
+      Number.isFinite(modelStats.prompt) &&
+      modelStats.prompt >= 0
+    ) {
       promptTokens = modelStats.prompt;
     }
-    if (typeof modelStats?.candidates === "number" && Number.isFinite(modelStats.candidates)) {
+    if (
+      typeof modelStats?.candidates === "number" &&
+      Number.isFinite(modelStats.candidates) &&
+      modelStats.candidates >= 0
+    ) {
       completionTokens = modelStats.candidates;
     }
   }
@@ -394,6 +458,18 @@ export class GeminiCliAdapter implements ProviderAdapter {
       }
 
       if (proc.exitCode === 0 && proc.stdout.trim() === "") {
+        const stderrErr = parseGeminiJsonOutput(proc.stderr, safeModel).errorText;
+        if (stderrErr) {
+          return {
+            ok: false,
+            error: {
+              accountId: account.id,
+              provider: account.provider,
+              modelId: safeModel,
+              message: stderrErr.slice(0, 400),
+            },
+          };
+        }
         // A clean exit with no payload is not an answer; fail so the gateway can reroute.
         return {
           ok: false,
