@@ -340,6 +340,284 @@ describe("Gateway v0.4.0 Hive REST API (/v1/hive/*) & Native Hive MCP Tools (/mc
     await expectRecommendations(account.id);
   });
 
+  it("honors active quota reservations across HTTP and MCP Hive consolidation and concurrent cross-workspace consolidations", async () => {
+    const pool = createDemoPool(NOW);
+    const accA = structuredClone(pool[0]);
+    const accB = structuredClone(pool[1]);
+    if (!accA || !accB) throw new Error("Missing demo accounts");
+    const model = "gpt-5.3-codex";
+    accA.models = [model];
+    accB.models = [model];
+    accA.health = "healthy";
+    accB.health = "healthy";
+    accA.cooldownUntil = undefined;
+    accB.cooldownUntil = undefined;
+    accA.billingKind = "subscription";
+    accB.billingKind = "subscription";
+    accA.maxConcurrency = 4;
+    accB.maxConcurrency = 4;
+    accA.minPacingMs = 0;
+    accB.minPacingMs = 0;
+    accA.allowedTrustTiers = ["public", "private"];
+    accB.allowedTrustTiers = ["public", "private"];
+    accA.quota = {
+      capturedAt: new Date(NOW).toISOString(),
+      source: "cli_rpc",
+      windows: [
+        {
+          kind: "burst_5h",
+          remainingFraction: 0.09,
+          windowDurationMs: 5 * 3_600_000,
+          resetsAt: new Date(NOW + 2 * 3_600_000).toISOString(),
+        },
+        {
+          kind: "weekly",
+          remainingFraction: 0.98,
+          windowDurationMs: 7 * 24 * 3_600_000,
+          resetsAt: new Date(NOW + 12 * 3_600_000).toISOString(),
+        },
+      ],
+    };
+    accB.quota = {
+      capturedAt: new Date(NOW).toISOString(),
+      source: "cli_rpc",
+      windows: [
+        {
+          kind: "burst_5h",
+          remainingFraction: 0.7,
+          windowDurationMs: 5 * 3_600_000,
+          resetsAt: new Date(NOW + 4 * 3_600_000).toISOString(),
+        },
+        {
+          kind: "weekly",
+          remainingFraction: 0.5,
+          windowDurationMs: 7 * 24 * 3_600_000,
+          resetsAt: new Date(NOW + 60 * 3_600_000).toISOString(),
+        },
+      ],
+    };
+
+    let releaseFg!: () => void;
+    const fgEntered = new Promise<void>((resolve) => {
+      releaseFg = resolve;
+    });
+    let finishFg!: () => void;
+    const fgHold = new Promise<void>((resolve) => {
+      finishFg = resolve;
+    });
+
+    let releaseCons1!: () => void;
+    const cons1Entered = new Promise<void>((resolve) => {
+      releaseCons1 = resolve;
+    });
+    let finishCons1!: () => void;
+    const cons1Hold = new Promise<void>((resolve) => {
+      finishCons1 = resolve;
+    });
+
+    const consolidationAccounts: Array<{ workspace: string; accountId: string }> = [];
+    let maxAccAReservationsSeen = 0;
+
+    const gateway = await startGateway({
+      port: 0,
+      headraceHome: makeTmp("headrace-consolidate-res-"),
+      accounts: [accA, accB],
+      adapters: new AdapterRegistry([
+        {
+          name: "gated-consolidate-mock",
+          supports: () => true,
+          complete: async (account, request) => {
+            maxAccAReservationsSeen = Math.max(
+              maxAccAReservationsSeen,
+              gateway.quotaReservations.activeCount(accA.id, NOW),
+            );
+            const isConsolidation = request.messages.some((m) =>
+              m.content.includes("Headrace Hive Consolidator"),
+            );
+            if (!isConsolidation && request.messages[0]?.content === "hold-foreground") {
+              releaseFg();
+              await fgHold;
+              return {
+                ok: true,
+                response: {
+                  id: "cmpl_fg",
+                  model: request.model,
+                  content: `fg:${account.id}`,
+                  finishReason: "stop",
+                  usage: { promptTokens: 20, completionTokens: 10, totalTokens: 30 },
+                },
+              };
+            }
+            const userMsg = request.messages.find((m) => m.role === "user")?.content ?? "";
+            const wsMatch = /Workspace:\s*(\S+)/.exec(userMsg);
+            const workspace = wsMatch?.[1] ?? "unknown";
+            consolidationAccounts.push({ workspace, accountId: account.id });
+            if (workspace === "race-ws-1") {
+              releaseCons1();
+              await cons1Hold;
+            }
+            return {
+              ok: true,
+              response: {
+                id: `cmpl_cons_${workspace}`,
+                model: request.model,
+                content: JSON.stringify({
+                  memories: [
+                    {
+                      kind: "verified_pattern",
+                      title: `Consolidated pattern for ${workspace}`,
+                      summary: `Distilled summary for ${workspace}.`,
+                      relatedFiles: ["packages/core/src/consolidation.ts"],
+                      tags: ["consolidation", workspace],
+                    },
+                  ],
+                }),
+                finishReason: "stop",
+                usage: { promptTokens: 100, completionTokens: 50, totalTokens: 150 },
+              },
+            };
+          },
+        },
+      ]),
+      nowMs: () => NOW,
+    });
+    gw = gateway;
+
+    const post = async (endpoint: string, body: object) => {
+      const response = await fetch(`${gateway.url}${endpoint}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+
+    const seedWorkspace = async (workspaceId: string) => {
+      for (const idx of [1, 2]) {
+        const res = await fetch(`${gateway.url}/v1/hive/blackboard`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            workspaceId,
+            kind: "fact",
+            title: `${workspaceId} fact ${idx}`,
+            summary: `Verified observation ${idx} for ${workspaceId}.`,
+            relatedFiles: ["packages/core/src/consolidation.ts"],
+            trustTier: "private",
+            verificationStatus: "verified",
+          }),
+        });
+        expect(res.status).toBe(201);
+      }
+    };
+
+    await seedWorkspace("cons-http-ws");
+    await seedWorkspace("cons-mcp-ws");
+    await seedWorkspace("race-ws-1");
+    await seedWorkspace("race-ws-2");
+
+    try {
+      // Scenario 1: Active foreground completion holds 0.08 burst on accA (0.09 - 0.08 = 0.01 <= 0.02).
+      // Both HTTP POST /v1/hive/consolidate and MCP headrace_memory_consolidate MUST avoid accA and use accB.
+      const fgPromise = fetch(`${gateway.url}/v1/chat/completions`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-headrace-preset": "drain_first",
+          "x-headrace-weight": "medium",
+        },
+        body: JSON.stringify({
+          model,
+          messages: [{ role: "user", content: "hold-foreground" }],
+        }),
+      });
+      await Promise.race([
+        fgEntered,
+        fgPromise.then((res) => {
+          throw new Error(`Foreground request returned ${res.status} before adapter hold`);
+        }),
+      ]);
+      expect(gateway.quotaReservations.activeCount(accA.id, NOW)).toBe(1);
+
+      const httpCons = (await post("/v1/hive/consolidate", {
+        workspaceId: "cons-http-ws",
+        mode: "spillover",
+      })) as { llmConsolidationRan: boolean; spilloverAccountId?: string };
+      expect(httpCons.llmConsolidationRan).toBe(true);
+      expect(httpCons.spilloverAccountId).toBe(accB.id);
+
+      const mcpCons = (await post("/mcp", {
+        jsonrpc: "2.0",
+        id: 77,
+        method: "tools/call",
+        params: {
+          name: "headrace_memory_consolidate",
+          arguments: { workspaceId: "cons-mcp-ws", mode: "spillover" },
+        },
+      })) as {
+        result: {
+          structuredContent: { llmConsolidationRan: boolean; spilloverAccountId?: string };
+        };
+      };
+      expect(mcpCons.result.structuredContent.llmConsolidationRan).toBe(true);
+      expect(mcpCons.result.structuredContent.spilloverAccountId).toBe(accB.id);
+      expect(maxAccAReservationsSeen).toBe(1);
+
+      finishFg();
+      const fgRes = await fgPromise;
+      expect(fgRes.status).toBe(200);
+      expect(fgRes.headers.get("x-headrace-account")).toBe(accA.id);
+      expect(gateway.quotaReservations.activeCount(undefined, NOW)).toBe(0);
+
+      // Scenario 2: Two concurrent cross-workspace consolidations racing on accA at 0.05 burst
+      // (0.05 - 0.03 light reservation = 0.02 <= BURST_HARD_FLOOR). Second consolidation MUST route to accB.
+      accA.quota.windows[0] = {
+        kind: "burst_5h",
+        remainingFraction: 0.05,
+        windowDurationMs: 5 * 3_600_000,
+        resetsAt: new Date(NOW + 2 * 3_600_000).toISOString(),
+      };
+      const cons1Promise = post("/v1/hive/consolidate", {
+        workspaceId: "race-ws-1",
+        mode: "spillover",
+      });
+      await Promise.race([
+        cons1Entered,
+        cons1Promise.then(() => {
+          throw new Error("race-ws-1 finished before adapter hold");
+        }),
+      ]);
+      expect(gateway.quotaReservations.activeCount(accA.id, NOW)).toBe(1);
+
+      const cons2 = (await post("/v1/hive/consolidate", {
+        workspaceId: "race-ws-2",
+        mode: "spillover",
+      })) as { llmConsolidationRan: boolean; spilloverAccountId?: string };
+      expect(cons2.llmConsolidationRan).toBe(true);
+      expect(cons2.spilloverAccountId).toBe(accB.id);
+      expect(maxAccAReservationsSeen).toBe(1);
+
+      finishCons1();
+      const cons1 = (await cons1Promise) as {
+        llmConsolidationRan: boolean;
+        spilloverAccountId?: string;
+      };
+      expect(cons1.llmConsolidationRan).toBe(true);
+      expect(cons1.spilloverAccountId).toBe(accA.id);
+      expect(gateway.quotaReservations.activeCount(undefined, NOW)).toBe(0);
+      expect(consolidationAccounts).toEqual([
+        { workspace: "cons-http-ws", accountId: accB.id },
+        { workspace: "cons-mcp-ws", accountId: accB.id },
+        { workspace: "race-ws-1", accountId: accA.id },
+        { workspace: "race-ws-2", accountId: accB.id },
+      ]);
+    } finally {
+      finishFg();
+      finishCons1();
+    }
+  });
+
   it("serves all 5 Hive MCP tools over JSON-RPC 2.0 POST /mcp with strict -32602 parameter validation", async () => {
     const tmpHome = makeTmp("headrace-mcp-hive-");
     gw = await startGateway({

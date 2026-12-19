@@ -3210,6 +3210,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           dryRun,
           accounts,
           authBroker,
+          quotaReservations,
           completer: consolidationCompleter,
           minSpilloverPaceRatio,
           minRecordsForLlm,

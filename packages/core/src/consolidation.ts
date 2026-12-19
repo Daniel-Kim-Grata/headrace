@@ -20,6 +20,7 @@ import type {
   HiveRecord,
 } from "./hiveTypes.js";
 import { buildSpilloverLedgerEntry } from "./ledger.js";
+import type { QuotaReservationBook } from "./quotaReservation.js";
 import {
   UNAVAILABLE_HEALTH_STATES,
   computeAccountSpilloverUrgency,
@@ -43,6 +44,8 @@ export interface ConsolidateHiveOptions {
   /** Pool accounts eligible for expiring-spillover consolidation. */
   accounts?: AccountRecord[];
   authBroker?: AuthBroker;
+  /** Optional in-flight quota reservation book so background consolidation avoids burst-exhausted accounts. */
+  quotaReservations?: QuotaReservationBook;
   /** Injected completion callback (wired to AdapterRegistry by gateway/sandboxes/cli). */
   completer?: ConsolidationCompleter;
   /** Minimum spillover pace ratio required to trigger background LLM consolidation (default 1.15). */
@@ -108,6 +111,7 @@ function rankExpiringSpilloverAccounts(
   minPaceRatio: number,
   allowPayg: boolean,
   requireZdr: boolean,
+  quotaReservations?: QuotaReservationBook,
 ): RankedSpilloverCandidate[] {
   const candidates: RankedSpilloverCandidate[] = [];
 
@@ -118,10 +122,10 @@ function rankExpiringSpilloverAccounts(
     if (!allowPayg && account.billingKind === "api_payg") continue;
     if (requireZdr && !account.zeroDataRetention) continue;
 
-    const burst = computeBurstHeadroomScore(account, "light", nowMs);
+    const burst = computeBurstHeadroomScore(account, "light", nowMs, undefined, quotaReservations);
     if (burst.exhausted) continue;
 
-    const urgency = computeAccountSpilloverUrgency(account, nowMs);
+    const urgency = computeAccountSpilloverUrgency(account, nowMs, undefined, quotaReservations);
     const longHorizon = urgency.metrics.filter(
       (m) =>
         m.kind === "weekly" || m.kind === "monthly" || m.kind === "credits" || m.kind === "daily",
@@ -413,6 +417,7 @@ async function runConsolidationLocked(
       minPaceRatio,
       allowPayg,
       requireZdrOption,
+      options.quotaReservations,
     );
 
     if (rankedCandidates.length === 0) {

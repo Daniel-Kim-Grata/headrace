@@ -1163,6 +1163,7 @@ export async function handleMcpJsonRpcRequest(
           dryRun,
           accounts: ctx.accounts,
           authBroker: ctx.authBroker,
+          quotaReservations: ctx.quotaReservations,
           completer: ctx.consolidationCompleter,
           minSpilloverPaceRatio,
           minRecordsForLlm,

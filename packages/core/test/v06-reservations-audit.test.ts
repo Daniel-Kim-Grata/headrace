@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   HeadraceStore,
+  HiveMemoryStore,
   QuotaReservationBook,
   type SpilloverLedgerEntry,
   auditSpilloverLedger,
@@ -11,6 +12,7 @@ import {
   buildSpilloverLedgerEntry,
   computeAccountSpilloverUrgency,
   computeBurstHeadroomScore,
+  consolidateHiveMemory,
   createDemoPool,
   routeTask,
 } from "../src/index.js";
@@ -418,5 +420,165 @@ describe("v0.6.0 pre-dispatch QuotaReservationBook and independent ledger audito
     const tinyBook = new QuotaReservationBook();
     tinyBook.reserve(acc.id, { burst_5h: 0.00001 }, 60_000, NOW);
     expect(tinyBook.activeCount(acc.id, NOW)).toBe(0);
+  });
+
+  it("accounts for active quotaReservations in consolidateHiveMemory burst and weekly spillover eligibility", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-cons-res-unit-"));
+    tempHomes.push(home);
+    const hiveStore = new HiveMemoryStore(home);
+    const seedWorkspace = async (workspaceId: string) => {
+      for (const idx of [1, 2]) {
+        await hiveStore.post(
+          {
+            workspaceId,
+            scope: "blackboard",
+            kind: "fact",
+            title: `${workspaceId} fact ${idx}`,
+            summary: `Detail ${idx} for ${workspaceId}.`,
+            relatedFiles: ["packages/core/src/consolidation.ts"],
+            trustTier: "private",
+            verificationStatus: "verified",
+            provenance: { origin: "agent", modelFamily: "openai" },
+          },
+          NOW,
+        );
+      }
+    };
+    await seedWorkspace("ws-fallback");
+    await seedWorkspace("ws-skip-burst");
+    await seedWorkspace("ws-skip-weekly");
+
+    const pool = createDemoPool(NOW);
+    const accA = structuredClone(pool[0]);
+    const accB = structuredClone(pool[1]);
+    if (!accA || !accB) throw new Error("Expected at least two demo accounts");
+    accA.health = "healthy";
+    accB.health = "healthy";
+    accA.cooldownUntil = undefined;
+    accB.cooldownUntil = undefined;
+    accA.billingKind = "subscription";
+    accB.billingKind = "subscription";
+    accA.maxConcurrency = 4;
+    accB.maxConcurrency = 4;
+    accA.allowedTrustTiers = ["public", "private"];
+    accB.allowedTrustTiers = ["public", "private"];
+    accA.quota = {
+      capturedAt: new Date(NOW).toISOString(),
+      source: "cli_rpc",
+      windows: [
+        {
+          kind: "burst_5h",
+          remainingFraction: 0.09,
+          windowDurationMs: 5 * 3_600_000,
+          resetsAt: new Date(NOW + 2 * 3_600_000).toISOString(),
+        },
+        {
+          kind: "weekly",
+          remainingFraction: 0.98,
+          windowDurationMs: 7 * 24 * 3_600_000,
+          resetsAt: new Date(NOW + 12 * 3_600_000).toISOString(),
+        },
+      ],
+    };
+    accB.quota = {
+      capturedAt: new Date(NOW).toISOString(),
+      source: "cli_rpc",
+      windows: [
+        {
+          kind: "burst_5h",
+          remainingFraction: 0.7,
+          windowDurationMs: 5 * 3_600_000,
+          resetsAt: new Date(NOW + 4 * 3_600_000).toISOString(),
+        },
+        {
+          kind: "weekly",
+          remainingFraction: 0.5,
+          windowDurationMs: 7 * 24 * 3_600_000,
+          resetsAt: new Date(NOW + 60 * 3_600_000).toISOString(),
+        },
+      ],
+    };
+
+    const calledAccounts: string[] = [];
+    const completer = async (accountId: string) => {
+      calledAccounts.push(accountId);
+      return {
+        ok: true as const,
+        content: JSON.stringify({
+          memories: [
+            {
+              kind: "verified_pattern",
+              title: `Pattern from ${accountId}`,
+              summary: "Distilled memory.",
+              relatedFiles: ["packages/core/src/consolidation.ts"],
+              tags: ["test"],
+            },
+          ],
+        }),
+        promptTokens: 50,
+        completionTokens: 25,
+      };
+    };
+
+    // 1. Burst reservation on accA (0.09 - 0.08 = 0.01 <= 0.02) shifts consolidation to accB
+    const burstBook = new QuotaReservationBook();
+    burstBook.reserveForTaskWeight(accA.id, "medium", 60_000, NOW);
+    const fallbackReport = await consolidateHiveMemory({
+      workspaceId: "ws-fallback",
+      hiveStore,
+      mode: "spillover",
+      accounts: [accA, accB],
+      quotaReservations: burstBook,
+      completer,
+      nowMs: NOW,
+    });
+    expect(fallbackReport.llmConsolidationRan).toBe(true);
+    expect(fallbackReport.spilloverAccountId).toBe(accB.id);
+    expect(calledAccounts).toEqual([accB.id]);
+
+    // 2. When sole eligible account accA has burst exhausted by reservation, LLM distillation skips cleanly
+    const skipBurstReport = await consolidateHiveMemory({
+      workspaceId: "ws-skip-burst",
+      hiveStore,
+      mode: "spillover",
+      accounts: [accA],
+      quotaReservations: burstBook,
+      completer,
+      nowMs: NOW,
+    });
+    expect(skipBurstReport.llmConsolidationRan).toBe(false);
+    expect(skipBurstReport.spilloverAccountId).toBeUndefined();
+    expect(calledAccounts).toEqual([accB.id]);
+
+    // 3. Weekly reservation pushing effective paceRatio below minSpilloverPaceRatio (1.25x -> 1.00x < 1.15x) skips LLM distillation
+    const weeklyAcc = structuredClone(accA);
+    weeklyAcc.quota.windows = [
+      {
+        kind: "burst_5h",
+        remainingFraction: 0.9,
+        windowDurationMs: 5 * 3_600_000,
+        resetsAt: new Date(NOW + 4 * 3_600_000).toISOString(),
+      },
+      {
+        kind: "weekly",
+        remainingFraction: 0.5,
+        windowDurationMs: 100 * 3_600_000,
+        resetsAt: new Date(NOW + 40 * 3_600_000).toISOString(),
+      },
+    ];
+    const weeklyBook = new QuotaReservationBook();
+    weeklyBook.reserve(weeklyAcc.id, { weekly: 0.1 }, 60_000, NOW);
+    const skipWeeklyReport = await consolidateHiveMemory({
+      workspaceId: "ws-skip-weekly",
+      hiveStore,
+      mode: "spillover",
+      accounts: [weeklyAcc],
+      quotaReservations: weeklyBook,
+      completer,
+      nowMs: NOW,
+    });
+    expect(skipWeeklyReport.llmConsolidationRan).toBe(false);
+    expect(skipWeeklyReport.spilloverAccountId).toBeUndefined();
+    expect(calledAccounts).toEqual([accB.id]);
   });
 });
