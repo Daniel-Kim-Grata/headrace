@@ -881,6 +881,66 @@ describe("@headrace/gateway v0.5.0 persistent auth, trajectories, proactive prob
       expect(resSnap.activeCount).toBe(1);
       expect(resSnap.reservations[accA.id]?.activeCount).toBe(1);
 
+      // MCP headrace_route_task and headrace_compose_goal MUST BOTH honor live in-flight reservations!
+      const mcpRouteRes = (await (
+        await fetch(`${gw.url}/mcp`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 10,
+            method: "tools/call",
+            params: {
+              name: "headrace_route_task",
+              arguments: {
+                promptSummary: "Concurrent MCP check",
+                taskClass: "backend_implementation",
+                preset: "drain_first",
+                weight: "medium",
+              },
+            },
+          }),
+        })
+      ).json()) as { result: { structuredContent: { selected?: { accountId: string } } } };
+      expect(mcpRouteRes.result.structuredContent.selected?.accountId).toBe(accB.id);
+
+      const mcpComposeRes = (await (
+        await fetch(`${gw.url}/mcp`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 11,
+            method: "tools/call",
+            params: {
+              name: "headrace_compose_goal",
+              arguments: {
+                goal: "Ship backend fix",
+                packId: "backend-cicd",
+                preset: "drain_first",
+              },
+            },
+          }),
+        })
+      ).json()) as {
+        result: {
+          structuredContent: {
+            nodes: Array<{ routing: { selected?: { accountId: string } | null } }>;
+          };
+        };
+      };
+      expect(mcpComposeRes.result.structuredContent.nodes.length).toBeGreaterThan(0);
+      expect(
+        mcpComposeRes.result.structuredContent.nodes.some(
+          (n) => n.routing.selected?.accountId === accA.id,
+        ),
+      ).toBe(false);
+      expect(
+        mcpComposeRes.result.structuredContent.nodes.some(
+          (n) => n.routing.selected?.accountId === accB.id,
+        ),
+      ).toBe(true);
+
       // Concurrent req2 sees accA's 9% - 8% = 1% <= 2% hard floor and routes cleanly to accB!
       const req2 = await fetch(`${gw.url}/v1/chat/completions`, {
         method: "POST",

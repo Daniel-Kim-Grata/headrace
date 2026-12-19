@@ -337,5 +337,39 @@ describe("v0.6.0 pre-dispatch QuotaReservationBook and independent ledger audito
     expect(fullAudit.anomalyCount).toBe(4);
     expect(fullAudit.anomalies).toHaveLength(2);
     expect(fullAudit.truncatedAnomalies).toBe(true);
+
+    // 5. Schema validation rejects string "false" rescuedSpillover, missing modelId/taskClass/accountLabel,
+    // and invalid billingKind/provider without inflating rescued totals!
+    const schemaHome = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-audit-schema-"));
+    tempHomes.push(schemaHome);
+    const schemaStore = new HeadraceStore(schemaHome);
+    schemaStore.initDirs();
+    fs.writeFileSync(
+      schemaStore.ledgerPath,
+      `${JSON.stringify({
+        timestamp: "2026-12-18T18:00:00.000Z",
+        accountId: acc.id,
+        provider: acc.provider,
+        billingKind: acc.billingKind,
+        promptTokens: 1000,
+        completionTokens: 500,
+        totalTokens: 1500,
+        spilloverUrgency: 0.5,
+        paceRatio: 1.0,
+        rescuedSpillover: "false",
+        estimatedAvoidedPaygUsd: 1.25,
+      })}\n`,
+      { mode: 0o600 },
+    );
+    const schemaReport = auditStoreLedger(schemaStore, { accounts: pool, nowMs: NOW });
+    expect(schemaReport.valid).toBe(false);
+    expect(schemaReport.anomalies.some((a) => a.kind === "malformed_entry")).toBe(true);
+    expect(schemaReport.summary.rescuedRequestCount).toBe(0);
+    expect(schemaReport.summary.estimatedRescuedSpilloverUsd).toBe(0);
+
+    // Sub-0.00005 fraction is ignored instead of inflating activeCount with a 0-fraction entry
+    const tinyBook = new QuotaReservationBook();
+    tinyBook.reserve(acc.id, { burst_5h: 0.00001 }, 60_000, NOW);
+    expect(tinyBook.activeCount(acc.id, NOW)).toBe(0);
   });
 });

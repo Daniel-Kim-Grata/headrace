@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { computeEvalScore } from "@headrace/core";
+import { acquireVaultLock, computeEvalScore } from "@headrace/core";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   type BlindEvalCase,
@@ -200,7 +200,9 @@ describe("v0.6.0 Host Headroom Admission Gate", () => {
       },
       async (ctx) => {
         expect(ctx.nested).toBe(false);
-        expect(ctx.envOverlay[HEADRACE_HEADROOM_HELD_ENV]).toMatch(/^[0-9a-f]{24}$/);
+        expect(ctx.envOverlay[HEADRACE_HEADROOM_HELD_ENV]).toMatch(
+          /^[0-9a-f]{24}:[a-zA-Z0-9-]{8,64}$/,
+        );
 
         // Same lock key nested in same async context -> nested=true, no deadlock
         const sameKeyRes = await withHostHeadroomGate(
@@ -266,6 +268,120 @@ describe("v0.6.0 Host Headroom Admission Gate", () => {
 
     finishOuter();
     expect(await outerPromise).toBe("outer-ok");
+
+    // 4. Fresh nonexistent lockDir under os.tmpdir() (symlinked parent /var -> /private/var on macOS)
+    // must still match nested re-entrancy after acquireVaultLock creates the directory!
+    const freshLockDir = path.join(makeTempDir("headrace-fresh-parent-"), "nested-locks");
+    const freshRes = await withHostHeadroomGate(
+      {
+        serializeLock: { lockDir: freshLockDir, lockKey: "fresh-dir-lock", waitTimeoutMs: 0 },
+        ignoreNestedEnv: true,
+      },
+      async (outerCtx) => {
+        expect(outerCtx.nested).toBe(false);
+        return withHostHeadroomGate(
+          {
+            serializeLock: { lockDir: freshLockDir, lockKey: "fresh-dir-lock", waitTimeoutMs: 0 },
+            ignoreNestedEnv: true,
+          },
+          async (innerCtx) => {
+            expect(innerCtx.nested).toBe(true);
+            return "fresh-nested-ok";
+          },
+          { probe: () => healthySnap },
+        );
+      },
+      { probe: () => healthySnap },
+    );
+    expect(freshRes).toBe("fresh-nested-ok");
+
+    // 5. Escaped timer scheduled inside withHostHeadroomGate MUST NOT reuse released lock after finally
+    let escapedTimerPromise!: Promise<boolean>;
+    await withHostHeadroomGate(
+      {
+        serializeLock: { lockDir, lockKey: "escaped-timer-lock", waitTimeoutMs: 0 },
+        ignoreNestedEnv: true,
+      },
+      async () => {
+        escapedTimerPromise = new Promise<boolean>((resolve, reject) => {
+          setTimeout(() => {
+            void withHostHeadroomGate(
+              {
+                serializeLock: { lockDir, lockKey: "escaped-timer-lock", waitTimeoutMs: 0 },
+                ignoreNestedEnv: true,
+              },
+              async (laterCtx) => laterCtx.nested,
+              { probe: () => healthySnap },
+            ).then(resolve, reject);
+          }, 20);
+        });
+      },
+      { probe: () => healthySnap },
+    );
+    expect(await escapedTimerPromise).toBe(false);
+
+    // 6. Cross-process HEADRACE_HEADROOM_HELD env re-entrancy requires matching live ownerToken on disk
+    // (forged/wrong ownerToken or legacy "1" cannot bypass an active lock held outside AsyncLocalStorage)
+    const prevHeldEnv = process.env[HEADRACE_HEADROOM_HELD_ENV];
+    let capturedValidEnv = "";
+    await withHostHeadroomGate(
+      {
+        serializeLock: { lockDir, lockKey: "env-verify-lock", waitTimeoutMs: 0 },
+        ignoreNestedEnv: true,
+      },
+      async (ctx) => {
+        capturedValidEnv = ctx.envOverlay[HEADRACE_HEADROOM_HELD_ENV] ?? "";
+      },
+      { probe: () => healthySnap },
+    );
+    const lockTokenPrefix = capturedValidEnv.split(":")[0] ?? "";
+    expect(lockTokenPrefix).toMatch(/^[0-9a-f]{24}$/);
+
+    const externalLock = await acquireVaultLock(lockDir, buildHeadroomLockKey("env-verify-lock"), {
+      timeoutMs: 0,
+      staleMs: 60_000,
+    });
+    try {
+      // Legacy "1" MUST NOT bypass
+      process.env[HEADRACE_HEADROOM_HELD_ENV] = "1";
+      await expect(
+        withHostHeadroomGate(
+          { serializeLock: { lockDir, lockKey: "env-verify-lock", waitTimeoutMs: 0 } },
+          async () => "legacy-should-not-bypass",
+          { probe: () => healthySnap },
+        ),
+      ).rejects.toBeInstanceOf(HeadroomDeferredError);
+
+      // Wrong/stale ownerToken MUST NOT bypass
+      process.env[HEADRACE_HEADROOM_HELD_ENV] = `${lockTokenPrefix}:stale-wrong-owner-token`;
+      await expect(
+        withHostHeadroomGate(
+          { serializeLock: { lockDir, lockKey: "env-verify-lock", waitTimeoutMs: 0 } },
+          async () => "wrong-owner-should-not-bypass",
+          { probe: () => healthySnap },
+        ),
+      ).rejects.toBeInstanceOf(HeadroomDeferredError);
+
+      // Matching live <token>:<ownerToken> from disk admits cleanly with nested=true
+      process.env[HEADRACE_HEADROOM_HELD_ENV] = `${lockTokenPrefix}:${externalLock.ownerToken}`;
+      const childAdmitted = await withHostHeadroomGate(
+        { serializeLock: { lockDir, lockKey: "env-verify-lock", waitTimeoutMs: 0 } },
+        async (ctx) => ({
+          nested: ctx.nested,
+          overlay: ctx.envOverlay[HEADRACE_HEADROOM_HELD_ENV],
+        }),
+        { probe: () => healthySnap },
+      );
+      expect(childAdmitted.nested).toBe(true);
+      expect(childAdmitted.overlay).toBe(`${lockTokenPrefix}:${externalLock.ownerToken}`);
+    } finally {
+      externalLock.release();
+      if (prevHeldEnv === undefined) {
+        delete process.env[HEADRACE_HEADROOM_HELD_ENV];
+      } else {
+        process.env[HEADRACE_HEADROOM_HELD_ENV] = prevHeldEnv;
+      }
+    }
 
     // Live host probe returns sane finite values
     const live = probeHostHeadroom(os.tmpdir());
@@ -385,6 +501,24 @@ describe("v0.6.0 Blind-Control QA Evaluator Harness", () => {
         seed: "s",
         taskPrompt: "Review",
       }),
+    ).toThrow(BlindEvalLeakError);
+    expect(() =>
+      buildBlindEvalPacket(
+        [
+          {
+            ...firstCase,
+            originalFilename: "fixtures\\win_broken_screen.png",
+            artifactContent: "Captured win_broken_screen.png from QA run.",
+          },
+        ],
+        { seed: "s", taskPrompt: "Review" },
+      ),
+    ).toThrow(BlindEvalLeakError);
+    expect(() =>
+      buildBlindEvalPacket(
+        [{ ...firstCase, artifactContent: "Label bug-screen-1 still appears in caption." }],
+        { seed: "s", taskPrompt: "Review" },
+      ),
     ).toThrow(BlindEvalLeakError);
 
     // Runtime type validation rejects non-string artifactContent / non-string blindId array coercion

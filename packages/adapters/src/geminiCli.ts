@@ -147,6 +147,8 @@ export interface ParsedGeminiJsonOutput {
   promptTokens?: number;
   completionTokens?: number;
   errorText?: string;
+  /** True when a structured Gemini JSON envelope (response/text/error/stats/session_id) was parsed. */
+  structuredEnvelope?: boolean;
 }
 
 /**
@@ -197,6 +199,15 @@ function extractGeminiContent(obj: Record<string, unknown>): string | undefined 
 
 function hasGeminiStatsObject(obj: Record<string, unknown>): boolean {
   return Boolean(obj.stats && typeof obj.stats === "object" && !Array.isArray(obj.stats));
+}
+
+function isGeminiStructuredEnvelope(obj: Record<string, unknown>): boolean {
+  return (
+    extractGeminiErrorText(obj) !== undefined ||
+    extractGeminiContent(obj) !== undefined ||
+    hasGeminiStatsObject(obj) ||
+    typeof obj.session_id === "string"
+  );
 }
 
 export function parseGeminiJsonOutput(raw: string, safeModel?: string): ParsedGeminiJsonOutput {
@@ -293,7 +304,10 @@ export function parseGeminiJsonOutput(raw: string, safeModel?: string): ParsedGe
           }
           if (!emptyContentFallback && candContent !== undefined) {
             emptyContentFallback = cand;
-          } else if (!statsFallback && hasGeminiStatsObject(cand)) {
+          } else if (
+            !statsFallback &&
+            (hasGeminiStatsObject(cand) || typeof cand.session_id === "string")
+          ) {
             statsFallback = cand;
           }
           // Once a complete JSON object closes at `e`, no longer slice starting at `s` can be valid JSON.
@@ -354,6 +368,7 @@ export function parseGeminiJsonOutput(raw: string, safeModel?: string): ParsedGe
     ...(promptTokens !== undefined ? { promptTokens } : {}),
     ...(completionTokens !== undefined ? { completionTokens } : {}),
     ...(errorText !== undefined ? { errorText } : {}),
+    ...(isGeminiStructuredEnvelope(parsed) ? { structuredEnvelope: true } : {}),
   };
 }
 
@@ -589,10 +604,7 @@ export class GeminiCliAdapter implements ProviderAdapter {
           },
         };
       }
-      if (
-        parsed.content === undefined &&
-        (parsed.promptTokens !== undefined || parsed.completionTokens !== undefined)
-      ) {
+      if (parsed.content === undefined) {
         const stderrErr = parseGeminiJsonOutput(proc.stderr, safeModel).errorText;
         if (stderrErr) {
           return {
@@ -602,6 +614,19 @@ export class GeminiCliAdapter implements ProviderAdapter {
               provider: account.provider,
               modelId: safeModel,
               message: stderrErr.slice(0, 400),
+            },
+          };
+        }
+        if (parsed.structuredEnvelope) {
+          return {
+            ok: false,
+            error: {
+              accountId: account.id,
+              provider: account.provider,
+              httpStatus: 502,
+              localCode: "empty_response",
+              modelId: safeModel,
+              message: "Gemini CLI produced no assistant response.",
             },
           };
         }

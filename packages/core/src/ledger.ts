@@ -106,11 +106,12 @@ export class SpilloverLedgerAccumulator {
     const avoided = Number.isFinite(entry.estimatedAvoidedPaygUsd)
       ? Math.max(0, entry.estimatedAvoidedPaygUsd)
       : 0;
-    const rescuedUsd = entry.rescuedSpillover ? avoided : 0;
+    const isRescued = entry.rescuedSpillover === true;
+    const rescuedUsd = isRescued ? avoided : 0;
 
     this.totalTokens += tokens;
     this.estimatedAvoidedPaygUsd += avoided;
-    if (entry.rescuedSpillover) {
+    if (isRescued) {
       this.rescuedRequestCount += 1;
       this.rescuedTokens += tokens;
       this.estimatedRescuedSpilloverUsd += rescuedUsd;
@@ -135,7 +136,7 @@ export class SpilloverLedgerAccumulator {
     acc.requests += 1;
     acc.totalTokens += tokens;
     acc.estimatedAvoidedPaygUsd += avoided;
-    if (entry.rescuedSpillover) {
+    if (isRescued) {
       acc.rescuedRequests += 1;
       acc.rescuedTokens += tokens;
       acc.estimatedRescuedSpilloverUsd += rescuedUsd;
@@ -254,6 +255,21 @@ export interface LedgerAuditReport {
   summary: SpilloverLedgerSummary;
 }
 
+const VALID_LEDGER_PROVIDERS = new Set([
+  "openai",
+  "anthropic",
+  "google",
+  "openrouter",
+  "local",
+  "custom",
+]);
+const VALID_LEDGER_BILLING_KINDS = new Set([
+  "subscription",
+  "prepaid_credits",
+  "api_payg",
+  "local_free",
+]);
+
 function createLedgerEntryAuditor(options: LedgerAuditOptions = {}) {
   const allowedSkewMs =
     typeof options.allowedClockSkewMs === "number" &&
@@ -292,7 +308,65 @@ function createLedgerEntryAuditor(options: LedgerAuditOptions = {}) {
     checkedCount += 1;
     acc.add(entry);
 
-    const accId = typeof entry.accountId === "string" ? entry.accountId : "<missing>";
+    const accId =
+      typeof entry.accountId === "string" && entry.accountId.trim().length > 0
+        ? entry.accountId
+        : "<missing>";
+    if (accId === "<missing>") {
+      recordAnomaly(
+        idx,
+        accId,
+        "malformed_entry",
+        "Entry is missing a non-empty string accountId.",
+      );
+    }
+    if (typeof entry.accountLabel !== "string" || !entry.accountLabel.trim()) {
+      recordAnomaly(
+        idx,
+        accId,
+        "malformed_entry",
+        "Entry is missing a non-empty string accountLabel.",
+      );
+    }
+    if (typeof entry.provider !== "string" || !VALID_LEDGER_PROVIDERS.has(entry.provider)) {
+      recordAnomaly(
+        idx,
+        accId,
+        "malformed_entry",
+        `Entry has invalid provider '${String(entry.provider)}'.`,
+      );
+    }
+    if (
+      typeof entry.billingKind !== "string" ||
+      !VALID_LEDGER_BILLING_KINDS.has(entry.billingKind)
+    ) {
+      recordAnomaly(
+        idx,
+        accId,
+        "malformed_entry",
+        `Entry has invalid billingKind '${String(entry.billingKind)}'.`,
+      );
+    }
+    if (typeof entry.modelId !== "string" || !entry.modelId.trim()) {
+      recordAnomaly(idx, accId, "malformed_entry", "Entry is missing a non-empty string modelId.");
+    }
+    if (typeof entry.taskClass !== "string" || !entry.taskClass.trim()) {
+      recordAnomaly(
+        idx,
+        accId,
+        "malformed_entry",
+        "Entry is missing a non-empty string taskClass.",
+      );
+    }
+    if (typeof entry.rescuedSpillover !== "boolean") {
+      recordAnomaly(
+        idx,
+        accId,
+        "malformed_entry",
+        `Entry field 'rescuedSpillover' must be a boolean, got ${typeof entry.rescuedSpillover}.`,
+      );
+    }
+
     const tsMs = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : Number.NaN;
     if (!Number.isFinite(tsMs)) {
       recordAnomaly(
@@ -379,7 +453,7 @@ function createLedgerEntryAuditor(options: LedgerAuditOptions = {}) {
     }
 
     if (
-      entry.rescuedSpillover &&
+      entry.rescuedSpillover === true &&
       entry.billingKind !== "subscription" &&
       entry.billingKind !== "prepaid_credits"
     ) {

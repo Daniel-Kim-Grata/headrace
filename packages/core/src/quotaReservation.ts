@@ -74,7 +74,10 @@ function sanitizeFractions(
   for (const kind of VALID_WINDOW_KINDS) {
     const raw = input[kind];
     if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
-      clean[kind] = round4(Math.min(1, raw));
+      const rounded = round4(Math.min(1, raw));
+      if (rounded > 0) {
+        clean[kind] = rounded;
+      }
     }
   }
   return clean;
@@ -237,8 +240,17 @@ export class QuotaReservationBook {
           );
           if (reserved <= 0) return w;
           const base = rolledOver ? 1 : clampUnit(w.remainingFraction);
+          const nextResetsAt = rolledOver
+            ? new Date(
+                nowMs +
+                  (Number.isFinite(w.windowDurationMs) && w.windowDurationMs > 0
+                    ? w.windowDurationMs
+                    : 5 * 3_600_000),
+              ).toISOString()
+            : w.resetsAt;
           return {
             ...w,
+            resetsAt: nextResetsAt,
             remainingFraction: round4(clampUnit(base - reserved)),
           };
         }),

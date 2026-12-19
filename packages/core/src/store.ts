@@ -500,6 +500,10 @@ export class HeadraceStore {
             yield { kind: "oversized", lineNumber };
             continue;
           }
+          if (line.length > MAX_LEDGER_LINE_CHARS) {
+            yield { kind: "oversized", lineNumber };
+            continue;
+          }
           if (line.trim().length > 0) {
             yield { kind: "line", lineNumber, text: line };
           }
@@ -510,7 +514,7 @@ export class HeadraceStore {
         }
       }
       carry += decoder.end();
-      if (skippingOversizedLine) {
+      if (skippingOversizedLine || carry.length > MAX_LEDGER_LINE_CHARS) {
         lineNumber += 1;
         yield { kind: "oversized", lineNumber };
       } else if (carry.trim().length > 0) {

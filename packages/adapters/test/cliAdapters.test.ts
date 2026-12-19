@@ -354,6 +354,7 @@ describe("Isolated-vault Codex, Claude, and Gemini CLI adapters", () => {
     expect(parseGeminiJsonOutput(trailingNullStats, "gemini-2.5-pro")).toEqual({
       promptTokens: 21,
       completionTokens: 9,
+      structuredEnvelope: true,
     });
 
     // Cumulative 8 MiB fallback byte cap stops early rather than parsing >8 MiB of trailing blocks
@@ -381,6 +382,46 @@ describe("Isolated-vault Codex, Claude, and Gemini CLI adapters", () => {
       expect(geminiStatsStderrRes.error.message).toBe("Please set an Auth method");
     }
 
+    // Exit 0 with empty stats.models + stderr auth error surfaces stderr error (not raw JSON ok=true)
+    const fakeGeminiEmptyModelsStderr = path.join(tmpDir, "fake-gemini-empty-models-stderr.mjs");
+    writeExecutable(
+      fakeGeminiEmptyModelsStderr,
+      `console.log(JSON.stringify({ session_id: "s1", stats: { models: {} } })); console.error(JSON.stringify({ error: { type: "AuthError", message: "Please set an Auth method" } }));`,
+    );
+    const geminiEmptyModelsAdapter = new GeminiCliAdapter({
+      binary: fakeGeminiEmptyModelsStderr,
+      headraceHome: homeDir,
+      systemPoliciesDir: path.join(tmpDir, "no-sys-policies"),
+    });
+    const geminiEmptyModelsRes = await geminiEmptyModelsAdapter.complete(geminiAcc, {
+      model: "gemini-2.5-pro",
+      messages: [{ role: "user", content: "hi" }],
+    });
+    expect(geminiEmptyModelsRes.ok).toBe(false);
+    if (!geminiEmptyModelsRes.ok) {
+      expect(geminiEmptyModelsRes.error.message).toBe("Please set an Auth method");
+    }
+
+    // Exit 0 with stats-only JSON stdout and empty stderr fails closed with empty_response (never raw JSON text)
+    const fakeGeminiStatsOnly = path.join(tmpDir, "fake-gemini-stats-only.mjs");
+    writeExecutable(
+      fakeGeminiStatsOnly,
+      `console.log(JSON.stringify({ session_id: "s2", stats: { models: { "gemini-2.5-pro": { tokens: { prompt: 5, candidates: 0 } } } } }));`,
+    );
+    const geminiStatsOnlyAdapter = new GeminiCliAdapter({
+      binary: fakeGeminiStatsOnly,
+      headraceHome: homeDir,
+      systemPoliciesDir: path.join(tmpDir, "no-sys-policies"),
+    });
+    const geminiStatsOnlyRes = await geminiStatsOnlyAdapter.complete(geminiAcc, {
+      model: "gemini-2.5-pro",
+      messages: [{ role: "user", content: "hi" }],
+    });
+    expect(geminiStatsOnlyRes.ok).toBe(false);
+    if (!geminiStatsOnlyRes.ok) {
+      expect(geminiStatsOnlyRes.error.localCode).toBe("empty_response");
+    }
+
     // CRLF line endings + malformed stats.models shapes (null, array, negative, prototype keys)
     const crlfOutput =
       '[info] {boot}\r\n{\r\n  "response": "crlf ok",\r\n  "stats": {\r\n    "models": {\r\n      "gemini-2.5-pro": { "tokens": { "prompt": 11, "candidates": 7 } }\r\n    }\r\n  }\r\n}\r\n';
@@ -388,6 +429,7 @@ describe("Isolated-vault Codex, Claude, and Gemini CLI adapters", () => {
       content: "crlf ok",
       promptTokens: 11,
       completionTokens: 7,
+      structuredEnvelope: true,
     });
     for (const badModels of [
       null,

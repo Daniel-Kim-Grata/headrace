@@ -2393,25 +2393,32 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
 
   if (cmd === "savings") {
     if (flags.audit === true) {
-      const pool = store.loadPool();
-      const report = auditStoreLedger(store, {
-        accounts: pool.length > 0 ? pool : undefined,
-        nowMs,
-      });
-      if (asJson) {
-        io.stdout(JSON.stringify(report, null, 2));
+      try {
+        const pool = store.loadPool();
+        const report = auditStoreLedger(store, {
+          accounts: pool.length > 0 ? pool : undefined,
+          nowMs,
+        });
+        if (asJson) {
+          io.stdout(JSON.stringify(report, null, 2));
+          return report.valid ? 0 : 1;
+        }
+        io.stdout(
+          `HEADRACE LEDGER AUDIT: ${report.valid ? "PASS" : "FAIL"} (${report.checkedCount} entries, ${report.anomalyCount} anomalies)`,
+        );
+        for (const a of report.anomalies.slice(0, 20)) {
+          io.stdout(`  [!] #${a.index} (${a.accountId}) ${a.kind}: ${a.detail}`);
+        }
+        if (report.truncatedAnomalies) {
+          io.stdout(
+            `  ... (${report.anomalyCount - report.anomalies.length} additional anomalies)`,
+          );
+        }
         return report.valid ? 0 : 1;
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
       }
-      io.stdout(
-        `HEADRACE LEDGER AUDIT: ${report.valid ? "PASS" : "FAIL"} (${report.checkedCount} entries, ${report.anomalyCount} anomalies)`,
-      );
-      for (const a of report.anomalies.slice(0, 20)) {
-        io.stdout(`  [!] #${a.index} (${a.accountId}) ${a.kind}: ${a.detail}`);
-      }
-      if (report.truncatedAnomalies) {
-        io.stdout(`  ... (${report.anomalyCount - report.anomalies.length} additional anomalies)`);
-      }
-      return report.valid ? 0 : 1;
     }
     const summary = summarizeStoreLedger(store, nowMs);
     if (asJson) {
@@ -2736,6 +2743,21 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
             ? (rawFixtures as { taskPrompt: string }).taskPrompt
             : "Review each blind item strictly against productFacts and report defect vs clean_control.";
       const seed = typeof flags.seed === "string" ? flags.seed : "headrace-blind-v1";
+      const parseUnitFlag = (
+        raw: string | boolean | undefined,
+        name: string,
+      ): number | undefined => {
+        if (raw === undefined) return undefined;
+        const trimmed = typeof raw === "string" ? raw.trim() : "";
+        const n = /^(?:0(?:\.\d+)?|1(?:\.0+)?)$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+        if (!Number.isFinite(n) || n < 0 || n > 1) {
+          throw new Error(`Flag '--${name}' must be a number in [0, 1].`);
+        }
+        return n;
+      };
+      const minRecall = parseUnitFlag(flags["min-recall"], "min-recall");
+      const maxFalsePositiveRate = parseUnitFlag(flags["max-fp"], "max-fp");
+
       const packet = buildBlindEvalPacket(cases, { seed, taskPrompt, nowMs });
 
       const verdictsPath = typeof flags.verdicts === "string" ? flags.verdicts : undefined;
@@ -2756,20 +2778,6 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           );
           return 1;
         }
-        const parseUnitFlag = (
-          raw: string | boolean | undefined,
-          name: string,
-        ): number | undefined => {
-          if (raw === undefined) return undefined;
-          const trimmed = typeof raw === "string" ? raw.trim() : "";
-          const n = /^(?:0(?:\.\d+)?|1(?:\.0+)?)$/.test(trimmed) ? Number(trimmed) : Number.NaN;
-          if (!Number.isFinite(n) || n < 0 || n > 1) {
-            throw new Error(`Flag '--${name}' must be a number in [0, 1].`);
-          }
-          return n;
-        };
-        const minRecall = parseUnitFlag(flags["min-recall"], "min-recall");
-        const maxFalsePositiveRate = parseUnitFlag(flags["max-fp"], "max-fp");
         const scorecard = gradeBlindEval(
           packet,
           verdicts,

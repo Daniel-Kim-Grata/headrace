@@ -716,6 +716,19 @@ if (process.argv[2] === "app-server") {
       true,
     );
 
+    // Symlinked ledger file MUST fail cleanly with exit 1 instead of throwing uncaught ELOOP
+    const symlinkHome = makeTempHome();
+    expect((await execCli(["pool", "demo", "--home", symlinkHome, "--json"])).code).toBe(0);
+    const symlinkStore = new HeadraceStore(symlinkHome);
+    symlinkStore.initDirs();
+    const externalTarget = path.join(symlinkHome, "external-target.ndjson");
+    fs.writeFileSync(externalTarget, "", { mode: 0o600 });
+    fs.rmSync(symlinkStore.ledgerPath, { force: true });
+    fs.symlinkSync(externalTarget, symlinkStore.ledgerPath);
+    const auditSymlink = await execCli(["savings", "--audit", "--home", symlinkHome, "--json"]);
+    expect(auditSymlink.code).toBe(1);
+    expect(auditSymlink.err).toMatch(/symlinked path|ELOOP/i);
+
     // 3. eval blind generates stripped blind packet and grades verdicts strictly
     const fixturesPath = path.join(home, "fixtures.json");
     const verdictsPassPath = path.join(home, "verdicts-pass.json");
@@ -801,7 +814,7 @@ if (process.argv[2] === "app-server") {
     expect(gradeFail.code).toBe(1);
     expect(JSON.parse(gradeFail.out).passedGate).toBe(false);
 
-    // Whitespace-only --min-recall MUST be rejected (never coerced to 0)
+    // Whitespace-only --min-recall MUST be rejected even without --verdicts (never coerced to 0)
     const badMinRecall = await execCli([
       "eval",
       "blind",
@@ -809,8 +822,6 @@ if (process.argv[2] === "app-server") {
       fixturesPath,
       "--seed",
       "cli-seed-1",
-      "--verdicts",
-      verdictsPassPath,
       "--min-recall",
       "   ",
       "--json",

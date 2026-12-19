@@ -804,6 +804,7 @@ export async function handleMcpJsonRpcRequest(
           customBenchmarkPriors: customModels.benchmarkPriors,
           trajectories,
           providerHealthMultipliers: ctx.authBroker.getProviderHealthMultipliers(ctx.nowMs),
+          quotaReservations: ctx.quotaReservations,
         });
         payload = projectSafeComposedPlan(plan);
       } else if (toolName === "headrace_session_radar") {

@@ -49,7 +49,7 @@ export interface HostHeadroomPolicy {
   targetPath?: string;
   /** Optional cross-process serialization lock so heavy sandboxes/renders run one at a time. */
   serializeLock?: HostHeadroomLockOptions;
-  /** Ignore inherited `HEADRACE_HEADROOM_HELD=1` env var (primarily for isolated tests). */
+  /** Ignore inherited `HEADRACE_HEADROOM_HELD` lock-token env var (primarily for isolated tests). */
   ignoreNestedEnv?: boolean;
 }
 
@@ -88,8 +88,10 @@ export class HeadroomDeferredError extends Error {
   }
 }
 
-const heldLocksStorage = new AsyncLocalStorage<ReadonlySet<string>>();
-const LOCK_TOKEN_REGEX = /^[0-9a-f]{24}$/;
+const heldLocksStorage = new AsyncLocalStorage<
+  ReadonlyMap<string, { active: boolean; ownerToken: string }>
+>();
+const LOCK_ENV_ENTRY_REGEX = /^([0-9a-f]{24}):([a-zA-Z0-9-]{8,64})$/;
 
 /**
  * Maps a logical heavy-job key into a disjoint `headroom-*` VaultLock namespace
@@ -104,10 +106,26 @@ export function buildHeadroomLockKey(rawKey?: string): string {
 
 function canonicalLockDir(rawDir: string): string {
   const resolved = path.resolve(rawDir);
-  try {
-    return fs.realpathSync.native(resolved);
-  } catch {
-    return resolved;
+  const trailing: string[] = [];
+  let current = resolved;
+
+  while (true) {
+    try {
+      const real = fs.realpathSync.native(current);
+      const joined = trailing.length > 0 ? path.join(real, ...trailing.reverse()) : real;
+      return process.platform === "darwin" || process.platform === "win32"
+        ? joined.toLowerCase()
+        : joined;
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return process.platform === "darwin" || process.platform === "win32"
+          ? resolved.toLowerCase()
+          : resolved;
+      }
+      trailing.push(path.basename(current));
+      current = parent;
+    }
   }
 }
 
@@ -118,16 +136,64 @@ function buildHeadroomLockToken(lockDir: string, namespacedKey: string): string 
     .slice(0, 24);
 }
 
-function parseHeldEnvTokens(raw: string | undefined): Set<string> {
-  const tokens = new Set<string>();
-  if (!raw) return tokens;
+function parseHeldEnvEntries(raw: string | undefined): Map<string, string> {
+  const entries = new Map<string, string>();
+  if (!raw) return entries;
   for (const part of raw.split(",")) {
-    const trimmed = part.trim().toLowerCase();
-    if (LOCK_TOKEN_REGEX.test(trimmed)) {
-      tokens.add(trimmed);
+    const m = LOCK_ENV_ENTRY_REGEX.exec(part.trim());
+    if (m?.[1] && m[2]) {
+      entries.set(m[1].toLowerCase(), m[2]);
     }
   }
-  return tokens;
+  return entries;
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    return code === "EPERM";
+  }
+}
+
+function isLiveLockOwnerOnDisk(
+  lockDir: string,
+  namespacedKey: string,
+  expectedOwnerToken: string,
+): boolean {
+  const lockPath = path.join(lockDir, `${namespacedKey}.lock`);
+  let fd: number;
+  try {
+    fd = fs.openSync(
+      lockPath,
+      fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
+    );
+  } catch {
+    return false;
+  }
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size <= 0 || st.size > 4096) return false;
+    const buf = Buffer.alloc(st.size);
+    const n = fs.readSync(fd, buf, 0, buf.length, 0);
+    const parsed = JSON.parse(buf.subarray(0, n).toString("utf8")) as {
+      pid?: unknown;
+      ownerToken?: unknown;
+    };
+    return (
+      typeof parsed.pid === "number" &&
+      typeof parsed.ownerToken === "string" &&
+      parsed.ownerToken === expectedOwnerToken &&
+      isPidAlive(parsed.pid)
+    );
+  } catch {
+    return false;
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 function round2(n: number): number {
@@ -357,8 +423,16 @@ function validateHeadroomPolicyBounds(policy: HostHeadroomPolicy): {
   const waitTimeoutMs = policy.serializeLock?.waitTimeoutMs ?? 0;
   const staleMs = policy.serializeLock?.staleMs ?? 3_600_000;
   if (policy.serializeLock) {
-    if (!policy.serializeLock.lockDir || !policy.serializeLock.lockDir.trim()) {
-      throw new Error("Invalid HostHeadroomPolicy.serializeLock.lockDir: must be non-empty.");
+    if (typeof policy.serializeLock.lockDir !== "string" || !policy.serializeLock.lockDir.trim()) {
+      throw new Error(
+        "Invalid HostHeadroomPolicy.serializeLock.lockDir: must be a non-empty string.",
+      );
+    }
+    if (
+      policy.serializeLock.lockKey !== undefined &&
+      typeof policy.serializeLock.lockKey !== "string"
+    ) {
+      throw new Error("Invalid HostHeadroomPolicy.serializeLock.lockKey: must be a string.");
     }
     validateNonNegativeBound("serializeLock.waitTimeoutMs", waitTimeoutMs);
     if (typeof staleMs !== "number" || !Number.isFinite(staleMs) || staleMs < 1_000) {
@@ -426,9 +500,11 @@ export function evaluateHostHeadroom(
  * Runs a heavy sandbox or QA workload behind a machine-wide headroom admission
  * gate and optional cross-process serialization lock.
  *
- * Nested invocations inside the same async context (or child process inheriting
- * `HEADRACE_HEADROOM_HELD=1`) skip re-acquiring the serialization lock so wrapped
- * commands cannot deadlock, while still enforcing headroom checks.
+ * Nested invocations inside the same active async context (or child process
+ * inheriting a live `HEADRACE_HEADROOM_HELD` `<token>:<ownerToken>` whose lock
+ * file on disk still matches `ownerToken`) skip re-acquiring the exact same
+ * serialization lock so wrapped commands cannot deadlock, while still enforcing
+ * headroom checks and isolating distinct lock keys.
  */
 export async function withHostHeadroomGate<T>(
   policy: HostHeadroomPolicy,
@@ -440,22 +516,35 @@ export async function withHostHeadroomGate<T>(
   const probeFn =
     deps.probe ?? ((p?: string) => probeHostHeadroom(p, deps.nowMs?.() ?? Date.now()));
 
-  const inheritedHeld = new Set<string>(heldLocksStorage.getStore() ?? []);
-  if (!policy.ignoreNestedEnv) {
-    for (const tok of parseHeldEnvTokens(process.env[HEADRACE_HEADROOM_HELD_ENV])) {
-      inheritedHeld.add(tok);
+  const inheritedActive = new Map<string, { active: boolean; ownerToken: string }>();
+  const storedMap = heldLocksStorage.getStore();
+  if (storedMap) {
+    for (const [tok, entry] of storedMap.entries()) {
+      if (entry.active) {
+        inheritedActive.set(tok, entry);
+      }
     }
   }
+  const inheritedEnv = policy.ignoreNestedEnv
+    ? new Map<string, string>()
+    : parseHeldEnvEntries(process.env[HEADRACE_HEADROOM_HELD_ENV]);
 
   let lockHandle: VaultLockHandle | null = null;
+  let ownedEntry: { active: boolean; ownerToken: string } | null = null;
   let nested = false;
-  let nextHeld: Set<string> = inheritedHeld;
+  const nextHeld = new Map<string, { active: boolean; ownerToken: string }>(inheritedActive);
 
   if (policy.serializeLock) {
     const rawKey = policy.serializeLock.lockKey?.trim() || "host-heavy-job";
     const namespacedKey = buildHeadroomLockKey(rawKey);
-    const lockToken = buildHeadroomLockToken(policy.serializeLock.lockDir, namespacedKey);
-    if (inheritedHeld.has(lockToken)) {
+    const preToken = buildHeadroomLockToken(policy.serializeLock.lockDir, namespacedKey);
+    const envOwner = inheritedEnv.get(preToken);
+
+    if (
+      inheritedActive.get(preToken)?.active === true ||
+      (envOwner !== undefined &&
+        isLiveLockOwnerOnDisk(policy.serializeLock.lockDir, namespacedKey, envOwner))
+    ) {
       nested = true;
     } else {
       try {
@@ -473,8 +562,10 @@ export async function withHostHeadroomGate<T>(
         }
         throw err;
       }
-      nextHeld = new Set(inheritedHeld);
-      nextHeld.add(lockToken);
+      // Recompute token after acquireVaultLock() ensures lockDir exists canonically on disk.
+      const heldToken = buildHeadroomLockToken(policy.serializeLock.lockDir, namespacedKey);
+      ownedEntry = { active: true, ownerToken: lockHandle.ownerToken };
+      nextHeld.set(heldToken, ownedEntry);
     }
   }
 
@@ -484,8 +575,15 @@ export async function withHostHeadroomGate<T>(
     if (!evaluation.admitted) {
       throw new HeadroomDeferredError(evaluation.reasons, snapshot);
     }
+    const envEntries: string[] = [];
+    for (const [tok, entry] of nextHeld.entries()) {
+      if (entry.active) envEntries.push(`${tok}:${entry.ownerToken}`);
+    }
+    for (const [tok, owner] of inheritedEnv.entries()) {
+      if (!nextHeld.has(tok)) envEntries.push(`${tok}:${owner}`);
+    }
     const envOverlay: Record<string, string> =
-      nextHeld.size > 0 ? { [HEADRACE_HEADROOM_HELD_ENV]: [...nextHeld].join(",") } : {};
+      envEntries.length > 0 ? { [HEADRACE_HEADROOM_HELD_ENV]: envEntries.join(",") } : {};
     const context: HostHeadroomGateContext = {
       snapshot,
       nested,
@@ -493,6 +591,9 @@ export async function withHostHeadroomGate<T>(
     };
     return await heldLocksStorage.run(nextHeld, () => fn(context));
   } finally {
+    if (ownedEntry) {
+      ownedEntry.active = false;
+    }
     if (lockHandle) {
       try {
         lockHandle.release();

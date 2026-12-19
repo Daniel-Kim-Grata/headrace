@@ -219,7 +219,9 @@ export function buildBlindEvalPacket(
       addMetaLeak(typedCase.id);
       addMetaLeak(typedCase.originalFilename);
       if (typedCase.originalFilename) {
-        addMetaLeak(path.basename(typedCase.originalFilename.trim()));
+        const trimmedName = typedCase.originalFilename.trim();
+        addMetaLeak(path.basename(trimmedName));
+        addMetaLeak(path.win32.basename(trimmedName));
       }
       addMetaLeak(typedCase.sourceLabel);
       addMetaLeak(typedCase.chronology);
@@ -402,11 +404,17 @@ export function gradeBlindEval(
     });
   }
 
-  const recall = defectCount > 0 ? round4(truePositives / defectCount) : 1;
+  const rawRecall = defectCount > 0 ? truePositives / defectCount : 1;
   const predictedPositives = truePositives + falsePositives;
-  const precision = predictedPositives > 0 ? round4(truePositives / predictedPositives) : 1;
-  const falsePositiveRate = cleanControlCount > 0 ? round4(falsePositives / cleanControlCount) : 0;
-  const f1 = precision + recall > 0 ? round4((2 * precision * recall) / (precision + recall)) : 0;
+  const rawPrecision = predictedPositives > 0 ? truePositives / predictedPositives : 1;
+  const rawFalsePositiveRate = cleanControlCount > 0 ? falsePositives / cleanControlCount : 0;
+  const recall = round4(rawRecall);
+  const precision = round4(rawPrecision);
+  const falsePositiveRate = round4(rawFalsePositiveRate);
+  const f1 =
+    rawPrecision + rawRecall > 0
+      ? round4((2 * rawPrecision * rawRecall) / (rawPrecision + rawRecall))
+      : 0;
 
   const gateFailures: string[] = [];
   if (requireAllGraded && ungradedBlindIds.length > 0) {
@@ -415,10 +423,10 @@ export function gradeBlindEval(
   if (requireBothClasses && (defectCount === 0 || cleanControlCount === 0)) {
     gateFailures.push("Fixture set must include at least one defect and one clean_control.");
   }
-  if (recall < minRecall) {
+  if (rawRecall < minRecall) {
     gateFailures.push(`recall ${recall} < minRecall ${minRecall}`);
   }
-  if (falsePositiveRate > maxFalsePositiveRate) {
+  if (rawFalsePositiveRate > maxFalsePositiveRate) {
     gateFailures.push(
       `falsePositiveRate ${falsePositiveRate} > maxFalsePositiveRate ${maxFalsePositiveRate}`,
     );
