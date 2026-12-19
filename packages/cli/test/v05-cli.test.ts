@@ -459,7 +459,12 @@ if (process.argv[2] === "app-server") {
       );
       expect(signedOutStore.loadPool()[0]?.health).toBe("healthy");
 
-      // Disabled account in pool.json must NEVER be mutated to auth_expired in auth-state.json on probe
+      // Disabled account in pool.json must NEVER be mutated to auth_expired in auth-state.json on probe,
+      // and already-auth_expired accounts must preserve their existing stateUpdatedAtMs on repeat probes
+      const signedOutTsBefore =
+        signedOutStore.loadAuthState()?.accounts["codex-signedout"]?.stateUpdatedAtMs;
+      expect(typeof signedOutTsBefore).toBe("number");
+      await new Promise((resolve) => setTimeout(resolve, 25));
       const disPool = signedOutStore.loadPool();
       if (!disPool[0]) throw new Error("Missing codex-signedout");
       disPool.push({ ...structuredClone(disPool[0]), id: "codex-disabled", health: "disabled" });
@@ -467,6 +472,9 @@ if (process.argv[2] === "app-server") {
       const soProbeRes2 = await execCli(["pool", "probe", "--home", signedOutHome, "--json"]);
       expect(soProbeRes2.code).toBe(0);
       expect(signedOutStore.loadAuthState()?.accounts["codex-disabled"]?.health).toBeUndefined();
+      expect(signedOutStore.loadAuthState()?.accounts["codex-signedout"]?.stateUpdatedAtMs).toBe(
+        signedOutTsBefore,
+      );
       expect(signedOutStore.loadPool().find((a) => a.id === "codex-disabled")?.health).toBe(
         "disabled",
       );

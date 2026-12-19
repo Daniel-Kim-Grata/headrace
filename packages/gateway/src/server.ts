@@ -756,6 +756,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
 
   const isActiveHealthForProbeError = (health: AccountHealthState): boolean =>
     health !== "disabled" && health !== "auth_expired" && health !== "auth_refreshing";
+  const isDisabledHealth = (health: AccountHealthState): boolean => health === "disabled";
 
   const probePoolNow = async (): Promise<{
     probed: number;
@@ -779,6 +780,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         let refreshDeferred = false;
         if (
           refreshFn &&
+          isActiveHealthForProbeError(account.health) &&
           authBroker.needsProactiveRefresh(account, account.tokenIssuedAt, nowFn())
         ) {
           const prevHealth = account.health;
@@ -796,11 +798,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           } else {
             // Persist terminal auth_expired transitions too, not just successes.
             authStateChanged = true;
-            if (account.health !== prevHealth) {
+            if (account.health !== prevHealth && !isDisabledHealth(account.health)) {
               transitions.push(`${account.id}: ${prevHealth} -> ${account.health}`);
             }
           }
           if (closingGateway) break;
+          if (!isActiveHealthForProbeError(account.health)) continue;
         }
 
         if (account.billingKind === "api_payg" || account.billingKind === "local_free") continue;
@@ -835,7 +838,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
                 if (healRes.refreshed) {
                   refreshed += 1;
                   authStateChanged = true;
-                  if (!closingGateway) {
+                  if (!closingGateway && isActiveHealthForProbeError(account.health)) {
                     const retryProbe = await adapters.probeQuota(account, 8_000);
                     if (retryProbe.ok) {
                       const retryMs = nowFn();
@@ -872,7 +875,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
                   }
                 } else if (!healRes.retryable) {
                   authStateChanged = true;
-                  if (account.health !== prevHealth) {
+                  if (account.health !== prevHealth && !isDisabledHealth(account.health)) {
                     transitions.push(`${account.id}: ${prevHealth} -> ${account.health}`);
                   }
                 }

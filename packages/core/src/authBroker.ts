@@ -549,11 +549,13 @@ export class AuthBroker {
         } else if (result.retryable) {
           // Transient/retryable deferral (e.g. lock contention or transient refresh outage):
           // restore prior state instead of locking out the account as auth_expired.
-          if (account.health === "auth_refreshing") {
+          if (previousState === "disabled") {
+            account.health = "disabled";
+          } else if (account.health === "auth_refreshing") {
             account.health = previousState;
+            account.lastHealthMessage =
+              result.errorMessage ?? "Token refresh deferred; retryable error.";
           }
-          account.lastHealthMessage =
-            result.errorMessage ?? "Token refresh deferred; retryable error.";
         } else {
           account.health =
             currentState === "disabled" || previousState === "disabled"
@@ -571,10 +573,12 @@ export class AuthBroker {
         if (err instanceof VaultLockTimeoutError || err instanceof RefreshLockUnavailableError) {
           // Another process is still refreshing this account. That is contention, not an
           // auth failure: keep the account's prior state instead of locking it out.
-          if (account.health === "auth_refreshing") {
+          if (previousState === "disabled") {
+            account.health = "disabled";
+          } else if (account.health === "auth_refreshing") {
             account.health = previousState;
+            account.lastHealthMessage = `Token refresh deferred: ${message}`;
           }
-          account.lastHealthMessage = `Token refresh deferred: ${message}`;
           return { refreshed: false, errorMessage: message, retryable: true };
         }
         account.health =
@@ -628,7 +632,13 @@ export class AuthBroker {
     tokenIssuedAtIso: string | undefined = account.tokenIssuedAt,
     nowMs = Date.now(),
   ): boolean {
-    if (account.health === "disabled" || account.health === "auth_refreshing") return false;
+    if (
+      account.health === "disabled" ||
+      account.health === "auth_refreshing" ||
+      account.health === "auth_expired"
+    ) {
+      return false;
+    }
     if (!account.tokenExpiresAt) return false;
     const expMs = Date.parse(account.tokenExpiresAt);
     if (!Number.isFinite(expMs)) return false;
@@ -1228,7 +1238,12 @@ export class AuthBroker {
           ) {
             return false;
           }
-          const rTs = diskResetTs.get(e.accountId);
+          const diskTs = diskResetTs.get(e.accountId);
+          const obsTs = this.observedResetAtMs.get(e.accountId);
+          const rTs =
+            diskTs !== undefined && obsTs !== undefined
+              ? Math.max(diskTs, obsTs)
+              : (diskTs ?? obsTs);
           return rTs === undefined || e.atMs > rTs;
         });
         if (validEvents.length > 0) {

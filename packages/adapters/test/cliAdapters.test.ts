@@ -275,6 +275,61 @@ describe("Isolated-vault Codex, Claude, and Gemini CLI adapters", () => {
     );
     expect(deepPrettyErr.errorText).toBe("Please set an Auth method");
 
+    // Multi-JSON stream with >= 6 trailing telemetry objects must still find earlier Gemini payload in O(k)
+    const manyTrailingTelemetry = [
+      "[warn] startup",
+      JSON.stringify({
+        session_id: "s-many",
+        error: { type: "QuotaError", message: "Quota exceeded after 8 telemetry lines" },
+      }),
+      ...Array.from({ length: 8 }, (_, idx) => JSON.stringify({ telemetry: idx })),
+    ].join("\n");
+    expect(parseGeminiJsonOutput(manyTrailingTelemetry, "gemini-2.5-pro").errorText).toBe(
+      "Quota exceeded after 8 telemetry lines",
+    );
+
+    // Trailing stats-only JSON object must NOT shadow an earlier error/response object
+    const statsAfterError = `${JSON.stringify({
+      error: { message: "Auth required before stats" },
+    })}\n${JSON.stringify({ stats: { models: { "gemini-2.5-pro": { tokens: { prompt: 12, candidates: 0 } } } } })}`;
+    expect(parseGeminiJsonOutput(statsAfterError, "gemini-2.5-pro").errorText).toBe(
+      "Auth required before stats",
+    );
+
+    // Markdown fenced JSON blocks inside plain-text assistant prose must be ignored
+    const fencedProse =
+      'Here is an example error:\n```json\n{\n  "error": {\n    "message": "Not logged in"\n  }\n}\n```\nDone.';
+    expect(parseGeminiJsonOutput(fencedProse, "gemini-2.5-pro")).toEqual({});
+
+    // CRLF line endings + malformed stats.models shapes (null, array, negative, prototype keys)
+    const crlfOutput =
+      '[info] {boot}\r\n{\r\n  "response": "crlf ok",\r\n  "stats": {\r\n    "models": {\r\n      "gemini-2.5-pro": { "tokens": { "prompt": 11, "candidates": 7 } }\r\n    }\r\n  }\r\n}\r\n';
+    expect(parseGeminiJsonOutput(crlfOutput, "gemini-2.5-pro")).toEqual({
+      content: "crlf ok",
+      promptTokens: 11,
+      completionTokens: 7,
+    });
+    for (const badModels of [
+      null,
+      [],
+      "invalid",
+      { "gemini-2.5-pro": { tokens: { prompt: -5, candidates: Number.NaN } } },
+    ]) {
+      const parsedBadStats = parseGeminiJsonOutput(
+        JSON.stringify({ response: "safe", stats: { models: badModels } }),
+        "gemini-2.5-pro",
+      );
+      expect(parsedBadStats.content).toBe("safe");
+      expect(parsedBadStats.promptTokens).toBeUndefined();
+      expect(parsedBadStats.completionTokens).toBeUndefined();
+    }
+    expect(
+      parseGeminiJsonOutput(
+        JSON.stringify({ response: "safe", stats: { models: {} } }),
+        "__proto__",
+      ).promptTokens,
+    ).toBeUndefined();
+
     const fakeGeminiErr = path.join(tmpDir, "fake-gemini-err.mjs");
     writeExecutable(
       fakeGeminiErr,
@@ -338,6 +393,27 @@ describe("Isolated-vault Codex, Claude, and Gemini CLI adapters", () => {
     if (!geminiStderrRes.ok) {
       expect(geminiStderrRes.error.localCode).toBeUndefined();
       expect(geminiStderrRes.error.message).toBe("Please set an Auth method");
+    }
+
+    // Gemini exit 0 with empty JSON response field + structured JSON error on stderr also surfaces stderr error
+    const fakeGeminiEmptyRespStderr = path.join(tmpDir, "fake-gemini-empty-resp-stderr.mjs");
+    writeExecutable(
+      fakeGeminiEmptyRespStderr,
+      `console.log(JSON.stringify({ response: "" })); console.error(JSON.stringify({ error: { message: "Please set an Auth method" } }));`,
+    );
+    const geminiEmptyRespAdapter = new GeminiCliAdapter({
+      binary: fakeGeminiEmptyRespStderr,
+      headraceHome: homeDir,
+      systemPoliciesDir: path.join(tmpDir, "no-sys-policies"),
+    });
+    const geminiEmptyRespRes = await geminiEmptyRespAdapter.complete(geminiErrAcc, {
+      model: "gemini-2.5-pro",
+      messages: [{ role: "user", content: "hi" }],
+    });
+    expect(geminiEmptyRespRes.ok).toBe(false);
+    if (!geminiEmptyRespRes.ok) {
+      expect(geminiEmptyRespRes.error.localCode).toBeUndefined();
+      expect(geminiEmptyRespRes.error.message).toBe("Please set an Auth method");
     }
   });
 });

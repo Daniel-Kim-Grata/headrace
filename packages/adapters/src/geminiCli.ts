@@ -169,31 +169,35 @@ export function parseGeminiJsonOutput(raw: string, safeModel?: string): ParsedGe
     }
   };
 
-  const hasRecognizedGeminiKey = (obj: Record<string, unknown>): boolean =>
-    Object.hasOwn(obj, "response") ||
-    Object.hasOwn(obj, "text") ||
-    Object.hasOwn(obj, "error") ||
-    Object.hasOwn(obj, "stats");
+  const hasPrimaryGeminiKey = (obj: Record<string, unknown>): boolean =>
+    Object.hasOwn(obj, "response") || Object.hasOwn(obj, "text") || Object.hasOwn(obj, "error");
+  const hasStatsKey = (obj: Record<string, unknown>): boolean => Object.hasOwn(obj, "stats");
 
   let parsed = tryParse(trimmed);
   if (!parsed) {
-    // Only consider top-level (column-0) JSON objects so leading braced log lines, multi-JSON
-    // streams, and deeply nested pretty-printed JSON payloads parse cleanly while inline JSON
-    // snippets inside plain-text assistant prose are never misclassified or truncated.
+    // Only consider top-level (column-0) JSON objects outside markdown code fences so leading
+    // braced log lines, multi-JSON streams, and deeply nested pretty-printed JSON payloads parse
+    // in O(k) attempts while inline/fenced JSON snippets inside plain-text prose are ignored.
     const startOffsets: number[] = [];
     const endOffsets: number[] = [];
     let offset = 0;
+    let inCodeFence = false;
     const lines = trimmed.split(/\r?\n/);
     for (let idx = 0; idx < lines.length; idx += 1) {
       const line = lines[idx] ?? "";
+      const trimStart = line.trimStart();
       const trimEnd = line.trimEnd();
-      if (line.startsWith("{")) {
-        startOffsets.push(offset);
-        if (trimEnd.endsWith("}")) {
+      if (trimStart.startsWith("```")) {
+        inCodeFence = !inCodeFence;
+      } else if (!inCodeFence) {
+        if (line.startsWith("{")) {
+          startOffsets.push(offset);
+          if (trimEnd.endsWith("}")) {
+            endOffsets.push(offset + trimEnd.length - 1);
+          }
+        } else if (trimEnd === "}") {
           endOffsets.push(offset + trimEnd.length - 1);
         }
-      } else if (trimEnd === "}") {
-        endOffsets.push(offset + trimEnd.length - 1);
       }
       offset += line.length + 1;
       if (trimmed[offset - 1] === "\r" && trimmed[offset] === "\n") {
@@ -201,23 +205,44 @@ export function parseGeminiJsonOutput(raw: string, safeModel?: string): ParsedGe
       }
     }
 
-    const recentStarts = startOffsets.slice(-8);
-    const recentEnds = endOffsets.slice(-8);
+    const recentStarts = startOffsets.slice(-16);
+    let statsFallback: Record<string, unknown> | undefined;
     let attempts = 0;
     outer: for (let si = recentStarts.length - 1; si >= 0; si -= 1) {
       const s = recentStarts[si];
       if (s === undefined) continue;
-      for (let ei = recentEnds.length - 1; ei >= 0; ei -= 1) {
-        const e = recentEnds[ei];
+      // Binary search for the smallest closing offset strictly greater than s so each
+      // complete JSON object is parsed in 1 attempt (O(k) across multi-JSON streams).
+      let lo = 0;
+      let hi = endOffsets.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if ((endOffsets[mid] ?? -1) <= s) lo = mid + 1;
+        else hi = mid;
+      }
+      let triedForStart = 0;
+      for (let ei = lo; ei < endOffsets.length && triedForStart < 4; ei += 1) {
+        const e = endOffsets[ei];
         if (e === undefined || e <= s) continue;
+        triedForStart += 1;
         attempts += 1;
-        if (attempts > 24) break outer;
+        if (attempts > 48) break outer;
         const cand = tryParse(trimmed.slice(s, e + 1));
-        if (cand && hasRecognizedGeminiKey(cand)) {
-          parsed = cand;
-          break outer;
+        if (cand) {
+          if (hasPrimaryGeminiKey(cand)) {
+            parsed = cand;
+            break outer;
+          }
+          if (!statsFallback && hasStatsKey(cand)) {
+            statsFallback = cand;
+          }
+          // Once a complete JSON object closes at `e`, no longer slice starting at `s` can be valid JSON.
+          break;
         }
       }
+    }
+    if (!parsed && statsFallback) {
+      parsed = statsFallback;
     }
   }
   if (!parsed) return {};
@@ -523,6 +548,18 @@ export class GeminiCliAdapter implements ProviderAdapter {
       const completionTokens = parsed.completionTokens ?? Math.ceil(content.length / 4);
 
       if (content.trim() === "") {
+        const stderrErr = parseGeminiJsonOutput(proc.stderr, safeModel).errorText;
+        if (stderrErr) {
+          return {
+            ok: false,
+            error: {
+              accountId: account.id,
+              provider: account.provider,
+              modelId: safeModel,
+              message: stderrErr.slice(0, 400),
+            },
+          };
+        }
         // No assistant text (e.g. only lifecycle events): not an answer; fail so the gateway reroutes.
         return {
           ok: false,

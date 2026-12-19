@@ -1644,7 +1644,7 @@ describe("@headrace/core v0.5.0 persistent auth, trajectory routing, hybrid RRF 
     freshSubBroker.loadFromStore(subStore, [unseenB], undefined, NOW + 500_200);
     expect(unseenB.reliabilityScore).toBe(0.77);
 
-    // Disk-loaded state.providerOutages must also be filtered against diskResetTs during hydrateState
+    // Disk-loaded state.providerOutages must drop pre-reset events while retaining post-reset events
     const diskOutageBroker = new AuthBroker({ lockDir: subStore.locksDir });
     diskOutageBroker.hydrateState(
       [unseenB],
@@ -1666,6 +1666,82 @@ describe("@headrace/core v0.5.0 persistent auth, trajectory routing, hybrid RRF 
     expect(
       diskOutageBroker.getProviderHealthMultipliers(NOW + 500_300)[unseenB.provider],
     ).toBeUndefined();
+
+    // Post-reset outages (> resetAtMs) MUST be retained across hydration
+    const postResetOutageBroker = new AuthBroker({ lockDir: subStore.locksDir });
+    postResetOutageBroker.hydrateState(
+      [unseenB],
+      {
+        schemaVersion: 1,
+        updatedAt: new Date(NOW + 500_300).toISOString(),
+        accounts: {},
+        providerOutages: {
+          [unseenB.provider]: [
+            { accountId: unseenB.id, atMs: NOW + 500_050 },
+            { accountId: unseenB.id, atMs: NOW + 500_150 },
+            { accountId: "peer-account", atMs: NOW + 500_160 },
+          ],
+        },
+        resetAtMs: { [unseenB.id]: NOW + 500_100 },
+      },
+      undefined,
+      NOW + 500_300,
+    );
+    expect(
+      postResetOutageBroker.getProviderHealthMultipliers(NOW + 500_300)[unseenB.provider],
+    ).toBeLessThan(1);
+
+    // needsProactiveRefresh must return false for auth_expired accounts even when tokenExpiresAt is past due
+    const expiredTokenAcc = createDemoPool(NOW)[0];
+    if (!expiredTokenAcc) throw new Error("Missing expiredTokenAcc");
+    expiredTokenAcc.tokenIssuedAt = new Date(NOW - 3_600_000).toISOString();
+    expiredTokenAcc.tokenExpiresAt = new Date(NOW - 1_000).toISOString();
+    expiredTokenAcc.health = "healthy";
+    expect(
+      postResetOutageBroker.needsProactiveRefresh(
+        expiredTokenAcc,
+        expiredTokenAcc.tokenIssuedAt,
+        NOW,
+      ),
+    ).toBe(true);
+    expiredTokenAcc.health = "auth_expired";
+    expect(
+      postResetOutageBroker.needsProactiveRefresh(
+        expiredTokenAcc,
+        expiredTokenAcc.tokenIssuedAt,
+        NOW,
+      ),
+    ).toBe(false);
+
+    // Direct refreshAccount({ refreshed: false, retryable: true }) preserves prior health without
+    // locking out and without clobbering a concurrent transition's diagnostic message
+    const retryBroker = new AuthBroker({ lockDir: subStore.locksDir });
+    const retryAcc = createDemoPool(NOW)[0];
+    if (!retryAcc) throw new Error("Missing retryAcc");
+    retryAcc.health = "healthy";
+    const retryRes = await retryBroker.refreshAccount(
+      retryAcc,
+      async () => ({ refreshed: false, retryable: true, errorMessage: "transient contention" }),
+      NOW,
+    );
+    expect(retryRes.retryable).toBe(true);
+    expect(retryAcc.health).toBe("healthy");
+    expect(retryAcc.lastHealthMessage).toBe("transient contention");
+
+    const concurrentAcc = createDemoPool(NOW)[1];
+    if (!concurrentAcc) throw new Error("Missing concurrentAcc");
+    concurrentAcc.health = "healthy";
+    await retryBroker.refreshAccount(
+      concurrentAcc,
+      async () => {
+        concurrentAcc.health = "auth_expired";
+        concurrentAcc.lastHealthMessage = "concurrent terminal lockout";
+        return { refreshed: false, retryable: true, errorMessage: "late contention" };
+      },
+      NOW + 100,
+    );
+    expect(concurrentAcc.health).toBe("auth_expired");
+    expect(concurrentAcc.lastHealthMessage).toBe("concurrent terminal lockout");
 
     // Real installed CLI signed-out errors classify as auth_expired (while transient/unsupported probes stay network_transient)
     for (const realSignedOut of [

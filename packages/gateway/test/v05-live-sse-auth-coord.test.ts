@@ -531,11 +531,14 @@ describe("@headrace/gateway v0.5.0 persistent auth, trajectories, proactive prob
     expect(persisted?.accounts[acc2.id]?.health).toBe("auth_expired");
 
     // Case C: Self-heal refresh resolves { refreshed: true } yet retryProbe STILL returns auth_expired
-    // -> must quarantine as auth_expired and NEVER enter an infinite refresh loop on tick 2!
+    // AND even with expired tokenExpiresAt, tick 2 MUST NOT re-invoke refreshAccountFn or un-quarantine!
     const home3 = makeTempHome("headrace-gw-probe-retry-fail-");
     const acc3 = createDemoPool(NOW)[0];
     if (!acc3) throw new Error("Missing third demo account");
+    acc3.tokenIssuedAt = new Date(NOW - 3_600_000).toISOString();
+    acc3.tokenExpiresAt = new Date(NOW - 1_000).toISOString();
     let healCallsC = 0;
+    let clockC = NOW + 2_000;
     const gwRetryFail = await startGateway({
       headraceHome: home3,
       port: 0,
@@ -550,32 +553,33 @@ describe("@headrace/gateway v0.5.0 persistent auth, trajectories, proactive prob
           }),
         },
       ]),
-      nowMs: () => NOW + 2_000,
+      nowMs: () => clockC,
       refreshAccountFn: async () => {
         healCallsC += 1;
         return { refreshed: true };
       },
     });
     try {
-      const r1 = await fetch(`${gwRetryFail.url}/api/auth/probe`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: "{}",
-      });
-      expect(r1.status).toBe(200);
-      const b1 = (await r1.json()) as { refreshed: number; transitions: string[] };
+      // Exercise probePoolNow() directly (debounced persistence path) as well as /api/auth/probe
+      const b1 = await gwRetryFail.probePoolNow();
       expect(b1.refreshed).toBe(1);
       expect(b1.transitions.some((t) => t.includes("-> auth_expired"))).toBe(true);
       expect(acc3.health).toBe("auth_expired");
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      const tsC1 = new HeadraceStore(home3).loadAuthState()?.accounts[acc3.id]?.stateUpdatedAtMs;
+      expect(tsC1).toBe(NOW + 2_000);
 
-      // Tick 2 must NOT re-call refreshAccountFn
-      const r2 = await fetch(`${gwRetryFail.url}/api/auth/probe`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: "{}",
-      });
-      expect(r2.status).toBe(200);
+      // Tick 2 with expired tokenExpiresAt must NOT re-call refreshAccountFn or un-quarantine
+      clockC = NOW + 8_000;
+      const b2 = await gwRetryFail.probePoolNow();
+      expect(b2.refreshed).toBe(0);
+      expect(b2.transitions).toEqual([]);
       expect(healCallsC).toBe(1);
+      expect(acc3.health).toBe("auth_expired");
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      expect(new HeadraceStore(home3).loadAuthState()?.accounts[acc3.id]?.stateUpdatedAtMs).toBe(
+        tsC1,
+      );
     } finally {
       await gwRetryFail.close();
     }
@@ -583,11 +587,71 @@ describe("@headrace/gateway v0.5.0 persistent auth, trajectories, proactive prob
       "auth_expired",
     );
 
-    // Case D: Terminal self-heal failure transitions to auth_expired and does not re-call refreshAccountFn
+    // Case C2: Reactive self-heal (tokenExpiresAt initially future) resolves { refreshed: true }
+    // yet retryProbe STILL returns auth_expired -> must quarantine via retryProbe path AND stay
+    // quarantined on tick 2 even after clock advances past tokenExpiresAt!
+    const home3b = makeTempHome("headrace-gw-probe-selfheal-retry-fail-");
+    const acc3b = createDemoPool(NOW)[0];
+    if (!acc3b) throw new Error("Missing C2 demo account");
+    acc3b.tokenIssuedAt = new Date(NOW).toISOString();
+    acc3b.tokenExpiresAt = new Date(NOW + 3_600_000).toISOString();
+    let healCallsC2 = 0;
+    let probeCallsC2 = 0;
+    let clockC2 = NOW + 2_000;
+    const gwSelfHealRetryFail = await startGateway({
+      headraceHome: home3b,
+      port: 0,
+      accounts: [acc3b],
+      adapters: new AdapterRegistry([
+        {
+          ...fakeProbeAdapter,
+          supports: (a) => a.id === acc3b.id,
+          probeQuota: async () => {
+            probeCallsC2 += 1;
+            return {
+              ok: false,
+              error: "codex account authentication required to read rate limits",
+            };
+          },
+        },
+      ]),
+      nowMs: () => clockC2,
+      refreshAccountFn: async () => {
+        healCallsC2 += 1;
+        return { refreshed: true };
+      },
+    });
+    try {
+      const b1 = await gwSelfHealRetryFail.probePoolNow();
+      expect(b1.refreshed).toBe(1);
+      expect(probeCallsC2).toBe(2); // initial probe + post-heal retryProbe
+      expect(b1.transitions.some((t) => t.includes("-> auth_expired"))).toBe(true);
+      expect(acc3b.health).toBe("auth_expired");
+
+      // Advance clock past tokenExpiresAt: tick 2 must NOT re-trigger proactive refresh or self-heal
+      clockC2 = NOW + 7_200_000;
+      const b2 = await gwSelfHealRetryFail.probePoolNow();
+      expect(b2.refreshed).toBe(0);
+      expect(b2.transitions).toEqual([]);
+      expect(healCallsC2).toBe(1);
+      expect(acc3b.health).toBe("auth_expired");
+    } finally {
+      await gwSelfHealRetryFail.close();
+    }
+    expect(new HeadraceStore(home3b).loadAuthState()?.accounts[acc3b.id]?.health).toBe(
+      "auth_expired",
+    );
+
+    // Case D: Terminal proactive refresh failure with expired tokenExpiresAt transitions to
+    // auth_expired once, skips probing the dead account, and does NOT re-call refreshAccountFn on tick 2
     const home4 = makeTempHome("headrace-gw-probe-term-fail-");
     const acc4 = createDemoPool(NOW)[0];
     if (!acc4) throw new Error("Missing fourth demo account");
+    acc4.tokenIssuedAt = new Date(NOW - 3_600_000).toISOString();
+    acc4.tokenExpiresAt = new Date(NOW - 1_000).toISOString();
     let healCallsD = 0;
+    let probeCallsD = 0;
+    let clockD = NOW + 3_000;
     const gwTermFail = await startGateway({
       headraceHome: home4,
       port: 0,
@@ -596,10 +660,13 @@ describe("@headrace/gateway v0.5.0 persistent auth, trajectories, proactive prob
         {
           ...fakeProbeAdapter,
           supports: (a) => a.id === acc4.id,
-          probeQuota: async () => ({ ok: false, error: "Not logged in · Please run /login" }),
+          probeQuota: async () => {
+            probeCallsD += 1;
+            return { ok: false, error: "Not logged in · Please run /login" };
+          },
         },
       ]),
-      nowMs: () => NOW + 3_000,
+      nowMs: () => clockD,
       refreshAccountFn: async () => {
         healCallsD += 1;
         return { refreshed: false, errorMessage: "refresh token revoked" };
@@ -615,12 +682,24 @@ describe("@headrace/gateway v0.5.0 persistent auth, trajectories, proactive prob
       const b1 = (await r1.json()) as { transitions: string[] };
       expect(b1.transitions.some((t) => t.includes("-> auth_expired"))).toBe(true);
       expect(acc4.health).toBe("auth_expired");
-      await fetch(`${gwTermFail.url}/api/auth/probe`, {
+      expect(probeCallsD).toBe(0);
+      const tsD1 = new HeadraceStore(home4).loadAuthState()?.accounts[acc4.id]?.stateUpdatedAtMs;
+      expect(tsD1).toBe(NOW + 3_000);
+
+      clockD = NOW + 9_000;
+      const r2 = await fetch(`${gwTermFail.url}/api/auth/probe`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: "{}",
       });
+      expect(r2.status).toBe(200);
+      const b2 = (await r2.json()) as { transitions: string[] };
+      expect(b2.transitions).toEqual([]);
       expect(healCallsD).toBe(1);
+      expect(acc4.health).toBe("auth_expired");
+      expect(new HeadraceStore(home4).loadAuthState()?.accounts[acc4.id]?.stateUpdatedAtMs).toBe(
+        tsD1,
+      );
     } finally {
       await gwTermFail.close();
     }
@@ -629,7 +708,7 @@ describe("@headrace/gateway v0.5.0 persistent auth, trajectories, proactive prob
     );
 
     // Case E: Retryable lock contention on BOTH proactive refresh (refreshDeferred) and self-heal
-    // must keep prior healthy state instead of quarantining as auth_expired
+    // must exercise both refreshAccountFn and probeQuota while keeping prior healthy state
     const home5 = makeTempHome("headrace-gw-probe-defer-");
     const acc5a = createDemoPool(NOW)[0];
     const acc5b = createDemoPool(NOW)[1];
@@ -640,6 +719,8 @@ describe("@headrace/gateway v0.5.0 persistent auth, trajectories, proactive prob
     // acc5b has no tokenExpiresAt -> self-heal triggers on probe auth_expired and returns retryable: true
     acc5b.tokenIssuedAt = undefined;
     acc5b.tokenExpiresAt = undefined;
+    const refreshCalledFor: string[] = [];
+    const probeCalledFor: string[] = [];
     const gwDefer = await startGateway({
       headraceHome: home5,
       port: 0,
@@ -648,18 +729,24 @@ describe("@headrace/gateway v0.5.0 persistent auth, trajectories, proactive prob
         {
           ...fakeProbeAdapter,
           supports: (a) => a.id === acc5a.id || a.id === acc5b.id,
-          probeQuota: async () => ({
-            ok: false,
-            error: "codex account authentication required to read rate limits",
-          }),
+          probeQuota: async (a) => {
+            probeCalledFor.push(a.id);
+            return {
+              ok: false,
+              error: "codex account authentication required to read rate limits",
+            };
+          },
         },
       ]),
       nowMs: () => NOW + 4_000,
-      refreshAccountFn: async () => ({
-        refreshed: false,
-        retryable: true,
-        errorMessage: "refresh lock busy",
-      }),
+      refreshAccountFn: async (a) => {
+        refreshCalledFor.push(a.id);
+        return {
+          refreshed: false,
+          retryable: true,
+          errorMessage: "refresh lock busy",
+        };
+      },
     });
     try {
       const r = await fetch(`${gwDefer.url}/api/auth/probe`, {
@@ -670,6 +757,8 @@ describe("@headrace/gateway v0.5.0 persistent auth, trajectories, proactive prob
       expect(r.status).toBe(200);
       const b = (await r.json()) as { transitions: string[] };
       expect(b.transitions).toEqual([]);
+      expect(refreshCalledFor).toEqual([acc5a.id, acc5b.id]);
+      expect(probeCalledFor).toEqual([acc5a.id, acc5b.id]);
       expect(acc5a.health).toBe("healthy");
       expect(acc5b.health).toBe("healthy");
     } finally {
