@@ -3,7 +3,12 @@ import os from "node:os";
 import path from "node:path";
 import { type AccountRecord, createDemoPool } from "@headrace/core";
 import { afterEach, describe, expect, it } from "vitest";
-import { ClaudeCliAdapter, CodexCliAdapter, GeminiCliAdapter } from "../src/index.js";
+import {
+  ClaudeCliAdapter,
+  CodexCliAdapter,
+  GeminiCliAdapter,
+  parseGeminiJsonOutput,
+} from "../src/index.js";
 
 const NOW = Date.parse("2026-12-07T00:30:00.000Z");
 
@@ -231,6 +236,58 @@ describe("Isolated-vault Codex, Claude, and Gemini CLI adapters", () => {
       if (!res.ok) {
         expect(res.error).toMatch(/empty or non-object JSON/i);
       }
+    }
+
+    // Gemini CLI 0.46+ structured JSON errors on stderr/stdout (even with leading info lines or exit 0)
+    const parsedErr = parseGeminiJsonOutput(
+      'Loaded cached credentials.\n{\n  "session_id": "abc",\n  "error": {\n    "type": "Error",\n    "message": "Please set an Auth method in your settings.json"\n  }\n}',
+      "gemini-2.5-pro",
+    );
+    expect(parsedErr.errorText).toBe("Please set an Auth method in your settings.json");
+    expect(parseGeminiJsonOutput("Hello {world}!", "gemini-2.5-pro")).toEqual({});
+
+    const fakeGeminiErr = path.join(tmpDir, "fake-gemini-err.mjs");
+    writeExecutable(
+      fakeGeminiErr,
+      `console.error(JSON.stringify({ session_id: "s1", error: { type: "Error", message: "Please set an Auth method in your settings.json" } }, null, 2)); process.exit(41);`,
+    );
+    const geminiErrAcc: AccountRecord = {
+      ...geminiAcc,
+      id: "gemini-err-acc",
+      vaultDir: "gemini-err-acc",
+    };
+    const geminiErrAdapter = new GeminiCliAdapter({
+      binary: fakeGeminiErr,
+      headraceHome: homeDir,
+      systemPoliciesDir: path.join(tmpDir, "no-sys-policies"),
+    });
+    const geminiErrRes = await geminiErrAdapter.complete(geminiErrAcc, {
+      model: "gemini-2.5-pro",
+      messages: [{ role: "user", content: "hi" }],
+    });
+    expect(geminiErrRes.ok).toBe(false);
+    if (!geminiErrRes.ok) {
+      expect(geminiErrRes.error.message).toBe("Please set an Auth method in your settings.json");
+    }
+
+    // Gemini exit 0 with structured JSON error and no response text must fail cleanly
+    const fakeGeminiExit0Err = path.join(tmpDir, "fake-gemini-exit0-err.mjs");
+    writeExecutable(
+      fakeGeminiExit0Err,
+      `console.log(JSON.stringify({ session_id: "s2", error: { type: "QuotaError", message: "Quota exceeded" } }));`,
+    );
+    const geminiExit0Adapter = new GeminiCliAdapter({
+      binary: fakeGeminiExit0Err,
+      headraceHome: homeDir,
+      systemPoliciesDir: path.join(tmpDir, "no-sys-policies"),
+    });
+    const geminiExit0Res = await geminiExit0Adapter.complete(geminiErrAcc, {
+      model: "gemini-2.5-pro",
+      messages: [{ role: "user", content: "hi" }],
+    });
+    expect(geminiExit0Res.ok).toBe(false);
+    if (!geminiExit0Res.ok) {
+      expect(geminiExit0Res.error.message).toBe("Quota exceeded");
     }
   });
 });

@@ -142,6 +142,85 @@ export function geminiAdminPolicyBlocker(systemPoliciesDir: string): string | nu
 const GEMINI_POLICY_FAILURE_PATTERN =
   /Ignoring --admin-policy|Policy file (error|warning)|TOML parsing failed/i;
 
+export interface ParsedGeminiJsonOutput {
+  content?: string;
+  promptTokens?: number;
+  completionTokens?: number;
+  errorText?: string;
+}
+
+/**
+ * Parses Gemini CLI `--output-format json` stdout/stderr payloads, cleanly extracting
+ * assistant text, token counts, and structured `{ error: { type, message } }` errors
+ * (including when preceded by CLI info lines).
+ */
+export function parseGeminiJsonOutput(raw: string, safeModel?: string): ParsedGeminiJsonOutput {
+  const trimmed = raw.trim();
+  if (!trimmed) return {};
+
+  const tryParse = (candidate: string): Record<string, unknown> | null => {
+    try {
+      const val = JSON.parse(candidate);
+      return val && typeof val === "object" && !Array.isArray(val)
+        ? (val as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  };
+
+  let parsed = tryParse(trimmed);
+  if (!parsed) {
+    const firstBrace = trimmed.indexOf("{");
+    const lastBrace = trimmed.lastIndexOf("}");
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      parsed = tryParse(trimmed.slice(firstBrace, lastBrace + 1));
+    }
+  }
+  if (!parsed) return {};
+
+  let errorText: string | undefined;
+  if (typeof parsed.error === "string" && parsed.error.trim()) {
+    errorText = parsed.error.trim();
+  } else if (parsed.error && typeof parsed.error === "object" && !Array.isArray(parsed.error)) {
+    const errObj = parsed.error as { message?: unknown; type?: unknown };
+    if (typeof errObj.message === "string" && errObj.message.trim()) {
+      errorText = errObj.message.trim();
+    } else if (typeof errObj.type === "string" && errObj.type.trim()) {
+      errorText = errObj.type.trim();
+    }
+  }
+
+  let content: string | undefined;
+  if (typeof parsed.response === "string") content = parsed.response;
+  else if (typeof parsed.text === "string") content = parsed.text;
+
+  let promptTokens: number | undefined;
+  let completionTokens: number | undefined;
+  if (safeModel && parsed.stats && typeof parsed.stats === "object") {
+    const models = (
+      parsed.stats as {
+        models?: Record<string, { tokens?: { prompt?: unknown; candidates?: unknown } }>;
+      }
+    ).models;
+    const modelStats =
+      models && Object.hasOwn(models, safeModel) ? models[safeModel]?.tokens : undefined;
+    if (typeof modelStats?.prompt === "number" && Number.isFinite(modelStats.prompt)) {
+      promptTokens = modelStats.prompt;
+    }
+    if (typeof modelStats?.candidates === "number" && Number.isFinite(modelStats.candidates)) {
+      completionTokens = modelStats.candidates;
+    }
+  }
+
+  return {
+    ...(content !== undefined ? { content } : {}),
+    ...(promptTokens !== undefined ? { promptTokens } : {}),
+    ...(completionTokens !== undefined ? { completionTokens } : {}),
+    ...(errorText !== undefined ? { errorText } : {}),
+  };
+}
+
 export interface GeminiCliAdapterOptions {
   binary?: string;
   headraceHome?: string;
@@ -330,40 +409,42 @@ export class GeminiCliAdapter implements ProviderAdapter {
       }
 
       if (proc.exitCode !== 0) {
+        const stderrParsed = parseGeminiJsonOutput(proc.stderr, safeModel);
+        const stdoutParsed = parseGeminiJsonOutput(proc.stdout, safeModel);
+        const errMsg =
+          stderrParsed.errorText ??
+          stdoutParsed.errorText ??
+          (proc.stderr.trim() ||
+            proc.stdout.trim() ||
+            `Gemini CLI exited with code ${proc.exitCode}`);
         return {
           ok: false,
           error: {
             accountId: account.id,
             provider: account.provider,
             modelId: safeModel,
-            message: (proc.stderr.trim() || `Gemini CLI exited with code ${proc.exitCode}`).slice(
-              0,
-              400,
-            ),
+            message: errMsg.slice(0, 400),
           },
         };
       }
 
-      let content = proc.stdout.trim();
-      let promptTokens = Math.ceil(prompt.length / 4);
-      let completionTokens = Math.ceil(content.length / 4);
-
-      try {
-        const parsed = JSON.parse(content) as {
-          response?: unknown;
-          text?: unknown;
-          stats?: {
-            models?: Record<string, { tokens?: { prompt?: number; candidates?: number } }>;
-          };
+      const rawStdout = proc.stdout.trim();
+      const parsed = parseGeminiJsonOutput(rawStdout, safeModel);
+      if (parsed.errorText && (!parsed.content || parsed.content.trim() === "")) {
+        return {
+          ok: false,
+          error: {
+            accountId: account.id,
+            provider: account.provider,
+            modelId: safeModel,
+            message: parsed.errorText.slice(0, 400),
+          },
         };
-        if (typeof parsed.response === "string") content = parsed.response;
-        else if (typeof parsed.text === "string") content = parsed.text;
-        const modelStats = parsed.stats?.models?.[safeModel]?.tokens;
-        if (typeof modelStats?.prompt === "number") promptTokens = modelStats.prompt;
-        if (typeof modelStats?.candidates === "number") completionTokens = modelStats.candidates;
-      } catch {
-        // Plain text fallback if CLI emitted non-JSON output.
       }
+
+      const content = parsed.content ?? rawStdout;
+      const promptTokens = parsed.promptTokens ?? Math.ceil(prompt.length / 4);
+      const completionTokens = parsed.completionTokens ?? Math.ceil(content.length / 4);
 
       if (content.trim() === "") {
         // No assistant text (e.g. only lifecycle events): not an answer; fail so the gateway reroutes.

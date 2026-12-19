@@ -2,6 +2,14 @@
 
 All notable changes to Headrace are documented in this file.
 
+## [0.5.1] - 2026-12-18
+
+### Fixed
+- **Real-CLI Signed-Out Classification (`@headrace/core`)**: Extended `classifyProviderError()` CLI fallback matching for exact signed-out and unauthenticated errors observed against live Codex CLI (`0.179+`), Claude Code (`2.1+`), and Gemini CLI (`0.46+`) binaries (`not logged in`, `authentication required`, `not authenticated`, `login required`, `signed out`, `please run /login`, `run \`codex login\``, `please set an auth method`) so signed-out vaults transition immediately to `auth_expired` instead of retrying as transient network faults.
+- **Structured Gemini CLI JSON Error Parsing (`@headrace/adapters`)**: Added `parseGeminiJsonOutput()` in `GeminiCliAdapter` to cleanly extract structured `{ error: { type, message } }` payloads from both `stderr` and `stdout` (including when preceded by CLI status lines or returned with exit code `0` without response text) instead of surfacing truncated raw JSON.
+- **Proactive Zero-Burn Probe Self-Healing (`@headrace/gateway`, `@headrace/cli`)**: Background `probePoolNow()` (`POST /api/auth/probe`) and `headrace pool probe` now detect `auth_expired` errors during zero-burn quota probes—automatically triggering one proactive `refreshAccountFn` recovery + re-probe when configured, or quarantining the vault as `auth_expired` in `auth-state.json` (never baking lockouts into `pool.json`, and never repeatedly degrading already-`auth_expired` accounts or racing deferred refresh locks).
+- **Disk Outage Reset Filtering (`@headrace/core`)**: `AuthBroker.hydrateState()` now filters disk-loaded `state.providerOutages` against `state.resetAtMs` so pre-reset outage records cannot survive manual edits or direct state hydration.
+
 ## [0.5.0] - 2026-12-18
 
 ### Added

@@ -9,6 +9,7 @@ import {
   HiveCoordinationStore,
   HiveMemoryStore,
   QuotaTrajectoryTracker,
+  classifyProviderError,
   compileStageContext,
   computeEvalScore,
   createDemoPool,
@@ -1626,6 +1627,74 @@ describe("@headrace/core v0.5.0 persistent auth, trajectory routing, hybrid RRF 
     expect(subB.health).toBe("healthy");
     expect(subB.cooldownUntil).toBeUndefined();
     expect(subTracker.exportHistory()[subB.id]).toBeUndefined();
+
+    // Unseen account omitted from an earlier subset loadFromStore must retain hasPriorAccountState=false
+    // on its first hydration (preserving its pool.json reliabilityScore & configured fields)
+    const freshSubBroker = new AuthBroker({ lockDir: subStore.locksDir });
+    const unseenA = createDemoPool(NOW + 500_000)[0];
+    const unseenB = createDemoPool(NOW + 500_000)[1];
+    if (!unseenA || !unseenB) throw new Error("Missing unseen accounts");
+    unseenB.reliabilityScore = 0.77;
+    freshSubBroker.loadFromStore(subStore, [unseenA], undefined, NOW + 500_000);
+    await new AuthBroker({ lockDir: subStore.locksDir }).resetAccountsInStore(
+      subStore,
+      [unseenB.id],
+      NOW + 500_100,
+    );
+    freshSubBroker.loadFromStore(subStore, [unseenB], undefined, NOW + 500_200);
+    expect(unseenB.reliabilityScore).toBe(0.77);
+
+    // Disk-loaded state.providerOutages must also be filtered against diskResetTs during hydrateState
+    const diskOutageBroker = new AuthBroker({ lockDir: subStore.locksDir });
+    diskOutageBroker.hydrateState(
+      [unseenB],
+      {
+        schemaVersion: 1,
+        updatedAt: new Date(NOW + 500_300).toISOString(),
+        accounts: {},
+        providerOutages: {
+          [unseenB.provider]: [
+            { accountId: unseenB.id, atMs: NOW + 500_050 },
+            { accountId: unseenB.id, atMs: NOW + 500_060 },
+          ],
+        },
+        resetAtMs: { [unseenB.id]: NOW + 500_100 },
+      },
+      undefined,
+      NOW + 500_300,
+    );
+    expect(
+      diskOutageBroker.getProviderHealthMultipliers(NOW + 500_300)[unseenB.provider],
+    ).toBeUndefined();
+
+    // Real installed CLI signed-out errors classify as auth_expired (while transient/unsupported probes stay network_transient)
+    for (const realSignedOut of [
+      "Error: Not logged in. Run `codex login` or set CODEX_API_KEY.",
+      "codex account authentication required to read rate limits",
+      "Not logged in · Please run /login",
+      "Claude account is signed out; run login for this vault.",
+      "Please set an Auth method in your /tmp/vault/.gemini/settings.json or specify GEMINI_API_KEY",
+    ]) {
+      expect(
+        classifyProviderError({
+          accountId: "cli-test",
+          provider: "openai",
+          message: realSignedOut,
+        }),
+      ).toBe("auth_expired");
+    }
+    for (const nonAuthProbe of [
+      "Adapter 'mock' does not expose a zero-burn quota probe.",
+      "Codex quota probe timed out after 8000ms.",
+    ]) {
+      expect(
+        classifyProviderError({
+          accountId: "cli-test",
+          provider: "openai",
+          message: nonAuthProbe,
+        }),
+      ).toBe("network_transient");
+    }
 
     // Empty saved.quota.windows must NEVER wipe non-empty account.quota.windows during hydrateState
     const keepWinAcc = createDemoPool(NOW + 4_000)[0];

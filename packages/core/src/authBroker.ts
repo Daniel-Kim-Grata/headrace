@@ -112,7 +112,15 @@ export function classifyProviderError(signal: AuthErrorSignal): ErrorClass {
     text.includes("re-authenticate") ||
     text.includes("session expired") ||
     text.includes("sign in") ||
-    text.includes("invalid_api_key")
+    text.includes("invalid_api_key") ||
+    text.includes("not logged in") ||
+    text.includes("not authenticated") ||
+    text.includes("authentication required") ||
+    text.includes("login required") ||
+    text.includes("signed out") ||
+    text.includes("please run /login") ||
+    text.includes("run `codex login`") ||
+    text.includes("please set an auth method")
   ) {
     return "auth_expired";
   }
@@ -1201,16 +1209,20 @@ export class AuthBroker {
         const provider = providerKey as ProviderKind;
         const events = state.providerOutages[provider];
         if (!Array.isArray(events)) continue;
-        const validEvents = events.filter((e): e is ProviderOutageEvent =>
-          Boolean(
-            e &&
-              typeof e === "object" &&
-              typeof e.accountId === "string" &&
-              typeof e.atMs === "number" &&
-              Number.isFinite(e.atMs) &&
-              nowMs - e.atMs <= PROVIDER_OUTAGE_WINDOW_MS,
-          ),
-        );
+        const validEvents = events.filter((e): e is ProviderOutageEvent => {
+          if (
+            !e ||
+            typeof e !== "object" ||
+            typeof e.accountId !== "string" ||
+            typeof e.atMs !== "number" ||
+            !Number.isFinite(e.atMs) ||
+            nowMs - e.atMs > PROVIDER_OUTAGE_WINDOW_MS
+          ) {
+            return false;
+          }
+          const rTs = diskResetTs.get(e.accountId);
+          return rTs === undefined || e.atMs > rTs;
+        });
         if (validEvents.length > 0) {
           this.providerOutages.set(provider, validEvents.slice(-32));
         }

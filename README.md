@@ -2,7 +2,7 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D22-339933.svg)](package.json)
-[![Release v0.5.0](https://img.shields.io/badge/Release-v0.5.0-38bdf8.svg)](https://github.com/Daniel-Kim-Grata/headrace/releases)
+[![Release v0.5.1](https://img.shields.io/badge/Release-v0.5.1-38bdf8.svg)](https://github.com/Daniel-Kim-Grata/headrace/releases)
 
 **Pool every AI subscription and API plan you pay for. Route work by quota burn trajectories, reset-window urgency, and live benchmarks so zero paid capacity expires unused. Coordinate multi-agent swarms via Hybrid RRF Hive Memory, cooperative scope leases, and zero-token SSE delta signals without groupthink or chatter waste.**
 
@@ -147,9 +147,9 @@ npm run headrace -- radar
 
 ---
 
-## Current Status (v0.5.0 Shipped vs Roadmap)
+## Current Status (v0.5.1 Shipped vs Roadmap)
 
-| Layer | v0.5.0 (Shipped Today) | Roadmap (v0.6+) |
+| Layer | v0.5.1 (Shipped Today) | Roadmap (v0.6+) |
 |---|---|---|
 | **Trajectory & Benchmark Quota Router** | Multi-horizon urgency math + **`QuotaTrajectoryTracker` burn-velocity forecasting** (`will_spillover` vs `will_exhaust_early`), `$HEADRACE_HOME/models.json` custom catalog/priors, recency & workspace-weighted empirical Bayesian calibration, 4 presets, ZDR/regulated gates, **Spillover-Rescue Savings Ledger** (`headrace pool trajectories`, `GET /api/routing/trajectories`) | Multi-week trend charts & exportable CSV/Parquet billing reports |
 | **Hybrid RRF Hive Memory & Zero-Waste Coordination** | Generation-cached **Hybrid RRF RAG** (BM25 + char n-gram fuzzy + optional dense vectors + 1-hop graph links + MMR diversity), contradiction detection, `file:line` git staleness, sandbox quarantine, **cooperative scope intent leases**, bounded **delta-only signal bus**, zero-token **`GET /v1/hive/events` SSE**, **ContextCompiler** peer-delta piggybacking with strict adversarial review stripping, Handoff Capsules, and spillover consolidation | Cross-machine encrypted CRDT memory sync |

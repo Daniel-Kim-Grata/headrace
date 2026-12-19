@@ -2,7 +2,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { AdapterRegistry, MockProviderAdapter } from "@headrace/adapters";
+import { AdapterRegistry, MockProviderAdapter, type ProviderAdapter } from "@headrace/adapters";
 import { HeadraceStore, createDemoPool } from "@headrace/core";
 import { afterEach, describe, expect, it } from "vitest";
 import { startGateway } from "../src/index.js";
@@ -399,5 +399,119 @@ describe("@headrace/gateway v0.5.0 persistent auth, trajectories, proactive prob
     } finally {
       await gw.close();
     }
+  });
+
+  it("proactively self-heals or quarantines auth_expired vaults detected during zero-burn quota probes", async () => {
+    const home1 = makeTempHome("headrace-gw-probe-heal-");
+    const pool1 = createDemoPool(NOW);
+    const acc1 = pool1[0];
+    if (!acc1) throw new Error("Missing demo account");
+    let signedIn = false;
+    let probeCalls = 0;
+
+    const fakeProbeAdapter: ProviderAdapter = {
+      name: "fake-probe-heal",
+      supports: (a) => a.id === acc1.id,
+      complete: async () => ({
+        ok: false,
+        error: { accountId: acc1.id, provider: acc1.provider, message: "unused" },
+      }),
+      probeQuota: async () => {
+        probeCalls += 1;
+        if (!signedIn) {
+          return {
+            ok: false,
+            error: "codex account authentication required to read rate limits",
+          };
+        }
+        return {
+          ok: true,
+          quota: {
+            capturedAt: new Date(NOW + 500).toISOString(),
+            source: "cli_rpc",
+            windows: [
+              {
+                kind: "burst_5h",
+                remainingFraction: 0.91,
+                windowDurationMs: 5 * 60 * 60 * 1000,
+                resetsAt: new Date(NOW + 5 * 60 * 60 * 1000).toISOString(),
+              },
+            ],
+          },
+        };
+      },
+    };
+
+    // Case A: With refreshAccountFn configured -> self-heals and re-probes quota in one tick!
+    const gwHeal = await startGateway({
+      headraceHome: home1,
+      port: 0,
+      accounts: [acc1],
+      adapters: new AdapterRegistry([fakeProbeAdapter]),
+      nowMs: () => NOW + 500,
+      refreshAccountFn: async () => {
+        signedIn = true;
+        return { refreshed: true };
+      },
+    });
+    try {
+      const res = await fetch(`${gwHeal.url}/api/auth/probe`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { probed: number; refreshed: number };
+      expect(body.refreshed).toBe(1);
+      expect(body.probed).toBe(1);
+      expect(probeCalls).toBe(2);
+      expect(acc1.health).toBe("healthy");
+      expect(acc1.quota.windows.find((w) => w.kind === "burst_5h")?.remainingFraction).toBe(0.91);
+    } finally {
+      await gwHeal.close();
+    }
+
+    // Case B: Without refreshAccountFn -> transitions to auth_expired once and persists without repeat degradation
+    const home2 = makeTempHome("headrace-gw-probe-expire-");
+    const acc2 = createDemoPool(NOW)[0];
+    if (!acc2) throw new Error("Missing second demo account");
+    signedIn = false;
+    const gwExpire = await startGateway({
+      headraceHome: home2,
+      port: 0,
+      accounts: [acc2],
+      adapters: new AdapterRegistry([
+        {
+          ...fakeProbeAdapter,
+          supports: (a) => a.id === acc2.id,
+        },
+      ]),
+      nowMs: () => NOW + 1_000,
+    });
+    try {
+      const r1 = await fetch(`${gwExpire.url}/api/auth/probe`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      expect(r1.status).toBe(200);
+      const b1 = (await r1.json()) as { transitions: string[] };
+      expect(b1.transitions.some((t) => t.includes("-> auth_expired"))).toBe(true);
+      expect(acc2.health).toBe("auth_expired");
+      const scoreAfterFirst = acc2.reliabilityScore;
+
+      // Second probe on already-auth_expired account must NOT keep degrading reliabilityScore
+      const r2 = await fetch(`${gwExpire.url}/api/auth/probe`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      expect(r2.status).toBe(200);
+      expect(acc2.reliabilityScore).toBe(scoreAfterFirst);
+    } finally {
+      await gwExpire.close();
+    }
+    const persisted = new HeadraceStore(home2).loadAuthState();
+    expect(persisted?.accounts[acc2.id]?.health).toBe("auth_expired");
   });
 });

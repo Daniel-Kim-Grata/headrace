@@ -38,6 +38,7 @@ import {
   assertSafeRecordId,
   assertSafeWorkspaceId,
   buildHandoffCapsule,
+  classifyProviderError,
   composeGoal,
   computeAccountSpilloverUrgency,
   consolidateHiveMemory,
@@ -707,8 +708,13 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       } catch {
         // Ignore unreadable auth-state.
       }
-      const results: Array<{ accountId: string; ok: boolean; windows?: number; error?: string }> =
-        [];
+      const results: Array<{
+        accountId: string;
+        ok: boolean;
+        windows?: number;
+        authExpired?: boolean;
+        error?: string;
+      }> = [];
       const probedUpdates = new Map<
         string,
         { quota?: AccountRecord["quota"]; lastProbedAt: string }
@@ -731,7 +737,33 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
             });
             results.push({ accountId: account.id, ok: true, windows: probe.quota.windows.length });
           } else {
-            results.push({ accountId: account.id, ok: false, error: probe.error });
+            const isAuthExpired =
+              classifyProviderError({
+                accountId: account.id,
+                provider: account.provider,
+                message: probe.error,
+              }) === "auth_expired";
+            if (
+              isAuthExpired &&
+              account.health !== "disabled" &&
+              account.health !== "auth_expired"
+            ) {
+              authBroker.recordError(
+                account,
+                {
+                  accountId: account.id,
+                  provider: account.provider,
+                  message: probe.error,
+                },
+                Date.now(),
+              );
+            }
+            results.push({
+              accountId: account.id,
+              ok: false,
+              ...(isAuthExpired ? { authExpired: true } : {}),
+              error: probe.error,
+            });
           }
         } catch (err) {
           results.push({

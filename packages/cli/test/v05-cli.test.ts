@@ -401,6 +401,65 @@ if (cmd === "app-server") {
         afterProbeAlpha?.quota.windows.find((w) => w.kind === "weekly")?.remainingFraction,
       ).toBe(0.6);
 
+      // 2b. Real signed-out probe error marks auth_expired in auth-state.json ONLY (never in pool.json)
+      const signedOutHome = makeTempHome();
+      const signedOutStore = new HeadraceStore(signedOutHome);
+      expect(
+        (
+          await execCli([
+            "pool",
+            "add",
+            "--home",
+            signedOutHome,
+            "--id",
+            "codex-signedout",
+            "--provider",
+            "openai",
+            "--adapter",
+            "codex_cli",
+            "--models",
+            "gpt-5.3-codex",
+          ])
+        ).code,
+      ).toBe(0);
+      const fakeCodexSignedOutPath = path.join(binDir, "fake-codex-signedout.mjs");
+      fs.writeFileSync(
+        fakeCodexSignedOutPath,
+        `#!/usr/bin/env node
+import readline from "node:readline";
+if (process.argv[2] === "app-server") {
+  const rl = readline.createInterface({ input: process.stdin });
+  rl.on("line", (line) => {
+    let msg;
+    try { msg = JSON.parse(line); } catch { return; }
+    if (msg.id === 1) {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { userAgent: "fake-codex" } }) + "\\n");
+    } else if (msg.id === 2) {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 2, error: { code: -32000, message: "codex account authentication required to read rate limits" } }) + "\\n");
+      process.exit(0);
+    }
+  });
+}
+`,
+        { mode: 0o755 },
+      );
+      process.env.HEADRACE_CODEX_BIN = fakeCodexSignedOutPath;
+      const soProbeRes = await execCli(["pool", "probe", "--home", signedOutHome, "--json"]);
+      expect(soProbeRes.code).toBe(0);
+      const soProbeJson = JSON.parse(soProbeRes.out) as {
+        results: Array<{ accountId: string; ok: boolean; authExpired?: boolean }>;
+      };
+      expect(soProbeJson.results[0]).toMatchObject({
+        accountId: "codex-signedout",
+        ok: false,
+        authExpired: true,
+      });
+      expect(signedOutStore.loadAuthState()?.accounts["codex-signedout"]?.health).toBe(
+        "auth_expired",
+      );
+      expect(signedOutStore.loadPool()[0]?.health).toBe("healthy");
+      process.env.HEADRACE_CODEX_BIN = fakeCodexPath;
+
       // 3. `auth login` fallback when pool.json is absent during persistLoginToPool MUST save the
       // in-memory pool (never empty `[]`) with recovered health + probed quota!
       const loginHome = makeTempHome();
