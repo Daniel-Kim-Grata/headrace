@@ -301,6 +301,65 @@ describe("Isolated-vault Codex, Claude, and Gemini CLI adapters", () => {
       'Here is an example error:\n```json\n{\n  "error": {\n    "message": "Not logged in"\n  }\n}\n```\nDone.';
     expect(parseGeminiJsonOutput(fencedProse, "gemini-2.5-pro")).toEqual({});
 
+    // CommonMark tilde fences (`~~~`) and 4-backtick nested fences must ALSO be ignored
+    const tildeFencedProse =
+      'Example:\n~~~json\n{\n  "error": {\n    "message": "Not logged in"\n  }\n}\n~~~\nDone.';
+    expect(parseGeminiJsonOutput(tildeFencedProse, "gemini-2.5-pro")).toEqual({});
+    const nestedFenceProse = [
+      "How to document the error:",
+      "````markdown",
+      "```json",
+      "{",
+      '  "error": {',
+      '    "message": "Not logged in"',
+      "  }",
+      "}",
+      "```",
+      "````",
+      "Done.",
+    ].join("\n");
+    expect(parseGeminiJsonOutput(nestedFenceProse, "gemini-2.5-pro")).toEqual({});
+
+    // Single-line inline triple-backtick span in leading log MUST NOT latch openFence
+    const inlineBacktickLog =
+      '```gemini``` warning: using fallback config\n{"session_id":"s-bt","error":{"type":"AuthError","message":"Please set an Auth method"}}';
+    expect(parseGeminiJsonOutput(inlineBacktickLog, "gemini-2.5-pro").errorText).toBe(
+      "Please set an Auth method",
+    );
+
+    // Trailing null/empty primary or stats keys MUST NOT shadow earlier real error/response/stats
+    const trailingNullErr = [
+      JSON.stringify({
+        session_id: "s-null-1",
+        error: { type: "AuthError", message: "Please set an Auth method" },
+      }),
+      JSON.stringify({ event: "complete", error: null, response: null }),
+    ].join("\n");
+    expect(parseGeminiJsonOutput(trailingNullErr, "gemini-2.5-pro").errorText).toBe(
+      "Please set an Auth method",
+    );
+    const trailingEmptyResp = [
+      JSON.stringify({ response: "Real assistant answer" }),
+      JSON.stringify({ event: "complete", response: "", error: null }),
+    ].join("\n");
+    expect(parseGeminiJsonOutput(trailingEmptyResp, "gemini-2.5-pro").content).toBe(
+      "Real assistant answer",
+    );
+    const trailingNullStats = [
+      JSON.stringify({
+        stats: { models: { "gemini-2.5-pro": { tokens: { prompt: 21, candidates: 9 } } } },
+      }),
+      JSON.stringify({ event: "done", stats: null }),
+    ].join("\n");
+    expect(parseGeminiJsonOutput(trailingNullStats, "gemini-2.5-pro")).toEqual({
+      promptTokens: 21,
+      completionTokens: 9,
+    });
+
+    // Cumulative 8 MiB fallback byte cap prevents worst-case synchronous JSON.parse blowups
+    const giantFakeBraces = `${Array.from({ length: 16 }, () => `{\n${"x".repeat(600_000)}\n}`).join("\n")}\n`;
+    expect(parseGeminiJsonOutput(giantFakeBraces, "gemini-2.5-pro")).toEqual({});
+
     // CRLF line endings + malformed stats.models shapes (null, array, negative, prototype keys)
     const crlfOutput =
       '[info] {boot}\r\n{\r\n  "response": "crlf ok",\r\n  "stats": {\r\n    "models": {\r\n      "gemini-2.5-pro": { "tokens": { "prompt": 11, "candidates": 7 } }\r\n    }\r\n  }\r\n}\r\n';

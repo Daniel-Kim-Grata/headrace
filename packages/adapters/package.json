@@ -1,6 +1,6 @@
 {
   "name": "@headrace/adapters",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "Isolated-vault CLI and HTTP provider adapters for Codex, Claude Code, Gemini, OpenAI-compatible APIs, local runtimes, and deterministic mock pools.",
   "license": "Apache-2.0",
   "author": "Daniel Kim",
@@ -26,7 +26,7 @@
     }
   },
   "dependencies": {
-    "@headrace/core": "0.5.1"
+    "@headrace/core": "0.6.0"
   },
   "files": ["dist", "LICENSE", "NOTICE"]
 }

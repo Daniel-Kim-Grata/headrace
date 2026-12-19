@@ -3,6 +3,7 @@ export * from "./types.js";
 export * from "./hiveTypes.js";
 export * from "./trajectory.js";
 export * from "./benchmarks.js";
+export * from "./quotaReservation.js";
 export * from "./router.js";
 export * from "./ledger.js";
 export * from "./authBroker.js";

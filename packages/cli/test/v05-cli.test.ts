@@ -459,7 +459,7 @@ if (process.argv[2] === "app-server") {
       );
       expect(signedOutStore.loadPool()[0]?.health).toBe("healthy");
 
-      // Disabled account in pool.json must NEVER be mutated to auth_expired in auth-state.json on probe,
+      // Disabled account in pool.json must NEVER be probed (no CLI spawn) or mutated in auth-state.json,
       // and already-auth_expired accounts must preserve their existing stateUpdatedAtMs on repeat probes
       const signedOutTsBefore =
         signedOutStore.loadAuthState()?.accounts["codex-signedout"]?.stateUpdatedAtMs;
@@ -471,6 +471,10 @@ if (process.argv[2] === "app-server") {
       signedOutStore.savePool(disPool);
       const soProbeRes2 = await execCli(["pool", "probe", "--home", signedOutHome, "--json"]);
       expect(soProbeRes2.code).toBe(0);
+      const soProbe2Json = JSON.parse(soProbeRes2.out) as {
+        results: Array<{ accountId: string }>;
+      };
+      expect(soProbe2Json.results.some((r) => r.accountId === "codex-disabled")).toBe(false);
       expect(signedOutStore.loadAuthState()?.accounts["codex-disabled"]?.health).toBeUndefined();
       expect(signedOutStore.loadAuthState()?.accounts["codex-signedout"]?.stateUpdatedAtMs).toBe(
         signedOutTsBefore,
@@ -629,5 +633,150 @@ if (process.argv[2] === "app-server") {
         process.env.HEADRACE_TEST_CONSOLIDATE_KEY = prevTestKey;
       }
     }
+  });
+
+  it("supports doctor headroom telemetry, savings --audit, and eval blind CLI workflows", async () => {
+    const home = makeTempHome();
+    expect((await execCli(["pool", "demo", "--home", home, "--json"])).code).toBe(0);
+
+    // 1. doctor --json includes live host headroom telemetry
+    const docRes = await execCli(["doctor", "--home", home, "--json"]);
+    expect(docRes.code).toBe(0);
+    const docJson = JSON.parse(docRes.out) as {
+      headroom?: { cpuCount: number; totalMemMb: number; memoryFreePercent: number };
+    };
+    expect(docJson.headroom?.cpuCount).toBeGreaterThanOrEqual(1);
+    expect(docJson.headroom?.totalMemMb).toBeGreaterThan(0);
+
+    // 2. savings --audit passes on clean ledger and fails closed on tampered ledger
+    const store = new HeadraceStore(home);
+    const pool = store.loadPool();
+    const sub = pool.find((a) => a.billingKind === "subscription");
+    if (!sub) throw new Error("Missing subscription demo account");
+    store.appendLedgerEntry({
+      timestamp: "2026-12-18T18:00:00.000Z",
+      accountId: sub.id,
+      accountLabel: sub.label,
+      provider: sub.provider,
+      billingKind: sub.billingKind,
+      modelId: sub.models[0] ?? "gpt-5.3-codex",
+      taskClass: "backend_implementation",
+      promptTokens: 400,
+      completionTokens: 100,
+      totalTokens: 500,
+      spilloverUrgency: 0.8,
+      paceRatio: 1.5,
+      rescuedSpillover: true,
+      estimatedAvoidedPaygUsd: 0.005,
+    });
+    const auditOk = await execCli(["savings", "--audit", "--home", home, "--json"]);
+    expect(auditOk.code).toBe(0);
+    expect(JSON.parse(auditOk.out).valid).toBe(true);
+
+    // Append a tampered entry with mismatched token sum -> audit fails with exit 1
+    store.appendLedgerEntry({
+      timestamp: "2026-12-18T18:01:00.000Z",
+      accountId: sub.id,
+      accountLabel: sub.label,
+      provider: sub.provider,
+      billingKind: sub.billingKind,
+      modelId: sub.models[0] ?? "gpt-5.3-codex",
+      taskClass: "backend_implementation",
+      promptTokens: 400,
+      completionTokens: 100,
+      totalTokens: 9999,
+      spilloverUrgency: 0.8,
+      paceRatio: 1.5,
+      rescuedSpillover: true,
+      estimatedAvoidedPaygUsd: 0.005,
+    });
+    const auditBad = await execCli(["savings", "--audit", "--home", home, "--json"]);
+    expect(auditBad.code).toBe(1);
+    expect(JSON.parse(auditBad.out).valid).toBe(false);
+
+    // 3. eval blind generates stripped blind packet and grades verdicts strictly
+    const fixturesPath = path.join(home, "fixtures.json");
+    const verdictsPassPath = path.join(home, "verdicts-pass.json");
+    const verdictsFailPath = path.join(home, "verdicts-fail.json");
+    fs.writeFileSync(
+      fixturesPath,
+      JSON.stringify({
+        taskPrompt: "Check product facts strictly.",
+        cases: [
+          {
+            id: "bug-1",
+            groundTruth: "defect",
+            originalFilename: "secret_bug_screen.png",
+            productFacts: "Totals must equal subtotal + tax.",
+            artifactContent: "Subtotal $10, Tax $1, Total $15.",
+          },
+          {
+            id: "clean-1",
+            groundTruth: "clean_control",
+            originalFilename: "secret_clean_screen.png",
+            productFacts: "Totals must equal subtotal + tax.",
+            artifactContent: "Subtotal $10, Tax $1, Total $11.",
+          },
+        ],
+      }),
+    );
+
+    const pktRes = await execCli([
+      "eval",
+      "blind",
+      "--fixtures",
+      fixturesPath,
+      "--seed",
+      "cli-seed-1",
+      "--json",
+    ]);
+    expect(pktRes.code).toBe(0);
+    const pkt = JSON.parse(pktRes.out) as {
+      blindItems: Array<{ blindId: string }>;
+      answerKey: Record<string, { groundTruth: "defect" | "clean_control" }>;
+    };
+    expect(pkt.blindItems).toHaveLength(2);
+    expect(JSON.stringify(pkt.blindItems)).not.toContain("secret_bug_screen.png");
+
+    fs.writeFileSync(
+      verdictsPassPath,
+      JSON.stringify(
+        pkt.blindItems.map((i) => ({
+          blindId: i.blindId,
+          predicted: pkt.answerKey[i.blindId]?.groundTruth,
+        })),
+      ),
+    );
+    const gradePass = await execCli([
+      "eval",
+      "blind",
+      "--fixtures",
+      fixturesPath,
+      "--seed",
+      "cli-seed-1",
+      "--verdicts",
+      verdictsPassPath,
+      "--json",
+    ]);
+    expect(gradePass.code).toBe(0);
+    expect(JSON.parse(gradePass.out).passedGate).toBe(true);
+
+    fs.writeFileSync(
+      verdictsFailPath,
+      JSON.stringify(pkt.blindItems.map((i) => ({ blindId: i.blindId, predicted: "defect" }))),
+    );
+    const gradeFail = await execCli([
+      "eval",
+      "blind",
+      "--fixtures",
+      fixturesPath,
+      "--seed",
+      "cli-seed-1",
+      "--verdicts",
+      verdictsFailPath,
+      "--json",
+    ]);
+    expect(gradeFail.code).toBe(1);
+    expect(JSON.parse(gradeFail.out).passedGate).toBe(false);
   });
 });

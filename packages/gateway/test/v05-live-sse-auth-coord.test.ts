@@ -765,4 +765,153 @@ describe("@headrace/gateway v0.5.0 persistent auth, trajectories, proactive prob
       await gwDefer.close();
     }
   });
+
+  it("reserves fractional burst quota synchronously during concurrent completions, exposes /api/routing/reservations, and skips probeQuota while auth_refreshing", async () => {
+    const home = makeTempHome("headrace-gw-v06-reservations-");
+    const pool = createDemoPool(NOW);
+    const accA = pool[0];
+    const accB = pool[1];
+    if (!accA || !accB) throw new Error("Missing demo accounts");
+    const model = "gpt-5.3-codex";
+    accA.models = [model];
+    accB.models = [model];
+    accA.maxConcurrency = 4;
+    accB.maxConcurrency = 4;
+    accA.minPacingMs = 0;
+    accB.minPacingMs = 0;
+    accA.quota = {
+      capturedAt: new Date(NOW).toISOString(),
+      source: "cli_rpc",
+      windows: [
+        {
+          kind: "burst_5h",
+          remainingFraction: 0.09,
+          windowDurationMs: 5 * 3_600_000,
+          resetsAt: new Date(NOW + 2 * 3_600_000).toISOString(),
+        },
+        {
+          kind: "weekly",
+          remainingFraction: 0.9,
+          windowDurationMs: 7 * 86_400_000,
+          resetsAt: new Date(NOW + 12 * 3_600_000).toISOString(),
+        },
+      ],
+    };
+    accB.quota = {
+      capturedAt: new Date(NOW).toISOString(),
+      source: "cli_rpc",
+      windows: [
+        {
+          kind: "burst_5h",
+          remainingFraction: 0.7,
+          windowDurationMs: 5 * 3_600_000,
+          resetsAt: new Date(NOW + 4 * 3_600_000).toISOString(),
+        },
+        {
+          kind: "weekly",
+          remainingFraction: 0.5,
+          windowDurationMs: 7 * 86_400_000,
+          resetsAt: new Date(NOW + 4 * 86_400_000).toISOString(),
+        },
+      ],
+    };
+
+    let releaseFirst!: () => void;
+    const firstEntered = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let finishFirst!: () => void;
+    const firstHold = new Promise<void>((resolve) => {
+      finishFirst = resolve;
+    });
+    const probeCalledIds: string[] = [];
+
+    const gatedAdapter: ProviderAdapter = {
+      name: "gated-v06",
+      supports: () => true,
+      complete: async (account, req) => {
+        if (account.id === accA.id) {
+          releaseFirst();
+          await firstHold;
+        }
+        return {
+          ok: true,
+          response: {
+            id: `chatcmpl_${account.id}`,
+            model: req.model,
+            content: `handled by ${account.id}`,
+            finishReason: "stop",
+            usage: { promptTokens: 20, completionTokens: 10, totalTokens: 30 },
+          },
+        };
+      },
+      probeQuota: async (account) => {
+        probeCalledIds.push(account.id);
+        return { ok: true, quota: account.quota };
+      },
+    };
+
+    const gw = await startGateway({
+      host: "127.0.0.1",
+      port: 0,
+      headraceHome: home,
+      accounts: [accA, accB],
+      adapters: new AdapterRegistry([gatedAdapter]),
+      nowMs: () => NOW,
+    });
+
+    try {
+      const req1Promise = fetch(`${gw.url}/v1/chat/completions`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-headrace-preset": "drain_first",
+          "x-headrace-weight": "medium",
+        },
+        body: JSON.stringify({ model, messages: [{ role: "user", content: "turn 1" }] }),
+      });
+
+      await firstEntered;
+
+      // While req1 is in flight on accA, /api/routing/reservations reports activeCount=1
+      const resSnap = (await (await fetch(`${gw.url}/api/routing/reservations`)).json()) as {
+        activeCount: number;
+        reservations: Record<string, { activeCount: number }>;
+      };
+      expect(resSnap.activeCount).toBe(1);
+      expect(resSnap.reservations[accA.id]?.activeCount).toBe(1);
+
+      // Concurrent req2 sees accA's 9% - 8% = 1% <= 2% hard floor and routes cleanly to accB!
+      const req2 = await fetch(`${gw.url}/v1/chat/completions`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-headrace-preset": "drain_first",
+          "x-headrace-weight": "medium",
+        },
+        body: JSON.stringify({ model, messages: [{ role: "user", content: "turn 2" }] }),
+      });
+      expect(req2.status).toBe(200);
+      expect(req2.headers.get("x-headrace-account")).toBe(accB.id);
+
+      finishFirst();
+      const req1 = await req1Promise;
+      expect(req1.status).toBe(200);
+      expect(req1.headers.get("x-headrace-account")).toBe(accA.id);
+
+      // Reservations cleared cleanly after both completions finish
+      const afterSnap = (await (await fetch(`${gw.url}/api/routing/reservations`)).json()) as {
+        activeCount: number;
+      };
+      expect(afterSnap.activeCount).toBe(0);
+
+      // probePoolNow() skips probeQuota for accounts currently in auth_refreshing
+      accA.health = "auth_refreshing";
+      const probeRes = await gw.probePoolNow();
+      expect(probeRes.probed).toBe(1);
+      expect(probeCalledIds).toEqual([accB.id]);
+    } finally {
+      await gw.close();
+    }
+  });
 });

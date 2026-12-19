@@ -35,6 +35,7 @@ import {
   type HiveWorkspaceSummary,
   type HostCapabilities,
   type ModelFamily,
+  QuotaReservationBook,
   type QuotaSnapshot,
   QuotaTrajectoryTracker,
   type RadarReport,
@@ -175,6 +176,7 @@ export interface RunningGateway {
   hiveStore: HiveMemoryStore;
   coordStore: HiveCoordinationStore;
   trajectoryTracker: QuotaTrajectoryTracker;
+  quotaReservations: QuotaReservationBook;
   persistAuthStateNow(): Promise<void>;
   probePoolNow(): Promise<{ probed: number; refreshed: number; transitions: string[] }>;
   close(): Promise<void>;
@@ -682,6 +684,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
   const hiveStore = new HiveMemoryStore(store);
   const coordStore = new HiveCoordinationStore(store);
   const trajectoryTracker = new QuotaTrajectoryTracker();
+  const quotaReservations = new QuotaReservationBook();
   const nowFn = options.nowMs ?? (() => Date.now());
   const authBroker = options.authBroker ?? new AuthBroker({ lockDir: store.locksDir });
   const adapters =
@@ -807,6 +810,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         }
 
         if (account.billingKind === "api_payg" || account.billingKind === "local_free") continue;
+        if (account.health === "auth_refreshing" || isDisabledHealth(account.health)) continue;
         try {
           const quotaRes = await adapters.probeQuota(account, 8_000);
           if (quotaRes.ok) {
@@ -1102,6 +1106,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       return { ok: false, error: `Account '${accountId}' is at concurrency capacity.` };
     }
     account.activeTasks += 1;
+    const consolidationRes = quotaReservations.reserveForTaskWeight(
+      account.id,
+      "light",
+      120_000,
+      nowFn(),
+    );
     try {
       await pacer.waitForSlot(account, signal);
       if (UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, nowFn()))) {
@@ -1133,6 +1143,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     } finally {
+      quotaReservations.release(consolidationRes.id);
       account.activeTasks = Math.max(0, account.activeTasks - 1);
     }
   };
@@ -1281,6 +1292,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             customBenchmarkPriors: customModels.benchmarkPriors,
             trajectories: trajectoryTracker.forecastPool(accounts, tickNow),
             providerHealthMultipliers: authBroker.getProviderHealthMultipliers(tickNow),
+            quotaReservations,
           },
         );
 
@@ -1293,9 +1305,15 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         const account = accounts.find((a) => a.id === selected.accountId);
         if (!account) break;
 
-        // Reserve concurrency slot synchronously BEFORE awaiting RequestPacer
-        // so concurrent bursts can never bypass maxConcurrency.
+        // Reserve concurrency slot and estimated fractional quota synchronously BEFORE awaiting
+        // RequestPacer so concurrent bursts never bypass maxConcurrency or thundering-herd a near-empty burst window.
         account.activeTasks += 1;
+        const quotaRes = quotaReservations.reserveForTaskWeight(
+          account.id,
+          weight,
+          120_000,
+          tickNow,
+        );
         let result: AdapterExecutionResult | null = null;
         let skippedAfterWake = false;
         let sseCommitted = false;
@@ -1440,6 +1458,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             }
           }
         } finally {
+          quotaReservations.release(quotaRes.id);
           account.activeTasks = Math.max(0, account.activeTasks - 1);
         }
 
@@ -1834,6 +1853,15 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         return;
       }
 
+      if (method === "GET" && url.pathname === "/api/routing/reservations") {
+        sendJson(res, 200, {
+          capturedAt: new Date(nowMs).toISOString(),
+          activeCount: quotaReservations.activeCount(undefined, nowMs),
+          reservations: quotaReservations.snapshot(nowMs),
+        });
+        return;
+      }
+
       if (method === "GET" && url.pathname === "/api/hive/status") {
         sendJson(res, 200, summarizeHiveStatus(nowMs));
         return;
@@ -2038,6 +2066,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           customBenchmarkPriors: customModels.benchmarkPriors,
           trajectories: trajectoryTracker.forecastPool(accounts, nowMs),
           providerHealthMultipliers: authBroker.getProviderHealthMultipliers(nowMs),
+          quotaReservations,
         });
         sendJson(res, 200, decision);
         return;
@@ -2084,6 +2113,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           customBenchmarkPriors: customModels.benchmarkPriors,
           trajectories: trajectoryTracker.forecastPool(accounts, nowMs),
           providerHealthMultipliers: authBroker.getProviderHealthMultipliers(nowMs),
+          quotaReservations,
         });
         sendJson(res, 200, projectSafeComposedPlan(plan));
         return;
@@ -3374,6 +3404,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     hiveStore,
     coordStore,
     trajectoryTracker,
+    quotaReservations,
     persistAuthStateNow,
     probePoolNow,
     async close() {

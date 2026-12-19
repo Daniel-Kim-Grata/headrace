@@ -1,4 +1,5 @@
 import { computeEvalScore, lookupModelSpec } from "./benchmarks.js";
+import type { QuotaReservationBook } from "./quotaReservation.js";
 import type {
   AccountHealthState,
   AccountRecord,
@@ -72,6 +73,8 @@ export interface RouterOptions {
   trajectories?: Record<string, AccountTrajectoryForecast>;
   /** Provider-wide outage health multipliers in [0.1, 1.0]. */
   providerHealthMultipliers?: Partial<Record<ProviderKind, number>>;
+  /** Optional in-flight pre-dispatch quota reservations deducted from effective remaining headroom. */
+  quotaReservations?: QuotaReservationBook;
   /** Minimum headroom fraction before session stickiness yields. */
   stickyBurstFloor?: number;
 }
@@ -231,6 +234,7 @@ export function computeAccountSpilloverUrgency(
   account: AccountRecord,
   nowMs = Date.now(),
   accountForecast?: AccountTrajectoryForecast,
+  quotaReservations?: QuotaReservationBook,
 ): { score: number; metrics: WindowUrgencyMetric[] } {
   if (account.billingKind === "api_payg") {
     return { score: 0, metrics: [] };
@@ -239,7 +243,10 @@ export function computeAccountSpilloverUrgency(
     return { score: 0.2, metrics: [] };
   }
 
-  const metrics = account.quota.windows.map((w) =>
+  const effectiveAccount = quotaReservations
+    ? quotaReservations.applyToAccount(account, nowMs)
+    : account;
+  const metrics = effectiveAccount.quota.windows.map((w) =>
     computeWindowUrgency(w, nowMs, accountForecast?.windows[w.kind]),
   );
   if (metrics.length === 0) {
@@ -282,7 +289,8 @@ export function computeBurstHeadroomScore(
   weight: TaskWeight = "medium",
   nowMs = Date.now(),
   accountForecast?: AccountTrajectoryForecast,
-): { score: number; exhausted: boolean; burstRemaining: number } {
+  quotaReservations?: QuotaReservationBook,
+): { score: number; exhausted: boolean; burstRemaining: number; reservedOnTightest?: number } {
   const needed = Object.hasOwn(TASK_WEIGHT_BURST_NEED, weight)
     ? TASK_WEIGHT_BURST_NEED[weight]
     : undefined;
@@ -291,21 +299,37 @@ export function computeBurstHeadroomScore(
   }
 
   let minWindow = 1;
+  let reservedOnTightest = 0;
   for (const w of account.quota.windows) {
     const resetMs = Date.parse(w.resetsAt);
-    const remaining =
-      Number.isFinite(resetMs) && resetMs <= nowMs
-        ? 1
-        : Number.isFinite(w.remainingFraction)
-          ? clamp(w.remainingFraction, 0, 1)
-          : 0;
+    const rolledOver = Number.isFinite(resetMs) && resetMs <= nowMs;
+    const baseRemaining = rolledOver
+      ? 1
+      : Number.isFinite(w.remainingFraction)
+        ? clamp(w.remainingFraction, 0, 1)
+        : 0;
+    const reserved = quotaReservations
+      ? quotaReservations.getReservedFraction(
+          account.id,
+          w.kind,
+          nowMs,
+          rolledOver ? resetMs : undefined,
+        )
+      : 0;
+    const remaining = clamp(baseRemaining - reserved, 0, 1);
     if (remaining < minWindow) {
       minWindow = remaining;
+      reservedOnTightest = reserved;
     }
   }
 
   if (minWindow <= BURST_HARD_FLOOR) {
-    return { score: 0, exhausted: true, burstRemaining: minWindow };
+    return {
+      score: 0,
+      exhausted: true,
+      burstRemaining: minWindow,
+      ...(reservedOnTightest > 0 ? { reservedOnTightest } : {}),
+    };
   }
 
   const ratio = minWindow / (needed * 2.5);
@@ -459,13 +483,23 @@ export function routeTask(
     }
 
     const accountForecast = options.trajectories?.[account.id];
-    const headroom = computeBurstHeadroomScore(account, weight, nowMs, accountForecast);
+    const headroom = computeBurstHeadroomScore(
+      account,
+      weight,
+      nowMs,
+      accountForecast,
+      options.quotaReservations,
+    );
     if (headroom.exhausted) {
+      const resNote =
+        headroom.reservedOnTightest && headroom.reservedOnTightest > 0
+          ? `, including ${(headroom.reservedOnTightest * 100).toFixed(1)}% reserved in-flight`
+          : "";
       disqualified.push({
         accountId: account.id,
         accountLabel: account.label,
         reasonCode: "burst_exhausted",
-        detail: `Quota floor breached (remaining ${(headroom.burstRemaining * 100).toFixed(1)}%).`,
+        detail: `Quota floor breached (remaining ${(headroom.burstRemaining * 100).toFixed(1)}%${resNote}).`,
       });
       continue;
     }
@@ -490,7 +524,12 @@ export function routeTask(
       continue;
     }
 
-    const spillover = computeAccountSpilloverUrgency(account, nowMs, accountForecast);
+    const spillover = computeAccountSpilloverUrgency(
+      account,
+      nowMs,
+      accountForecast,
+      options.quotaReservations,
+    );
     const providerMult = options.providerHealthMultipliers?.[account.provider] ?? 1;
     const baseHealth =
       (healthState === "degraded" ? 0.6 : 1) *

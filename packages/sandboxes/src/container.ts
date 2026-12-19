@@ -10,6 +10,7 @@ import {
   type VerificationVerdict,
   writeEvidencePack,
 } from "./evidencePack.js";
+import { type HostHeadroomPolicy, withHostHeadroomGate } from "./headroomGate.js";
 import { resolveSandboxTimeoutMs } from "./timeouts.js";
 
 export interface ContainerBrokerMount {
@@ -37,6 +38,8 @@ export interface ContainerRunOptions {
   timeoutSec?: number;
   memoryLimitMb?: number;
   cpuLimitCores?: number;
+  /** Optional host headroom admission policy & cross-process heavy-job lock. */
+  headroomGate?: HostHeadroomPolicy;
   signal?: AbortSignal;
 }
 
@@ -400,6 +403,21 @@ export async function probeContainerDaemonLimits(
 export async function runContainerVerification(
   options: ContainerRunOptions,
 ): Promise<SandboxExecutionResult> {
+  // Validate timeout before acquiring headroom locks so bad arguments fail consistently.
+  resolveSandboxTimeoutMs(options.timeoutSec, 600);
+  if (options.headroomGate) {
+    return withHostHeadroomGate(
+      { targetPath: options.checkoutDir, ...options.headroomGate },
+      (ctx) => runContainerVerificationInner(options, ctx.envOverlay),
+    );
+  }
+  return runContainerVerificationInner(options, {});
+}
+
+async function runContainerVerificationInner(
+  options: ContainerRunOptions,
+  envOverlay: Record<string, string>,
+): Promise<SandboxExecutionResult> {
   const binary = options.runtimeBinary ?? "docker";
   const timeoutMs = resolveSandboxTimeoutMs(options.timeoutSec, 600);
   const containerName = `headrace-t1-${randomUUID()}`;
@@ -409,6 +427,7 @@ export async function runContainerVerification(
     HOME: process.env.HOME ?? os.homedir(),
     TMPDIR: process.env.TMPDIR ?? os.tmpdir(),
     ...(process.env.DOCKER_HOST ? { DOCKER_HOST: process.env.DOCKER_HOST } : {}),
+    ...envOverlay,
   };
 
   const startedAt = Date.now();

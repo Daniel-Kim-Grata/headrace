@@ -12,6 +12,7 @@ import {
   probeContainerDaemonLimits,
 } from "./container.js";
 import { type VerificationVerdict, writeEvidencePack } from "./evidencePack.js";
+import { type HostHeadroomPolicy, withHostHeadroomGate } from "./headroomGate.js";
 import { resolveSandboxTimeoutMs } from "./timeouts.js";
 
 export type MicroVmRuntime = "gvisor" | "tart" | "firecracker";
@@ -36,6 +37,8 @@ export interface MicroVmRunOptions {
   timeoutSec?: number;
   memoryLimitMb?: number;
   cpuLimitCores?: number;
+  /** Optional host headroom admission policy & cross-process heavy-job lock. */
+  headroomGate?: HostHeadroomPolicy;
   signal?: AbortSignal;
 }
 
@@ -248,6 +251,20 @@ export async function runMicroVmVerification(
   options: MicroVmRunOptions,
 ): Promise<SandboxExecutionResult> {
   // Validate before any work so a bad timeout throws consistently across all runners.
+  resolveSandboxTimeoutMs(options.timeoutSec, 900);
+  if (options.headroomGate) {
+    return withHostHeadroomGate(
+      { targetPath: options.checkoutDir, ...options.headroomGate },
+      (ctx) => runMicroVmVerificationInner(options, ctx.envOverlay),
+    );
+  }
+  return runMicroVmVerificationInner(options, {});
+}
+
+async function runMicroVmVerificationInner(
+  options: MicroVmRunOptions,
+  envOverlay: Record<string, string>,
+): Promise<SandboxExecutionResult> {
   const timeoutMs900 = resolveSandboxTimeoutMs(options.timeoutSec, 900);
   const instanceName = `headrace-vm-${randomUUID().slice(0, 12)}`;
   let compiled = buildMicroVmArgs(options, instanceName);
@@ -256,6 +273,7 @@ export async function runMicroVmVerification(
     HOME: process.env.HOME ?? os.homedir(),
     TMPDIR: process.env.TMPDIR ?? os.tmpdir(),
     ...(process.env.DOCKER_HOST ? { DOCKER_HOST: process.env.DOCKER_HOST } : {}),
+    ...envOverlay,
   };
 
   const startedAt = Date.now();

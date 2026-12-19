@@ -4,6 +4,7 @@ import path from "node:path";
 import { spawnCliProcess } from "@headrace/adapters";
 import type { SandboxExecutionResult } from "./container.js";
 import { type VerificationVerdict, writeEvidencePack } from "./evidencePack.js";
+import { type HostHeadroomPolicy, withHostHeadroomGate } from "./headroomGate.js";
 import { resolveSandboxTimeoutMs } from "./timeouts.js";
 
 const VALID_PLAYWRIGHT_PROJECTS = new Set(["chromium", "firefox", "webkit"]);
@@ -689,6 +690,8 @@ export interface RunPlaywrightQaOptions {
   commitSha?: string;
   headraceHome?: string;
   timeoutSec?: number;
+  /** Optional host headroom admission policy & cross-process heavy-job lock. */
+  headroomGate?: HostHeadroomPolicy;
   signal?: AbortSignal;
 }
 
@@ -701,6 +704,20 @@ export async function runPlaywrightQa(
   options: RunPlaywrightQaOptions,
 ): Promise<SandboxExecutionResult> {
   // Validate before any work so a bad timeout throws consistently across all runners.
+  resolveSandboxTimeoutMs(options.timeoutSec, 300);
+  if (options.headroomGate) {
+    return withHostHeadroomGate(
+      { targetPath: options.cwd ?? os.tmpdir(), ...options.headroomGate },
+      (ctx) => runPlaywrightQaInner(options, ctx.envOverlay),
+    );
+  }
+  return runPlaywrightQaInner(options, {});
+}
+
+async function runPlaywrightQaInner(
+  options: RunPlaywrightQaOptions,
+  envOverlay: Record<string, string>,
+): Promise<SandboxExecutionResult> {
   const timeoutMs300 = resolveSandboxTimeoutMs(options.timeoutSec, 300);
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-t3-playwright-"));
   const tempHome = path.join(tmpRoot, "home");
@@ -732,7 +749,7 @@ export async function runPlaywrightQa(
         binary,
         args,
         cwd: options.cwd ? path.resolve(options.cwd) : undefined,
-        env: buildIsolatedQaEnv(tempHome, plan.env),
+        env: buildIsolatedQaEnv(tempHome, { ...plan.env, ...envOverlay }),
         timeoutMs: timeoutMs300,
         signal: options.signal,
       });
@@ -783,6 +800,8 @@ export interface RunMobileQaOptions {
   commitSha?: string;
   headraceHome?: string;
   timeoutSec?: number;
+  /** Optional host headroom admission policy & cross-process heavy-job lock. */
+  headroomGate?: HostHeadroomPolicy;
   signal?: AbortSignal;
 }
 
@@ -793,6 +812,20 @@ export interface RunMobileQaOptions {
  */
 export async function runMobileQa(options: RunMobileQaOptions): Promise<SandboxExecutionResult> {
   // Validate before any work so a bad timeout throws consistently across all runners.
+  resolveSandboxTimeoutMs(options.timeoutSec, 600);
+  if (options.headroomGate) {
+    return withHostHeadroomGate(
+      { targetPath: path.dirname(path.resolve(options.flowPath)), ...options.headroomGate },
+      (ctx) => runMobileQaInner(options, ctx.envOverlay),
+    );
+  }
+  return runMobileQaInner(options, {});
+}
+
+async function runMobileQaInner(
+  options: RunMobileQaOptions,
+  envOverlay: Record<string, string>,
+): Promise<SandboxExecutionResult> {
   const timeoutMs600 = resolveSandboxTimeoutMs(options.timeoutSec, 600);
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-t4-mobile-"));
   const tempHome = path.join(tmpRoot, "home");
@@ -820,7 +853,7 @@ export async function runMobileQa(options: RunMobileQaOptions): Promise<SandboxE
       const proc = await spawnCliProcess({
         binary,
         args,
-        env: buildIsolatedQaEnv(tempHome, plan.env),
+        env: buildIsolatedQaEnv(tempHome, { ...plan.env, ...envOverlay }),
         timeoutMs: timeoutMs600,
         signal: options.signal,
       });
@@ -874,6 +907,8 @@ export interface RunCreativeSensoryOptions {
   commitSha?: string;
   headraceHome?: string;
   timeoutSec?: number;
+  /** Optional host headroom admission policy & cross-process heavy-job lock. */
+  headroomGate?: HostHeadroomPolicy;
   signal?: AbortSignal;
 }
 
@@ -885,13 +920,31 @@ export interface RunCreativeSensoryOptions {
 export async function runCreativeSensoryCheck(
   options: RunCreativeSensoryOptions,
 ): Promise<SandboxExecutionResult> {
-  // Validate before any work so a bad timeout throws consistently across all runners.
-  const timeoutMs180 = resolveSandboxTimeoutMs(options.timeoutSec, 180);
+  // Validate timeout and local media file before acquiring headroom locks so bad inputs fail fast.
+  resolveSandboxTimeoutMs(options.timeoutSec, 180);
   const resolvedInput = assertLocalMediaFilePath(options.inputVideoPath, "inputVideoPath");
   const inputStat = fs.lstatSync(resolvedInput);
   if (inputStat.isSymbolicLink() || !inputStat.isFile()) {
     throw new Error(`Creative input must be a regular non-symlink file: ${resolvedInput}`);
   }
+  if (options.headroomGate) {
+    return withHostHeadroomGate(
+      {
+        targetPath: path.dirname(resolvedInput),
+        ...options.headroomGate,
+      },
+      (ctx) => runCreativeSensoryCheckInner(options, resolvedInput, ctx.envOverlay),
+    );
+  }
+  return runCreativeSensoryCheckInner(options, resolvedInput, {});
+}
+
+async function runCreativeSensoryCheckInner(
+  options: RunCreativeSensoryOptions,
+  resolvedInput: string,
+  envOverlay: Record<string, string>,
+): Promise<SandboxExecutionResult> {
+  const timeoutMs180 = resolveSandboxTimeoutMs(options.timeoutSec, 180);
 
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-t5-creative-"));
   const tempHome = path.join(tmpRoot, "home");
@@ -918,7 +971,7 @@ export async function runCreativeSensoryCheck(
       const proc = await spawnCliProcess({
         binary,
         args,
-        env: buildIsolatedQaEnv(tempHome, {}),
+        env: buildIsolatedQaEnv(tempHome, envOverlay),
         timeoutMs: timeoutMs180,
         signal: options.signal,
       });

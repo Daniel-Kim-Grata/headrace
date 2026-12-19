@@ -2,7 +2,7 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D22-339933.svg)](package.json)
-[![Release v0.5.1](https://img.shields.io/badge/Release-v0.5.1-38bdf8.svg)](https://github.com/Daniel-Kim-Grata/headrace/releases)
+[![Release v0.6.0](https://img.shields.io/badge/Release-v0.6.0-38bdf8.svg)](https://github.com/Daniel-Kim-Grata/headrace/releases)
 
 **Pool every AI subscription and API plan you pay for. Route work by quota burn trajectories, reset-window urgency, and live benchmarks so zero paid capacity expires unused. Coordinate multi-agent swarms via Hybrid RRF Hive Memory, cooperative scope leases, and zero-token SSE delta signals without groupthink or chatter waste.**
 
@@ -147,15 +147,15 @@ npm run headrace -- radar
 
 ---
 
-## Current Status (v0.5.1 Shipped vs Roadmap)
+## Current Status (v0.6.0 Shipped vs Roadmap)
 
-| Layer | v0.5.1 (Shipped Today) | Roadmap (v0.6+) |
+| Layer | v0.6.0 (Shipped Today) | Roadmap (v0.7+) |
 |---|---|---|
-| **Trajectory & Benchmark Quota Router** | Multi-horizon urgency math + **`QuotaTrajectoryTracker` burn-velocity forecasting** (`will_spillover` vs `will_exhaust_early`), `$HEADRACE_HOME/models.json` custom catalog/priors, recency & workspace-weighted empirical Bayesian calibration, 4 presets, ZDR/regulated gates, **Spillover-Rescue Savings Ledger** (`headrace pool trajectories`, `GET /api/routing/trajectories`) | Multi-week trend charts & exportable CSV/Parquet billing reports |
+| **Trajectory, Reservation & Benchmark Quota Router** | Multi-horizon urgency math + **`QuotaTrajectoryTracker` burn-velocity forecasting**, **synchronous in-flight `QuotaReservationBook`** preventing concurrent burst thundering-herds (`GET /api/routing/reservations`), `$HEADRACE_HOME/models.json` custom catalog/priors, recency & workspace-weighted empirical Bayesian calibration, 4 presets, ZDR/regulated gates, **Spillover-Rescue Savings Ledger** + **independent `auditSpilloverLedger()` verifier** (`headrace savings --audit`, `headrace pool trajectories`, `GET /api/routing/trajectories`) | Multi-week trend charts & exportable CSV/Parquet billing reports |
 | **Hybrid RRF Hive Memory & Zero-Waste Coordination** | Generation-cached **Hybrid RRF RAG** (BM25 + char n-gram fuzzy + optional dense vectors + 1-hop graph links + MMR diversity), contradiction detection, `file:line` git staleness, sandbox quarantine, **cooperative scope intent leases**, bounded **delta-only signal bus**, zero-token **`GET /v1/hive/events` SSE**, **ContextCompiler** peer-delta piggybacking with strict adversarial review stripping, Handoff Capsules, and spillover consolidation | Cross-machine encrypted CRDT memory sync |
-| **Persistent Auth Reliability & Live CLI Adapters** | Persistent **`$HEADRACE_HOME/state/auth-state.json`** FSM/circuit/outage/trajectory recovery across restarts, half-open circuit escalation with backoff, proactive `>= 70%` TTL refresh + background zero-burn probe loop (`headrace auth health`, `POST /api/auth/probe`, `--probe-interval`), single-flight + cross-process locks, isolated-vault Codex/Claude/Gemini/OpenAI adapters | OS Keychain / SecretService vault envelope encryption |
+| **Persistent Auth Reliability & Live CLI Adapters** | Persistent **`$HEADRACE_HOME/state/auth-state.json`** FSM/circuit/outage/trajectory recovery across restarts, half-open circuit escalation with backoff, proactive `>= 70%` TTL refresh + background zero-burn probe self-healing (`headrace auth health`, `POST /api/auth/probe`, `--probe-interval`), real-CLI signed-out classification & CommonMark-safe Gemini JSON parsing, single-flight + cross-process locks, isolated-vault Codex/Claude/Gemini/OpenAI adapters | OS Keychain / SecretService vault envelope encryption |
 | **Auto-Composer & Resumable DAG Runner** | Pool inventory, 6 Workflow Packs, topological DAG planning, cross-family adversarial review, `ContextCompiler` + coordination-aware `executeComposedPlan` with workspace/latency empirical telemetry, crash-safe resumable runs (`headrace compose --run`, `headrace runs list/show/approve/resume [--force]`) | Parallel multi-worker stage fan-out across remote nodes |
-| **Sandboxes & Human-Grade QA** | `@headrace/sandboxes`: SHA-256 QA Evidence Packs, scoped `0600` Unix-socket Auth Broker Proxy (`/v1/chat/completions`, `/v1/hive/query`, quarantined `/v1/hive/post`, plus trust-clamped `/v1/hive/leases/*` & `/v1/hive/signals/*`), opt-in Tier 1 UDS broker mounting (`runContainerWithBroker` with `--network=none` & manifest token redaction), Tiers 0–5 drivers | Warm pre-booted Firecracker snapshot pool daemon & live WebRTC browser takeover console |
+| **Sandboxes, Headroom Gate & Blind-Control QA** | `@headrace/sandboxes`: SHA-256 QA Evidence Packs, **machine-wide `withHostHeadroomGate()` RAM/swap/disk admission gate & heavy-job serialization lock** (`headrace doctor --json` live headroom), **deterministic `buildBlindEvalPacket()` / `gradeBlindEval()` blind-control QA harness** (`headrace eval blind`), scoped `0600` Unix-socket Auth Broker Proxy (`/v1/chat/completions`, `/v1/hive/*`), opt-in Tier 1 UDS broker mounting (`runContainerWithBroker`), Tiers 0–5 drivers | Warm pre-booted Firecracker snapshot pool daemon & live WebRTC browser takeover console |
 | **Gateway, MCP, Radar & CLI** | Hardened loopback OpenAI + Anthropic **SSE streaming** failover gateway, **15-tool MCP JSON-RPC endpoint (`POST /mcp`)**, Hive REST + **SSE (`/v1/hive/events`)**, Session Radar, dark-mode Reservoir Dashboard with burn trajectories, auth probe, contradictions & live leases, full `headrace` CLI | Tailscale home-lab worker mesh & signed remote evidence attestation |
 
 ---

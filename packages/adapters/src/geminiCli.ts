@@ -154,6 +154,51 @@ export interface ParsedGeminiJsonOutput {
  * assistant text, token counts, and structured `{ error: { type, message } }` errors
  * (including when preceded by CLI info lines).
  */
+const MAX_FALLBACK_PARSE_BYTES = 8 * 1024 * 1024; // 8 MiB cumulative synchronous parse budget
+
+interface CodeFenceMarker {
+  char: "`" | "~";
+  len: number;
+  rest: string;
+}
+
+function parseCodeFenceMarker(line: string): CodeFenceMarker | null {
+  let i = 0;
+  while (i < line.length && i < 3 && line[i] === " ") i += 1;
+  const ch = line[i];
+  if (ch !== "`" && ch !== "~") return null;
+  let len = 0;
+  while (i + len < line.length && line[i + len] === ch) len += 1;
+  if (len < 3) return null;
+  return { char: ch, len, rest: line.slice(i + len) };
+}
+
+function extractGeminiErrorText(obj: Record<string, unknown>): string | undefined {
+  if (typeof obj.error === "string" && obj.error.trim()) {
+    return obj.error.trim();
+  }
+  if (obj.error && typeof obj.error === "object" && !Array.isArray(obj.error)) {
+    const errObj = obj.error as { message?: unknown; type?: unknown };
+    if (typeof errObj.message === "string" && errObj.message.trim()) {
+      return errObj.message.trim();
+    }
+    if (typeof errObj.type === "string" && errObj.type.trim()) {
+      return errObj.type.trim();
+    }
+  }
+  return undefined;
+}
+
+function extractGeminiContent(obj: Record<string, unknown>): string | undefined {
+  if (typeof obj.response === "string") return obj.response;
+  if (typeof obj.text === "string") return obj.text;
+  return undefined;
+}
+
+function hasGeminiStatsObject(obj: Record<string, unknown>): boolean {
+  return Boolean(obj.stats && typeof obj.stats === "object" && !Array.isArray(obj.stats));
+}
+
 export function parseGeminiJsonOutput(raw: string, safeModel?: string): ParsedGeminiJsonOutput {
   const trimmed = raw.trim();
   if (!trimmed) return {};
@@ -169,27 +214,32 @@ export function parseGeminiJsonOutput(raw: string, safeModel?: string): ParsedGe
     }
   };
 
-  const hasPrimaryGeminiKey = (obj: Record<string, unknown>): boolean =>
-    Object.hasOwn(obj, "response") || Object.hasOwn(obj, "text") || Object.hasOwn(obj, "error");
-  const hasStatsKey = (obj: Record<string, unknown>): boolean => Object.hasOwn(obj, "stats");
-
   let parsed = tryParse(trimmed);
   if (!parsed) {
-    // Only consider top-level (column-0) JSON objects outside markdown code fences so leading
-    // braced log lines, multi-JSON streams, and deeply nested pretty-printed JSON payloads parse
-    // in O(k) attempts while inline/fenced JSON snippets inside plain-text prose are ignored.
+    // Only consider top-level (column-0) JSON objects outside CommonMark fenced code blocks so
+    // leading braced log lines, multi-JSON streams, and deeply nested pretty-printed payloads
+    // parse in O(k) bounded work while inline/fenced JSON snippets in plain prose are ignored.
     const startOffsets: number[] = [];
     const endOffsets: number[] = [];
     let offset = 0;
-    let inCodeFence = false;
+    let openFence: { char: "`" | "~"; len: number } | null = null;
     const lines = trimmed.split(/\r?\n/);
     for (let idx = 0; idx < lines.length; idx += 1) {
       const line = lines[idx] ?? "";
-      const trimStart = line.trimStart();
       const trimEnd = line.trimEnd();
-      if (trimStart.startsWith("```")) {
-        inCodeFence = !inCodeFence;
-      } else if (!inCodeFence) {
+      const fence = parseCodeFenceMarker(line);
+      if (openFence) {
+        if (
+          fence &&
+          fence.char === openFence.char &&
+          fence.len >= openFence.len &&
+          fence.rest.trim() === ""
+        ) {
+          openFence = null;
+        }
+      } else if (fence && (fence.char === "~" || !fence.rest.includes("`"))) {
+        openFence = { char: fence.char, len: fence.len };
+      } else {
         if (line.startsWith("{")) {
           startOffsets.push(offset);
           if (trimEnd.endsWith("}")) {
@@ -206,8 +256,10 @@ export function parseGeminiJsonOutput(raw: string, safeModel?: string): ParsedGe
     }
 
     const recentStarts = startOffsets.slice(-16);
+    let emptyContentFallback: Record<string, unknown> | undefined;
     let statsFallback: Record<string, unknown> | undefined;
     let attempts = 0;
+    let parsedBytes = 0;
     outer: for (let si = recentStarts.length - 1; si >= 0; si -= 1) {
       const s = recentStarts[si];
       if (s === undefined) continue;
@@ -224,16 +276,23 @@ export function parseGeminiJsonOutput(raw: string, safeModel?: string): ParsedGe
       for (let ei = lo; ei < endOffsets.length && triedForStart < 4; ei += 1) {
         const e = endOffsets[ei];
         if (e === undefined || e <= s) continue;
+        const sliceLen = e + 1 - s;
+        if (parsedBytes + sliceLen > MAX_FALLBACK_PARSE_BYTES) break outer;
         triedForStart += 1;
         attempts += 1;
         if (attempts > 48) break outer;
+        parsedBytes += sliceLen;
         const cand = tryParse(trimmed.slice(s, e + 1));
         if (cand) {
-          if (hasPrimaryGeminiKey(cand)) {
+          const candErr = extractGeminiErrorText(cand);
+          const candContent = extractGeminiContent(cand);
+          if (candErr !== undefined || (candContent !== undefined && candContent.trim() !== "")) {
             parsed = cand;
             break outer;
           }
-          if (!statsFallback && hasStatsKey(cand)) {
+          if (!emptyContentFallback && candContent !== undefined) {
+            emptyContentFallback = cand;
+          } else if (!statsFallback && hasGeminiStatsObject(cand)) {
             statsFallback = cand;
           }
           // Once a complete JSON object closes at `e`, no longer slice starting at `s` can be valid JSON.
@@ -241,27 +300,14 @@ export function parseGeminiJsonOutput(raw: string, safeModel?: string): ParsedGe
         }
       }
     }
-    if (!parsed && statsFallback) {
-      parsed = statsFallback;
+    if (!parsed) {
+      parsed = emptyContentFallback ?? statsFallback ?? null;
     }
   }
   if (!parsed) return {};
 
-  let errorText: string | undefined;
-  if (typeof parsed.error === "string" && parsed.error.trim()) {
-    errorText = parsed.error.trim();
-  } else if (parsed.error && typeof parsed.error === "object" && !Array.isArray(parsed.error)) {
-    const errObj = parsed.error as { message?: unknown; type?: unknown };
-    if (typeof errObj.message === "string" && errObj.message.trim()) {
-      errorText = errObj.message.trim();
-    } else if (typeof errObj.type === "string" && errObj.type.trim()) {
-      errorText = errObj.type.trim();
-    }
-  }
-
-  let content: string | undefined;
-  if (typeof parsed.response === "string") content = parsed.response;
-  else if (typeof parsed.text === "string") content = parsed.text;
+  const errorText = extractGeminiErrorText(parsed);
+  const content = extractGeminiContent(parsed);
 
   let promptTokens: number | undefined;
   let completionTokens: number | undefined;

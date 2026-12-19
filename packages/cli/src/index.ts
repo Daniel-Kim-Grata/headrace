@@ -37,6 +37,7 @@ import {
   type WorkflowPackId,
   assertSafeRecordId,
   assertSafeWorkspaceId,
+  auditSpilloverLedger,
   buildHandoffCapsule,
   classifyProviderError,
   composeGoal,
@@ -56,8 +57,13 @@ import {
 } from "@headrace/core";
 import { startGateway } from "@headrace/gateway";
 import {
+  type BlindEvalCase,
+  type BlindEvalVerdict,
   type MicroVmRuntime,
   approveAndResumeDagRun,
+  buildBlindEvalPacket,
+  gradeBlindEval,
+  probeHostHeadroom,
   resumeDagRun,
   runContainerVerification,
   runCreativeSensoryCheck,
@@ -93,6 +99,7 @@ const BOOLEAN_FLAGS = new Set([
   "record",
   "allow-payg",
   "allow-conflict",
+  "audit",
 ]);
 /**
  * Reads a gateway token from a file (first line, trimmed). Refuses symlinks, non-regular
@@ -210,6 +217,12 @@ const VALUE_FLAGS = new Set([
   "idempotency-key",
   "ref-record",
   "links",
+  "fixtures",
+  "verdicts",
+  "seed",
+  "task",
+  "min-recall",
+  "max-fp",
 ]);
 
 const VALID_TASK_CLASSES = new Set<TaskClass>([
@@ -473,8 +486,12 @@ Usage:
                   [--device <id>] [--flow <path>] [--video <path>] [--fps <n>] [--commit <sha>] [--home <dir>] [--json] -- <command...>
       Run a Tier 0-5 verification check and emit a SHA-256 verified QA Evidence Pack.
 
-  headrace savings [--home <dir>] [--json]
-      Show the Spillover-Rescue Savings Ledger (tokens drained from expiring windows & est. avoided PAYG).
+  headrace savings [--audit] [--home <dir>] [--json]
+      Show (or with --audit, independently verify) the Spillover-Rescue Savings Ledger.
+
+  headrace eval blind --fixtures <json> [--task "<prompt>"] [--seed <seed>] [--verdicts <json>]
+                      [--min-recall <0..1>] [--max-fp <0..1>] [--json]
+      Build a label-stripped randomized blind-control QA packet and optionally grade reviewer verdicts.
 
   headrace radar [--home <dir>] [--json]
       Scan local Claude Code & Codex sessions for rate-limit/auth stalls and generate
@@ -721,6 +738,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       >();
 
       for (const account of pool) {
+        if (account.health === "disabled") continue;
         try {
           const probe = await registry.probeQuota(account);
           if (probe.ok) {
@@ -743,11 +761,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
                 provider: account.provider,
                 message: probe.error,
               }) === "auth_expired";
-            if (
-              isAuthExpired &&
-              account.health !== "disabled" &&
-              account.health !== "auth_expired"
-            ) {
+            if (isAuthExpired && account.health !== "auth_expired") {
               authBroker.recordError(
                 account,
                 {
@@ -2378,6 +2392,27 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
   }
 
   if (cmd === "savings") {
+    if (flags.audit === true) {
+      const pool = store.loadPool();
+      const report = auditSpilloverLedger(store.iterateLedgerEntries(), {
+        accounts: pool.length > 0 ? pool : undefined,
+        nowMs,
+      });
+      if (asJson) {
+        io.stdout(JSON.stringify(report, null, 2));
+        return report.valid ? 0 : 1;
+      }
+      io.stdout(
+        `HEADRACE LEDGER AUDIT: ${report.valid ? "PASS" : "FAIL"} (${report.checkedCount} entries, ${report.anomalyCount} anomalies)`,
+      );
+      for (const a of report.anomalies.slice(0, 20)) {
+        io.stdout(`  [!] #${a.index} (${a.accountId}) ${a.kind}: ${a.detail}`);
+      }
+      if (report.truncatedAnomalies) {
+        io.stdout(`  ... (${report.anomalyCount - report.anomalies.length} additional anomalies)`);
+      }
+      return report.valid ? 0 : 1;
+    }
     const summary = summarizeStoreLedger(store, nowMs);
     if (asJson) {
       io.stdout(JSON.stringify(summary, null, 2));
@@ -2631,14 +2666,150 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
     return 0;
   }
 
+  if (cmd === "eval") {
+    const sub = positionals[1];
+    if (sub !== "blind") {
+      io.stderr(
+        "Usage: headrace eval blind --fixtures <json> [--verdicts <json>] [--seed <seed>] [--json]",
+      );
+      return 1;
+    }
+    const fixturesPath = typeof flags.fixtures === "string" ? flags.fixtures : undefined;
+    if (!fixturesPath) {
+      io.stderr("Flag '--fixtures <path>' is required for 'headrace eval blind'.");
+      return 1;
+    }
+    const readBoundedJson = (filePath: string): unknown => {
+      const fd = fs.openSync(
+        filePath,
+        fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
+      );
+      try {
+        const st = fs.fstatSync(fd);
+        if (!st.isFile()) {
+          throw new Error(`'${filePath}' is not a regular file.`);
+        }
+        if (st.size > 4 * 1024 * 1024) {
+          throw new Error(`'${filePath}' exceeds 4 MiB limit.`);
+        }
+        return JSON.parse(fs.readFileSync(fd, "utf8"));
+      } finally {
+        fs.closeSync(fd);
+      }
+    };
+    try {
+      const rawFixtures = readBoundedJson(fixturesPath);
+      const cases = (
+        Array.isArray(rawFixtures)
+          ? rawFixtures
+          : rawFixtures &&
+              typeof rawFixtures === "object" &&
+              Array.isArray((rawFixtures as { cases?: unknown }).cases)
+            ? (rawFixtures as { cases: unknown[] }).cases
+            : null
+      ) as BlindEvalCase[] | null;
+      if (!cases) {
+        io.stderr(
+          "Fixtures JSON must be an array of BlindEvalCase or an object with a 'cases' array.",
+        );
+        return 1;
+      }
+      const taskPrompt =
+        typeof flags.task === "string"
+          ? flags.task
+          : rawFixtures &&
+              typeof rawFixtures === "object" &&
+              typeof (rawFixtures as { taskPrompt?: unknown }).taskPrompt === "string"
+            ? (rawFixtures as { taskPrompt: string }).taskPrompt
+            : "Review each blind item strictly against productFacts and report defect vs clean_control.";
+      const seed = typeof flags.seed === "string" ? flags.seed : "headrace-blind-v1";
+      const packet = buildBlindEvalPacket(cases, { seed, taskPrompt, nowMs });
+
+      const verdictsPath = typeof flags.verdicts === "string" ? flags.verdicts : undefined;
+      if (verdictsPath) {
+        const rawVerdicts = readBoundedJson(verdictsPath);
+        const verdicts = (
+          Array.isArray(rawVerdicts)
+            ? rawVerdicts
+            : rawVerdicts &&
+                typeof rawVerdicts === "object" &&
+                Array.isArray((rawVerdicts as { verdicts?: unknown }).verdicts)
+              ? (rawVerdicts as { verdicts: unknown[] }).verdicts
+              : null
+        ) as BlindEvalVerdict[] | null;
+        if (!verdicts) {
+          io.stderr(
+            "Verdicts JSON must be an array of BlindEvalVerdict or an object with a 'verdicts' array.",
+          );
+          return 1;
+        }
+        const parseUnitFlag = (
+          raw: string | boolean | undefined,
+          name: string,
+        ): number | undefined => {
+          if (raw === undefined) return undefined;
+          const n = typeof raw === "string" ? Number(raw) : Number.NaN;
+          if (!Number.isFinite(n) || n < 0 || n > 1) {
+            throw new Error(`Flag '--${name}' must be a number in [0, 1].`);
+          }
+          return n;
+        };
+        const minRecall = parseUnitFlag(flags["min-recall"], "min-recall");
+        const maxFalsePositiveRate = parseUnitFlag(flags["max-fp"], "max-fp");
+        const scorecard = gradeBlindEval(
+          packet,
+          verdicts,
+          {
+            ...(minRecall !== undefined ? { minRecall } : {}),
+            ...(maxFalsePositiveRate !== undefined ? { maxFalsePositiveRate } : {}),
+          },
+          nowMs,
+        );
+        if (asJson) {
+          io.stdout(JSON.stringify(scorecard, null, 2));
+        } else {
+          io.stdout(
+            `HEADRACE BLIND EVAL: ${scorecard.passedGate ? "PASS" : "FAIL"} (recall=${scorecard.recall}, fpRate=${scorecard.falsePositiveRate}, f1=${scorecard.f1}, graded=${scorecard.gradedCases}/${scorecard.totalCases})`,
+          );
+          for (const f of scorecard.gateFailures) {
+            io.stdout(`  [!] ${f}`);
+          }
+        }
+        return scorecard.passedGate ? 0 : 1;
+      }
+
+      if (asJson) {
+        io.stdout(JSON.stringify(packet, null, 2));
+      } else {
+        io.stdout(
+          `Built blind-eval packet (seed=${packet.seed}, items=${packet.blindItems.length}). Pass --json to capture blindItems and answerKey, then grade with --verdicts <file>.`,
+        );
+      }
+      return 0;
+    } catch (err) {
+      io.stderr(err instanceof Error ? err.message : String(err));
+      return 1;
+    }
+  }
+
   if (cmd === "doctor") {
     const caps = await probeHostCapabilities();
+    const headroom = probeHostHeadroom(store.homeDir, nowMs);
     if (asJson) {
-      io.stdout(JSON.stringify(caps, null, 2));
+      io.stdout(JSON.stringify({ ...caps, headroom }, null, 2));
       return 0;
     }
     io.stdout(`Headrace Host Doctor (${caps.platform}/${caps.arch}, Node ${caps.nodeVersion})`);
     io.stdout(`Supported Sandbox Tiers: ${caps.supportedTiers.join(", ")}`);
+    const swapNote =
+      headroom.swapTotalMb !== undefined && headroom.swapUsedPercent !== undefined
+        ? `, swap ${headroom.swapUsedMb}/${headroom.swapTotalMb} MiB (${headroom.swapUsedPercent}%)`
+        : "";
+    const diskNote =
+      headroom.freeDiskGb !== undefined ? `, free disk ${headroom.freeDiskGb} GiB` : "";
+    io.stdout(
+      `Host Headroom: ${headroom.memoryFreePercent}% mem free (${headroom.freeMemMb}/${headroom.totalMemMb} MiB)${swapNote}${diskNote}, 1m load ${headroom.loadAvg1m}/${headroom.cpuCount} CPUs`,
+    );
     io.stdout("Runtimes:");
     for (const [k, v] of Object.entries(caps.runtimes)) {
       io.stdout(`  ${v ? "✓" : "·"} ${k}`);
@@ -2707,6 +2878,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       io.stdout(`  Pool Status API:   ${gw.url}/api/pool/status`);
       io.stdout(`  Auth Health API:   ${gw.url}/api/auth/health`);
       io.stdout(`  Trajectories API:  ${gw.url}/api/routing/trajectories`);
+      io.stdout(`  Reservations API:  ${gw.url}/api/routing/reservations`);
       io.stdout(`  Savings Ledger:    ${gw.url}/api/savings`);
       io.stdout(`  DAG Runs API:      ${gw.url}/api/runs`);
       io.stdout(`  Session Radar API: ${gw.url}/api/radar`);
