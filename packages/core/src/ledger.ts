@@ -252,6 +252,7 @@ export interface LedgerAuditReport {
   anomalyCount: number;
   truncatedAnomalies: boolean;
   anomalies: LedgerAuditAnomaly[];
+  /** Savings totals for rows that pass all audit checks. */
   summary: SpilloverLedgerSummary;
 }
 
@@ -306,7 +307,7 @@ function createLedgerEntryAuditor(options: LedgerAuditOptions = {}) {
   const inspectEntry = (entry: SpilloverLedgerEntry, indexOverride?: number): void => {
     const idx = indexOverride ?? checkedCount;
     checkedCount += 1;
-    acc.add(entry);
+    const previousAnomalyCount = anomalyCount;
 
     const accId =
       typeof entry.accountId === "string" && entry.accountId.trim().length > 0
@@ -384,26 +385,11 @@ function createLedgerEntryAuditor(options: LedgerAuditOptions = {}) {
           `Timestamp ${entry.timestamp} regressed by ${Math.round(maxSeenTs - tsMs)}ms past prior high-water mark.`,
         );
       }
-      if (tsMs > maxSeenTs) {
-        maxSeenTs = tsMs;
-      }
     }
 
-    const promptOk =
-      typeof entry.promptTokens === "number" &&
-      Number.isFinite(entry.promptTokens) &&
-      entry.promptTokens >= 0 &&
-      Number.isInteger(entry.promptTokens);
-    const compOk =
-      typeof entry.completionTokens === "number" &&
-      Number.isFinite(entry.completionTokens) &&
-      entry.completionTokens >= 0 &&
-      Number.isInteger(entry.completionTokens);
-    const totalOk =
-      typeof entry.totalTokens === "number" &&
-      Number.isFinite(entry.totalTokens) &&
-      entry.totalTokens >= 0 &&
-      Number.isInteger(entry.totalTokens);
+    const promptOk = Number.isSafeInteger(entry.promptTokens) && entry.promptTokens >= 0;
+    const compOk = Number.isSafeInteger(entry.completionTokens) && entry.completionTokens >= 0;
+    const totalOk = Number.isSafeInteger(entry.totalTokens) && entry.totalTokens >= 0;
     const usdOk =
       typeof entry.estimatedAvoidedPaygUsd === "number" &&
       Number.isFinite(entry.estimatedAvoidedPaygUsd) &&
@@ -418,7 +404,7 @@ function createLedgerEntryAuditor(options: LedgerAuditOptions = {}) {
         idx,
         accId,
         "negative_or_non_finite_metric",
-        "Entry has negative, non-integer token, or non-finite numeric fields.",
+        "Token fields must be non-negative safe integers, and cost and pace must be finite and non-negative.",
       );
     } else if (entry.promptTokens + entry.completionTokens !== entry.totalTokens) {
       recordAnomaly(
@@ -477,6 +463,11 @@ function createLedgerEntryAuditor(options: LedgerAuditOptions = {}) {
           `Entry (${entry.provider}/${entry.billingKind}) mismatches pool account (${poolAcc.provider}/${poolAcc.billingKind}).`,
         );
       }
+    }
+
+    if (anomalyCount === previousAnomalyCount) {
+      maxSeenTs = Math.max(maxSeenTs, tsMs);
+      acc.add(entry);
     }
   };
 

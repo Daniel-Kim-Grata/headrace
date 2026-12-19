@@ -167,6 +167,7 @@ function isLiveLockOwnerOnDisk(
   const lockPath = path.join(lockDir, `${namespacedKey}.lock`);
   let fd: number;
   try {
+    if (!fs.lstatSync(lockDir).isDirectory()) return false;
     fd = fs.openSync(
       lockPath,
       fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
@@ -535,20 +536,20 @@ export async function withHostHeadroomGate<T>(
   const nextHeld = new Map<string, { active: boolean; ownerToken: string }>(inheritedActive);
 
   if (policy.serializeLock) {
+    const lockDir = path.resolve(policy.serializeLock.lockDir);
     const rawKey = policy.serializeLock.lockKey?.trim() || "host-heavy-job";
     const namespacedKey = buildHeadroomLockKey(rawKey);
-    const preToken = buildHeadroomLockToken(policy.serializeLock.lockDir, namespacedKey);
+    const preToken = buildHeadroomLockToken(lockDir, namespacedKey);
     const envOwner = inheritedEnv.get(preToken);
 
     if (
       inheritedActive.get(preToken)?.active === true ||
-      (envOwner !== undefined &&
-        isLiveLockOwnerOnDisk(policy.serializeLock.lockDir, namespacedKey, envOwner))
+      (envOwner !== undefined && isLiveLockOwnerOnDisk(lockDir, namespacedKey, envOwner))
     ) {
       nested = true;
     } else {
       try {
-        lockHandle = await acquireVaultLock(policy.serializeLock.lockDir, namespacedKey, {
+        lockHandle = await acquireVaultLock(lockDir, namespacedKey, {
           timeoutMs: waitTimeoutMs,
           staleMs,
         });
@@ -563,7 +564,7 @@ export async function withHostHeadroomGate<T>(
         throw err;
       }
       // Recompute token after acquireVaultLock() ensures lockDir exists canonically on disk.
-      const heldToken = buildHeadroomLockToken(policy.serializeLock.lockDir, namespacedKey);
+      const heldToken = buildHeadroomLockToken(lockDir, namespacedKey);
       ownedEntry = { active: true, ownerToken: lockHandle.ownerToken };
       nextHeld.set(heldToken, ownedEntry);
     }

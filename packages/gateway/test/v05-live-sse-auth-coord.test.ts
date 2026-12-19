@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { startGateway } from "../src/index.js";
 
 const NOW = Date.parse("2026-12-18T12:00:00.000Z");
+const completionPaths = ["/v1/chat/completions", "/v1/messages"];
 const tempDirs: string[] = [];
 
 function makeTempHome(prefix: string): string {
@@ -766,7 +767,7 @@ describe("@headrace/gateway v0.5.0 persistent auth, trajectories, proactive prob
     }
   });
 
-  it("reserves fractional burst quota synchronously during concurrent completions, exposes /api/routing/reservations, and skips probeQuota while auth_refreshing", async () => {
+  it.each(completionPaths)("applies quota reservations through %s", async (endpoint) => {
     const home = makeTempHome("headrace-gw-v06-reservations-");
     const pool = createDemoPool(NOW);
     const accA = pool[0];
@@ -830,7 +831,7 @@ describe("@headrace/gateway v0.5.0 persistent auth, trajectories, proactive prob
       name: "gated-v06",
       supports: () => true,
       complete: async (account, req) => {
-        if (account.id === accA.id) {
+        if (req.messages[0]?.content === "turn 1") {
           releaseFirst();
           await firstHold;
         }
@@ -861,17 +862,26 @@ describe("@headrace/gateway v0.5.0 persistent auth, trajectories, proactive prob
     });
 
     try {
-      const req1Promise = fetch(`${gw.url}/v1/chat/completions`, {
+      const req1Promise = fetch(`${gw.url}${endpoint}`, {
         method: "POST",
         headers: {
           "content-type": "application/json",
           "x-headrace-preset": "drain_first",
           "x-headrace-weight": "medium",
         },
-        body: JSON.stringify({ model, messages: [{ role: "user", content: "turn 1" }] }),
+        body: JSON.stringify({
+          model,
+          max_tokens: 64,
+          messages: [{ role: "user", content: "turn 1" }],
+        }),
       });
 
-      await firstEntered;
+      await Promise.race([
+        firstEntered,
+        req1Promise.then((response) => {
+          throw new Error(`First completion returned ${response.status} before adapter dispatch`);
+        }),
+      ]);
 
       // While req1 is in flight on accA, /api/routing/reservations reports activeCount=1
       const resSnap = (await (await fetch(`${gw.url}/api/routing/reservations`)).json()) as {
@@ -942,14 +952,18 @@ describe("@headrace/gateway v0.5.0 persistent auth, trajectories, proactive prob
       ).toBe(true);
 
       // Concurrent req2 sees accA's 9% - 8% = 1% <= 2% hard floor and routes cleanly to accB!
-      const req2 = await fetch(`${gw.url}/v1/chat/completions`, {
+      const req2 = await fetch(`${gw.url}${endpoint}`, {
         method: "POST",
         headers: {
           "content-type": "application/json",
           "x-headrace-preset": "drain_first",
           "x-headrace-weight": "medium",
         },
-        body: JSON.stringify({ model, messages: [{ role: "user", content: "turn 2" }] }),
+        body: JSON.stringify({
+          model,
+          max_tokens: 64,
+          messages: [{ role: "user", content: "turn 2" }],
+        }),
       });
       expect(req2.status).toBe(200);
       expect(req2.headers.get("x-headrace-account")).toBe(accB.id);
@@ -979,7 +993,8 @@ describe("@headrace/gateway v0.5.0 persistent auth, trajectories, proactive prob
         windowDurationMs: 5 * 3_600_000,
         resetsAt: new Date(NOW + 2 * 3_600_000).toISOString(),
       };
-      let reservationsDuringFailover = -1;
+      let reservationsBeforeFailover = -1;
+      let reservationsDuringFailover: { first: number; replacement: number } | undefined;
       const failGw = await startGateway({
         host: "127.0.0.1",
         port: 0,
@@ -991,6 +1006,7 @@ describe("@headrace/gateway v0.5.0 persistent auth, trajectories, proactive prob
             supports: () => true,
             complete: async (account, req) => {
               if (account.id === accA.id) {
+                reservationsBeforeFailover = failGw.quotaReservations.activeCount(accA.id, NOW);
                 return {
                   ok: false,
                   error: {
@@ -1001,7 +1017,10 @@ describe("@headrace/gateway v0.5.0 persistent auth, trajectories, proactive prob
                   },
                 };
               }
-              reservationsDuringFailover = failGw.quotaReservations.activeCount(accA.id, NOW);
+              reservationsDuringFailover = {
+                first: failGw.quotaReservations.activeCount(accA.id, NOW),
+                replacement: failGw.quotaReservations.activeCount(account.id, NOW),
+              };
               return {
                 ok: true,
                 response: {
@@ -1019,22 +1038,29 @@ describe("@headrace/gateway v0.5.0 persistent auth, trajectories, proactive prob
         nowMs: () => NOW,
       });
       try {
-        const failRes = await fetch(`${failGw.url}/v1/chat/completions`, {
+        const failRes = await fetch(`${failGw.url}${endpoint}`, {
           method: "POST",
           headers: {
             "content-type": "application/json",
             "x-headrace-preset": "drain_first",
           },
-          body: JSON.stringify({ model, messages: [{ role: "user", content: "failover test" }] }),
+          body: JSON.stringify({
+            model,
+            max_tokens: 64,
+            messages: [{ role: "user", content: "failover test" }],
+          }),
         });
         expect(failRes.status).toBe(200);
         expect(failRes.headers.get("x-headrace-account")).toBe(accB.id);
-        expect(reservationsDuringFailover).toBe(0);
+        expect(failRes.headers.get("x-headrace-attempts")).toBe("2");
+        expect(reservationsBeforeFailover).toBe(1);
+        expect(reservationsDuringFailover).toEqual({ first: 0, replacement: 1 });
         expect(failGw.quotaReservations.activeCount(undefined, NOW)).toBe(0);
       } finally {
         await failGw.close();
       }
     } finally {
+      finishFirst();
       await gw.close();
     }
   });

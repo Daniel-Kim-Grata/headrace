@@ -424,11 +424,11 @@ export function gradeBlindEval(
     gateFailures.push("Fixture set must include at least one defect and one clean_control.");
   }
   if (rawRecall < minRecall) {
-    gateFailures.push(`recall ${recall} < minRecall ${minRecall}`);
+    gateFailures.push(`recall ${rawRecall} < minRecall ${minRecall}`);
   }
   if (rawFalsePositiveRate > maxFalsePositiveRate) {
     gateFailures.push(
-      `falsePositiveRate ${falsePositiveRate} > maxFalsePositiveRate ${maxFalsePositiveRate}`,
+      `falsePositiveRate ${rawFalsePositiveRate} > maxFalsePositiveRate ${maxFalsePositiveRate}`,
     );
   }
 

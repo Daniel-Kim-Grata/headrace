@@ -1115,6 +1115,7 @@ export async function handleMcpJsonRpcRequest(
           routerOptions: {
             observations: ctx.store.loadObservations(),
             providerHealthMultipliers: ctx.authBroker.getProviderHealthMultipliers(ctx.nowMs),
+            quotaReservations: ctx.quotaReservations,
           },
           recordOnBlackboard,
           requireSession: Boolean(sessionId && args.transcriptText === undefined && !goalOverride),

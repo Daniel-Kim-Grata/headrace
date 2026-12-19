@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { getQuotaWindowDurationMs } from "./quotaWindow.js";
 import type { AccountRecord, QuotaWindowKind, TaskWeight } from "./types.js";
 
 const DEFAULT_RESERVATION_TTL_MS = 120_000;
@@ -241,12 +242,7 @@ export class QuotaReservationBook {
           if (reserved <= 0) return w;
           const base = rolledOver ? 1 : clampUnit(w.remainingFraction);
           const nextResetsAt = rolledOver
-            ? new Date(
-                nowMs +
-                  (Number.isFinite(w.windowDurationMs) && w.windowDurationMs > 0
-                    ? w.windowDurationMs
-                    : 5 * 3_600_000),
-              ).toISOString()
+            ? new Date(nowMs + getQuotaWindowDurationMs(w)).toISOString()
             : w.resetsAt;
           return {
             ...w,

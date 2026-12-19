@@ -1,5 +1,6 @@
 import { computeEvalScore, lookupModelSpec } from "./benchmarks.js";
 import type { QuotaReservationBook } from "./quotaReservation.js";
+import { getQuotaWindowDurationMs } from "./quotaWindow.js";
 import type {
   AccountHealthState,
   AccountRecord,
@@ -11,7 +12,6 @@ import type {
   PoolSpilloverSummary,
   ProviderKind,
   QuotaWindow,
-  QuotaWindowKind,
   RoutingDecision,
   RoutingPreset,
   RoutingRequest,
@@ -85,14 +85,6 @@ const BURST_HARD_FLOOR = 0.02;
 const STICKY_DEFAULT_FLOOR = 0.12;
 const NEAR_RESET_BURST_MS = 90 * 60 * 1000;
 
-const DEFAULT_DURATION_BY_KIND: Record<QuotaWindowKind, number> = {
-  burst_5h: 5 * 60 * 60 * 1000,
-  daily: 24 * 60 * 60 * 1000,
-  weekly: 7 * 24 * 60 * 60 * 1000,
-  monthly: 30 * 24 * 60 * 60 * 1000,
-  credits: 30 * 24 * 60 * 60 * 1000,
-};
-
 const TASK_WEIGHT_BURST_NEED: Record<TaskWeight, number> = {
   light: 0.03,
   medium: 0.08,
@@ -130,10 +122,7 @@ export function computeWindowUrgency(
   forecast?: WindowTrajectoryForecast,
   reservedFraction = 0,
 ): WindowUrgencyMetric {
-  const durationMs =
-    Number.isFinite(window.windowDurationMs) && window.windowDurationMs > 0
-      ? window.windowDurationMs
-      : DEFAULT_DURATION_BY_KIND[window.kind];
+  const durationMs = getQuotaWindowDurationMs(window);
   const safeReserved =
     Number.isFinite(reservedFraction) && reservedFraction > 0 ? clamp(reservedFraction, 0, 1) : 0;
 

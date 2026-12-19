@@ -296,6 +296,50 @@ describe("Gateway v0.4.0 Hive REST API (/v1/hive/*) & Native Hive MCP Tools (/mc
     expect(poolStatus.hive.activeMemoryCount).toBeGreaterThanOrEqual(1);
   });
 
+  it("uses active reservations for HTTP and MCP handoff recommendations", async () => {
+    const [account] = createDemoPool(NOW);
+    if (!account) throw new Error("Missing demo account");
+    const gateway = await startGateway({
+      port: 0,
+      headraceHome: makeTmp("headrace-handoff-reservations-"),
+      accounts: [account],
+      adapters: new AdapterRegistry([new ConsolidationMockAdapter()]),
+      nowMs: () => NOW,
+    });
+    gw = gateway;
+
+    const args = { workspaceId: "handoff-ws", goal: "Resume the task" };
+    const post = async (endpoint: string, body: object) => {
+      const response = await fetch(`${gateway.url}${endpoint}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    const expectRecommendations = async (accountId: string | undefined) => {
+      const http = await post("/v1/hive/handoff", args);
+      const mcp = await post("/mcp", {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "headrace_handoff_capsule", arguments: args },
+      });
+      expect(http.capsuleId).toMatch(/^cap_/);
+      expect(mcp.result.structuredContent.capsuleId).toMatch(/^cap_/);
+      expect(http.recommendedAccountId).toBe(accountId);
+      expect(mcp.result.structuredContent.recommendedAccountId).toBe(accountId);
+    };
+
+    await expectRecommendations(account.id);
+    const hold = gateway.quotaReservations.reserve(account.id, { burst_5h: 1 }, 60_000, NOW);
+    await expectRecommendations(undefined);
+    expect(gateway.quotaReservations.activeCount(account.id, NOW)).toBe(1);
+    gateway.quotaReservations.release(hold.id);
+    await expectRecommendations(account.id);
+  });
+
   it("serves all 5 Hive MCP tools over JSON-RPC 2.0 POST /mcp with strict -32602 parameter validation", async () => {
     const tmpHome = makeTmp("headrace-mcp-hive-");
     gw = await startGateway({

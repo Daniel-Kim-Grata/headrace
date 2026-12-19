@@ -172,6 +172,33 @@ describe("v0.6.0 pre-dispatch QuotaReservationBook and independent ledger audito
     expect(reservations.snapshot(resetAtMs + 70_000)).toEqual({});
   });
 
+  it.each([
+    ["daily", 0, 86_400_000],
+    ["weekly", Number.NaN, 7 * 86_400_000],
+  ] as const)(
+    "uses the %s reset duration for invalid quota telemetry",
+    (kind, duration, expected) => {
+      const account = createDemoPool(NOW)[0];
+      if (!account) throw new Error("Missing demo account");
+      account.quota.windows = [
+        {
+          kind,
+          remainingFraction: 0.1,
+          windowDurationMs: duration,
+          resetsAt: new Date(NOW - 1_000).toISOString(),
+        },
+      ];
+
+      const reservations = new QuotaReservationBook();
+      reservations.reserve(account.id, { [kind]: 0.25 }, 60_000, NOW);
+      const view = reservations.applyToAccount(account, NOW);
+      expect(view.quota.windows[0]).toMatchObject({
+        resetsAt: new Date(NOW + expected).toISOString(),
+        remainingFraction: 0.75,
+      });
+    },
+  );
+
   it("audits clean and tampered Spillover Ledger streams independently", () => {
     const pool = createDemoPool(NOW);
     const subAcc = pool.find((a) => a.billingKind === "subscription");
@@ -207,6 +234,7 @@ describe("v0.6.0 pre-dispatch QuotaReservationBook and independent ledger audito
     const base = validEntries[0];
     const paygBase = validEntries[1];
     if (!base || !paygBase) throw new Error("Expected base entries");
+    const unsafeTokenCount = Number.MAX_SAFE_INTEGER + 1;
     const tampered: SpilloverLedgerEntry[] = [
       base,
       { ...base, timestamp: "not-a-timestamp" },
@@ -216,23 +244,40 @@ describe("v0.6.0 pre-dispatch QuotaReservationBook and independent ledger audito
       { ...paygBase, estimatedAvoidedPaygUsd: 0.42, rescuedSpillover: true }, // PAYG avoided + rescued
       { ...base, accountId: "ghost-account" }, // unknown account
       { ...base, provider: "google" }, // metadata mismatch vs pool
+      {
+        ...base,
+        timestamp: new Date(NOW + 60_000).toISOString(),
+        promptTokens: unsafeTokenCount,
+        completionTokens: 0,
+        totalTokens: unsafeTokenCount,
+      },
+      paygBase,
     ];
 
-    const badReport = auditSpilloverLedger(tampered, {
+    const auditOptions = {
       accounts: pool,
       allowedClockSkewMs: 5_000,
-      nowMs: NOW + 10_000,
-    });
+      nowMs: NOW + 5_000,
+    };
+    const badReport = auditSpilloverLedger(tampered, auditOptions);
     expect(badReport.valid).toBe(false);
+    expect(badReport.checkedCount).toBe(tampered.length);
+    expect(badReport.summary).toEqual(cleanReport.summary);
     const kinds = new Set(badReport.anomalies.map((a) => a.kind));
     expect(kinds.has("invalid_timestamp")).toBe(true);
     expect(kinds.has("non_monotonic_timestamp")).toBe(true);
+    expect(badReport.anomalies.filter((a) => a.kind === "non_monotonic_timestamp")).toHaveLength(1);
     expect(kinds.has("token_sum_mismatch")).toBe(true);
+    expect(kinds.has("negative_or_non_finite_metric")).toBe(true);
     expect(kinds.has("urgency_out_of_range")).toBe(true);
     expect(kinds.has("payg_avoided_usd_nonzero")).toBe(true);
     expect(kinds.has("invalid_rescued_billing_kind")).toBe(true);
     expect(kinds.has("unknown_account")).toBe(true);
     expect(kinds.has("account_metadata_mismatch")).toBe(true);
+
+    const cappedReport = auditSpilloverLedger(tampered, { ...auditOptions, maxAnomalies: 1 });
+    expect(cappedReport.truncatedAnomalies).toBe(true);
+    expect(cappedReport.summary).toEqual(cleanReport.summary);
   });
 
   it("enforces exact IEEE-754 BURST_HARD_FLOOR boundaries, rolled-over window urgency, sticky yielding, and strict raw-file auditStoreLedger", () => {
@@ -364,6 +409,8 @@ describe("v0.6.0 pre-dispatch QuotaReservationBook and independent ledger audito
     const schemaReport = auditStoreLedger(schemaStore, { accounts: pool, nowMs: NOW });
     expect(schemaReport.valid).toBe(false);
     expect(schemaReport.anomalies.some((a) => a.kind === "malformed_entry")).toBe(true);
+    expect(schemaReport.summary.entryCount).toBe(0);
+    expect(schemaReport.summary.estimatedAvoidedPaygUsd).toBe(0);
     expect(schemaReport.summary.rescuedRequestCount).toBe(0);
     expect(schemaReport.summary.estimatedRescuedSpilloverUsd).toBe(0);
 

@@ -3154,6 +3154,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           routerOptions: {
             observations: store.loadObservations(),
             providerHealthMultipliers: authBroker.getProviderHealthMultipliers(nowMs),
+            quotaReservations,
           },
           recordOnBlackboard,
           requireSession: Boolean(sessionId && body.transcriptText === undefined && !goalOverride),

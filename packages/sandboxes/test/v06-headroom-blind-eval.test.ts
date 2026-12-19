@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { acquireVaultLock, computeEvalScore } from "@headrace/core";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   type BlindEvalCase,
   BlindEvalLeakError,
@@ -341,6 +341,7 @@ describe("v0.6.0 Host Headroom Admission Gate", () => {
       timeoutMs: 0,
       staleMs: 60_000,
     });
+    const lstat = vi.spyOn(fs, "lstatSync");
     try {
       // Legacy "1" MUST NOT bypass
       process.env[HEADRACE_HEADROOM_HELD_ENV] = "1";
@@ -374,7 +375,23 @@ describe("v0.6.0 Host Headroom Admission Gate", () => {
       );
       expect(childAdmitted.nested).toBe(true);
       expect(childAdmitted.overlay).toBe(`${lockTokenPrefix}:${externalLock.ownerToken}`);
+
+      lstat.mockClear();
+      lstat.mockImplementationOnce(() => {
+        throw new Error("Unable to inspect lock directory");
+      });
+      const runChild = vi.fn(async () => undefined);
+      await expect(
+        withHostHeadroomGate(
+          { serializeLock: { lockDir: `${lockDir}${path.sep}`, lockKey: "env-verify-lock" } },
+          runChild,
+          { probe: () => healthySnap },
+        ),
+      ).rejects.toBeInstanceOf(HeadroomDeferredError);
+      expect(lstat).toHaveBeenNthCalledWith(1, lockDir);
+      expect(runChild).not.toHaveBeenCalled();
     } finally {
+      lstat.mockRestore();
       externalLock.release();
       if (prevHeldEnv === undefined) {
         delete process.env[HEADRACE_HEADROOM_HELD_ENV];
@@ -459,6 +476,39 @@ describe("v0.6.0 Blind-Control QA Evaluator Harness", () => {
       artifactContent: "Narration says 'spring latch releases' while diagram points to 'CATCH'.",
     },
   ];
+
+  it("grades the gate using unrounded rates at the displayed precision boundary", () => {
+    const cases: BlindEvalCase[] = Array.from({ length: 6 }, (_, index) => ({
+      id: `fixture-${index}`,
+      groundTruth: index < 3 ? "defect" : "clean_control",
+      productFacts: "The counter should increment once per click.",
+      artifactContent: `Screenshot ${index}`,
+    }));
+    const packet = buildBlindEvalPacket(cases, { seed: "boundary", taskPrompt: "Review" });
+    const predictedDefects = new Set(["fixture-0", "fixture-1", "fixture-3"]);
+    const verdicts = packet.blindItems.map((item) => ({
+      blindId: item.blindId,
+      predicted: predictedDefects.has(packet.answerKey[item.blindId]?.id ?? "")
+        ? ("defect" as const)
+        : ("clean_control" as const),
+    }));
+
+    const roundedThresholds = gradeBlindEval(packet, verdicts, {
+      minRecall: 0.6667,
+      maxFalsePositiveRate: 0.3333,
+    });
+    expect(roundedThresholds.recall).toBe(0.6667);
+    expect(roundedThresholds.falsePositiveRate).toBe(0.3333);
+    expect(roundedThresholds.passedGate).toBe(false);
+    expect(roundedThresholds.gateFailures).toEqual([
+      `recall ${2 / 3} < minRecall 0.6667`,
+      `falsePositiveRate ${1 / 3} > maxFalsePositiveRate 0.3333`,
+    ]);
+    expect(
+      gradeBlindEval(packet, verdicts, { minRecall: 2 / 3, maxFalsePositiveRate: 1 / 3 })
+        .passedGate,
+    ).toBe(true);
+  });
 
   it("shuffles deterministically, strips metadata, rejects runtime type/leak errors, and penalizes ungraded controls in observations", () => {
     const p1 = buildBlindEvalPacket(sampleCases, {
