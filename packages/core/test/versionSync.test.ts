@@ -24,7 +24,7 @@ describe("Workspace release version and OSS manifest hygiene", () => {
       };
       expect(pkg.version).toBe(HEADRACE_VERSION);
       expect(pkg.license).toBe("Apache-2.0");
-      expect(pkg.repository?.url).toBe("https://github.com/Daniel-Kim-Grata/headrace.git");
+      expect(pkg.repository?.url).toBe("git+https://github.com/Daniel-Kim-Grata/headrace.git");
 
       for (const [depName, depVer] of Object.entries(pkg.dependencies ?? {})) {
         if (depName.startsWith("@headrace/")) {

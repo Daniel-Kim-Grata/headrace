@@ -81,8 +81,11 @@ export function buildVaultLoginPlan(
     };
   }
 
+  const credentialDetail = account.apiKeySecretRef
+    ? `encrypted vault secret '${account.apiKeySecretRef}'`
+    : `environment variable '${account.apiKeyEnvVar ?? "(none)"}'`;
   throw new Error(
-    `Account '${account.id}' uses adapter '${account.adapterKind ?? "openai_compat"}', which authenticates via environment variable '${account.apiKeyEnvVar ?? "(none)"}' rather than interactive CLI login.`,
+    `Account '${account.id}' uses adapter '${account.adapterKind ?? "openai_compat"}', which authenticates via ${credentialDetail} rather than interactive CLI login.`,
   );
 }
 

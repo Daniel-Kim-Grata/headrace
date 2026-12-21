@@ -103,7 +103,7 @@ function extractUpstreamErrorDetails(
         : typeof errObj.type === "string"
           ? errObj.type
           : undefined;
-    const code = rawCode ? scrub(rawCode) : undefined;
+    const code = rawCode ? scrub(rawCode).slice(0, 128) : undefined;
     const rawMsg = typeof errObj.message === "string" ? errObj.message : rawBody;
     const message = scrub(rawMsg).slice(0, 400);
     return { code, message };
@@ -691,7 +691,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
               : typeof errObj.type === "string"
                 ? errObj.type
                 : undefined;
-          const code = rawCode ? this.scrubSecret(rawCode, apiKey) : undefined;
+          const code = rawCode ? this.scrubSecret(rawCode, apiKey).slice(0, 128) : undefined;
           const message =
             typeof errObj.message === "string"
               ? this.scrubSecret(errObj.message, apiKey).slice(0, 400)

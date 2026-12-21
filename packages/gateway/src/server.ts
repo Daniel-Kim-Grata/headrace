@@ -1,4 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
+import fs from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
@@ -7,13 +8,18 @@ import {
   type AdapterExecutionResult,
   AdapterRegistry,
   type CompletionMessage,
+  assertSafeModelId,
+  validateUpstreamBaseUrl,
 } from "@headrace/adapters";
 import {
+  type AccountBillingKind,
   type AccountHealthState,
   type AccountRecord,
+  type AdapterKind,
   AuthBroker,
   type ConsolidationCompleter,
   HEADRACE_VERSION,
+  HEADRACE_VIRTUAL_MODELS,
   HIVE_LEASE_MODES,
   HIVE_MEMORY_KINDS,
   HIVE_RECORD_KINDS,
@@ -36,9 +42,11 @@ import {
   type HiveWorkspaceSummary,
   type HostCapabilities,
   type ModelFamily,
+  type ProviderKind,
   QuotaReservationBook,
   type QuotaSnapshot,
   QuotaTrajectoryTracker,
+  type QuotaWindowKind,
   type RadarReport,
   type RefreshResult,
   RequestPacer,
@@ -50,10 +58,13 @@ import {
   type TaskWeight,
   type TrustTier,
   UNAVAILABLE_HEALTH_STATES,
+  VALID_QUOTA_WINDOW_KINDS,
   VaultLockTimeoutError,
   WORKFLOW_PACKS,
   type WorkflowPackId,
+  assertSafeAccountId,
   assertSafeRecordId,
+  assertSafeSecretName,
   assertSafeWorkspaceId,
   auditStoreLedger,
   buildHandoffCapsule,
@@ -70,13 +81,17 @@ import {
   listWorkflowPacks,
   lookupModelSpec,
   mergeQuotaSnapshot,
+  parseVirtualModelAlias,
   probeHostCapabilities,
+  removeAccountQuotaWindow,
   routeTask,
   sanitizeRelatedFiles,
   scanStalledSessions,
   scopePathsOverlap,
   summarizePoolSpillover,
   summarizeStoreLedger,
+  upsertAccountQuotaWindow,
+  withVaultLock,
 } from "@headrace/core";
 import { evaluateHostHeadroom, probeHostHeadroom } from "@headrace/sandboxes";
 import { renderDashboardHtml } from "./dashboard.js";
@@ -150,11 +165,42 @@ const VALID_CONSOLIDATE_MODES = new Set<"auto" | "local" | "spillover">([
   "local",
   "spillover",
 ]);
-const VALID_MESSAGE_ROLES = new Set<CompletionMessage["role"]>([
+const VALID_OPENAI_INPUT_ROLES = new Set<string>([
   "system",
+  "developer",
   "user",
   "assistant",
   "tool",
+]);
+const VALID_PROVIDERS = new Set<ProviderKind>([
+  "openai",
+  "anthropic",
+  "google",
+  "openrouter",
+  "local",
+  "custom",
+]);
+const VALID_ADAPTERS = new Set<AdapterKind>([
+  "openai_compat",
+  "codex_cli",
+  "claude_cli",
+  "gemini_cli",
+  "mock",
+]);
+const VALID_BILLING_KINDS = new Set<AccountBillingKind>([
+  "subscription",
+  "prepaid_credits",
+  "api_payg",
+  "local_free",
+]);
+const FORBIDDEN_RAW_SECRET_FIELDS = new Set([
+  "apiKey",
+  "api_key",
+  "secret",
+  "token",
+  "accessToken",
+  "refreshToken",
+  "password",
 ]);
 
 export interface GatewayOptions {
@@ -604,9 +650,67 @@ function extractAnthropicTextContent(raw: unknown): string {
   return parts.join("\n");
 }
 
+function extractOpenAiMessageContent(raw: unknown): string {
+  if (typeof raw === "string") return raw;
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw httpError(
+      400,
+      "Each message must include string content or a non-empty array of text content parts.",
+    );
+  }
+  const parts: string[] = [];
+  for (const part of raw) {
+    if (!part || typeof part !== "object" || Array.isArray(part)) {
+      throw httpError(400, "Each OpenAI content part must be an object with a 'type' field.");
+    }
+    const type = (part as { type?: unknown }).type;
+    if (type === "text" || type === "input_text") {
+      const text = (part as { text?: unknown }).text;
+      if (typeof text !== "string") {
+        throw httpError(400, `OpenAI '${type}' content part must include string 'text'.`);
+      }
+      parts.push(text);
+    } else {
+      throw httpError(
+        400,
+        `Unsupported OpenAI content part type '${String(type)}' in v${HEADRACE_VERSION} (supported: text, input_text).`,
+      );
+    }
+  }
+  return parts.join("\n");
+}
+
+function resolveRequestedModelField(rawModel: unknown): {
+  isVirtual: boolean;
+  requestedModel?: string;
+  virtualPreset?: RoutingPreset;
+  virtualTaskClass?: TaskClass;
+} {
+  if (rawModel === undefined || rawModel === null) {
+    return { isVirtual: true };
+  }
+  if (typeof rawModel !== "string") {
+    throw httpError(400, "Field 'model' must be a string.");
+  }
+  try {
+    const parsed = parseVirtualModelAlias(rawModel);
+    return {
+      isVirtual: parsed.isVirtual,
+      requestedModel: parsed.concreteModel,
+      virtualPreset: parsed.preset,
+      virtualTaskClass: parsed.taskClass,
+    };
+  } catch (err) {
+    throw httpError(400, err instanceof Error ? err.message : "Invalid 'model' value.");
+  }
+}
+
 function parseAnthropicMessagesBody(body: Record<string, unknown>): {
   messages: CompletionMessage[];
   requestedModel?: string;
+  virtualPreset?: RoutingPreset;
+  virtualTaskClass?: TaskClass;
+  isVirtualModel: boolean;
   temperature?: number;
   maxTokens?: number;
   stream: boolean;
@@ -665,10 +769,18 @@ function parseAnthropicMessagesBody(body: Record<string, unknown>): {
     maxTokens = body.max_tokens;
   }
 
-  const requestedModel =
-    typeof body.model === "string" && body.model !== "auto" ? body.model : undefined;
+  const resolvedModel = resolveRequestedModelField(body.model);
 
-  return { messages, requestedModel, temperature, maxTokens, stream };
+  return {
+    messages,
+    requestedModel: resolvedModel.requestedModel,
+    virtualPreset: resolvedModel.virtualPreset,
+    virtualTaskClass: resolvedModel.virtualTaskClass,
+    isVirtualModel: resolvedModel.isVirtual,
+    temperature,
+    maxTokens,
+    stream,
+  };
 }
 
 /**
@@ -708,7 +820,38 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
   const accounts: AccountRecord[] = loaded.length > 0 ? loaded : createDemoPool(nowFn());
   const persistAuthState =
     options.persistAuthState ?? Boolean(options.headraceHome || !options.accounts);
+  const persistPoolState =
+    !options.accounts || Boolean(options.headraceHome && fs.existsSync(store.poolPath));
   const stickySessions = new Map<string, string>();
+  let poolMutationChain: Promise<void> = Promise.resolve();
+
+  const withPoolMutation = async <T>(fn: () => Promise<T>): Promise<T> => {
+    const prev = poolMutationChain;
+    let release!: () => void;
+    poolMutationChain = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
+
+  const persistPoolSnapshot = async (): Promise<void> => {
+    if (!persistPoolState) return;
+    store.initDirs();
+    await withVaultLock(
+      store.locksDir,
+      "pool-state",
+      async () => {
+        // Never persist transient activeTasks counts into pool.json.
+        store.savePool(accounts.map((a) => ({ ...a, activeTasks: 0 })));
+      },
+      { timeoutMs: 5_000 },
+    );
+  };
 
   if (persistAuthState) {
     try {
@@ -1223,6 +1366,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     protocol: "openai" | "anthropic";
     messages: CompletionMessage[];
     requestedModel?: string;
+    virtualPreset?: RoutingPreset;
+    virtualTaskClass?: TaskClass;
+    isVirtualModel?: boolean;
     temperature?: number;
     maxTokens?: number;
     stream?: boolean;
@@ -1234,6 +1380,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       protocol,
       messages,
       requestedModel,
+      virtualPreset,
+      virtualTaskClass,
+      isVirtualModel = requestedModel === undefined,
       temperature,
       maxTokens,
       stream = false,
@@ -1244,13 +1393,13 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       req.headers["x-headrace-task-class"],
       VALID_TASK_CLASSES,
       "x-headrace-task-class",
-      inferTaskClassFromMessages(messages),
+      virtualTaskClass ?? inferTaskClassFromMessages(messages),
     );
     const preset = parseStrictHeaderEnum(
       req.headers["x-headrace-preset"],
       VALID_PRESETS,
       "x-headrace-preset",
-      "balanced",
+      virtualPreset ?? "balanced",
     );
     const weight = parseStrictHeaderEnum(
       req.headers["x-headrace-weight"],
@@ -1272,6 +1421,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       req.headers["x-headrace-require-model"],
       "x-headrace-require-model",
     );
+    if (requireModel && isVirtualModel) {
+      throw httpError(
+        400,
+        "Header 'x-headrace-require-model: true' requires a concrete model ID, not a virtual routing alias.",
+      );
+    }
 
     const sessionId =
       typeof req.headers["x-headrace-session-id"] === "string"
@@ -1351,8 +1506,11 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         const attemptHeadraceHeaders = {
           "x-headrace-account": sanitizeHeaderValue(account.id),
           "x-headrace-model": sanitizeHeaderValue(selected.modelId),
+          "x-headrace-preset": preset,
+          "x-headrace-task-class": taskClass,
           "x-headrace-attempts": String(attempt),
           "x-headrace-score": selected.breakdown.totalScore.toFixed(3),
+          "x-headrace-spillover-urgency": selected.breakdown.spilloverUrgency.toFixed(2),
           "x-headrace-reason": sanitizeHeaderValue(decision.explanation),
         };
 
@@ -1765,9 +1923,20 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       isAnthropicPath = url.pathname === "/v1/messages" || url.pathname.startsWith("/v1/messages/");
       isOpenAiPath = url.pathname.startsWith("/v1/") && !isAnthropicPath;
 
-      assertLoopbackAndOriginSafety(req, host, actualPort, authToken);
-
       const method = (req.method ?? "GET").toUpperCase();
+      // On loopback hosts only, `GET /` serves the zero-data static Dashboard shell so
+      // local browsers can enter a Bearer token in-memory when `--require-auth` is active.
+      // DNS-rebinding Host/Origin/Sec-Fetch-Site guards still apply, non-loopback binds
+      // still require auth on `GET /`, and all API/MCP/v1/health routes always require auth.
+      const allowLoopbackDashboardShell =
+        method === "GET" && url.pathname === "/" && isLoopbackHost(host);
+      assertLoopbackAndOriginSafety(
+        req,
+        host,
+        actualPort,
+        allowLoopbackDashboardShell ? undefined : authToken,
+      );
+
       const nowMs = nowFn();
 
       if (method === "GET" && url.pathname === "/") {
@@ -1801,8 +1970,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
 
       if (method === "GET" && url.pathname === "/v1/models") {
         authBroker.reconcileClock(accounts, nowMs);
-        const modelIds = new Set<string>(["auto"]);
+        const virtualSet = new Set<string>(HEADRACE_VIRTUAL_MODELS);
+        const modelIds = new Set<string>(HEADRACE_VIRTUAL_MODELS);
         for (const acc of accounts) {
+          if (acc.health === "disabled") continue;
           const unsupported = new Set(acc.unsupportedModels ?? []);
           for (const m of acc.models) {
             if (!unsupported.has(m)) modelIds.add(m);
@@ -1813,7 +1984,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           data: [...modelIds].map((id) => ({
             id,
             object: "model",
-            owned_by: id === "auto" ? "headrace" : "pooled-provider",
+            owned_by: virtualSet.has(id) ? "headrace" : "pooled-provider",
           })),
         });
         return;
@@ -1844,6 +2015,402 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           accounts: enriched,
           hive: summarizeHiveStatus(nowMs),
         });
+        return;
+      }
+
+      if (method === "POST" && url.pathname === "/api/pool/accounts") {
+        const body = await readJsonBody(req);
+        for (const key of Object.keys(body)) {
+          if (FORBIDDEN_RAW_SECRET_FIELDS.has(key)) {
+            throw httpError(
+              400,
+              `Field '${key}' is forbidden over HTTP: never send raw secrets; use 'apiKeyEnvVar' or 'apiKeySecretRef'.`,
+            );
+          }
+        }
+
+        let id: string;
+        try {
+          id = assertSafeAccountId(typeof body.id === "string" ? body.id : "");
+        } catch (err) {
+          throw httpError(400, err instanceof Error ? err.message : "Invalid account ID.");
+        }
+
+        const provider = parseStrictEnum(body.provider, VALID_PROVIDERS, "provider", "openai");
+        const defaultAdapter: AdapterKind =
+          provider === "anthropic"
+            ? "claude_cli"
+            : provider === "google"
+              ? "gemini_cli"
+              : provider === "openai"
+                ? "codex_cli"
+                : "openai_compat";
+        const adapterKind = parseStrictEnum(
+          body.adapterKind,
+          VALID_ADAPTERS,
+          "adapterKind",
+          defaultAdapter,
+        );
+
+        if (!Array.isArray(body.models) || body.models.length === 0 || body.models.length > 32) {
+          throw httpError(400, "Field 'models' must be an array of 1..32 model ID strings.");
+        }
+        const models: string[] = [];
+        for (const rawM of body.models) {
+          if (typeof rawM !== "string" || !rawM.trim()) {
+            throw httpError(400, "Every entry in 'models' must be a non-empty string.");
+          }
+          const m = rawM.trim();
+          try {
+            assertSafeModelId(m);
+          } catch (err) {
+            throw httpError(400, err instanceof Error ? err.message : `Invalid model ID '${m}'.`);
+          }
+          if (!models.includes(m)) models.push(m);
+        }
+
+        const isCli =
+          adapterKind === "codex_cli" ||
+          adapterKind === "claude_cli" ||
+          adapterKind === "gemini_cli";
+        const rawBaseUrl = parseStrictOptionalStringField(body.baseUrl, "baseUrl", 512);
+        let validatedBaseUrl: string | undefined;
+        if (adapterKind === "openai_compat") {
+          if (!rawBaseUrl) {
+            throw httpError(
+              400,
+              "Field 'baseUrl' is required when 'adapterKind' is 'openai_compat'.",
+            );
+          }
+          try {
+            validatedBaseUrl = validateUpstreamBaseUrl(rawBaseUrl).toString().replace(/\/+$/, "");
+          } catch (err) {
+            throw httpError(400, err instanceof Error ? err.message : "Invalid 'baseUrl'.");
+          }
+        } else if (rawBaseUrl) {
+          throw httpError(
+            400,
+            `Field 'baseUrl' is only valid when 'adapterKind' is 'openai_compat' (not '${adapterKind}').`,
+          );
+        }
+
+        const rawApiKeyEnv = parseStrictOptionalStringField(body.apiKeyEnvVar, "apiKeyEnvVar", 128);
+        if (rawApiKeyEnv && !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(rawApiKeyEnv)) {
+          throw httpError(
+            400,
+            "Field 'apiKeyEnvVar' must match ^[A-Za-z_][A-Za-z0-9_]*$ (never pass a raw API key).",
+          );
+        }
+
+        const rawApiKeySecret = parseStrictOptionalStringField(
+          body.apiKeySecretRef,
+          "apiKeySecretRef",
+          80,
+        );
+        let apiKeySecretRef: string | undefined;
+        if (rawApiKeySecret) {
+          try {
+            apiKeySecretRef = assertSafeSecretName(rawApiKeySecret);
+          } catch (err) {
+            throw httpError(400, err instanceof Error ? err.message : "Invalid 'apiKeySecretRef'.");
+          }
+        }
+        if (rawApiKeyEnv && apiKeySecretRef) {
+          throw httpError(400, "Use either 'apiKeyEnvVar' or 'apiKeySecretRef', not both.");
+        }
+
+        const defaultBilling: AccountBillingKind =
+          provider === "local" ? "local_free" : isCli ? "subscription" : "api_payg";
+        const billingKind = parseStrictEnum(
+          body.billingKind,
+          VALID_BILLING_KINDS,
+          "billingKind",
+          defaultBilling,
+        );
+        const zeroDataRetention = parseStrictOptionalBoolField(
+          body.zeroDataRetention,
+          "zeroDataRetention",
+          false,
+        );
+        const label = parseStrictOptionalStringField(body.label, "label", 120) ?? id;
+        const planName =
+          parseStrictOptionalStringField(body.planName, "planName", 80) ??
+          (isCli ? `${provider}-subscription` : billingKind);
+
+        let maxConcurrency = 2;
+        if (body.maxConcurrency !== undefined) {
+          if (
+            typeof body.maxConcurrency !== "number" ||
+            !Number.isInteger(body.maxConcurrency) ||
+            body.maxConcurrency < 1 ||
+            body.maxConcurrency > 32
+          ) {
+            throw httpError(400, "Field 'maxConcurrency' must be an integer in 1..32.");
+          }
+          maxConcurrency = body.maxConcurrency;
+        }
+        let minPacingMs = isCli ? 1200 : 0;
+        if (body.minPacingMs !== undefined) {
+          if (
+            typeof body.minPacingMs !== "number" ||
+            !Number.isInteger(body.minPacingMs) ||
+            body.minPacingMs < 0 ||
+            body.minPacingMs > 600_000
+          ) {
+            throw httpError(400, "Field 'minPacingMs' must be an integer in 0..600000.");
+          }
+          minPacingMs = body.minPacingMs;
+        }
+
+        const result = await withPoolMutation(async () => {
+          const mutNow = nowFn();
+          const existingIdx = accounts.findIndex((a) => a.id === id);
+          const existing = existingIdx >= 0 ? accounts[existingIdx] : undefined;
+          if (existing) {
+            if (
+              existing.activeTasks > 0 ||
+              quotaReservations.activeCount(existing.id, mutNow) > 0
+            ) {
+              throw httpError(
+                409,
+                `Account '${id}' currently has active in-flight tasks or quota reservations; wait for completion before replacing it.`,
+              );
+            }
+          }
+
+          const record: AccountRecord = {
+            id,
+            label,
+            provider,
+            planName,
+            billingKind,
+            adapterKind,
+            vaultDir: isCli ? id : undefined,
+            baseUrl: validatedBaseUrl,
+            apiKeyEnvVar: rawApiKeyEnv,
+            ...(apiKeySecretRef ? { apiKeySecretRef } : {}),
+            models,
+            maxConcurrency,
+            activeTasks: 0,
+            minPacingMs,
+            zeroDataRetention,
+            allowedTrustTiers: zeroDataRetention
+              ? ["public", "private", "regulated"]
+              : ["public", "private"],
+            health: "healthy",
+            reliabilityScore: 0.98,
+            quota: {
+              capturedAt: new Date(mutNow).toISOString(),
+              source: adapterKind === "mock" ? "mock" : isCli ? "cli_rpc" : "manual",
+              windows: [],
+            },
+          };
+
+          if (existingIdx >= 0) {
+            accounts[existingIdx] = record;
+          } else {
+            accounts.push(record);
+          }
+
+          trajectoryTracker.clearAccount(record.id);
+          if (persistAuthState) {
+            await authBroker.resetAccountsInStore(store, [record.id], mutNow);
+          } else {
+            authBroker.resetAccountHealth(record, mutNow, false);
+          }
+          await persistPoolSnapshot();
+          return { record, replaced: existingIdx >= 0, totalAccounts: accounts.length };
+        });
+
+        sendJson(res, result.replaced ? 200 : 201, {
+          account: projectSafeAccount(result.record),
+          replaced: result.replaced,
+          totalAccounts: result.totalAccounts,
+        });
+        return;
+      }
+
+      if (
+        (method === "PATCH" || method === "DELETE") &&
+        url.pathname.startsWith("/api/pool/accounts/")
+      ) {
+        let rawAccId: string;
+        try {
+          rawAccId = decodeURIComponent(url.pathname.slice("/api/pool/accounts/".length));
+        } catch {
+          throw httpError(400, "Invalid URL encoding in account ID.");
+        }
+        let accountId: string;
+        try {
+          accountId = assertSafeAccountId(rawAccId);
+        } catch (err) {
+          throw httpError(400, err instanceof Error ? err.message : "Invalid account ID.");
+        }
+
+        if (method === "DELETE") {
+          const delResult = await withPoolMutation(async () => {
+            const mutNow = nowFn();
+            const idx = accounts.findIndex((a) => a.id === accountId);
+            const target = idx >= 0 ? accounts[idx] : undefined;
+            if (!target) {
+              throw httpError(404, `Account '${accountId}' not found.`);
+            }
+            if (target.activeTasks > 0 || quotaReservations.activeCount(target.id, mutNow) > 0) {
+              throw httpError(
+                409,
+                `Account '${accountId}' has active in-flight tasks or reservations; cannot remove right now.`,
+              );
+            }
+            accounts.splice(idx, 1);
+            for (const [sid, aid] of stickySessions.entries()) {
+              if (aid === accountId) stickySessions.delete(sid);
+            }
+            trajectoryTracker.clearAccount(accountId);
+            if (persistAuthState) {
+              await authBroker.resetAccountsInStore(store, [accountId], mutNow);
+            }
+            await persistPoolSnapshot();
+            return { deleted: accountId, totalAccounts: accounts.length };
+          });
+          sendJson(res, 200, delResult);
+          return;
+        }
+
+        // PATCH /api/pool/accounts/:id
+        const body = await readJsonBody(req);
+        if (
+          body.enabled === undefined &&
+          body.resetHealth === undefined &&
+          body.quotaUpdate === undefined &&
+          body.clearWindow === undefined
+        ) {
+          throw httpError(
+            400,
+            "PATCH requires at least one of: 'enabled', 'resetHealth', 'quotaUpdate', or 'clearWindow'.",
+          );
+        }
+        if (body.enabled !== undefined && typeof body.enabled !== "boolean") {
+          throw httpError(400, "Field 'enabled' must be a boolean.");
+        }
+        if (body.resetHealth !== undefined && typeof body.resetHealth !== "boolean") {
+          throw httpError(400, "Field 'resetHealth' must be a boolean.");
+        }
+        if (body.clearWindow !== undefined) {
+          if (
+            typeof body.clearWindow !== "string" ||
+            !VALID_QUOTA_WINDOW_KINDS.has(body.clearWindow as QuotaWindowKind)
+          ) {
+            throw httpError(
+              400,
+              `Field 'clearWindow' must be one of: ${[...VALID_QUOTA_WINDOW_KINDS].join(", ")}.`,
+            );
+          }
+        }
+        if (
+          body.quotaUpdate !== undefined &&
+          (!body.quotaUpdate ||
+            typeof body.quotaUpdate !== "object" ||
+            Array.isArray(body.quotaUpdate))
+        ) {
+          throw httpError(400, "Field 'quotaUpdate' must be a JSON object.");
+        }
+
+        const patchResult = await withPoolMutation(async () => {
+          const mutNow = nowFn();
+          const account = accounts.find((a) => a.id === accountId);
+          if (!account) {
+            throw httpError(404, `Account '${accountId}' not found.`);
+          }
+
+          let authChanged = false;
+          let needsStoreReset = false;
+          if (body.enabled === false) {
+            account.health = "disabled";
+            account.cooldownUntil = undefined;
+            account.lastHealthMessage = "Disabled by operator";
+            authChanged = true;
+          } else if (body.enabled === true) {
+            authBroker.resetAccountHealth(account, mutNow, false);
+            authChanged = true;
+            needsStoreReset = true;
+          }
+
+          if (body.resetHealth === true) {
+            authBroker.resetAccountHealth(account, mutNow, body.enabled !== true);
+            authChanged = true;
+            needsStoreReset = true;
+          }
+
+          if (needsStoreReset && persistAuthState) {
+            await authBroker.resetAccountsInStore(store, [account.id], mutNow);
+          }
+
+          if (typeof body.clearWindow === "string") {
+            const cleared = removeAccountQuotaWindow(
+              account,
+              body.clearWindow as QuotaWindowKind,
+              mutNow,
+            );
+            account.quota = cleared.snapshot;
+            trajectoryTracker.clearAccount(account.id);
+            trajectoryTracker.recordSnapshot(account.id, account.quota, mutNow);
+            authChanged = true;
+          }
+
+          if (body.quotaUpdate && typeof body.quotaUpdate === "object") {
+            const qu = body.quotaUpdate as Record<string, unknown>;
+            if (qu.remainingPercent !== undefined && typeof qu.remainingPercent !== "number") {
+              throw httpError(400, "Field 'quotaUpdate.remainingPercent' must be a number.");
+            }
+            if (qu.remainingFraction !== undefined && typeof qu.remainingFraction !== "number") {
+              throw httpError(400, "Field 'quotaUpdate.remainingFraction' must be a number.");
+            }
+            if (qu.resetsIn !== undefined && typeof qu.resetsIn !== "string") {
+              throw httpError(400, "Field 'quotaUpdate.resetsIn' must be a string.");
+            }
+            if (qu.resetsAt !== undefined && typeof qu.resetsAt !== "string") {
+              throw httpError(400, "Field 'quotaUpdate.resetsAt' must be a string.");
+            }
+            if (qu.windowDurationMs !== undefined && typeof qu.windowDurationMs !== "number") {
+              throw httpError(400, "Field 'quotaUpdate.windowDurationMs' must be a number.");
+            }
+            try {
+              const nextQuota = upsertAccountQuotaWindow(
+                account,
+                {
+                  kind: qu.kind as QuotaWindowKind,
+                  remainingPercent: qu.remainingPercent,
+                  remainingFraction: qu.remainingFraction,
+                  resetsIn: qu.resetsIn,
+                  resetsAt: qu.resetsAt,
+                  windowDurationMs: qu.windowDurationMs,
+                },
+                mutNow,
+              );
+              account.quota = nextQuota;
+              trajectoryTracker.recordSnapshot(account.id, nextQuota, mutNow);
+              authChanged = true;
+            } catch (err) {
+              throw httpError(400, err instanceof Error ? err.message : "Invalid 'quotaUpdate'.");
+            }
+          }
+
+          await persistPoolSnapshot();
+          if (authChanged && persistAuthState) {
+            await persistAuthStateNow();
+          }
+
+          const traj = trajectoryTracker.forecastPool(accounts, mutNow)[account.id];
+          const spillover = computeAccountSpilloverUrgency(account, mutNow, traj);
+          return {
+            account: projectSafeAccount(account),
+            spilloverUrgency: spillover.score,
+            windowUrgencies: spillover.metrics,
+            trajectory: traj,
+          };
+        });
+
+        sendJson(res, 200, patchResult);
         return;
       }
 
@@ -3361,22 +3928,20 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
 
         const messages: CompletionMessage[] = [];
         for (const rawMsg of body.messages) {
-          if (
-            !rawMsg ||
-            typeof rawMsg !== "object" ||
-            typeof (rawMsg as { role?: unknown }).role !== "string" ||
-            !VALID_MESSAGE_ROLES.has((rawMsg as { role: CompletionMessage["role"] }).role) ||
-            typeof (rawMsg as { content?: unknown }).content !== "string"
-          ) {
+          if (!rawMsg || typeof rawMsg !== "object" || Array.isArray(rawMsg)) {
+            throw httpError(400, "Each message must be an object with 'role' and 'content'.");
+          }
+          const rawRole = (rawMsg as { role?: unknown }).role;
+          if (typeof rawRole !== "string" || !VALID_OPENAI_INPUT_ROLES.has(rawRole)) {
             throw httpError(
               400,
-              "Each message must include a valid role (system|user|assistant|tool) and string content.",
+              "Each message must include a valid role (system|developer|user|assistant|tool).",
             );
           }
-          messages.push({
-            role: (rawMsg as { role: CompletionMessage["role"] }).role,
-            content: (rawMsg as { content: string }).content,
-          });
+          const normalizedRole: CompletionMessage["role"] =
+            rawRole === "developer" ? "system" : (rawRole as CompletionMessage["role"]);
+          const content = extractOpenAiMessageContent((rawMsg as { content?: unknown }).content);
+          messages.push({ role: normalizedRole, content });
         }
 
         let temperature: number | undefined;
@@ -3392,27 +3957,37 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           temperature = body.temperature;
         }
 
-        let maxTokens: number | undefined;
-        if (body.max_tokens !== undefined) {
-          if (
-            typeof body.max_tokens !== "number" ||
-            !Number.isInteger(body.max_tokens) ||
-            body.max_tokens <= 0
-          ) {
-            throw httpError(400, "Field 'max_tokens' must be a positive integer.");
-          }
-          maxTokens = body.max_tokens;
+        if (body.max_tokens !== undefined && body.max_completion_tokens !== undefined) {
+          throw httpError(400, "Provide either 'max_tokens' or 'max_completion_tokens', not both.");
         }
 
-        const requestedModel =
-          typeof body.model === "string" && body.model !== "auto" ? body.model : undefined;
+        let maxTokens: number | undefined;
+        const rawMaxTokens =
+          body.max_completion_tokens !== undefined ? body.max_completion_tokens : body.max_tokens;
+        const maxTokensField =
+          body.max_completion_tokens !== undefined ? "max_completion_tokens" : "max_tokens";
+        if (rawMaxTokens !== undefined) {
+          if (
+            typeof rawMaxTokens !== "number" ||
+            !Number.isInteger(rawMaxTokens) ||
+            rawMaxTokens <= 0
+          ) {
+            throw httpError(400, `Field '${maxTokensField}' must be a positive integer.`);
+          }
+          maxTokens = rawMaxTokens;
+        }
+
+        const resolvedModel = resolveRequestedModelField(body.model);
 
         await executeRoutedCompletion({
           req,
           res,
           protocol: "openai",
           messages,
-          requestedModel,
+          requestedModel: resolvedModel.requestedModel,
+          virtualPreset: resolvedModel.virtualPreset,
+          virtualTaskClass: resolvedModel.virtualTaskClass,
+          isVirtualModel: resolvedModel.isVirtual,
           temperature,
           maxTokens,
           stream,
@@ -3430,6 +4005,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           protocol: "anthropic",
           messages: parsed.messages,
           requestedModel: parsed.requestedModel,
+          virtualPreset: parsed.virtualPreset,
+          virtualTaskClass: parsed.virtualTaskClass,
+          isVirtualModel: parsed.isVirtualModel,
           temperature: parsed.temperature,
           maxTokens: parsed.maxTokens,
           stream: parsed.stream,

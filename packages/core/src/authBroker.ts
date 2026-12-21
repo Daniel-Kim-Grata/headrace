@@ -1579,6 +1579,31 @@ export class AuthBroker {
   }
 
   /**
+   * Resets in-memory health, cooldowns, circuit breaker counters, and unsupported
+   * model markers for a single account (e.g. operator recovery or enable toggle).
+   */
+  resetAccountHealth(account: AccountRecord, nowMs = Date.now(), preserveDisabled = false): void {
+    this.counters.delete(account.id);
+    if (!preserveDisabled || account.health !== "disabled") {
+      account.health = "healthy";
+    }
+    account.cooldownUntil = undefined;
+    account.lastHealthMessage = undefined;
+    account.unsupportedModels = undefined;
+    account.reliabilityScore = Math.max(
+      Number.isFinite(account.reliabilityScore) ? account.reliabilityScore : 0.98,
+      0.95,
+    );
+    for (const [provider, events] of this.providerOutages.entries()) {
+      const kept = events.filter((e) => e.accountId !== account.id);
+      if (kept.length > 0) this.providerOutages.set(provider, kept);
+      else this.providerOutages.delete(provider);
+    }
+    this.dirtyAccounts.add(account.id);
+    this.accountStateUpdatedAtMs.set(account.id, nowMs);
+  }
+
+  /**
    * Clears persisted runtime auth lockouts, failure counters, provider outage events,
    * and quota trajectories for specific account IDs (e.g. after `headrace auth login`,
    * `pool add`, or `pool demo`) and records a reset watermark so concurrent sibling

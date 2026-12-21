@@ -1178,4 +1178,124 @@ describe("v0.7.0 Ed25519 Signed QA Evidence Packs, Parallel DAG Waves & Broker R
     expect(heteroReport.outcomes.filter((o) => o.status === "completed")).toHaveLength(28);
     expect(heteroReport.outcomes.find((o) => o.nodeId === "spec-2")?.accountId).toBe(accSpecial.id);
   });
+
+  it("preserves attempt-1 failure summary when a retrying sibling is aborted in pacer wait by waveAborted", async () => {
+    const basePool = createDemoPool(NOW);
+    const seedA = basePool[0];
+    const seedB = basePool[2];
+    if (!seedA || !seedB) throw new Error("expected demo pool seeds");
+    const accA = {
+      ...seedA,
+      id: "retry-a",
+      models: ["gpt-5.3-codex"],
+      maxConcurrency: 2,
+      minPacingMs: 0,
+    };
+    const accB = {
+      ...seedB,
+      id: "retry-b",
+      models: ["gpt-5.3-codex"],
+      maxConcurrency: 2,
+      minPacingMs: 400,
+    };
+    const rA = routeTask(
+      [accA],
+      { promptSummary: "A", taskClass: "backend_implementation" },
+      { nowMs: NOW },
+    );
+    const rB = routeTask(
+      [accB],
+      { promptSummary: "B", taskClass: "backend_implementation" },
+      { nowMs: NOW },
+    );
+    const sandbox = buildSandboxLaunchSpec("tier0_worktree");
+    const plan: ComposedPlan = {
+      planId: "plan_preserve_attempt1_err",
+      createdAt: new Date(NOW).toISOString(),
+      goal: "Preserve attempt-1 failure summary on sibling wave abort",
+      packId: "backend-cicd",
+      packName: "Backend CI/CD",
+      preset: "balanced",
+      trustTier: "private",
+      requireZeroDataRetention: false,
+      inventory: {
+        providers: ["openai"],
+        families: ["openai"],
+        models: ["gpt-5.3-codex"],
+        dispatchableAccounts: 2,
+        hasCrossFamilyDiversity: false,
+        hasVision: true,
+        hasVideoAudio: false,
+      },
+      advisories: [],
+      nodes: [
+        {
+          id: "retry-node",
+          title: "Retry Node",
+          description: "Fails attempt 1 then queues for paced retry",
+          taskClass: "backend_implementation",
+          weight: "light",
+          dependsOn: [],
+          requiresHumanApproval: false,
+          routing: rA,
+          sandbox,
+        },
+        {
+          id: "fatal-node",
+          title: "Fatal Node",
+          description: "Triggers wave abort while retry-node is waiting in pacer",
+          taskClass: "backend_implementation",
+          weight: "light",
+          dependsOn: [],
+          requiresHumanApproval: false,
+          routing: rB,
+          sandbox,
+        },
+      ],
+    };
+
+    const report = await executeComposedPlan(plan, {
+      accounts: [accA, accB],
+      maxParallelStages: 2,
+      nowMs: () => NOW,
+      adapters: new AdapterRegistry([
+        {
+          name: "preserve-err-mock",
+          supports: () => true,
+          complete: async (account, req) => {
+            const txt = req.messages[0]?.content ?? "";
+            if (txt.includes("Retry Node")) {
+              return {
+                ok: false,
+                error: {
+                  accountId: account.id,
+                  provider: account.provider,
+                  httpStatus: 503,
+                  message: "attempt-1 upstream 503 overloaded sentinel",
+                },
+              };
+            }
+            // Wait briefly so retry-node finishes attempt 1 and enters accB's 400ms pacer queue
+            await new Promise((r) => setTimeout(r, 60));
+            return {
+              ok: false,
+              error: {
+                accountId: account.id,
+                provider: account.provider,
+                httpStatus: 400,
+                message: "fatal invalid request",
+              },
+            };
+          },
+        },
+      ]),
+    });
+
+    expect(report.status).toBe("failed");
+    const retryOutcome = report.outcomes.find((o) => o.nodeId === "retry-node");
+    expect(retryOutcome?.status).toBe("failed");
+    expect(retryOutcome?.attempts).toBe(1);
+    expect(retryOutcome?.error).toContain("provider_outage");
+    expect(retryOutcome?.error).not.toContain("Aborted while waiting for pacing slot");
+  });
 });
