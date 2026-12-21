@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { type AccountRecord, createDemoPool, saveVaultSecret } from "@headrace/core";
 import { afterEach, describe, expect, it } from "vitest";
-import { OpenAICompatibleAdapter } from "../src/index.js";
+import { MockProviderAdapter, OpenAICompatibleAdapter } from "../src/index.js";
 
 const tempHomes: string[] = [];
 
@@ -331,5 +331,73 @@ describe("v0.7.0 OpenAICompatibleAdapter encrypted vault secret resolution", () 
     expect(() => buildVaultLoginPlan({ ...account, apiKeySecretRef: "scrub-key" })).toThrow(
       /encrypted vault secret 'scrub-key'/,
     );
+
+    // Defense-in-depth: sensitive host env vars (HEADRACE_VAULT_KEY, AWS_SECRET_ACCESS_KEY, GITHUB_TOKEN)
+    // are rejected before fetch as localCode: account_misconfigured
+    let sensitiveFetchCalled = false;
+    const sensitiveGuardAdapter = new OpenAICompatibleAdapter({
+      headraceHome: home,
+      fetchImpl: async () => {
+        sensitiveFetchCalled = true;
+        return new Response("{}", { status: 200 });
+      },
+    });
+    const sensitiveRes = await sensitiveGuardAdapter.complete(
+      {
+        ...account,
+        apiKeySecretRef: undefined,
+        apiKeyEnvVar: "HEADRACE_VAULT_KEY",
+      },
+      { model: "gpt-5.3-codex", messages: [{ role: "user", content: "hi" }] },
+    );
+    expect(sensitiveRes.ok).toBe(false);
+    expect(sensitiveFetchCalled).toBe(false);
+    if (!sensitiveRes.ok) {
+      expect(sensitiveRes.error.localCode).toBe("account_misconfigured");
+    }
+
+    // MockProviderAdapter.supports() fails closed when adapterKind is non-mock or any real endpoint/cred is set
+    const mockAdapter = new MockProviderAdapter();
+    expect(
+      mockAdapter.supports({
+        ...baseAcc,
+        adapterKind: "mock",
+        baseUrl: undefined,
+        apiKeyEnvVar: undefined,
+        apiKeySecretRef: undefined,
+      }),
+    ).toBe(true);
+    expect(
+      mockAdapter.supports({
+        ...baseAcc,
+        adapterKind: "openai_compat",
+        baseUrl: undefined,
+        apiKeyEnvVar: undefined,
+        apiKeySecretRef: undefined,
+        quota: { capturedAt: new Date().toISOString(), source: "mock", windows: [] },
+      }),
+    ).toBe(false);
+    expect(
+      mockAdapter.supports({
+        ...baseAcc,
+        adapterKind: "codex_cli",
+        baseUrl: undefined,
+        quota: { capturedAt: new Date().toISOString(), source: "mock", windows: [] },
+      }),
+    ).toBe(false);
+    expect(
+      mockAdapter.supports({
+        ...baseAcc,
+        adapterKind: "mock",
+        apiKeyEnvVar: "OPENAI_API_KEY",
+      }),
+    ).toBe(false);
+    expect(
+      mockAdapter.supports({
+        ...baseAcc,
+        adapterKind: "mock",
+        apiKeySecretRef: "my-openai-key",
+      }),
+    ).toBe(false);
   });
 });

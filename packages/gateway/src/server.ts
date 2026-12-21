@@ -1,5 +1,4 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import fs from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
@@ -9,7 +8,6 @@ import {
   AdapterRegistry,
   type CompletionMessage,
   assertSafeModelId,
-  validateUpstreamBaseUrl,
 } from "@headrace/adapters";
 import {
   type AccountBillingKind,
@@ -64,7 +62,6 @@ import {
   type WorkflowPackId,
   assertSafeAccountId,
   assertSafeRecordId,
-  assertSafeSecretName,
   assertSafeWorkspaceId,
   auditStoreLedger,
   buildHandoffCapsule,
@@ -105,6 +102,7 @@ import {
 const SAFE_RUN_ID_REGEX = /^[a-zA-Z0-9._-]{1,96}$/;
 
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
+const MAX_POOL_ACCOUNTS = 64;
 const MAX_STICKY_SESSIONS = 1000;
 const MAX_SESSION_ID_LENGTH = 128;
 const MAX_HIVE_SSE_SUBSCRIBERS = 64;
@@ -202,6 +200,14 @@ const FORBIDDEN_RAW_SECRET_FIELDS = new Set([
   "refreshToken",
   "password",
 ]);
+const FORBIDDEN_HTTP_POOL_PRIVILEGED_FIELDS = new Set([
+  "baseUrl",
+  "apiKeyEnvVar",
+  "apiKeySecretRef",
+  "allowedTrustTiers",
+]);
+
+export type PoolAdminMode = "open_loopback" | "admin_token" | "cli_only";
 
 export interface GatewayOptions {
   host?: string;
@@ -215,8 +221,12 @@ export interface GatewayOptions {
   radarScanRoots?: Array<{ tool: "claude" | "codex"; dir: string }>;
   /** Optional Bearer/API token required when binding non-loopback or when configured. */
   authToken?: string;
+  /** Optional dedicated pool-administration token (`X-Headrace-Admin-Token`), distinct from `authToken`. Required to enable HTTP pool mutations when `authToken` is active or when bound non-loopback. */
+  adminToken?: string;
   /** Persist AuthBroker runtime FSM & quota trajectories to `$HEADRACE_HOME/state/auth-state.json`. Defaults to true when `headraceHome` is provided or pool is loaded from disk. */
   persistAuthState?: boolean;
+  /** Persist HTTP pool mutations to `$HEADRACE_HOME/pool.json`. Defaults to true only when the pool was loaded from disk (`!options.accounts`). */
+  persistPoolState?: boolean;
   /** Optional periodic zero-burn quota + proactive refresh interval in ms (0 disables). */
   probeIntervalMs?: number;
   /** Optional proactive OAuth refresh callback invoked when an account crosses 70% token TTL. */
@@ -799,11 +809,58 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
   const authToken =
     options.authToken?.trim() || (envToken && envToken.length > 0 ? envToken : undefined);
 
+  if (options.adminToken !== undefined && !options.adminToken.trim()) {
+    throw new Error("Gateway adminToken cannot be empty or whitespace-only.");
+  }
+  const envAdminToken = process.env.HEADRACE_ADMIN_TOKEN?.trim();
+  const adminToken =
+    options.adminToken?.trim() ||
+    (envAdminToken && envAdminToken.length > 0 ? envAdminToken : undefined);
+  if (adminToken && authToken && constantTimeSecretEqual(adminToken, authToken)) {
+    throw new Error(
+      "Gateway adminToken must be distinct from inference authToken to preserve pool administration privilege separation.",
+    );
+  }
+
   if (!isLoopbackHost(host) && !authToken) {
     throw new Error(
       `Refusing to bind Headrace gateway to non-loopback host '${host}' without an authToken or HEADRACE_GATEWAY_TOKEN.`,
     );
   }
+
+  const poolAdminMode: PoolAdminMode = adminToken
+    ? "admin_token"
+    : !isLoopbackHost(host) || authToken
+      ? "cli_only"
+      : "open_loopback";
+
+  const assertPoolAdminAuthorized = (req: IncomingMessage): void => {
+    if (adminToken) {
+      const supplied =
+        typeof req.headers["x-headrace-admin-token"] === "string"
+          ? req.headers["x-headrace-admin-token"].trim()
+          : "";
+      if (!supplied || !constantTimeSecretEqual(supplied, adminToken)) {
+        throw httpError(
+          403,
+          "Pool administration requires a valid X-Headrace-Admin-Token header (distinct from inference authToken).",
+        );
+      }
+      return;
+    }
+    if (!isLoopbackHost(host)) {
+      throw httpError(
+        403,
+        "HTTP pool mutations are disabled on non-loopback binds without a dedicated adminToken (configure HEADRACE_ADMIN_TOKEN / --admin-token-file or use the local CLI).",
+      );
+    }
+    if (authToken) {
+      throw httpError(
+        403,
+        "HTTP pool mutations are disabled when gateway authToken is active without a separate adminToken (inference tokens cannot administer the pool; configure HEADRACE_ADMIN_TOKEN / --admin-token-file or use 'headrace pool ...').",
+      );
+    }
+  };
 
   const store = new HeadraceStore(options.headraceHome);
   const hiveStore = new HiveMemoryStore(store);
@@ -820,9 +877,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
   const accounts: AccountRecord[] = loaded.length > 0 ? loaded : createDemoPool(nowFn());
   const persistAuthState =
     options.persistAuthState ?? Boolean(options.headraceHome || !options.accounts);
-  const persistPoolState =
-    !options.accounts || Boolean(options.headraceHome && fs.existsSync(store.poolPath));
+  const persistPoolState = options.persistPoolState ?? !options.accounts;
   const stickySessions = new Map<string, string>();
+  const inFlightProbeAccountIds = new Set<string>();
+  let lastPoolMutationMs = 0;
   let poolMutationChain: Promise<void> = Promise.resolve();
 
   const withPoolMutation = async <T>(fn: () => Promise<T>): Promise<T> => {
@@ -839,7 +897,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     }
   };
 
-  const persistPoolSnapshot = async (): Promise<void> => {
+  const persistPoolSnapshot = async (
+    snapshotAccounts: readonly AccountRecord[] = accounts,
+  ): Promise<void> => {
     if (!persistPoolState) return;
     store.initDirs();
     await withVaultLock(
@@ -847,7 +907,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       "pool-state",
       async () => {
         // Never persist transient activeTasks counts into pool.json.
-        store.savePool(accounts.map((a) => ({ ...a, activeTasks: 0 })));
+        store.savePool(snapshotAccounts.map((a) => ({ ...a, activeTasks: 0 })));
       },
       { timeoutMs: 5_000 },
     );
@@ -930,134 +990,148 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       let refreshed = 0;
       let authStateChanged = false;
 
-      for (const account of accounts) {
+      const probeSnapshot = [...accounts];
+      const isCurrentActiveAccount = (target: AccountRecord): boolean =>
+        !closingGateway && accounts.includes(target) && !isDisabledHealth(target.health);
+
+      for (const account of probeSnapshot) {
         if (closingGateway) break;
-        if (account.health === "disabled") continue;
+        if (!isCurrentActiveAccount(account)) continue;
 
-        const refreshFn = options.refreshAccountFn;
-        let attemptedProactiveRefresh = false;
-        let refreshDeferred = false;
-        if (
-          refreshFn &&
-          isActiveHealthForProbeError(account.health) &&
-          authBroker.needsProactiveRefresh(account, account.tokenIssuedAt, nowFn())
-        ) {
-          const prevHealth = account.health;
-          attemptedProactiveRefresh = true;
-          const refreshRes = await authBroker.refreshAccount(
-            account,
-            () => refreshFn(account),
-            nowFn,
-          );
-          if (refreshRes.refreshed) {
-            refreshed += 1;
-            authStateChanged = true;
-          } else if (refreshRes.retryable) {
-            refreshDeferred = true;
-          } else {
-            // Persist terminal auth_expired transitions too, not just successes.
-            authStateChanged = true;
-            if (account.health !== prevHealth && !isDisabledHealth(account.health)) {
-              transitions.push(`${account.id}: ${prevHealth} -> ${account.health}`);
-            }
-          }
-          if (closingGateway) break;
-          if (!isActiveHealthForProbeError(account.health)) continue;
-        }
-
-        if (account.billingKind === "api_payg" || account.billingKind === "local_free") continue;
-        if (account.health === "auth_refreshing" || isDisabledHealth(account.health)) continue;
+        inFlightProbeAccountIds.add(account.id);
         try {
-          const quotaRes = await adapters.probeQuota(account, 8_000);
-          if (quotaRes.ok) {
-            const doneMs = nowFn();
-            account.quota = mergeQuotaSnapshot(account.quota, quotaRes.quota);
-            account.lastProbedAt = new Date(doneMs).toISOString();
-            trajectoryTracker.recordSnapshot(account.id, quotaRes.quota, doneMs);
-            probed += 1;
-          } else {
-            if (closingGateway) break;
-            const canActOnProbeAuthErr = isActiveHealthForProbeError(account.health);
-            if (
-              canActOnProbeAuthErr &&
-              classifyProviderError({
-                accountId: account.id,
-                provider: account.provider,
-                message: quotaRes.error,
-              }) === "auth_expired"
-            ) {
-              // Zero-burn probe detected an expired/signed-out session before live traffic hit it:
-              // attempt self-healing refresh once if configured, otherwise quarantine as auth_expired.
-              const prevHealth = account.health;
-              if (refreshFn && !attemptedProactiveRefresh) {
-                const healRes = await authBroker.refreshAccount(
-                  account,
-                  () => refreshFn(account),
-                  nowFn,
-                );
-                if (healRes.refreshed) {
-                  refreshed += 1;
-                  authStateChanged = true;
-                  if (!closingGateway && isActiveHealthForProbeError(account.health)) {
-                    const retryProbe = await adapters.probeQuota(account, 8_000);
-                    if (retryProbe.ok) {
-                      const retryMs = nowFn();
-                      account.quota = mergeQuotaSnapshot(account.quota, retryProbe.quota);
-                      account.lastProbedAt = new Date(retryMs).toISOString();
-                      trajectoryTracker.recordSnapshot(account.id, retryProbe.quota, retryMs);
-                      probed += 1;
-                    } else if (
-                      !closingGateway &&
-                      isActiveHealthForProbeError(account.health) &&
-                      classifyProviderError({
-                        accountId: account.id,
-                        provider: account.provider,
-                        message: retryProbe.error,
-                      }) === "auth_expired"
+          const refreshFn = options.refreshAccountFn;
+          let attemptedProactiveRefresh = false;
+          let refreshDeferred = false;
+          if (
+            refreshFn &&
+            isActiveHealthForProbeError(account.health) &&
+            authBroker.needsProactiveRefresh(account, account.tokenIssuedAt, nowFn())
+          ) {
+            const prevHealth = account.health;
+            attemptedProactiveRefresh = true;
+            const refreshRes = await authBroker.refreshAccount(
+              account,
+              () => refreshFn(account),
+              nowFn,
+            );
+            if (!accounts.includes(account)) continue;
+            if (refreshRes.refreshed) {
+              refreshed += 1;
+              authStateChanged = true;
+            } else if (refreshRes.retryable) {
+              refreshDeferred = true;
+            } else {
+              // Persist terminal auth_expired transitions too, not just successes.
+              authStateChanged = true;
+              if (account.health !== prevHealth && !isDisabledHealth(account.health)) {
+                transitions.push(`${account.id}: ${prevHealth} -> ${account.health}`);
+              }
+            }
+            if (!isCurrentActiveAccount(account)) continue;
+            if (!isActiveHealthForProbeError(account.health)) continue;
+          }
+
+          if (account.billingKind === "api_payg" || account.billingKind === "local_free") continue;
+          if (account.health === "auth_refreshing" || !isCurrentActiveAccount(account)) continue;
+          try {
+            const quotaRes = await adapters.probeQuota(account, 8_000);
+            if (!isCurrentActiveAccount(account)) continue;
+            if (quotaRes.ok) {
+              const doneMs = nowFn();
+              account.quota = mergeQuotaSnapshot(account.quota, quotaRes.quota);
+              account.lastProbedAt = new Date(doneMs).toISOString();
+              trajectoryTracker.recordSnapshot(account.id, quotaRes.quota, doneMs);
+              probed += 1;
+            } else {
+              const canActOnProbeAuthErr = isActiveHealthForProbeError(account.health);
+              if (
+                canActOnProbeAuthErr &&
+                classifyProviderError({
+                  accountId: account.id,
+                  provider: account.provider,
+                  message: quotaRes.error,
+                }) === "auth_expired"
+              ) {
+                // Zero-burn probe detected an expired/signed-out session before live traffic hit it:
+                // attempt self-healing refresh once if configured, otherwise quarantine as auth_expired.
+                const prevHealth = account.health;
+                if (refreshFn && !attemptedProactiveRefresh) {
+                  const healRes = await authBroker.refreshAccount(
+                    account,
+                    () => refreshFn(account),
+                    nowFn,
+                  );
+                  if (!accounts.includes(account)) continue;
+                  if (healRes.refreshed) {
+                    refreshed += 1;
+                    authStateChanged = true;
+                    if (
+                      isCurrentActiveAccount(account) &&
+                      isActiveHealthForProbeError(account.health)
                     ) {
-                      // Refresh resolved ok, yet the provider still rejects the vault as unauthenticated:
-                      // quarantine as auth_expired to prevent infinite refresh loops.
-                      const postHealHealth = account.health;
-                      authBroker.recordError(
-                        account,
-                        {
+                      const retryProbe = await adapters.probeQuota(account, 8_000);
+                      if (!isCurrentActiveAccount(account)) continue;
+                      if (retryProbe.ok) {
+                        const retryMs = nowFn();
+                        account.quota = mergeQuotaSnapshot(account.quota, retryProbe.quota);
+                        account.lastProbedAt = new Date(retryMs).toISOString();
+                        trajectoryTracker.recordSnapshot(account.id, retryProbe.quota, retryMs);
+                        probed += 1;
+                      } else if (
+                        isActiveHealthForProbeError(account.health) &&
+                        classifyProviderError({
                           accountId: account.id,
                           provider: account.provider,
                           message: retryProbe.error,
-                        },
-                        nowFn(),
-                      );
-                      authStateChanged = true;
-                      if (account.health !== postHealHealth) {
-                        transitions.push(`${account.id}: ${postHealHealth} -> ${account.health}`);
+                        }) === "auth_expired"
+                      ) {
+                        // Refresh resolved ok, yet the provider still rejects the vault as unauthenticated:
+                        // quarantine as auth_expired to prevent infinite refresh loops.
+                        const postHealHealth = account.health;
+                        authBroker.recordError(
+                          account,
+                          {
+                            accountId: account.id,
+                            provider: account.provider,
+                            message: retryProbe.error,
+                          },
+                          nowFn(),
+                        );
+                        authStateChanged = true;
+                        if (account.health !== postHealHealth) {
+                          transitions.push(`${account.id}: ${postHealHealth} -> ${account.health}`);
+                        }
                       }
                     }
+                  } else if (!healRes.retryable) {
+                    authStateChanged = true;
+                    if (account.health !== prevHealth && !isDisabledHealth(account.health)) {
+                      transitions.push(`${account.id}: ${prevHealth} -> ${account.health}`);
+                    }
                   }
-                } else if (!healRes.retryable) {
+                } else if (!refreshDeferred) {
+                  authBroker.recordError(
+                    account,
+                    {
+                      accountId: account.id,
+                      provider: account.provider,
+                      message: quotaRes.error,
+                    },
+                    nowFn(),
+                  );
                   authStateChanged = true;
-                  if (account.health !== prevHealth && !isDisabledHealth(account.health)) {
+                  if (account.health !== prevHealth) {
                     transitions.push(`${account.id}: ${prevHealth} -> ${account.health}`);
                   }
                 }
-              } else if (!refreshDeferred) {
-                authBroker.recordError(
-                  account,
-                  {
-                    accountId: account.id,
-                    provider: account.provider,
-                    message: quotaRes.error,
-                  },
-                  nowFn(),
-                );
-                authStateChanged = true;
-                if (account.health !== prevHealth) {
-                  transitions.push(`${account.id}: ${prevHealth} -> ${account.health}`);
-                }
               }
             }
+          } catch {
+            // Zero-burn probe errors are non-fatal; account keeps last known snapshot.
           }
-        } catch {
-          // Zero-burn probe errors are non-fatal; account keeps last known snapshot.
+        } finally {
+          inFlightProbeAccountIds.delete(account.id);
         }
       }
 
@@ -2008,6 +2082,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         });
         sendJson(res, 200, {
           transitions,
+          poolAdminMode,
           summary: summarizePoolSpillover(accounts, nowMs, trajectories),
           providerHealthMultipliers: authBroker.getProviderHealthMultipliers(nowMs),
           authDiagnostics: authBroker.getDiagnostics(accounts, nowMs),
@@ -2019,12 +2094,16 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       }
 
       if (method === "POST" && url.pathname === "/api/pool/accounts") {
+        assertPoolAdminAuthorized(req);
         const body = await readJsonBody(req);
         for (const key of Object.keys(body)) {
           if (FORBIDDEN_RAW_SECRET_FIELDS.has(key)) {
+            throw httpError(400, `Field '${key}' is forbidden over HTTP: never send raw secrets.`);
+          }
+          if (FORBIDDEN_HTTP_POOL_PRIVILEGED_FIELDS.has(key)) {
             throw httpError(
-              400,
-              `Field '${key}' is forbidden over HTTP: never send raw secrets; use 'apiKeyEnvVar' or 'apiKeySecretRef'.`,
+              403,
+              `Field '${key}' cannot be configured over HTTP (prevents credential exfiltration and SSRF); use the local CLI 'headrace pool add'.`,
             );
           }
         }
@@ -2051,6 +2130,24 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           "adapterKind",
           defaultAdapter,
         );
+        if (adapterKind === "openai_compat") {
+          throw httpError(
+            403,
+            "Registering 'openai_compat' accounts over HTTP is forbidden (prevents host env/vault exfiltration and SSRF); use the local CLI 'headrace pool add'.",
+          );
+        }
+
+        const zeroDataRetention = parseStrictOptionalBoolField(
+          body.zeroDataRetention,
+          "zeroDataRetention",
+          false,
+        );
+        if (zeroDataRetention) {
+          throw httpError(
+            403,
+            "Enabling 'zeroDataRetention' (regulated trust tier) over HTTP is forbidden; register ZDR accounts via the local CLI 'headrace pool add --zero-retention'.",
+          );
+        }
 
         if (!Array.isArray(body.models) || body.models.length === 0 || body.models.length > 32) {
           throw httpError(400, "Field 'models' must be an array of 1..32 model ID strings.");
@@ -2073,52 +2170,6 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           adapterKind === "codex_cli" ||
           adapterKind === "claude_cli" ||
           adapterKind === "gemini_cli";
-        const rawBaseUrl = parseStrictOptionalStringField(body.baseUrl, "baseUrl", 512);
-        let validatedBaseUrl: string | undefined;
-        if (adapterKind === "openai_compat") {
-          if (!rawBaseUrl) {
-            throw httpError(
-              400,
-              "Field 'baseUrl' is required when 'adapterKind' is 'openai_compat'.",
-            );
-          }
-          try {
-            validatedBaseUrl = validateUpstreamBaseUrl(rawBaseUrl).toString().replace(/\/+$/, "");
-          } catch (err) {
-            throw httpError(400, err instanceof Error ? err.message : "Invalid 'baseUrl'.");
-          }
-        } else if (rawBaseUrl) {
-          throw httpError(
-            400,
-            `Field 'baseUrl' is only valid when 'adapterKind' is 'openai_compat' (not '${adapterKind}').`,
-          );
-        }
-
-        const rawApiKeyEnv = parseStrictOptionalStringField(body.apiKeyEnvVar, "apiKeyEnvVar", 128);
-        if (rawApiKeyEnv && !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(rawApiKeyEnv)) {
-          throw httpError(
-            400,
-            "Field 'apiKeyEnvVar' must match ^[A-Za-z_][A-Za-z0-9_]*$ (never pass a raw API key).",
-          );
-        }
-
-        const rawApiKeySecret = parseStrictOptionalStringField(
-          body.apiKeySecretRef,
-          "apiKeySecretRef",
-          80,
-        );
-        let apiKeySecretRef: string | undefined;
-        if (rawApiKeySecret) {
-          try {
-            apiKeySecretRef = assertSafeSecretName(rawApiKeySecret);
-          } catch (err) {
-            throw httpError(400, err instanceof Error ? err.message : "Invalid 'apiKeySecretRef'.");
-          }
-        }
-        if (rawApiKeyEnv && apiKeySecretRef) {
-          throw httpError(400, "Use either 'apiKeyEnvVar' or 'apiKeySecretRef', not both.");
-        }
-
         const defaultBilling: AccountBillingKind =
           provider === "local" ? "local_free" : isCli ? "subscription" : "api_payg";
         const billingKind = parseStrictEnum(
@@ -2126,11 +2177,6 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           VALID_BILLING_KINDS,
           "billingKind",
           defaultBilling,
-        );
-        const zeroDataRetention = parseStrictOptionalBoolField(
-          body.zeroDataRetention,
-          "zeroDataRetention",
-          false,
         );
         const label = parseStrictOptionalStringField(body.label, "label", 120) ?? id;
         const planName =
@@ -2163,19 +2209,18 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         }
 
         const result = await withPoolMutation(async () => {
-          const mutNow = nowFn();
-          const existingIdx = accounts.findIndex((a) => a.id === id);
-          const existing = existingIdx >= 0 ? accounts[existingIdx] : undefined;
-          if (existing) {
-            if (
-              existing.activeTasks > 0 ||
-              quotaReservations.activeCount(existing.id, mutNow) > 0
-            ) {
-              throw httpError(
-                409,
-                `Account '${id}' currently has active in-flight tasks or quota reservations; wait for completion before replacing it.`,
-              );
-            }
+          const mutNow = Math.max(nowFn(), lastPoolMutationMs);
+          if (accounts.some((a) => a.id === id)) {
+            throw httpError(
+              409,
+              `Account '${id}' already exists; use PATCH to update or DELETE to remove it first.`,
+            );
+          }
+          if (accounts.length >= MAX_POOL_ACCOUNTS) {
+            throw httpError(
+              400,
+              `Pool has reached maximum limit of ${MAX_POOL_ACCOUNTS} accounts.`,
+            );
           }
 
           const record: AccountRecord = {
@@ -2186,17 +2231,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             billingKind,
             adapterKind,
             vaultDir: isCli ? id : undefined,
-            baseUrl: validatedBaseUrl,
-            apiKeyEnvVar: rawApiKeyEnv,
-            ...(apiKeySecretRef ? { apiKeySecretRef } : {}),
             models,
             maxConcurrency,
             activeTasks: 0,
             minPacingMs,
-            zeroDataRetention,
-            allowedTrustTiers: zeroDataRetention
-              ? ["public", "private", "regulated"]
-              : ["public", "private"],
+            zeroDataRetention: false,
+            allowedTrustTiers: ["public", "private"],
             health: "healthy",
             reliabilityScore: 0.98,
             quota: {
@@ -2206,23 +2246,21 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             },
           };
 
-          if (existingIdx >= 0) {
-            accounts[existingIdx] = record;
-          } else {
-            accounts.push(record);
-          }
+          const nextAccounts = [...accounts, record];
+          await persistPoolSnapshot(nextAccounts);
 
+          accounts.push(record);
+          lastPoolMutationMs = mutNow + 1;
           trajectoryTracker.clearAccount(record.id);
           if (persistAuthState) {
             await authBroker.resetAccountsInStore(store, [record.id], mutNow);
           } else {
             authBroker.resetAccountHealth(record, mutNow, false);
           }
-          await persistPoolSnapshot();
-          return { record, replaced: existingIdx >= 0, totalAccounts: accounts.length };
+          return { record, replaced: false, totalAccounts: accounts.length };
         });
 
-        sendJson(res, result.replaced ? 200 : 201, {
+        sendJson(res, 201, {
           account: projectSafeAccount(result.record),
           replaced: result.replaced,
           totalAccounts: result.totalAccounts,
@@ -2234,6 +2272,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         (method === "PATCH" || method === "DELETE") &&
         url.pathname.startsWith("/api/pool/accounts/")
       ) {
+        assertPoolAdminAuthorized(req);
         let rawAccId: string;
         try {
           rawAccId = decodeURIComponent(url.pathname.slice("/api/pool/accounts/".length));
@@ -2249,27 +2288,35 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
 
         if (method === "DELETE") {
           const delResult = await withPoolMutation(async () => {
-            const mutNow = nowFn();
+            const mutNow = Math.max(nowFn(), lastPoolMutationMs);
             const idx = accounts.findIndex((a) => a.id === accountId);
             const target = idx >= 0 ? accounts[idx] : undefined;
             if (!target) {
               throw httpError(404, `Account '${accountId}' not found.`);
             }
-            if (target.activeTasks > 0 || quotaReservations.activeCount(target.id, mutNow) > 0) {
+            if (
+              target.activeTasks > 0 ||
+              quotaReservations.activeCount(target.id, mutNow) > 0 ||
+              inFlightProbeAccountIds.has(target.id)
+            ) {
               throw httpError(
                 409,
-                `Account '${accountId}' has active in-flight tasks or reservations; cannot remove right now.`,
+                `Account '${accountId}' has active in-flight tasks, probes, or reservations; cannot remove right now.`,
               );
             }
+            const nextAccounts = accounts.filter((_, i) => i !== idx);
+            await persistPoolSnapshot(nextAccounts);
+
             accounts.splice(idx, 1);
+            lastPoolMutationMs = mutNow + 1;
             for (const [sid, aid] of stickySessions.entries()) {
               if (aid === accountId) stickySessions.delete(sid);
             }
             trajectoryTracker.clearAccount(accountId);
+            authBroker.clearAccountInMemory(accountId);
             if (persistAuthState) {
               await authBroker.resetAccountsInStore(store, [accountId], mutNow);
             }
-            await persistPoolSnapshot();
             return { deleted: accountId, totalAccounts: accounts.length };
           });
           sendJson(res, 200, delResult);
@@ -2278,6 +2325,21 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
 
         // PATCH /api/pool/accounts/:id
         const body = await readJsonBody(req);
+        for (const key of Object.keys(body)) {
+          if (FORBIDDEN_RAW_SECRET_FIELDS.has(key)) {
+            throw httpError(400, `Field '${key}' is forbidden over HTTP: never send raw secrets.`);
+          }
+          if (
+            FORBIDDEN_HTTP_POOL_PRIVILEGED_FIELDS.has(key) ||
+            key === "zeroDataRetention" ||
+            key === "adapterKind"
+          ) {
+            throw httpError(
+              403,
+              `Field '${key}' cannot be modified over HTTP; use the local CLI 'headrace pool add'.`,
+            );
+          }
+        }
         if (
           body.enabled === undefined &&
           body.resetHealth === undefined &&
@@ -2306,102 +2368,163 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             );
           }
         }
-        if (
-          body.quotaUpdate !== undefined &&
-          (!body.quotaUpdate ||
+        let validatedQuotaUpdate:
+          | {
+              kind: QuotaWindowKind;
+              remainingPercent?: number;
+              remainingFraction?: number;
+              resetsIn?: string;
+              resetsAt?: string;
+              windowDurationMs?: number;
+            }
+          | undefined;
+        if (body.quotaUpdate !== undefined) {
+          if (
+            !body.quotaUpdate ||
             typeof body.quotaUpdate !== "object" ||
-            Array.isArray(body.quotaUpdate))
-        ) {
-          throw httpError(400, "Field 'quotaUpdate' must be a JSON object.");
+            Array.isArray(body.quotaUpdate)
+          ) {
+            throw httpError(400, "Field 'quotaUpdate' must be a JSON object.");
+          }
+          const qu = body.quotaUpdate as Record<string, unknown>;
+          if (qu.remainingPercent !== undefined && typeof qu.remainingPercent !== "number") {
+            throw httpError(400, "Field 'quotaUpdate.remainingPercent' must be a number.");
+          }
+          if (qu.remainingFraction !== undefined && typeof qu.remainingFraction !== "number") {
+            throw httpError(400, "Field 'quotaUpdate.remainingFraction' must be a number.");
+          }
+          if (qu.resetsIn !== undefined && typeof qu.resetsIn !== "string") {
+            throw httpError(400, "Field 'quotaUpdate.resetsIn' must be a string.");
+          }
+          if (qu.resetsAt !== undefined && typeof qu.resetsAt !== "string") {
+            throw httpError(400, "Field 'quotaUpdate.resetsAt' must be a string.");
+          }
+          if (qu.windowDurationMs !== undefined && typeof qu.windowDurationMs !== "number") {
+            throw httpError(400, "Field 'quotaUpdate.windowDurationMs' must be a number.");
+          }
+          validatedQuotaUpdate = {
+            kind: qu.kind as QuotaWindowKind,
+            remainingPercent: qu.remainingPercent,
+            remainingFraction: qu.remainingFraction,
+            resetsIn: qu.resetsIn,
+            resetsAt: qu.resetsAt,
+            windowDurationMs: qu.windowDurationMs,
+          };
         }
 
         const patchResult = await withPoolMutation(async () => {
-          const mutNow = nowFn();
+          const baseNow = Math.max(nowFn(), lastPoolMutationMs);
           const account = accounts.find((a) => a.id === accountId);
           if (!account) {
             throw httpError(404, `Account '${accountId}' not found.`);
           }
 
-          let authChanged = false;
-          let needsStoreReset = false;
+          const needsStoreReset = body.enabled === true || body.resetHealth === true;
+          const mutNow = baseNow;
+          const postResetNow = needsStoreReset ? baseNow + 1 : baseNow;
+
+          // Pure candidate computation & validation BEFORE any live mutation or disk write.
+          const candidate: AccountRecord = structuredClone(account);
           if (body.enabled === false) {
-            account.health = "disabled";
-            account.cooldownUntil = undefined;
-            account.lastHealthMessage = "Disabled by operator";
-            authChanged = true;
+            candidate.health = "disabled";
+            candidate.cooldownUntil = undefined;
+            candidate.lastHealthMessage = "Disabled by operator";
           } else if (body.enabled === true) {
-            authBroker.resetAccountHealth(account, mutNow, false);
-            authChanged = true;
-            needsStoreReset = true;
+            candidate.health = "healthy";
+            candidate.cooldownUntil = undefined;
+            candidate.lastHealthMessage = undefined;
+            candidate.unsupportedModels = undefined;
+            candidate.reliabilityScore = Math.max(
+              Number.isFinite(candidate.reliabilityScore) ? candidate.reliabilityScore : 0.98,
+              0.95,
+            );
           }
 
           if (body.resetHealth === true) {
-            authBroker.resetAccountHealth(account, mutNow, body.enabled !== true);
-            authChanged = true;
-            needsStoreReset = true;
-          }
-
-          if (needsStoreReset && persistAuthState) {
-            await authBroker.resetAccountsInStore(store, [account.id], mutNow);
+            if (body.enabled === true || candidate.health !== "disabled") {
+              candidate.health = "healthy";
+            }
+            candidate.cooldownUntil = undefined;
+            if (body.enabled !== false) {
+              candidate.lastHealthMessage = undefined;
+            }
+            candidate.unsupportedModels = undefined;
+            candidate.reliabilityScore = Math.max(
+              Number.isFinite(candidate.reliabilityScore) ? candidate.reliabilityScore : 0.98,
+              0.95,
+            );
           }
 
           if (typeof body.clearWindow === "string") {
             const cleared = removeAccountQuotaWindow(
-              account,
+              candidate,
               body.clearWindow as QuotaWindowKind,
-              mutNow,
+              postResetNow,
             );
-            account.quota = cleared.snapshot;
-            trajectoryTracker.clearAccount(account.id);
-            trajectoryTracker.recordSnapshot(account.id, account.quota, mutNow);
-            authChanged = true;
+            candidate.quota = cleared.snapshot;
           }
 
-          if (body.quotaUpdate && typeof body.quotaUpdate === "object") {
-            const qu = body.quotaUpdate as Record<string, unknown>;
-            if (qu.remainingPercent !== undefined && typeof qu.remainingPercent !== "number") {
-              throw httpError(400, "Field 'quotaUpdate.remainingPercent' must be a number.");
-            }
-            if (qu.remainingFraction !== undefined && typeof qu.remainingFraction !== "number") {
-              throw httpError(400, "Field 'quotaUpdate.remainingFraction' must be a number.");
-            }
-            if (qu.resetsIn !== undefined && typeof qu.resetsIn !== "string") {
-              throw httpError(400, "Field 'quotaUpdate.resetsIn' must be a string.");
-            }
-            if (qu.resetsAt !== undefined && typeof qu.resetsAt !== "string") {
-              throw httpError(400, "Field 'quotaUpdate.resetsAt' must be a string.");
-            }
-            if (qu.windowDurationMs !== undefined && typeof qu.windowDurationMs !== "number") {
-              throw httpError(400, "Field 'quotaUpdate.windowDurationMs' must be a number.");
-            }
+          if (validatedQuotaUpdate) {
             try {
-              const nextQuota = upsertAccountQuotaWindow(
-                account,
-                {
-                  kind: qu.kind as QuotaWindowKind,
-                  remainingPercent: qu.remainingPercent,
-                  remainingFraction: qu.remainingFraction,
-                  resetsIn: qu.resetsIn,
-                  resetsAt: qu.resetsAt,
-                  windowDurationMs: qu.windowDurationMs,
-                },
-                mutNow,
+              candidate.quota = upsertAccountQuotaWindow(
+                candidate,
+                validatedQuotaUpdate,
+                postResetNow,
               );
-              account.quota = nextQuota;
-              trajectoryTracker.recordSnapshot(account.id, nextQuota, mutNow);
-              authChanged = true;
             } catch (err) {
               throw httpError(400, err instanceof Error ? err.message : "Invalid 'quotaUpdate'.");
             }
           }
 
-          await persistPoolSnapshot();
-          if (authChanged && persistAuthState) {
+          // Persist pool.json FIRST so a lock timeout or I/O error never diverges in-memory state.
+          const nextAccounts = accounts.map((a) => (a.id === accountId ? candidate : a));
+          await persistPoolSnapshot(nextAccounts);
+
+          // Commit in-memory health/auth/trajectory transitions & auth-state.json cleanly.
+          lastPoolMutationMs = postResetNow + 1;
+
+          if (needsStoreReset) {
+            if (body.enabled === true) {
+              authBroker.resetAccountHealth(account, mutNow, false);
+            } else if (body.resetHealth === true) {
+              authBroker.resetAccountHealth(account, mutNow, body.enabled !== true);
+            }
+            trajectoryTracker.clearAccount(account.id);
+            if (persistAuthState) {
+              await authBroker.resetAccountsInStore(store, [account.id], mutNow);
+            }
+            if (body.enabled === false) {
+              authBroker.markAccountDisabled(account, postResetNow);
+            }
+          } else if (body.enabled === false) {
+            authBroker.markAccountDisabled(account, postResetNow);
+          }
+
+          if (typeof body.clearWindow === "string") {
+            account.quota = candidate.quota;
+            trajectoryTracker.clearAccount(account.id);
+            if (persistAuthState) {
+              await authBroker.clearQuotaWindowInStore(
+                store,
+                account.id,
+                body.clearWindow as QuotaWindowKind,
+                postResetNow,
+              );
+            }
+            if (account.quota.windows.length > 0) {
+              trajectoryTracker.recordSnapshot(account.id, account.quota, postResetNow);
+            }
+          } else if (validatedQuotaUpdate) {
+            account.quota = candidate.quota;
+            trajectoryTracker.recordSnapshot(account.id, account.quota, postResetNow);
+          }
+
+          if (persistAuthState) {
             await persistAuthStateNow();
           }
 
-          const traj = trajectoryTracker.forecastPool(accounts, mutNow)[account.id];
-          const spillover = computeAccountSpilloverUrgency(account, mutNow, traj);
+          const traj = trajectoryTracker.forecastPool(accounts, postResetNow)[account.id];
+          const spillover = computeAccountSpilloverUrgency(account, postResetNow, traj);
           return {
             account: projectSafeAccount(account),
             spilloverUrgency: spillover.score,

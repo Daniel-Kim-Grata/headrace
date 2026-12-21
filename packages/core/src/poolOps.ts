@@ -14,6 +14,44 @@ const DAY_MS = 24 * HOUR_MS;
 const MAX_DURATION_MS = 365 * DAY_MS;
 
 const SAFE_ACCOUNT_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
+const SAFE_ENV_VAR_REGEX = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const BLOCKED_API_KEY_ENV_PREFIXES = ["HEADRACE_"];
+const BLOCKED_API_KEY_ENV_NAMES = new Set([
+  "AWS_ACCESS_KEY_ID",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN",
+  "GITHUB_TOKEN",
+  "GH_TOKEN",
+  "NPM_TOKEN",
+  "NODE_AUTH_TOKEN",
+  "SSH_AUTH_SOCK",
+  "GOOGLE_APPLICATION_CREDENTIALS",
+  "DATABASE_URL",
+  "STRIPE_SECRET_KEY",
+]);
+
+/**
+ * Validates an environment variable name for `apiKeyEnvVar`, blocking malformed
+ * identifiers and sensitive non-provider host environment variables.
+ */
+export function assertSafeApiKeyEnvVarName(raw: string): string {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (!trimmed || !SAFE_ENV_VAR_REGEX.test(trimmed)) {
+    throw new Error(
+      "API key environment variable name must match ^[A-Za-z_][A-Za-z0-9_]*$ (never pass a raw API key).",
+    );
+  }
+  const upper = trimmed.toUpperCase();
+  if (
+    BLOCKED_API_KEY_ENV_NAMES.has(upper) ||
+    BLOCKED_API_KEY_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix))
+  ) {
+    throw new Error(
+      `Refusing sensitive host environment variable '${trimmed}' as a provider apiKeyEnvVar.`,
+    );
+  }
+  return trimmed;
+}
 
 export const VALID_QUOTA_WINDOW_KINDS: ReadonlySet<QuotaWindowKind> = new Set([
   "burst_5h",
@@ -140,12 +178,12 @@ export function parseDurationToMs(raw: string): number {
     );
   }
 
-  const tokens = trimmed.replace(/\s+/g, "").match(/\d+[wdhm]/g);
-  if (!tokens || tokens.join("") !== trimmed.replace(/\s+/g, "")) {
+  if (!/^(?:\d+[wdhm]\s*)+$/.test(trimmed)) {
     throw new Error(
       `Invalid duration '${raw}': expected combinations of w/d/h/m such as '4h30m' or '2d18h'.`,
     );
   }
+  const tokens = trimmed.match(/\d+[wdhm]/g) ?? [];
 
   const seen = new Set<string>();
   let totalMs = 0;
@@ -272,17 +310,27 @@ export function upsertAccountQuotaWindow(
     }
   }
 
-  const windowDurationMs =
-    typeof input.windowDurationMs === "number" &&
-    Number.isFinite(input.windowDurationMs) &&
-    input.windowDurationMs > 0
-      ? Math.min(Math.round(input.windowDurationMs), MAX_DURATION_MS)
-      : getQuotaWindowDurationMs({
-          kind: input.kind,
-          remainingFraction,
-          windowDurationMs: 0,
-          resetsAt: resetsAtIso,
-        });
+  let windowDurationMs: number;
+  if (input.windowDurationMs !== undefined) {
+    if (
+      typeof input.windowDurationMs !== "number" ||
+      !Number.isFinite(input.windowDurationMs) ||
+      input.windowDurationMs < MINUTE_MS ||
+      input.windowDurationMs > MAX_DURATION_MS
+    ) {
+      throw new Error(
+        `Quota 'windowDurationMs' must be a finite number between ${MINUTE_MS} (1m) and ${MAX_DURATION_MS} (365d).`,
+      );
+    }
+    windowDurationMs = Math.round(input.windowDurationMs);
+  } else {
+    windowDurationMs = getQuotaWindowDurationMs({
+      kind: input.kind,
+      remainingFraction,
+      windowDurationMs: 0,
+      resetsAt: resetsAtIso,
+    });
+  }
 
   const capturedAt = new Date(nowMs).toISOString();
   const nextWindow: QuotaWindow = {
@@ -395,9 +443,21 @@ export function buildClientConnectSnippets(options: {
       ? `$(cat '${escapeSingleQuotedShell(tokenPath)}')`
       : '$(cat "$HOME/.headrace/vault/gateway.token")'
     : "headrace-local";
-  const mcpHeadersBlock = requireAuth
-    ? `,\n      "headers": {\n        "Authorization": "Bearer ${"${HEADRACE_GATEWAY_TOKEN}"}"\n      }`
-    : "";
+  const mcpConfigJson = JSON.stringify(
+    {
+      mcpServers: {
+        headrace: {
+          type: "http",
+          url: `${base}/mcp`,
+          ...(requireAuth
+            ? { headers: { Authorization: "Bearer ${HEADRACE_GATEWAY_TOKEN}" } }
+            : {}),
+        },
+      },
+    },
+    null,
+    2,
+  );
 
   const all: ClientConnectSnippet[] = [
     {
@@ -429,7 +489,7 @@ export function buildClientConnectSnippets(options: {
         "// Node / TypeScript (openai SDK)",
         'import OpenAI from "openai";',
         "const client = new OpenAI({",
-        `  baseURL: "${base}/v1",`,
+        `  baseURL: ${JSON.stringify(`${base}/v1`)},`,
         requireAuth
           ? "  apiKey: process.env.HEADRACE_GATEWAY_TOKEN, // load from gateway.token"
           : '  apiKey: "headrace-local",',
@@ -451,7 +511,7 @@ export function buildClientConnectSnippets(options: {
         "// Node / TypeScript (@anthropic-ai/sdk)",
         'import Anthropic from "@anthropic-ai/sdk";',
         "const client = new Anthropic({",
-        `  baseURL: "${base}",`,
+        `  baseURL: ${JSON.stringify(base)},`,
         requireAuth
           ? "  apiKey: process.env.HEADRACE_GATEWAY_TOKEN,"
           : '  apiKey: "headrace-local",',
@@ -509,16 +569,7 @@ export function buildClientConnectSnippets(options: {
       title: "MCP Server Configuration (Claude Code / Codex / Cursor)",
       gatewayUrl: `${base}/mcp`,
       requireAuth,
-      snippet: [
-        "{",
-        '  "mcpServers": {',
-        '    "headrace": {',
-        '      "type": "http",',
-        `      "url": "${base}/mcp"${mcpHeadersBlock}`,
-        "    }",
-        "  }",
-        "}",
-      ].join("\n"),
+      snippet: mcpConfigJson,
       notes:
         "Exposes all 17 Headrace MCP tools (pool status, routing simulation, Auto-Composer, Hive blackboard/memory/leases/signals, savings audit, and host headroom).",
     },

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { type AccountRecord, loadVaultSecret } from "@headrace/core";
+import { type AccountRecord, assertSafeApiKeyEnvVarName, loadVaultSecret } from "@headrace/core";
 import { parseHttpRateLimitHeaders } from "./parsers.js";
 import type {
   AdapterExecutionResult,
@@ -210,6 +210,26 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
               httpStatus: 401,
               localCode: "account_misconfigured",
               message: `Failed to decrypt vault secret '${account.apiKeySecretRef}': ${safeReason}.`,
+            },
+          },
+        };
+      }
+    }
+
+    if (account.apiKeyEnvVar !== undefined) {
+      try {
+        assertSafeApiKeyEnvVarName(account.apiKeyEnvVar);
+      } catch (err) {
+        return {
+          ok: false,
+          error: {
+            ok: false,
+            error: {
+              accountId: account.id,
+              provider: account.provider,
+              httpStatus: 401,
+              localCode: "account_misconfigured",
+              message: err instanceof Error ? err.message : "Invalid apiKeyEnvVar configuration.",
             },
           },
         };

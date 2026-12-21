@@ -155,9 +155,9 @@ describe("Provider adapters & zero-burn quota parsers", () => {
     const httpAccount = {
       ...baseAcc,
       baseUrl: "https://api.openai.com/v1",
-      apiKeyEnvVar: "HEADRACE_UNSET_TEST_KEY",
+      apiKeyEnvVar: "TEST_PROVIDER_UNSET_API_KEY",
     };
-    Reflect.deleteProperty(process.env, "HEADRACE_UNSET_TEST_KEY");
+    Reflect.deleteProperty(process.env, "TEST_PROVIDER_UNSET_API_KEY");
 
     const registry = new AdapterRegistry();
     const res = await registry.complete(httpAccount, {

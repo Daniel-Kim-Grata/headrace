@@ -47,6 +47,7 @@ import {
   type WorkflowPackId,
   assertNotSymlink,
   assertSafeAccountId,
+  assertSafeApiKeyEnvVarName,
   assertSafeRecordId,
   assertSafeSecretName,
   assertSafeWorkspaceId,
@@ -233,6 +234,7 @@ const VALUE_FLAGS = new Set([
   "host",
   "auth-token",
   "auth-token-file",
+  "admin-token-file",
   "id",
   "label",
   "provider",
@@ -628,7 +630,7 @@ Usage:
   headrace savings [--audit] [--series hour|day|week] [--export csv|ndjson] [--out <file>] [--home <dir>] [--json]
       Inspect, audit, trend-bucket, or export the Spillover-Rescue Savings Ledger.
 
-  headrace serve [--port 7842] [--host 127.0.0.1] [--probe-interval 300] [--require-auth | --auth-token-file <path> | --auth-token <token>] [--home <dir>]
+  headrace serve [--port 7842] [--host 127.0.0.1] [--probe-interval 300] [--require-auth | --auth-token-file <path> | --auth-token <token>] [--admin-token-file <path>] [--home <dir>]
       Start the local OpenAI + Anthropic SSE gateway, 17-tool MCP endpoint (/mcp), Hive API (/v1/hive/*), & Reservoir Dashboard.
 `);
 }
@@ -764,23 +766,34 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
 
       let rawApiKeyEnv: string | undefined;
       if (flags["api-key-env"] !== undefined) {
+        if (adapterRes.value !== "openai_compat") {
+          io.stderr(
+            `Flag '--api-key-env' is only valid with '--adapter openai_compat' (not '${adapterRes.value}').`,
+          );
+          return 1;
+        }
         if (typeof flags["api-key-env"] !== "string" || !flags["api-key-env"].trim()) {
           io.stderr(
             "Flag '--api-key-env' must be an environment variable name matching ^[A-Za-z_][A-Za-z0-9_]*$ (never pass a raw API key).",
           );
           return 1;
         }
-        rawApiKeyEnv = flags["api-key-env"].trim();
-        if (!/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(rawApiKeyEnv)) {
-          io.stderr(
-            "Flag '--api-key-env' must be an environment variable name matching ^[A-Za-z_][A-Za-z0-9_]*$ (never pass a raw API key).",
-          );
+        try {
+          rawApiKeyEnv = assertSafeApiKeyEnvVarName(flags["api-key-env"]);
+        } catch (err) {
+          io.stderr(err instanceof Error ? err.message : String(err));
           return 1;
         }
       }
 
       let apiKeySecretRef: string | undefined;
       if (flags["api-key-secret"] !== undefined) {
+        if (adapterRes.value !== "openai_compat") {
+          io.stderr(
+            `Flag '--api-key-secret' is only valid with '--adapter openai_compat' (not '${adapterRes.value}').`,
+          );
+          return 1;
+        }
         if (typeof flags["api-key-secret"] !== "string" || !flags["api-key-secret"].trim()) {
           io.stderr("Flag '--api-key-secret' must be a non-empty vault secret name.");
           return 1;
@@ -929,6 +942,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       }
       store.initDirs();
       let updatedAccount: AccountRecord | undefined;
+      let updatedPool: AccountRecord[] = [];
       await withVaultLock(
         store.locksDir,
         "pool-state",
@@ -957,6 +971,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           }
           store.savePool(pool);
           updatedAccount = target;
+          updatedPool = pool;
         },
         { timeoutMs: 5_000 },
       );
@@ -970,6 +985,25 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           [accountId],
           Date.now(),
         );
+      } else if (sub === "disable") {
+        try {
+          const syncNow = Date.now();
+          const syncPool = structuredClone(updatedPool);
+          const syncBroker = new AuthBroker({ lockDir: store.locksDir });
+          const syncTraj = new QuotaTrajectoryTracker();
+          try {
+            syncBroker.loadFromStore(store, syncPool, syncTraj, syncNow);
+          } catch {
+            // Ignore unreadable auth-state.
+          }
+          const syncTarget = syncPool.find((a) => a.id === accountId);
+          if (syncTarget) {
+            syncBroker.markAccountDisabled(syncTarget, syncNow);
+            await syncBroker.saveToStore(store, syncPool, syncTraj, syncNow);
+          }
+        } catch {
+          // Best-effort auth-state sync; pool.json already persisted disabled state.
+        }
       }
       if (asJson) {
         io.stdout(
@@ -998,12 +1032,13 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         );
         return 1;
       }
+      const hasClearWindowFlag = flags["clear-window"] !== undefined;
       const clearWindowRaw =
-        typeof flags["clear-window"] === "string" ? flags["clear-window"].trim() : undefined;
-      if (clearWindowRaw) {
-        if (!VALID_QUOTA_WINDOW_KINDS.has(clearWindowRaw as QuotaWindowKind)) {
+        typeof flags["clear-window"] === "string" ? flags["clear-window"].trim() : "";
+      if (hasClearWindowFlag) {
+        if (!clearWindowRaw || !VALID_QUOTA_WINDOW_KINDS.has(clearWindowRaw as QuotaWindowKind)) {
           io.stderr(
-            `Invalid '--clear-window' value '${clearWindowRaw}'. Allowed: ${[...VALID_QUOTA_WINDOW_KINDS].join(", ")}.`,
+            `Invalid '--clear-window' value '${String(flags["clear-window"])}'. Allowed: ${[...VALID_QUOTA_WINDOW_KINDS].join(", ")}.`,
           );
           return 1;
         }
@@ -1047,6 +1082,17 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       let updatedAccount: AccountRecord | undefined;
       let updatedPool: AccountRecord[] = [];
       let cleared = false;
+      let effectiveUpdateNow = Date.now();
+      try {
+        const diskAuth = store.loadAuthState();
+        const diskResetTs = diskAuth?.resetAtMs?.[accountId];
+        effectiveUpdateNow =
+          typeof diskResetTs === "number" && Number.isFinite(diskResetTs)
+            ? Math.max(Date.now(), diskResetTs + 1)
+            : Date.now();
+      } catch {
+        // Ignore unreadable auth-state before lock.
+      }
       try {
         await withVaultLock(
           store.locksDir,
@@ -1055,8 +1101,9 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
             const pool = store.loadPool();
             const target = pool.find((a) => a.id === accountId);
             if (!target) return;
-            const updateNow = Date.now();
-            if (clearWindowRaw) {
+            const updateNow = Math.max(Date.now(), effectiveUpdateNow);
+            effectiveUpdateNow = updateNow;
+            if (hasClearWindowFlag) {
               const res = removeAccountQuotaWindow(
                 target,
                 clearWindowRaw as QuotaWindowKind,
@@ -1079,8 +1126,8 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
               );
             }
             store.savePool(pool);
-            updatedAccount = target;
-            updatedPool = pool;
+            updatedAccount = structuredClone(target);
+            updatedPool = structuredClone(pool);
           },
           { timeoutMs: 5_000 },
         );
@@ -1096,28 +1143,50 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
 
       try {
         const authBroker = new AuthBroker({ lockDir: store.locksDir });
-        const trajectoryTracker = new QuotaTrajectoryTracker();
-        try {
-          authBroker.loadFromStore(store, updatedPool, trajectoryTracker, Date.now());
-        } catch {
-          // Ignore unreadable auth-state.
+        if (hasClearWindowFlag) {
+          await authBroker.clearQuotaWindowInStore(
+            store,
+            accountId,
+            clearWindowRaw as QuotaWindowKind,
+            effectiveUpdateNow,
+          );
+        } else {
+          const trajectoryTracker = new QuotaTrajectoryTracker();
+          const syncPool = structuredClone(updatedPool);
+          try {
+            authBroker.loadFromStore(store, syncPool, trajectoryTracker, effectiveUpdateNow);
+          } catch {
+            // Ignore unreadable auth-state.
+          }
+          const syncTarget = syncPool.find((a) => a.id === accountId);
+          if (syncTarget) {
+            const targetKind = (flags.window as string).trim() as QuotaWindowKind;
+            const freshWin = updatedAccount.quota.windows.find((w) => w.kind === targetKind);
+            if (freshWin) {
+              syncTarget.quota = {
+                ...syncTarget.quota,
+                capturedAt: updatedAccount.quota.capturedAt,
+                windows: [
+                  ...syncTarget.quota.windows.filter((w) => w.kind !== targetKind),
+                  { ...freshWin },
+                ],
+              };
+            }
+          }
+          trajectoryTracker.recordSnapshot(accountId, updatedAccount.quota, effectiveUpdateNow);
+          await authBroker.saveToStore(store, syncPool, trajectoryTracker, effectiveUpdateNow);
         }
-        if (clearWindowRaw) {
-          trajectoryTracker.clearAccount(accountId);
-        }
-        trajectoryTracker.recordSnapshot(accountId, updatedAccount.quota, Date.now());
-        await authBroker.saveToStore(store, updatedPool, trajectoryTracker, Date.now());
       } catch {
         // Best-effort trajectory persistence.
       }
 
-      const urgency = computeAccountSpilloverUrgency(updatedAccount, Date.now());
+      const urgency = computeAccountSpilloverUrgency(updatedAccount, effectiveUpdateNow);
       if (asJson) {
         io.stdout(
           JSON.stringify(
             {
               accountId,
-              ...(clearWindowRaw ? { clearedWindow: clearWindowRaw, removed: cleared } : {}),
+              ...(hasClearWindowFlag ? { clearedWindow: clearWindowRaw, removed: cleared } : {}),
               quota: updatedAccount.quota,
               spilloverUrgency: urgency.score,
               windowUrgencies: urgency.metrics,
@@ -1126,7 +1195,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
             2,
           ),
         );
-      } else if (clearWindowRaw) {
+      } else if (hasClearWindowFlag) {
         io.stdout(
           cleared
             ? `Cleared '${clearWindowRaw}' quota window on '${accountId}'.`
@@ -1413,7 +1482,8 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
     const rawUrl = typeof flags.url === "string" ? flags.url.trim() : "http://127.0.0.1:7842";
     let baseUrl: string;
     try {
-      baseUrl = validateUpstreamBaseUrl(rawUrl).toString().replace(/\/+$/, "");
+      const parsedUrl = validateUpstreamBaseUrl(rawUrl);
+      baseUrl = `${parsedUrl.origin}${parsedUrl.pathname.replace(/\/+$/, "")}`;
     } catch (err) {
       io.stderr(err instanceof Error ? err.message : "Invalid '--url'.");
       return 1;
@@ -1429,6 +1499,12 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
     } else if (process.env.HEADRACE_GATEWAY_TOKEN?.trim()) {
       bearerToken = process.env.HEADRACE_GATEWAY_TOKEN.trim();
     }
+    if (bearerToken && !/^[\x21-\x7e]+$/.test(bearerToken)) {
+      io.stderr("Gateway auth token contains invalid header characters.");
+      return 1;
+    }
+    const scrubBearer = (text: string): string =>
+      bearerToken ? text.split(bearerToken).join("[REDACTED]") : text;
 
     const started = Date.now();
     try {
@@ -1460,7 +1536,9 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         body = null;
       }
       if (!res.ok) {
-        const errMsg = body && typeof body.error === "string" ? body.error : `HTTP ${res.status}`;
+        const errMsg = scrubBearer(
+          body && typeof body.error === "string" ? body.error : `HTTP ${res.status}`,
+        );
         if (asJson) {
           io.stdout(
             JSON.stringify(
@@ -1486,7 +1564,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       }
       return 0;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = scrubBearer(err instanceof Error ? err.message : String(err));
       if (asJson) {
         io.stdout(JSON.stringify({ ok: false, url: baseUrl, error: msg }, null, 2));
       } else {
@@ -1593,7 +1671,8 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
     if (typeof flags.gateway === "string") {
       let gwUrl: string;
       try {
-        gwUrl = validateUpstreamBaseUrl(flags.gateway.trim()).toString().replace(/\/+$/, "");
+        const parsedUrl = validateUpstreamBaseUrl(flags.gateway.trim());
+        gwUrl = `${parsedUrl.origin}${parsedUrl.pathname.replace(/\/+$/, "")}`;
       } catch (err) {
         io.stderr(err instanceof Error ? err.message : "Invalid '--gateway' URL.");
         return 1;
@@ -1609,19 +1688,28 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       } else if (process.env.HEADRACE_GATEWAY_TOKEN?.trim()) {
         bearerToken = process.env.HEADRACE_GATEWAY_TOKEN.trim();
       }
+      if (bearerToken && !/^[\x21-\x7e]+$/.test(bearerToken)) {
+        io.stderr("Gateway auth token contains invalid header characters.");
+        return 1;
+      }
+      const scrubBearer = (text: string): string =>
+        bearerToken ? text.split(bearerToken).join("[REDACTED]") : text;
 
       const modelToSend =
         typeof flags.model === "string" && flags.model.trim()
           ? flags.model.trim()
           : `headrace/${effectivePreset}`;
+      const explicitTaskClassHeader = explicitClass ? taskClassRes.value : parsedModel.taskClass;
 
       try {
-        const res = await withSigintAbort((signal) =>
-          fetch(`${gwUrl}/v1/chat/completions`, {
+        const gwResult = await withSigintAbort(async (signal) => {
+          const res = await fetch(`${gwUrl}/v1/chat/completions`, {
             method: "POST",
             headers: {
               "content-type": "application/json",
-              "x-headrace-task-class": effectiveTaskClass,
+              ...(explicitTaskClassHeader
+                ? { "x-headrace-task-class": explicitTaskClassHeader }
+                : {}),
               "x-headrace-preset": effectivePreset,
               "x-headrace-weight": weightRes.value,
               "x-headrace-trust-tier": trustRes.value,
@@ -1635,80 +1723,123 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
             }),
             redirect: "error",
             signal,
-          }),
-        );
+          });
 
-        const accountId = res.headers.get("x-headrace-account") ?? undefined;
-        const modelId = res.headers.get("x-headrace-model") ?? undefined;
-        const score = res.headers.get("x-headrace-score") ?? undefined;
-        const spilloverUrgency = res.headers.get("x-headrace-spillover-urgency") ?? undefined;
+          const accountId = res.headers.get("x-headrace-account") ?? undefined;
+          const modelId = res.headers.get("x-headrace-model") ?? undefined;
+          const responseTaskClass = res.headers.get("x-headrace-task-class") ?? effectiveTaskClass;
+          const score = res.headers.get("x-headrace-score") ?? undefined;
+          const spilloverUrgency = res.headers.get("x-headrace-spillover-urgency") ?? undefined;
 
-        if (!res.ok) {
-          const errText = (await readBoundedResponseText(res, 16 * 1024).catch(() => "")).slice(
-            0,
-            500,
-          );
-          io.stderr(`Gateway error (HTTP ${res.status}): ${errText}`);
-          return 1;
-        }
+          if (!res.ok) {
+            const errText = scrubBearer(
+              (await readBoundedResponseText(res, 16 * 1024).catch(() => "")).slice(0, 500),
+            );
+            return { ok: false as const, error: `Gateway error (HTTP ${res.status}): ${errText}` };
+          }
 
-        let content = "";
-        if (stream && res.body) {
-          const reader = res.body.getReader();
-          const decoder = new TextDecoder();
-          let buf = "";
-          let totalBytes = 0;
-          const MAX_GW_STREAM_BYTES = 8 * 1024 * 1024;
-          const handleLine = (rawLine: string) => {
-            const line = rawLine.trim();
-            if (!line.startsWith("data:")) return;
-            const payload = line.slice(5).trim();
-            if (!payload || payload === "[DONE]") return;
+          let content = "";
+          if (stream && res.body) {
+            const reader = res.body.getReader();
+            const decoder = new TextDecoder();
+            let buf = "";
+            let totalBytes = 0;
+            let currentEvent = "";
+            let streamError: string | undefined;
+            const MAX_GW_STREAM_BYTES = 8 * 1024 * 1024;
+            const handleLine = (rawLine: string) => {
+              const line = rawLine.trim();
+              if (!line) {
+                currentEvent = "";
+                return;
+              }
+              if (line.startsWith("event:")) {
+                currentEvent = line.slice(6).trim();
+                return;
+              }
+              if (!line.startsWith("data:")) return;
+              const payload = line.slice(5).trim();
+              if (!payload || payload === "[DONE]") return;
+              try {
+                const chunk = JSON.parse(payload) as {
+                  type?: unknown;
+                  error?: { message?: unknown } | string;
+                  choices?: Array<{ delta?: { content?: unknown } }>;
+                };
+                if (currentEvent === "error" || chunk.type === "error" || chunk.error) {
+                  const errMsg =
+                    typeof chunk.error === "string"
+                      ? chunk.error
+                      : chunk.error && typeof chunk.error.message === "string"
+                        ? chunk.error.message
+                        : payload;
+                  streamError = scrubBearer(String(errMsg || "Gateway stream interrupted."));
+                  return;
+                }
+                const delta = chunk.choices?.[0]?.delta?.content;
+                if (typeof delta === "string" && delta) {
+                  content += delta;
+                  if (!asJson && io === DEFAULT_IO) {
+                    process.stdout.write(delta);
+                  }
+                }
+              } catch {
+                // Ignore non-JSON SSE control frames.
+              }
+            };
             try {
-              const chunk = JSON.parse(payload) as {
-                choices?: Array<{ delta?: { content?: unknown } }>;
-              };
-              const delta = chunk.choices?.[0]?.delta?.content;
-              if (typeof delta === "string" && delta) {
-                content += delta;
-                if (!asJson && io === DEFAULT_IO) {
-                  process.stdout.write(delta);
-                }
-              }
-            } catch {
-              // Ignore non-JSON SSE control frames.
-            }
-          };
-          try {
-            while (true) {
-              const { value, done } = await reader.read();
-              if (done) break;
-              if (value) {
-                totalBytes += value.byteLength;
-                if (totalBytes > MAX_GW_STREAM_BYTES) {
+              while (true) {
+                if (signal.aborted) {
                   await reader.cancel().catch(() => {});
-                  throw new Error("Gateway stream exceeded 8 MiB limit.");
+                  return { ok: false as const, error: "Aborted by caller." };
                 }
-                buf += decoder.decode(value, { stream: true });
-                const lines = buf.split("\n");
-                buf = lines.pop() ?? "";
-                for (const line of lines) handleLine(line);
+                const { value, done } = await reader.read();
+                if (done) break;
+                if (value) {
+                  totalBytes += value.byteLength;
+                  if (totalBytes > MAX_GW_STREAM_BYTES) {
+                    await reader.cancel().catch(() => {});
+                    throw new Error("Gateway stream exceeded 8 MiB limit.");
+                  }
+                  buf += decoder.decode(value, { stream: true });
+                  const lines = buf.split("\n");
+                  buf = lines.pop() ?? "";
+                  for (const line of lines) handleLine(line);
+                }
               }
+              buf += decoder.decode();
+              if (buf.trim()) handleLine(buf);
+            } finally {
+              reader.releaseLock();
             }
-            buf += decoder.decode();
-            if (buf.trim()) handleLine(buf);
-          } finally {
-            reader.releaseLock();
+            if (!asJson && io === DEFAULT_IO && content && !content.endsWith("\n")) {
+              process.stdout.write("\n");
+            }
+            if (streamError) {
+              return { ok: false as const, error: `Gateway stream error: ${streamError}` };
+            }
+          } else {
+            const rawText = await readBoundedResponseText(res, 8 * 1024 * 1024);
+            const json = JSON.parse(rawText) as {
+              choices?: Array<{ message?: { content?: string } }>;
+            };
+            content = json.choices?.[0]?.message?.content ?? "";
           }
-          if (!asJson && io === DEFAULT_IO && content && !content.endsWith("\n")) {
-            process.stdout.write("\n");
-          }
-        } else {
-          const rawText = await readBoundedResponseText(res, 8 * 1024 * 1024);
-          const json = JSON.parse(rawText) as {
-            choices?: Array<{ message?: { content?: string } }>;
+
+          return {
+            ok: true as const,
+            accountId,
+            modelId,
+            responseTaskClass,
+            score,
+            spilloverUrgency,
+            content,
           };
-          content = json.choices?.[0]?.message?.content ?? "";
+        });
+
+        if (!gwResult.ok) {
+          io.stderr(gwResult.error);
+          return 1;
         }
 
         if (asJson) {
@@ -1717,14 +1848,14 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
               {
                 viaGateway: gwUrl,
                 streamed: stream,
-                accountId,
-                modelId,
+                accountId: gwResult.accountId,
+                modelId: gwResult.modelId,
                 preset: effectivePreset,
-                taskClass: effectiveTaskClass,
-                score,
-                spilloverUrgency,
+                taskClass: gwResult.responseTaskClass,
+                score: gwResult.score,
+                spilloverUrgency: gwResult.spilloverUrgency,
                 hiveContextRecordIds,
-                content,
+                content: gwResult.content,
               },
               null,
               2,
@@ -1732,15 +1863,15 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           );
         } else {
           if (!stream || io !== DEFAULT_IO) {
-            io.stdout(content);
+            io.stdout(gwResult.content);
           }
           io.stdout(
-            `[headrace gateway: ${accountId ?? "?"}/${modelId ?? "?"} · preset=${effectivePreset} · class=${effectiveTaskClass}${score ? ` · score=${score}` : ""}${spilloverUrgency ? ` · spillover=${spilloverUrgency}` : ""}]`,
+            `[headrace gateway: ${gwResult.accountId ?? "?"}/${gwResult.modelId ?? "?"} · preset=${effectivePreset} · class=${gwResult.responseTaskClass}${gwResult.score ? ` · score=${gwResult.score}` : ""}${gwResult.spilloverUrgency ? ` · spillover=${gwResult.spilloverUrgency}` : ""}]`,
           );
         }
         return 0;
       } catch (err) {
-        io.stderr(err instanceof Error ? err.message : String(err));
+        io.stderr(scrubBearer(err instanceof Error ? err.message : String(err)));
         return 1;
       }
     }
@@ -1837,6 +1968,23 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
                 signal,
               );
             }
+          } catch (err) {
+            if (signal.aborted) {
+              lastError = "Aborted by caller.";
+              return null;
+            }
+            const errMsg = err instanceof Error ? err.message : String(err);
+            const isUnsupportedAdapter = errMsg.includes("No provider adapter available");
+            result = {
+              ok: false,
+              error: {
+                accountId: account.id,
+                provider: account.provider,
+                modelId: selected.modelId,
+                ...(isUnsupportedAdapter ? { localCode: "account_misconfigured" as const } : {}),
+                message: errMsg,
+              },
+            };
           } finally {
             if (reservation) quotaReservations.release(reservation.id);
             account.activeTasks = Math.max(0, account.activeTasks - 1);
@@ -1914,12 +2062,6 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         return null;
       });
 
-      try {
-        await authBroker.saveToStore(store, pool, trajectoryTracker, Date.now());
-      } catch {
-        // Best-effort auth-state persistence.
-      }
-
       if (!outcome) {
         io.stderr(`Headrace ask failed: ${lastError}`);
         return 1;
@@ -1962,6 +2104,12 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
     } catch (err) {
       io.stderr(err instanceof Error ? err.message : String(err));
       return 1;
+    } finally {
+      try {
+        await authBroker.saveToStore(store, pool, trajectoryTracker, Date.now());
+      } catch {
+        // Best-effort auth-state persistence.
+      }
     }
   }
 
@@ -4294,6 +4442,16 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       );
     }
 
+    let adminToken: string | undefined;
+    if (typeof flags["admin-token-file"] === "string") {
+      try {
+        adminToken = readGatewayTokenFile(flags["admin-token-file"]);
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+    }
+
     let probeIntervalSec = 300;
     if (flags["probe-interval"] !== undefined) {
       const probeRes = parseStrictIntFlag(flags["probe-interval"], "probe-interval", 0, 86_400);
@@ -4309,6 +4467,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         host,
         port,
         authToken,
+        adminToken,
         headraceHome: homeOverride,
         probeIntervalMs: probeIntervalSec > 0 ? probeIntervalSec * 1000 : 0,
       });

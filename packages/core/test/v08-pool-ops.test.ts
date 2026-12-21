@@ -1,9 +1,15 @@
-import { describe, expect, it } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
 import {
   type AccountRecord,
   AuthBroker,
   HEADRACE_VIRTUAL_MODELS,
+  HeadraceStore,
+  QuotaTrajectoryTracker,
   assertSafeAccountId,
+  assertSafeApiKeyEnvVarName,
   buildClientConnectSnippets,
   computeAccountSpilloverUrgency,
   createDemoPool,
@@ -15,6 +21,20 @@ import {
 } from "../src/index.js";
 
 const NOW = Date.parse("2026-12-21T18:00:00.000Z");
+const tempHomes: string[] = [];
+
+function makeTempHome(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-v08-core-"));
+  tempHomes.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempHomes.length > 0) {
+    const dir = tempHomes.pop();
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 describe("v0.8.0 core pool lifecycle ops, virtual model aliases, and client snippets", () => {
   it("validates safe account IDs and rejects traversal or invalid characters", () => {
@@ -84,8 +104,31 @@ describe("v0.8.0 core pool lifecycle ops, virtual model aliases, and client snip
     expect(parseDurationToMs("2d 18h")).toBe((2 * 24 + 18) * 3_600_000);
     expect(parseDurationToMs("1w")).toBe(7 * 24 * 3_600_000);
 
-    for (const bad of ["", "0m", "-3h", "30s", "400d", "2h3h", "3dxyz", "invalid"]) {
+    for (const bad of ["", "0m", "-3h", "30s", "400d", "2h3h", "3dxyz", "invalid", "2 3d"]) {
       expect(() => parseDurationToMs(bad)).toThrow();
+    }
+  });
+
+  it("rejects sensitive host environment variables in assertSafeApiKeyEnvVarName", () => {
+    expect(assertSafeApiKeyEnvVarName("OPENAI_API_KEY")).toBe("OPENAI_API_KEY");
+    expect(assertSafeApiKeyEnvVarName("OPENROUTER_API_KEY")).toBe("OPENROUTER_API_KEY");
+    for (const bad of [
+      "",
+      "123_INVALID",
+      "sk-live-secret",
+      "HEADRACE_VAULT_KEY",
+      "HEADRACE_GATEWAY_TOKEN",
+      "HEADRACE_ADMIN_TOKEN",
+      "AWS_SECRET_ACCESS_KEY",
+      "AWS_SESSION_TOKEN",
+      "GITHUB_TOKEN",
+      "GH_TOKEN",
+      "NPM_TOKEN",
+      "DATABASE_URL",
+      "STRIPE_SECRET_KEY",
+      "SSH_AUTH_SOCK",
+    ]) {
+      expect(() => assertSafeApiKeyEnvVarName(bad)).toThrow();
     }
   });
 
@@ -164,36 +207,129 @@ describe("v0.8.0 core pool lifecycle ops, virtual model aliases, and client snip
         NOW,
       ),
     ).toThrow();
+    expect(() =>
+      upsertAccountQuotaWindow(
+        acc,
+        { kind: "weekly", remainingPercent: 50, windowDurationMs: 0.2 },
+        NOW,
+      ),
+    ).toThrow();
+    expect(() =>
+      upsertAccountQuotaWindow(
+        acc,
+        { kind: "weekly", remainingPercent: 50, windowDurationMs: -100 },
+        NOW,
+      ),
+    ).toThrow();
 
     const removed = removeAccountQuotaWindow(acc, "weekly", NOW);
     expect(removed.removed).toBe(true);
     expect(removed.snapshot.windows.map((w) => w.kind)).toEqual(["burst_5h"]);
   });
 
-  it("resets tripped account health while optionally preserving disabled state", () => {
-    const broker = new AuthBroker();
+  it("resets tripped account health, unsupportedModels, providerOutages, and failure counters, and cleans disabled/cleared windows in auth-state.json", async () => {
+    const home = makeTempHome();
+    const store = new HeadraceStore(home);
+    const broker = new AuthBroker({ lockDir: store.locksDir });
     const pool = createDemoPool(NOW);
     const seed0 = pool[0];
     if (!seed0) throw new Error("expected demo pool seed");
-    const acc = { ...seed0 };
+    const acc: AccountRecord = structuredClone(seed0);
+    const peerSameProvider = pool.find((a) => a.provider === acc.provider && a.id !== acc.id);
+    if (!peerSameProvider) throw new Error("expected peer account on same provider");
+    const peerAcc: AccountRecord = structuredClone(peerSameProvider);
 
+    // Record provider outage across two accounts + unsupported model + repeated errors
+    broker.recordError(
+      peerAcc,
+      {
+        accountId: peerAcc.id,
+        provider: peerAcc.provider,
+        httpStatus: 503,
+        message: "service unavailable",
+      },
+      NOW,
+    );
+    broker.recordError(
+      acc,
+      {
+        accountId: acc.id,
+        provider: acc.provider,
+        httpStatus: 503,
+        message: "service unavailable",
+      },
+      NOW + 50,
+    );
+    expect(broker.getProviderHealthMultipliers(NOW + 60)[acc.provider]).toBeLessThan(1);
+    broker.recordError(
+      acc,
+      {
+        accountId: acc.id,
+        provider: acc.provider,
+        modelId: "gpt-5.3-codex",
+        httpStatus: 404,
+        message: "model not found",
+      },
+      NOW + 100,
+    );
     broker.recordError(
       acc,
       { accountId: acc.id, provider: acc.provider, httpStatus: 401, message: "token expired" },
-      NOW,
+      NOW + 200,
     );
     expect(acc.health).toBe("auth_expired");
+    expect(acc.unsupportedModels).toContain("gpt-5.3-codex");
+    expect(broker.getDiagnostics([acc], NOW + 300)[0]?.consecutiveFailures).toBeGreaterThan(0);
 
     broker.resetAccountHealth(acc, NOW + 1_000, false);
     expect(acc.health).toBe("healthy");
     expect(acc.cooldownUntil).toBeUndefined();
     expect(acc.lastHealthMessage).toBeUndefined();
+    expect(acc.unsupportedModels).toBeUndefined();
+    expect(broker.getDiagnostics([acc], NOW + 1_000)[0]?.consecutiveFailures).toBe(0);
+    // Removing acc's outage leaves only peerAcc (<2 distinct accounts -> no provider-wide dampening)
+    expect(broker.getProviderHealthMultipliers(NOW + 1_000)[acc.provider] ?? 1).toBe(1);
 
-    acc.health = "disabled";
-    broker.resetAccountHealth(acc, NOW + 2_000, true);
+    // Disabled state preserves clean operator reason and ignores stale throttle fields on reload
+    broker.recordError(
+      acc,
+      { accountId: acc.id, provider: acc.provider, httpStatus: 429, message: "rate limited" },
+      NOW + 2_000,
+    );
+    const traj = new QuotaTrajectoryTracker();
+    traj.recordSnapshot(acc.id, acc.quota, NOW + 2_000);
+    await broker.saveToStore(store, [acc], traj, NOW + 2_000);
+
+    broker.markAccountDisabled(acc, NOW + 3_000);
     expect(acc.health).toBe("disabled");
-    broker.resetAccountHealth(acc, NOW + 3_000, false);
-    expect(acc.health).toBe("healthy");
+    expect(acc.cooldownUntil).toBeUndefined();
+    expect(acc.lastHealthMessage).toBe("Disabled by operator");
+    await broker.saveToStore(store, [acc], traj, NOW + 3_000);
+
+    const freshAcc = structuredClone(seed0);
+    freshAcc.health = "disabled";
+    freshAcc.cooldownUntil = undefined;
+    freshAcc.lastHealthMessage = "Disabled by operator";
+    const reloadedBroker = new AuthBroker({ lockDir: store.locksDir });
+    const reloadedTraj = new QuotaTrajectoryTracker();
+    reloadedBroker.loadFromStore(store, [freshAcc], reloadedTraj, NOW + 4_000);
+    expect(freshAcc.health).toBe("disabled");
+    expect(freshAcc.cooldownUntil).toBeUndefined();
+    expect(freshAcc.lastHealthMessage).toBe("Disabled by operator");
+
+    // clearQuotaWindowInStore permanently strips weekly window + trajectory while preserving burst_5h
+    await reloadedBroker.clearQuotaWindowInStore(store, acc.id, "weekly", NOW + 5_000);
+    const afterClear = store.loadAuthState();
+    const savedWins = afterClear?.accounts[acc.id]?.quota?.windows ?? [];
+    expect(savedWins.some((w) => w.kind === "weekly")).toBe(false);
+    expect(savedWins.some((w) => w.kind === "burst_5h")).toBe(true);
+    expect(afterClear?.trajectories?.[acc.id]?.weekly).toBeUndefined();
+
+    // resetAccountHealth preserves disabled when requested
+    reloadedBroker.resetAccountHealth(freshAcc, NOW + 6_000, true);
+    expect(freshAcc.health).toBe("disabled");
+    reloadedBroker.resetAccountHealth(freshAcc, NOW + 7_000, false);
+    expect(freshAcc.health).toBe("healthy");
   });
 
   it("builds safe secret-free client integration snippets for all targets", () => {

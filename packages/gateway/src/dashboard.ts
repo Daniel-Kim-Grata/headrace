@@ -295,8 +295,15 @@ export function renderDashboardHtml(): string {
       <div class="telemetry-strip" id="savings-trend-strip" style="display:none;"></div>
       <div style="height:14px"></div>
 
+      <div class="telemetry-strip" id="pool-admin-bar" style="display:none; margin-bottom:12px;">
+        <span class="acc-sub" id="pool-admin-msg"></span>
+        <input type="password" id="admin-token-input" autocomplete="off" placeholder="Optional X-Headrace-Admin-Token (held in memory only)" aria-label="Pool Admin Token" style="display:none; max-width:340px;" />
+        <button class="secondary small" id="admin-token-set-btn" style="display:none;">Unlock Pool Admin</button>
+        <button class="secondary small" id="admin-token-clear-btn" style="display:none;">Clear Admin Token</button>
+      </div>
+
       <details class="post-box" id="pool-add-box">
-        <summary>+ Add Account to Reservoir Pool</summary>
+        <summary>+ Add Subscription / Demo Account to Reservoir Pool</summary>
         <div class="controls">
           <input id="add-acc-id" placeholder="Account ID (e.g. my-codex-pro)" aria-label="Account ID" />
           <select id="add-acc-provider" aria-label="Provider">
@@ -311,19 +318,21 @@ export function renderDashboardHtml(): string {
             <option value="codex_cli">codex_cli</option>
             <option value="claude_cli">claude_cli</option>
             <option value="gemini_cli">gemini_cli</option>
-            <option value="openai_compat">openai_compat</option>
             <option value="mock">mock</option>
           </select>
-          <input id="add-acc-plan" placeholder="Plan (e.g. chatgpt-pro, claude-max)" aria-label="Plan Name" />
+          <select id="add-acc-billing" aria-label="Billing kind">
+            <option value="subscription">subscription</option>
+            <option value="prepaid_credits">prepaid_credits</option>
+            <option value="api_payg">api_payg</option>
+            <option value="local_free">local_free</option>
+          </select>
         </div>
         <div class="controls">
+          <input id="add-acc-plan" placeholder="Plan (e.g. chatgpt-pro, claude-max)" aria-label="Plan Name" />
           <input id="add-acc-models" placeholder="Models CSV (e.g. gpt-5.3-codex, gpt-5-mini)" aria-label="Models CSV" />
-          <input id="add-acc-baseurl" placeholder="Base URL (required for openai_compat only)" aria-label="Base URL" />
-          <input id="add-acc-keyenv" placeholder="API Key Env Var (e.g. OPENAI_API_KEY)" aria-label="API Key Env Var" />
-          <input id="add-acc-keysecret" placeholder="OR Vault Secret Ref" aria-label="Vault Secret Ref" />
-          <label class="check"><input type="checkbox" id="add-acc-zdr" /> ZDR</label>
           <button id="add-acc-btn">Add Account</button>
         </div>
+        <div class="acc-sub">Security boundary: credentialed openai_compat API accounts and zeroDataRetention (regulated) accounts must be registered locally via 'headrace pool add'.</div>
       </details>
 
       <div class="out" id="pool-action-out" style="display:none; margin-bottom:12px;"></div>
@@ -489,7 +498,28 @@ export function renderDashboardHtml(): string {
   <script>
     (function () {
       let gatewayAuthToken = "";
+      let gatewayAdminToken = "";
       let authRequiredMode = false;
+      let poolAdminMode = "open_loopback";
+      let poolLoadSeq = 0;
+      let routeSeq = 0;
+      let composeSeq = 0;
+      let hiveQuerySeq = 0;
+      let hiveCoordSeq = 0;
+      const STATIC_VIRTUAL_MODELS = [
+        "auto",
+        "headrace/balanced",
+        "headrace/drain_first",
+        "headrace/quality_first",
+        "headrace/conserve_cost",
+      ];
+      const DEFAULT_RESET_BY_WINDOW = {
+        weekly: "3d",
+        burst_5h: "4h",
+        daily: "18h",
+        monthly: "14d",
+        credits: "30d",
+      };
 
       function el(tag, className, text) {
         const node = document.createElement(tag);
@@ -504,12 +534,48 @@ export function renderDashboardHtml(): string {
         return hrs.toFixed(1) + "h";
       }
 
-      function authHeaders(base) {
+      function authHeaders(base, includeAdmin) {
         const out = Object.assign({}, base || {});
         if (gatewayAuthToken) {
           out["authorization"] = "Bearer " + gatewayAuthToken;
         }
+        if (includeAdmin && gatewayAdminToken) {
+          out["x-headrace-admin-token"] = gatewayAdminToken;
+        }
         return out;
+      }
+
+      function updatePoolAdminControls() {
+        const bar = document.getElementById("pool-admin-bar");
+        const msg = document.getElementById("pool-admin-msg");
+        const input = document.getElementById("admin-token-input");
+        const setBtn = document.getElementById("admin-token-set-btn");
+        const clearBtn = document.getElementById("admin-token-clear-btn");
+        const addBox = document.getElementById("pool-add-box");
+        if (poolAdminMode === "cli_only") {
+          bar.style.display = "flex";
+          msg.textContent = "HTTP pool admin disabled (inference authToken active without separate adminToken). Use 'headrace pool ...' or start with --admin-token-file.";
+          input.style.display = "none";
+          setBtn.style.display = "none";
+          clearBtn.style.display = "none";
+          addBox.style.display = "none";
+        } else if (poolAdminMode === "admin_token") {
+          bar.style.display = "flex";
+          msg.textContent = gatewayAdminToken
+            ? "Pool Admin unlocked (in-memory X-Headrace-Admin-Token active)."
+            : "Pool Admin requires a separate X-Headrace-Admin-Token (held in page memory only).";
+          input.style.display = gatewayAdminToken ? "none" : "";
+          setBtn.style.display = gatewayAdminToken ? "none" : "";
+          clearBtn.style.display = gatewayAdminToken ? "" : "none";
+          addBox.style.display = gatewayAdminToken ? "" : "none";
+        } else {
+          bar.style.display = "none";
+          msg.textContent = "";
+          input.style.display = "none";
+          setBtn.style.display = "none";
+          clearBtn.style.display = "none";
+          addBox.style.display = "";
+        }
       }
 
       function showAuthBanner(msg, showUnlock) {
@@ -542,10 +608,10 @@ export function renderDashboardHtml(): string {
         return "Request failed (HTTP " + status + ")";
       }
 
-      async function fetchJsonSafe(url, init) {
+      async function fetchJsonSafe(url, init, includeAdmin) {
         try {
           const opts = Object.assign({}, init || {});
-          opts.headers = authHeaders(opts.headers);
+          opts.headers = authHeaders(opts.headers, includeAdmin === true);
           const res = await fetch(url, opts);
           const data = await res.json().catch(() => null);
           if (!res.ok) {
@@ -565,16 +631,60 @@ export function renderDashboardHtml(): string {
         }
       }
 
+      function handleAuthExpired(customMsg) {
+        gatewayAuthToken = "";
+        gatewayAdminToken = "";
+        authRequiredMode = true;
+        poolAdminMode = "cli_only";
+        poolLoadSeq += 1;
+        routeSeq += 1;
+        composeSeq += 1;
+        hiveQuerySeq += 1;
+        hiveCoordSeq += 1;
+        renderConnectSnippet();
+        updatePoolAdminControls();
+        const exportLink = document.getElementById("export-csv-link");
+        if (exportLink) exportLink.style.display = "none";
+        document.getElementById("lock-gateway-btn").style.display = "none";
+        clearDashboardDataViews();
+        showAuthBanner(
+          customMsg || "Gateway authentication required (HTTP 401). Paste your Bearer token below to unlock (held in page memory only).",
+          true
+        );
+      }
+
       function clearDashboardDataViews() {
         document.getElementById("kpis").replaceChildren();
         document.getElementById("pool-list").replaceChildren();
-        document.getElementById("host-headroom-strip").style.display = "none";
-        document.getElementById("savings-trend-strip").style.display = "none";
-        document.getElementById("runs-strip").style.display = "none";
+        const headroomStrip = document.getElementById("host-headroom-strip");
+        headroomStrip.replaceChildren();
+        headroomStrip.style.display = "none";
+        const trendStrip = document.getElementById("savings-trend-strip");
+        trendStrip.replaceChildren();
+        trendStrip.style.display = "none";
+        const runsStrip = document.getElementById("runs-strip");
+        runsStrip.replaceChildren();
+        runsStrip.style.display = "none";
         document.getElementById("compose-output").replaceChildren();
         document.getElementById("hive-summary").replaceChildren();
         document.getElementById("hive-coord-panel").replaceChildren();
         document.getElementById("hive-output").replaceChildren();
+        const hiveActionOut = document.getElementById("hive-action-out");
+        hiveActionOut.textContent = "";
+        hiveActionOut.style.display = "none";
+        const poolActionOut = document.getElementById("pool-action-out");
+        poolActionOut.textContent = "";
+        poolActionOut.style.display = "none";
+        document.getElementById("hive-workspaces-list").replaceChildren();
+        document.getElementById("hive-workspace").value = "default-workspace";
+        const chatModelSel = document.getElementById("chat-model");
+        chatModelSel.replaceChildren();
+        for (const vm of STATIC_VIRTUAL_MODELS) {
+          const opt = document.createElement("option");
+          opt.value = vm;
+          opt.textContent = vm;
+          chatModelSel.append(opt);
+        }
         document.getElementById("chat-provenance").replaceChildren();
         document.getElementById("chat-output").textContent = "Unlock the gateway to run live routed prompts.";
         document.getElementById("route-output").textContent = "Unlock the gateway to simulate routing.";
@@ -649,6 +759,8 @@ export function renderDashboardHtml(): string {
       }
 
       async function loadPool() {
+        const reqSeq = ++poolLoadSeq;
+        const hadTokenAtStart = Boolean(gatewayAuthToken);
         const [poolRes, savingsRes, reservationsRes, auditRes, headroomRes, seriesRes, modelsRes, runsRes] = await Promise.all([
           fetchJsonSafe("/api/pool/status"),
           fetchJsonSafe("/api/savings"),
@@ -659,23 +771,17 @@ export function renderDashboardHtml(): string {
           fetchJsonSafe("/v1/models"),
           fetchJsonSafe("/api/runs"),
         ]);
+        if (reqSeq !== poolLoadSeq) return false;
         if (poolRes.status === 401) {
-          authRequiredMode = true;
-          renderConnectSnippet();
-          const exportLink = document.getElementById("export-csv-link");
-          if (exportLink) exportLink.style.display = "none";
-          document.getElementById("lock-gateway-btn").style.display = "none";
-          clearDashboardDataViews();
-          showAuthBanner(
-            gatewayAuthToken
+          handleAuthExpired(
+            hadTokenAtStart
               ? "Invalid gateway Bearer token (HTTP 401). Enter a valid token from vault/gateway.token."
-              : "Gateway authentication is enabled. Paste your Bearer token below to unlock the local dashboard (held in page memory only).",
-            true
+              : "Gateway authentication is enabled. Paste your Bearer token below to unlock the local dashboard (held in page memory only)."
           );
           return false;
         }
         if (!poolRes.ok) {
-          showAuthBanner(poolRes.error, false);
+          showAuthBanner(poolRes.error, authRequiredMode && !gatewayAuthToken);
           return false;
         }
         const exportLink = document.getElementById("export-csv-link");
@@ -685,6 +791,11 @@ export function renderDashboardHtml(): string {
         renderConnectSnippet();
 
         const data = poolRes.data;
+        poolAdminMode = data.poolAdminMode || "open_loopback";
+        updatePoolAdminControls();
+        const canMutatePool =
+          poolAdminMode === "open_loopback" ||
+          (poolAdminMode === "admin_token" && Boolean(gatewayAdminToken));
         const savings = savingsRes.ok ? savingsRes.data : null;
         const reservations = reservationsRes.ok ? reservationsRes.data : null;
         const ledgerAudit = auditRes.ok ? auditRes.data : null;
@@ -848,79 +959,93 @@ export function renderDashboardHtml(): string {
           row.append(left, mid1, mid2, right);
           card.append(row);
 
-          const accActions = el("div", "acc-actions");
-          const isDisabled = item.account.health === "disabled";
-          const toggleBtn = el("button", "secondary small", isDisabled ? "Enable" : "Pause");
-          toggleBtn.addEventListener("click", () => {
-            void patchAccount(item.account.id, { enabled: isDisabled });
-          });
-          accActions.append(toggleBtn);
-
-          const quotaToggleBtn = el("button", "secondary small", "Set Quota");
-          const quotaEditor = el("div", "quota-editor");
-          const qKind = document.createElement("select");
-          for (const k of ["weekly", "burst_5h", "monthly", "daily", "credits"]) {
-            const opt = document.createElement("option");
-            opt.value = k;
-            opt.textContent = k;
-            qKind.append(opt);
-          }
-          const qPct = document.createElement("input");
-          qPct.type = "number";
-          qPct.min = "0";
-          qPct.max = "100";
-          qPct.value = weekly ? String(Math.round(weekly.remainingFraction * 100)) : "100";
-          qPct.placeholder = "% left";
-          const qReset = document.createElement("input");
-          qReset.type = "text";
-          qReset.value = "3d";
-          qReset.placeholder = "Resets in (e.g. 3d, 4h30m)";
-          const qSave = el("button", "small", "Apply Quota");
-          qSave.addEventListener("click", () => {
-            const pctVal = Number(qPct.value);
-            if (!Number.isFinite(pctVal) || pctVal < 0 || pctVal > 100) {
-              showPoolAction("Quota remaining % must be in 0..100.");
-              return;
-            }
-            const resetsVal = qReset.value.trim();
-            void patchAccount(item.account.id, {
-              quotaUpdate: Object.assign(
-                { kind: qKind.value, remainingPercent: pctVal },
-                resetsVal ? { resetsIn: resetsVal } : {}
-              ),
+          if (canMutatePool) {
+            const accActions = el("div", "acc-actions");
+            const isDisabled = item.account.health === "disabled";
+            const toggleBtn = el("button", "secondary small", isDisabled ? "Enable" : "Pause");
+            toggleBtn.addEventListener("click", () => {
+              void patchAccount(item.account.id, { enabled: isDisabled }, toggleBtn);
             });
-          });
-          quotaEditor.append(qKind, el("span", "acc-sub", "% left:"), qPct, el("span", "acc-sub", "resets in:"), qReset, qSave);
-          quotaToggleBtn.addEventListener("click", () => {
-            quotaEditor.style.display = quotaEditor.style.display === "flex" ? "none" : "flex";
-          });
-          accActions.append(quotaToggleBtn);
+            accActions.append(toggleBtn);
 
-          if (item.account.health !== "healthy" && item.account.health !== "disabled") {
-            const resetBtn = el("button", "secondary small", "Reset Health");
-            resetBtn.addEventListener("click", () => {
-              void patchAccount(item.account.id, { resetHealth: true });
-            });
-            accActions.append(resetBtn);
-          }
-
-          let removeArmed = false;
-          const removeBtn = el("button", "danger small", "Remove");
-          removeBtn.addEventListener("click", () => {
-            if (!removeArmed) {
-              removeArmed = true;
-              removeBtn.textContent = "Confirm Remove";
-              setTimeout(() => {
-                removeArmed = false;
-                removeBtn.textContent = "Remove";
-              }, 4000);
-              return;
+            const quotaToggleBtn = el("button", "secondary small", "Set Quota");
+            const quotaEditor = el("div", "quota-editor");
+            const qKind = document.createElement("select");
+            for (const k of ["weekly", "burst_5h", "monthly", "daily", "credits"]) {
+              const opt = document.createElement("option");
+              opt.value = k;
+              opt.textContent = k;
+              qKind.append(opt);
             }
-            void deleteAccount(item.account.id);
-          });
-          accActions.append(removeBtn);
+            const qPct = document.createElement("input");
+            qPct.type = "number";
+            qPct.min = "0";
+            qPct.max = "100";
+            qPct.value = weekly ? String(Math.round(weekly.remainingFraction * 100)) : "100";
+            qPct.placeholder = "% left";
+            const qReset = document.createElement("input");
+            qReset.type = "text";
+            qReset.value = DEFAULT_RESET_BY_WINDOW[qKind.value] || "3d";
+            qReset.placeholder = "Resets in (e.g. 3d, 4h30m)";
+            qKind.addEventListener("change", () => {
+              qReset.value = DEFAULT_RESET_BY_WINDOW[qKind.value] || "3d";
+            });
+            const qSave = el("button", "small", "Apply Quota");
+            qSave.addEventListener("click", () => {
+              const rawPct = qPct.value.trim();
+              if (!rawPct) {
+                showPoolAction("Provide a remaining % value in 0..100.");
+                return;
+              }
+              const pctVal = Number(rawPct);
+              if (!Number.isFinite(pctVal) || pctVal < 0 || pctVal > 100) {
+                showPoolAction("Quota remaining % must be in 0..100.");
+                return;
+              }
+              const resetsVal = qReset.value.trim();
+              void patchAccount(
+                item.account.id,
+                {
+                  quotaUpdate: Object.assign(
+                    { kind: qKind.value, remainingPercent: pctVal },
+                    resetsVal ? { resetsIn: resetsVal } : {}
+                  ),
+                },
+                qSave
+              );
+            });
+            quotaEditor.append(qKind, el("span", "acc-sub", "% left:"), qPct, el("span", "acc-sub", "resets in:"), qReset, qSave);
+            quotaToggleBtn.addEventListener("click", () => {
+              quotaEditor.style.display = quotaEditor.style.display === "flex" ? "none" : "flex";
+            });
+            accActions.append(quotaToggleBtn);
 
-          card.append(accActions, quotaEditor);
+            if (item.account.health !== "healthy" && item.account.health !== "disabled") {
+              const resetBtn = el("button", "secondary small", "Reset Health");
+              resetBtn.addEventListener("click", () => {
+                void patchAccount(item.account.id, { resetHealth: true }, resetBtn);
+              });
+              accActions.append(resetBtn);
+            }
+
+            let removeArmed = false;
+            const removeBtn = el("button", "danger small", "Remove");
+            removeBtn.addEventListener("click", () => {
+              if (!removeArmed) {
+                removeArmed = true;
+                removeBtn.textContent = "Confirm Remove";
+                setTimeout(() => {
+                  removeArmed = false;
+                  removeBtn.textContent = "Remove";
+                }, 4000);
+                return;
+              }
+              void deleteAccount(item.account.id, removeBtn);
+            });
+            accActions.append(removeBtn);
+
+            card.append(accActions, quotaEditor);
+          }
           list.append(card);
         }
 
@@ -945,70 +1070,98 @@ export function renderDashboardHtml(): string {
       }
 
       async function addPoolAccount() {
+        const btn = document.getElementById("add-acc-btn");
         const id = document.getElementById("add-acc-id").value.trim();
         const provider = document.getElementById("add-acc-provider").value;
         const adapterKind = document.getElementById("add-acc-adapter").value;
+        const billingKind = document.getElementById("add-acc-billing").value;
         const planName = document.getElementById("add-acc-plan").value.trim() || undefined;
         const modelsRaw = document.getElementById("add-acc-models").value.trim();
         const models = modelsRaw.split(",").map(s => s.trim()).filter(Boolean);
-        const baseUrl = document.getElementById("add-acc-baseurl").value.trim() || undefined;
-        const apiKeyEnvVar = document.getElementById("add-acc-keyenv").value.trim() || undefined;
-        const apiKeySecretRef = document.getElementById("add-acc-keysecret").value.trim() || undefined;
-        const zeroDataRetention = document.getElementById("add-acc-zdr").checked;
         if (!id || models.length === 0) {
           showPoolAction("Provide Account ID and at least one model ID.");
           return;
         }
-        const payload = { id, provider, adapterKind, models, zeroDataRetention };
+        const payload = { id, provider, adapterKind, billingKind, models };
         if (planName) payload.planName = planName;
-        if (baseUrl) payload.baseUrl = baseUrl;
-        if (apiKeyEnvVar) payload.apiKeyEnvVar = apiKeyEnvVar;
-        if (apiKeySecretRef) payload.apiKeySecretRef = apiKeySecretRef;
 
-        const res = await fetchJsonSafe("/api/pool/accounts", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(payload),
-        });
-        if (!res.ok) {
-          showPoolAction("Add account error: " + res.error);
-          return;
+        btn.disabled = true;
+        try {
+          const res = await fetchJsonSafe(
+            "/api/pool/accounts",
+            {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify(payload),
+            },
+            true
+          );
+          if (res.status === 401) {
+            handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
+            return;
+          }
+          if (!res.ok) {
+            showPoolAction("Add account error: " + res.error);
+            return;
+          }
+          document.getElementById("add-acc-id").value = "";
+          document.getElementById("add-acc-plan").value = "";
+          document.getElementById("add-acc-models").value = "";
+          showPoolAction("Added " + res.data.account.id + " (" + res.data.account.adapterKind + ")");
+          await Promise.all([loadPool(), runRoute(), runCompose()]);
+        } finally {
+          btn.disabled = false;
         }
-        document.getElementById("add-acc-id").value = "";
-        document.getElementById("add-acc-plan").value = "";
-        document.getElementById("add-acc-models").value = "";
-        document.getElementById("add-acc-baseurl").value = "";
-        document.getElementById("add-acc-keyenv").value = "";
-        document.getElementById("add-acc-keysecret").value = "";
-        document.getElementById("add-acc-zdr").checked = false;
-        showPoolAction((res.data.replaced ? "Updated " : "Added ") + res.data.account.id + " (" + res.data.account.adapterKind + ")");
-        await Promise.all([loadPool(), runRoute(), runCompose()]);
       }
 
-      async function patchAccount(accountId, body) {
-        const res = await fetchJsonSafe("/api/pool/accounts/" + encodeURIComponent(accountId), {
-          method: "PATCH",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(body),
-        });
-        if (!res.ok) {
-          showPoolAction("Update '" + accountId + "' error: " + res.error);
-          return;
+      async function patchAccount(accountId, body, triggerBtn) {
+        if (triggerBtn) triggerBtn.disabled = true;
+        try {
+          const res = await fetchJsonSafe(
+            "/api/pool/accounts/" + encodeURIComponent(accountId),
+            {
+              method: "PATCH",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify(body),
+            },
+            true
+          );
+          if (res.status === 401) {
+            handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
+            return;
+          }
+          if (!res.ok) {
+            showPoolAction("Update '" + accountId + "' error: " + res.error);
+            return;
+          }
+          showPoolAction("Updated '" + accountId + "' (health=" + res.data.account.health + ", spilloverUrgency=" + Number(res.data.spilloverUrgency || 0).toFixed(2) + ")");
+          await Promise.all([loadPool(), runRoute(), runCompose()]);
+        } finally {
+          if (triggerBtn) triggerBtn.disabled = false;
         }
-        showPoolAction("Updated '" + accountId + "' (health=" + res.data.account.health + ", spilloverUrgency=" + Number(res.data.spilloverUrgency || 0).toFixed(2) + ")");
-        await Promise.all([loadPool(), runRoute(), runCompose()]);
       }
 
-      async function deleteAccount(accountId) {
-        const res = await fetchJsonSafe("/api/pool/accounts/" + encodeURIComponent(accountId), {
-          method: "DELETE",
-        });
-        if (!res.ok) {
-          showPoolAction("Remove '" + accountId + "' error: " + res.error);
-          return;
+      async function deleteAccount(accountId, triggerBtn) {
+        if (triggerBtn) triggerBtn.disabled = true;
+        try {
+          const res = await fetchJsonSafe(
+            "/api/pool/accounts/" + encodeURIComponent(accountId),
+            { method: "DELETE" },
+            true
+          );
+          if (res.status === 401) {
+            handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
+            return;
+          }
+          if (!res.ok) {
+            showPoolAction("Remove '" + accountId + "' error: " + res.error);
+            return;
+          }
+          showPoolAction("Removed account '" + accountId + "' (" + res.data.totalAccounts + " remaining).");
+          await Promise.all([loadPool(), runRoute(), runCompose()]);
+        } finally {
+          if (triggerBtn) triggerBtn.disabled = false;
         }
-        showPoolAction("Removed account '" + accountId + "' (" + res.data.totalAccounts + " remaining).");
-        await Promise.all([loadPool(), runRoute(), runCompose()]);
       }
 
       async function sendPlaygroundChat() {
@@ -1052,6 +1205,10 @@ export function renderDashboardHtml(): string {
           if (scr) provEl.append(el("span", "badge family", "score: " + scr));
           if (urg) provEl.append(el("span", "badge critical", "spillover: " + urg));
 
+          if (res.status === 401) {
+            handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
+            return;
+          }
           if (!res.ok) {
             const errBody = await res.json().catch(() => null);
             outEl.textContent = extractApiError(errBody, res.status);
@@ -1070,13 +1227,34 @@ export function renderDashboardHtml(): string {
               const decoder = new TextDecoder();
               let buf = "";
               let text = "";
+              let currentEvent = "";
+              let streamErrorMsg = "";
               const processSseLine = (rawLine) => {
                 const line = rawLine.trim();
+                if (!line) {
+                  currentEvent = "";
+                  return;
+                }
+                if (line.startsWith("event:")) {
+                  currentEvent = line.slice(6).trim();
+                  return;
+                }
                 if (!line.startsWith("data:")) return;
                 const payload = line.slice(5).trim();
                 if (!payload || payload === "[DONE]") return;
                 try {
                   const chunk = JSON.parse(payload);
+                  if (currentEvent === "error" || (chunk && (chunk.type === "error" || chunk.error))) {
+                    const errDetail =
+                      chunk && chunk.error
+                        ? typeof chunk.error === "string"
+                          ? chunk.error
+                          : chunk.error.message || JSON.stringify(chunk.error)
+                        : payload;
+                    streamErrorMsg = String(errDetail || "Stream interrupted.");
+                    outEl.textContent = (text ? text + "\\n\\n" : "") + "[Stream error] " + streamErrorMsg;
+                    return;
+                  }
                   const delta = chunk && chunk.choices && chunk.choices[0] && chunk.choices[0].delta ? chunk.choices[0].delta.content : "";
                   if (typeof delta === "string" && delta) {
                     text += delta;
@@ -1094,7 +1272,7 @@ export function renderDashboardHtml(): string {
               }
               buf += decoder.decode();
               if (buf.trim()) processSseLine(buf);
-              if (!text) outEl.textContent = "(stream completed with empty text)";
+              if (!text && !streamErrorMsg) outEl.textContent = "(stream completed with empty text)";
             }
           }
           await loadPool();
@@ -1107,6 +1285,7 @@ export function renderDashboardHtml(): string {
       }
 
       async function runRoute() {
+        const reqSeq = ++routeSeq;
         const payload = {
           promptSummary: "Dashboard simulation",
           taskClass: document.getElementById("route-class").value,
@@ -1118,6 +1297,11 @@ export function renderDashboardHtml(): string {
           headers: { "content-type": "application/json" },
           body: JSON.stringify(payload),
         });
+        if (reqSeq !== routeSeq) return;
+        if (res.status === 401) {
+          handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
+          return;
+        }
         if (!res.ok) {
           document.getElementById("route-output").textContent = res.error;
           return;
@@ -1144,6 +1328,7 @@ export function renderDashboardHtml(): string {
       }
 
       async function runCompose() {
+        const reqSeq = ++composeSeq;
         const goal = document.getElementById("compose-goal").value;
         const packId = document.getElementById("compose-pack").value || undefined;
         const res = await fetchJsonSafe("/api/compose", {
@@ -1151,6 +1336,11 @@ export function renderDashboardHtml(): string {
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ goal, packId }),
         });
+        if (reqSeq !== composeSeq) return;
+        if (res.status === 401) {
+          handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
+          return;
+        }
         const out = document.getElementById("compose-output");
         out.replaceChildren();
         if (!res.ok) {
@@ -1190,9 +1380,6 @@ export function renderDashboardHtml(): string {
         return raw || "default-workspace";
       }
 
-      let hiveQuerySeq = 0;
-      let hiveCoordSeq = 0;
-
       async function runHiveQuery() {
         const reqSeq = ++hiveQuerySeq;
         const workspaceId = currentHiveWorkspace();
@@ -1207,6 +1394,10 @@ export function renderDashboardHtml(): string {
           body: JSON.stringify({ workspaceId, scope, maxTrustTier, allowZeroDataRetention, query, includeQuarantined, limit: 20 }),
         });
         if (reqSeq !== hiveQuerySeq) return;
+        if (res.status === 401) {
+          handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
+          return;
+        }
         const summaryEl = document.getElementById("hive-summary");
         const out = document.getElementById("hive-output");
         summaryEl.replaceChildren();
@@ -1506,8 +1697,12 @@ export function renderDashboardHtml(): string {
         });
         btn.disabled = false;
         btn.textContent = "Probe Auth & Quota";
+        if (res.status === 401) {
+          handleAuthExpired("Pool probe failed (HTTP 401). Unlock the gateway again.");
+          return;
+        }
         if (!res.ok) {
-          showAuthBanner("Pool probe failed: " + res.error, res.status === 401);
+          showAuthBanner("Pool probe failed: " + res.error, authRequiredMode && !gatewayAuthToken);
           return;
         }
         await loadPool();
@@ -1519,6 +1714,10 @@ export function renderDashboardHtml(): string {
           const res = await fetch("/api/savings/export?format=csv", {
             headers: authHeaders({ accept: "text/csv, application/json" }),
           });
+          if (res.status === 401) {
+            handleAuthExpired("Savings CSV export failed (HTTP 401). Unlock the gateway again.");
+            return;
+          }
           if (!res.ok) {
             let errMsg = "Savings CSV export failed (HTTP " + res.status + ").";
             try {
@@ -1527,7 +1726,7 @@ export function renderDashboardHtml(): string {
                 errMsg = typeof data.error === "string" ? data.error : (data.error.message || errMsg);
               }
             } catch {}
-            showAuthBanner(errMsg, res.status === 401);
+            showAuthBanner(errMsg, authRequiredMode && !gatewayAuthToken);
             return;
           }
           const blob = await res.blob();
@@ -1540,7 +1739,7 @@ export function renderDashboardHtml(): string {
           a.remove();
           setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
         } catch (err) {
-          showAuthBanner("Savings CSV export error: " + (err && err.message ? err.message : String(err)), false);
+          showAuthBanner("Savings CSV export error: " + (err && err.message ? err.message : String(err)), authRequiredMode && !gatewayAuthToken);
         }
       }
 
@@ -1556,13 +1755,43 @@ export function renderDashboardHtml(): string {
         const ok = await loadPool();
         if (ok) {
           await Promise.all([runRoute(), runCompose(), runHiveQuery()]);
-        } else {
+        } else if (gatewayAuthToken === supplied) {
           gatewayAuthToken = "";
+          if (authRequiredMode) {
+            document.getElementById("auth-unlock-row").style.display = "flex";
+          }
         }
+      }
+
+      function setAdminTokenFromInput() {
+        const input = document.getElementById("admin-token-input");
+        const supplied = input.value.trim();
+        if (!supplied) {
+          showPoolAction("Paste a non-empty X-Headrace-Admin-Token to unlock pool administration.");
+          return;
+        }
+        gatewayAdminToken = supplied;
+        input.value = "";
+        updatePoolAdminControls();
+        void loadPool();
+      }
+
+      function clearAdminToken() {
+        gatewayAdminToken = "";
+        updatePoolAdminControls();
+        void loadPool();
       }
 
       function lockDashboard() {
         gatewayAuthToken = "";
+        gatewayAdminToken = "";
+        poolLoadSeq += 1;
+        routeSeq += 1;
+        composeSeq += 1;
+        hiveQuerySeq += 1;
+        hiveCoordSeq += 1;
+        poolAdminMode = "cli_only";
+        updatePoolAdminControls();
         const exportLink = document.getElementById("export-csv-link");
         if (exportLink) exportLink.style.display = "none";
         document.getElementById("lock-gateway-btn").style.display = "none";
@@ -1575,6 +1804,14 @@ export function renderDashboardHtml(): string {
         if (ev.key === "Enter") {
           ev.preventDefault();
           void unlockWithToken();
+        }
+      });
+      document.getElementById("admin-token-set-btn").addEventListener("click", setAdminTokenFromInput);
+      document.getElementById("admin-token-clear-btn").addEventListener("click", clearAdminToken);
+      document.getElementById("admin-token-input").addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          setAdminTokenFromInput();
         }
       });
       document.getElementById("lock-gateway-btn").addEventListener("click", lockDashboard);
