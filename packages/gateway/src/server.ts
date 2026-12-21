@@ -1959,25 +1959,36 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           throw httpError(400, "Query parameter 'format' must be 'csv' or 'ndjson'.");
         }
         const MAX_HTTP_EXPORT_ENTRIES = 50_000;
+        const MAX_HTTP_EXPORT_BYTES = 32 * 1024 * 1024; // 32 MiB ceiling
         const chunks: string[] = [];
         let exportedCount = 0;
+        let exportedBytes = 0;
         let truncated = false;
         if (rawFormat === "csv") {
-          chunks.push(`${SPILLOVER_LEDGER_CSV_HEADER}\r\n`);
+          const headerLine = `${SPILLOVER_LEDGER_CSV_HEADER}\r\n`;
+          chunks.push(headerLine);
+          exportedBytes += Buffer.byteLength(headerLine, "utf8");
         }
         for (const entry of store.iterateLedgerEntries()) {
           if (exportedCount >= MAX_HTTP_EXPORT_ENTRIES) {
             truncated = true;
             break;
           }
+          let line: string | null = null;
           if (rawFormat === "csv") {
             const row = formatSpilloverLedgerCsvRow(entry);
-            if (row !== null) {
-              chunks.push(`${row}\r\n`);
-              exportedCount += 1;
-            }
+            if (row !== null) line = `${row}\r\n`;
           } else {
-            chunks.push(`${JSON.stringify(entry)}\n`);
+            line = `${JSON.stringify(entry)}\n`;
+          }
+          if (line !== null) {
+            const lineBytes = Buffer.byteLength(line, "utf8");
+            if (exportedBytes + lineBytes > MAX_HTTP_EXPORT_BYTES) {
+              truncated = true;
+              break;
+            }
+            chunks.push(line);
+            exportedBytes += lineBytes;
             exportedCount += 1;
           }
         }

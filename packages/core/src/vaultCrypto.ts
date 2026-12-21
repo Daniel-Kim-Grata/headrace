@@ -27,7 +27,9 @@ export const MAX_SECRET_PLAINTEXT_BYTES = 47 * 1024; // 47 KiB (base64 + JSON en
 const MAX_SECRET_FILE_BYTES = 64 * 1024; // 64 KiB
 const MAX_TOKEN_FILE_BYTES = 4096;
 const SAFE_SECRET_NAME_REGEX = /^[a-zA-Z0-9._-]{1,80}$/;
-const CANONICAL_BASE64_REGEX = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+// RFC 4648 §3.5 canonical base64 (zero unused trailing padding bits)
+const CANONICAL_BASE64_REGEX =
+  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$/;
 
 export interface VaultEnvelopeV1 {
   schemaVersion: 1;

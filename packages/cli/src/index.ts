@@ -695,6 +695,11 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         }
       }
 
+      if (rawApiKeyEnv && apiKeySecretRef) {
+        io.stderr("Use either '--api-key-env' or '--api-key-secret', not both.");
+        return 1;
+      }
+
       const billingKind: AccountBillingKind =
         providerRes.value === "local" ? "local_free" : isCli ? "subscription" : "api_payg";
       const zdr = flags["zero-retention"] === true;
@@ -2741,7 +2746,9 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
             lines.push(JSON.stringify(entry));
           }
         }
-        io.stdout(lines.join(rawFormat === "csv" ? "\r\n" : "\n"));
+        if (lines.length > 0) {
+          io.stdout(lines.join(rawFormat === "csv" ? "\r\n" : "\n"));
+        }
         return 0;
       } catch (err) {
         io.stderr(err instanceof Error ? err.message : String(err));

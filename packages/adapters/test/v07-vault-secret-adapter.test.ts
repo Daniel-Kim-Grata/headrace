@@ -157,5 +157,61 @@ describe("v0.7.0 OpenAICompatibleAdapter encrypted vault secret resolution", () 
       expect(scrubbedSync.error.message).not.toContain("sk-scrub-me-777");
       expect(scrubbedSync.error.message).toContain("[REDACTED]");
     }
+
+    // Upstream HTTP 401 JSON body echoing the Bearer secret is scrubbed on both complete() & completeStream()
+    const echo401Adapter = new OpenAICompatibleAdapter({
+      headraceHome: home,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              code: "invalid_key_sk-scrub-me-777",
+              message: "Invalid Authorization Bearer sk-scrub-me-777",
+            },
+          }),
+          { status: 401, headers: { "content-type": "application/json" } },
+        ),
+    });
+    const echoSync = await echo401Adapter.complete(
+      { ...account, apiKeySecretRef: "scrub-key" },
+      { model: "gpt-5.3-codex", messages: [{ role: "user", content: "hi" }] },
+    );
+    expect(echoSync.ok).toBe(false);
+    if (!echoSync.ok) {
+      expect(echoSync.error.message).not.toContain("sk-scrub-me-777");
+      expect(echoSync.error.code).not.toContain("sk-scrub-me-777");
+      expect(echoSync.error.message).toContain("[REDACTED]");
+    }
+    const echoStream = await echo401Adapter.completeStream(
+      { ...account, apiKeySecretRef: "scrub-key" },
+      { model: "gpt-5.3-codex", messages: [{ role: "user", content: "hi" }] },
+      { onDelta: () => {} },
+    );
+    expect(echoStream.ok).toBe(false);
+    if (!echoStream.ok) {
+      expect(echoStream.error.message).not.toContain("sk-scrub-me-777");
+      expect(echoStream.error.code).not.toContain("sk-scrub-me-777");
+    }
+
+    // Upstream SSE error event echoing the Bearer secret is also scrubbed
+    const echoSseAdapter = new OpenAICompatibleAdapter({
+      headraceHome: home,
+      fetchImpl: async () =>
+        new Response(
+          'data: {"error":{"code":"bad_sk-scrub-me-777","message":"Rejected sk-scrub-me-777"}}\n\n',
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        ),
+    });
+    const sseErr = await echoSseAdapter.completeStream(
+      { ...account, apiKeySecretRef: "scrub-key" },
+      { model: "gpt-5.3-codex", messages: [{ role: "user", content: "hi" }] },
+      { onDelta: () => {} },
+    );
+    expect(sseErr.ok).toBe(false);
+    if (!sseErr.ok) {
+      expect(sseErr.error.message).not.toContain("sk-scrub-me-777");
+      expect(sseErr.error.code).not.toContain("sk-scrub-me-777");
+      expect(sseErr.error.message).toContain("[REDACTED]");
+    }
   });
 });

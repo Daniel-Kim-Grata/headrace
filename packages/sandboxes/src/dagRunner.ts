@@ -453,7 +453,15 @@ export async function executeComposedPlan(
       const maxLoops = Math.max(1, Math.min(totalModels + 2, 10));
 
       for (let loop = 1; loop <= maxLoops; loop += 1) {
+        if (waveAborted) {
+          if (dispatchAttempts === 0) {
+            return { ok: false };
+          }
+          break;
+        }
         if (options.signal?.aborted) {
+          waveAborted = true;
+          notifySlotWaiters();
           lastError = "Stage aborted by caller.";
           outcomes.push({
             nodeId,
@@ -548,8 +556,17 @@ export async function executeComposedPlan(
           if (tempContention) {
             slotWaitRetries += 1;
             await waitForSlotRelease(options.signal);
+            if (waveAborted) {
+              if (dispatchAttempts === 0) {
+                return { ok: false };
+              }
+              break;
+            }
             loop -= 1;
             continue;
+          }
+          if (waveAborted && dispatchAttempts === 0) {
+            return { ok: false };
           }
           lastError = liveNode?.routing.explanation ?? "No eligible account for stage.";
           break;
@@ -768,10 +785,11 @@ export async function executeComposedPlan(
           if (stageReservation) quotaReservations.release(stageReservation.id);
           account.activeTasks = Math.max(0, account.activeTasks - 1);
           activeDispatchedCount = Math.max(0, activeDispatchedCount - 1);
-          notifySlotWaiters();
         }
 
         if (abortedDuringPacing) {
+          waveAborted = true;
+          notifySlotWaiters();
           outcomes.push({
             nodeId,
             status: "failed",
@@ -783,6 +801,7 @@ export async function executeComposedPlan(
         }
 
         if (skippedAfterWake || !result) {
+          notifySlotWaiters();
           continue;
         }
 
@@ -850,6 +869,8 @@ export async function executeComposedPlan(
           );
 
           if (!verified) {
+            waveAborted = true;
+            notifySlotWaiters();
             lastError = `Stage '${nodeId}' output failed verification check.`;
             outcomes.push({
               nodeId,
@@ -889,6 +910,7 @@ export async function executeComposedPlan(
           if (!waveAborted) {
             persistRun("running");
           }
+          notifySlotWaiters();
 
           if (hiveStore && resolvedWorkspaceId && captureToBlackboard && !hivePersistFailed) {
             try {
@@ -949,6 +971,8 @@ export async function executeComposedPlan(
         }
 
         if (result.error.aborted || options.signal?.aborted) {
+          waveAborted = true;
+          notifySlotWaiters();
           outcomes.push({
             nodeId,
             status: "failed",
@@ -966,7 +990,7 @@ export async function executeComposedPlan(
         );
         lastError = failover.summary;
 
-        if (failover.action === "compact_or_fail_fast") {
+        if (waveAborted || failover.action === "compact_or_fail_fast") {
           break;
         }
 
@@ -994,9 +1018,15 @@ export async function executeComposedPlan(
             excludeAccountIdsByStage: { [nodeId]: excludedAccountIds },
           },
         );
+        notifySlotWaiters();
       }
 
       if (!succeeded) {
+        if (waveAborted && dispatchAttempts === 0) {
+          return { ok: false };
+        }
+        waveAborted = true;
+        notifySlotWaiters();
         outcomes.push({
           nodeId,
           status: dispatchAttempts === 0 ? "unassigned" : "failed",
@@ -1016,8 +1046,13 @@ export async function executeComposedPlan(
       }
 
       return { ok: true };
+    } catch (err) {
+      waveAborted = true;
+      notifySlotWaiters();
+      throw err;
     } finally {
       inFlightNodeIds.delete(nodeId);
+      notifySlotWaiters();
     }
   };
 
@@ -1096,7 +1131,6 @@ export async function executeComposedPlan(
       }
 
       if (hasThrownError) {
-        persistRun("failed");
         throw firstThrownError;
       }
 

@@ -338,17 +338,21 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       if (!res.ok) {
         const rawError = await readBoundedText(res, MAX_ERROR_BODY_BYTES).catch(() => "");
         const details = extractUpstreamErrorDetails(rawError);
+        const safeCode = details.code ? this.scrubSecret(details.code, apiKey) : undefined;
+        const safeMsg = details.message
+          ? this.scrubSecret(details.message, apiKey)
+          : `Upstream returned HTTP ${res.status}`;
         return {
           ok: false,
           error: {
             accountId: account.id,
             provider: account.provider,
             httpStatus: res.status,
-            code: details.code,
+            code: safeCode,
             modelId: request.model,
             retryAfterMs: rateMeta.retryAfterMs,
             resetsAt: rateMeta.resetsAt,
-            message: details.message || `Upstream returned HTTP ${res.status}`,
+            message: safeMsg,
           },
         };
       }
@@ -528,17 +532,21 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       if (!res.ok) {
         const rawError = await readBoundedText(res, MAX_ERROR_BODY_BYTES).catch(() => "");
         const details = extractUpstreamErrorDetails(rawError);
+        const safeCode = details.code ? this.scrubSecret(details.code, apiKey) : undefined;
+        const safeMsg = details.message
+          ? this.scrubSecret(details.message, apiKey)
+          : `Upstream returned HTTP ${res.status}`;
         return {
           ok: false,
           error: {
             accountId: account.id,
             provider: account.provider,
             httpStatus: res.status,
-            code: details.code,
+            code: safeCode,
             modelId: request.model,
             retryAfterMs: rateMeta.retryAfterMs,
             resetsAt: rateMeta.resetsAt,
-            message: details.message || `Upstream returned HTTP ${res.status}`,
+            message: safeMsg,
           },
         };
       }
@@ -770,11 +778,11 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
             accountId: account.id,
             provider: account.provider,
             httpStatus: err.httpStatus,
-            code: err.code,
+            code: err.code ? this.scrubSecret(err.code, apiKey) : undefined,
             modelId: request.model,
             retryAfterMs: rateMeta.retryAfterMs,
             resetsAt: rateMeta.resetsAt,
-            message: err.message,
+            message: this.scrubSecret(err.message, apiKey),
           },
         };
       }

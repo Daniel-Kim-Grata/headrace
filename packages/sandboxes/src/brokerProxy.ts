@@ -618,18 +618,19 @@ export async function startSandboxBrokerProxy(
           if (!account) break;
 
           account.activeTasks += 1;
-          const brokerRes =
-            options.quotaReservations && account.quota.windows.length > 0
-              ? options.quotaReservations.reserveForTaskWeight(
-                  account.id,
-                  "medium",
-                  300_000,
-                  tickNow,
-                )
-              : null;
+          let brokerRes: ReturnType<QuotaReservationBook["reserveForTaskWeight"]> | null = null;
           let result: Awaited<ReturnType<AdapterRegistry["complete"]>> | null = null;
           let skipped = false;
           try {
+            brokerRes =
+              options.quotaReservations && account.quota.windows.length > 0
+                ? options.quotaReservations.reserveForTaskWeight(
+                    account.id,
+                    "medium",
+                    300_000,
+                    tickNow,
+                  )
+                : null;
             try {
               await pacer.waitForSlot(account, abortController.signal);
             } catch (err) {

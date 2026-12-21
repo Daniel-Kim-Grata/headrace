@@ -19,7 +19,9 @@ import {
 
 const MAX_KEY_FILE_BYTES = 8 * 1024;
 const MAX_MANIFEST_BYTES = 4 * 1024 * 1024;
-const CANONICAL_BASE64_REGEX = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+// RFC 4648 §3.5 canonical base64 (zero unused trailing padding bits)
+const CANONICAL_BASE64_REGEX =
+  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$/;
 const EVIDENCE_SIGNING_DOMAIN = "headrace-evidence-manifest-v1\n";
 const ALLOWED_MANIFEST_KEYS = new Set([
   "schemaVersion",
@@ -433,15 +435,23 @@ export function ensureEvidenceAttestationKey(headraceHome?: string): EvidenceSig
           "no_group_other_write",
         ).toString("utf8");
         existingPubMatches = existingPem.trim() === publicKeyPem.trim();
-      } catch {
+      } catch (readErr) {
+        const code = (readErr as NodeJS.ErrnoException).code;
+        if (code === "ELOOP" || /symlink|not a regular file/i.test(String(readErr))) {
+          throw readErr;
+        }
         existingPubMatches = false;
       }
       if (!existingPubMatches) {
         writeFileAtomicReplace(publicKeyPath, publicKeyPem);
       }
     }
-  } catch {
-    // Private key remains authoritative if public key sync fails.
+  } catch (syncErr) {
+    const code = (syncErr as NodeJS.ErrnoException).code;
+    if (code === "ELOOP" || /symlink|not a regular file/i.test(String(syncErr))) {
+      throw syncErr;
+    }
+    // Private key remains authoritative if non-security public key sync fails.
   }
 
   return {
@@ -842,6 +852,7 @@ export function verifyEvidencePack(
     }
   }
 
+  let verifiedCanonicalPublicKeyPem: string | undefined;
   if (manifest.attestation !== undefined) {
     const att = manifest.attestation as unknown as Record<string, unknown>;
     const hasUnexpectedAttKey =
@@ -857,6 +868,8 @@ export function verifyEvidencePack(
       att.algorithm !== "ed25519" ||
       typeof att.keyId !== "string" ||
       !/^[0-9a-f]{16}$/.test(att.keyId) ||
+      typeof att.publicKeyPem !== "string" ||
+      !att.publicKeyPem.trim() ||
       typeof att.signatureBase64 !== "string" ||
       !att.signatureBase64 ||
       !CANONICAL_BASE64_REGEX.test(att.signatureBase64) ||
@@ -871,6 +884,7 @@ export function verifyEvidencePack(
     } else {
       signed = true;
       keyId = att.keyId;
+      const normalizedAttPem = att.publicKeyPem.replace(/\r\n/g, "\n").trim();
       const sigBuf = Buffer.from(att.signatureBase64, "base64");
       let payloadBytes: Buffer | null = null;
       try {
@@ -893,27 +907,28 @@ export function verifyEvidencePack(
           errors.push(`Attestation keyId '${att.keyId}' is not in the trusted signer key set.`);
         } else {
           let embeddedKeyMismatch = false;
-          if (typeof att.publicKeyPem === "string" && att.publicKeyPem.trim()) {
-            try {
-              const embeddedDer = createPublicKey(att.publicKeyPem).export({
-                type: "spki",
-                format: "der",
-              });
-              const trustedDer = trustedKey.export({ type: "spki", format: "der" });
-              if (!embeddedDer.equals(trustedDer)) {
-                embeddedKeyMismatch = true;
-                errors.push("Embedded attestation publicKeyPem does not match trusted signer key.");
-              }
-            } catch {
+          try {
+            const trustedCanonicalPem = trustedKey
+              .export({ type: "spki", format: "pem" })
+              .toString()
+              .replace(/\r\n/g, "\n")
+              .trim();
+            if (normalizedAttPem !== trustedCanonicalPem) {
               embeddedKeyMismatch = true;
-              errors.push("Embedded attestation publicKeyPem is malformed.");
+              errors.push(
+                "Embedded attestation publicKeyPem does not exactly match canonical trusted signer SPKI PEM.",
+              );
             }
+          } catch {
+            embeddedKeyMismatch = true;
+            errors.push("Embedded attestation publicKeyPem is malformed.");
           }
           if (!embeddedKeyMismatch) {
             const ok = verifyDetached(null, payloadBytes, trustedKey, sigBuf);
             if (ok) {
               signatureVerified = true;
               trustedSigner = true;
+              verifiedCanonicalPublicKeyPem = `${trustedKey.export({ type: "spki", format: "pem" }).toString().replace(/\r\n/g, "\n").trim()}\n`;
             } else {
               errors.push(
                 `Attestation Ed25519 signature verification failed for key '${att.keyId}'.`,
@@ -927,26 +942,32 @@ export function verifyEvidencePack(
         );
       } else {
         // Self-consistency check against embedded public key when caller provided no external trust anchor.
-        if (typeof att.publicKeyPem !== "string" || !att.publicKeyPem.trim()) {
-          errors.push("Manifest attestation missing publicKeyPem.");
-        } else {
-          try {
-            const embeddedKey = createPublicKey(att.publicKeyPem);
-            const embeddedId = computeEd25519KeyId(embeddedKey);
-            if (embeddedId !== att.keyId) {
-              errors.push(
-                `Manifest attestation keyId '${att.keyId}' does not match embedded public key '${embeddedId}'.`,
-              );
-            } else if (verifyDetached(null, payloadBytes, embeddedKey, sigBuf)) {
-              signatureVerified = true;
-            } else {
-              errors.push("Manifest attestation Ed25519 signature verification failed.");
-            }
-          } catch (err) {
+        try {
+          const embeddedKey = createPublicKey(att.publicKeyPem);
+          const embeddedId = computeEd25519KeyId(embeddedKey);
+          const embeddedCanonicalPem = embeddedKey
+            .export({ type: "spki", format: "pem" })
+            .toString()
+            .replace(/\r\n/g, "\n")
+            .trim();
+          if (normalizedAttPem !== embeddedCanonicalPem) {
             errors.push(
-              `Failed to verify embedded attestation key: ${err instanceof Error ? err.message : String(err)}`,
+              "Embedded attestation publicKeyPem contains non-canonical or unauthenticated content.",
             );
+          } else if (embeddedId !== att.keyId) {
+            errors.push(
+              `Manifest attestation keyId '${att.keyId}' does not match embedded public key '${embeddedId}'.`,
+            );
+          } else if (verifyDetached(null, payloadBytes, embeddedKey, sigBuf)) {
+            signatureVerified = true;
+            verifiedCanonicalPublicKeyPem = `${embeddedCanonicalPem}\n`;
+          } else {
+            errors.push("Manifest attestation Ed25519 signature verification failed.");
           }
+        } catch (err) {
+          errors.push(
+            `Failed to verify embedded attestation key: ${err instanceof Error ? err.message : String(err)}`,
+          );
         }
       }
     }
@@ -976,12 +997,12 @@ export function verifyEvidencePack(
             sizeBytes: a.sizeBytes,
             sha256: a.sha256,
           })),
-          ...(manifest.attestation
+          ...(manifest.attestation && verifiedCanonicalPublicKeyPem
             ? {
                 attestation: {
                   algorithm: "ed25519" as const,
                   keyId: manifest.attestation.keyId,
-                  publicKeyPem: manifest.attestation.publicKeyPem,
+                  publicKeyPem: verifiedCanonicalPublicKeyPem,
                   signatureBase64: manifest.attestation.signatureBase64,
                   signedAt: manifest.attestation.signedAt,
                 },

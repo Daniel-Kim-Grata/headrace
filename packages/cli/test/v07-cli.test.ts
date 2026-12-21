@@ -295,6 +295,42 @@ describe("@headrace/cli v0.7.0 vault secrets, gateway init-token, savings series
     expect(composePar.code).toBe(0);
     expect(JSON.parse(composePar.out).status).toBe("completed");
 
+    const addConflict = await execCli([
+      "pool",
+      "add",
+      "--home",
+      home,
+      "--id",
+      "vault-conflict-1",
+      "--provider",
+      "openai",
+      "--adapter",
+      "openai_compat",
+      "--base-url",
+      "https://api.openai.com/v1",
+      "--api-key-env",
+      "OPENAI_API_KEY",
+      "--api-key-secret",
+      "prod-key",
+      "--models",
+      "gpt-5.3-codex",
+    ]);
+    expect(addConflict.code).toBe(1);
+    expect(addConflict.err).toMatch(/not both/i);
+
+    // runs resume/approve reject invalid --parallel 0
+    const badResumePar = await execCli([
+      "runs",
+      "resume",
+      "run_missing",
+      "--parallel",
+      "0",
+      "--home",
+      home,
+    ]);
+    expect(badResumePar.code).toBe(1);
+    expect(badResumePar.err).toMatch(/parallel/i);
+
     // 6. serve --require-auth rejects conflicting --auth-token
     const conflictServe = await execCli([
       "serve",

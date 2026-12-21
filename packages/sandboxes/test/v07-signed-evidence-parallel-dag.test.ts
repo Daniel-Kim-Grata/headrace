@@ -15,6 +15,7 @@ import {
 } from "@headrace/core";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  approveAndResumeDagRun,
   ensureEvidenceAttestationKey,
   executeComposedPlan,
   resumeDagRun,
@@ -177,6 +178,37 @@ describe("v0.7.0 Ed25519 Signed QA Evidence Packs, Parallel DAG Waves & Broker R
     const extraRes = verifyEvidencePack(extraDir, { headraceHome: home });
     expect(extraRes.valid).toBe(false);
     expect(extraRes.errors.join(" ")).toMatch(/unauthenticated/i);
+
+    // 5b. Non-string, empty, missing, and preamble-padded attestation.publicKeyPem are ALL rejected
+    const badPemVariants: unknown[] = [
+      undefined,
+      "",
+      "   ",
+      12345,
+      { injected: "payload" },
+      `UNAUTHENTICATED PREAMBLE\n${hostKey.publicKeyPem}TRAILING DATA\n`,
+    ];
+    for (let i = 0; i < badPemVariants.length; i += 1) {
+      const badDir = path.join(home, "artifacts", `bad-pem-${i}`);
+      fs.cpSync(cleanPack.packDir, badDir, { recursive: true });
+      const mp = path.join(badDir, "manifest.json");
+      const m = JSON.parse(fs.readFileSync(mp, "utf8")) as {
+        attestation: Record<string, unknown>;
+      };
+      if (badPemVariants[i] === undefined) {
+        Reflect.deleteProperty(m.attestation, "publicKeyPem");
+      } else {
+        m.attestation.publicKeyPem = badPemVariants[i];
+      }
+      fs.writeFileSync(mp, JSON.stringify(m, null, 2));
+      const rHome = verifyEvidencePack(badDir, { requireSigned: true, headraceHome: home });
+      expect(rHome.valid).toBe(false);
+      const rPub = verifyEvidencePack(badDir, {
+        requireSigned: true,
+        trustedPublicKeysPem: [hostKey.publicKeyPem],
+      });
+      expect(rPub.valid).toBe(false);
+    }
 
     // 6. Permissive 0644 evidence-signing.pem fails closed on POSIX
     if (process.platform !== "win32" && hostKey.privateKeyPath) {
@@ -628,8 +660,21 @@ describe("v0.7.0 Ed25519 Signed QA Evidence Packs, Parallel DAG Waves & Broker R
       advisories: [],
     });
 
-    // 1. Concurrency saturation (maxParallelStages=2 on maxConcurrency=1 account) waits cleanly + serializes observations + reserves consolidation quota
+    // 1. Concurrency saturation (maxParallelStages=2 on maxConcurrency=1 account) waits cleanly + serializes observations + asserts consolidation light quota reservation
+    await hiveStore.post(
+      {
+        workspaceId: "ws-sat",
+        scope: "blackboard",
+        kind: "fact",
+        title: "Existing fact for spillover consolidation",
+        summary:
+          "Seeded blackboard fact so post-DAG spillover consolidation invokes the LLM completer.",
+        provenance: { origin: "human" },
+      },
+      NOW - 10_000,
+    );
     const reservations1 = new QuotaReservationBook();
+    let consolidationObservedReservation = 0;
     const planSat = makeWavePlan("plan_sat", ["s1", "s2"]);
     const satReport = await executeComposedPlan(planSat, {
       accounts: [acc],
@@ -644,7 +689,21 @@ describe("v0.7.0 Ed25519 Signed QA Evidence Packs, Parallel DAG Waves & Broker R
         {
           name: "sat-mock",
           supports: () => true,
-          complete: async (_account, req) => {
+          complete: async (account, req) => {
+            const fullText = req.messages.map((m) => m.content).join("\n");
+            if (fullText.includes("Existing fact for spillover consolidation")) {
+              consolidationObservedReservation = reservations1.activeCount(account.id, NOW);
+              return {
+                ok: true,
+                response: {
+                  id: "cmpl_cons",
+                  model: req.model,
+                  content: JSON.stringify({ memories: [] }),
+                  finishReason: "stop",
+                  usage: { promptTokens: 20, completionTokens: 10, totalTokens: 30 },
+                },
+              };
+            }
             await new Promise((r) => setTimeout(r, 15));
             return {
               ok: true,
@@ -662,10 +721,146 @@ describe("v0.7.0 Ed25519 Signed QA Evidence Packs, Parallel DAG Waves & Broker R
     });
     expect(satReport.status).toBe("completed");
     expect(satReport.outcomes).toHaveLength(2);
+    expect(consolidationObservedReservation).toBe(1);
     expect(reservations1.activeCount(undefined, NOW)).toBe(0);
     expect(acc.activeTasks).toBe(0);
     const savedObs = store.loadObservations().find((o) => o.modelId === model);
     expect(savedObs?.trials).toBe(2);
+
+    // 1b. Reservation-induced burst_exhausted slot-wait on single maxConcurrency=2 account with tight burst_5h=0.09
+    acc.maxConcurrency = 2;
+    const origBurst = acc.quota.windows[0]?.remainingFraction ?? 0.9;
+    if (acc.quota.windows[0]) acc.quota.windows[0].remainingFraction = 0.09;
+    const burstWaitRes = new QuotaReservationBook();
+    const burstPlan = makeWavePlan("plan_burst_wait", ["b1", "b2"]);
+    const burstReport = await executeComposedPlan(burstPlan, {
+      accounts: [acc],
+      quotaReservations: burstWaitRes,
+      maxParallelStages: 2,
+      nowMs: () => NOW,
+      adapters: new AdapterRegistry([
+        {
+          name: "burst-wait-mock",
+          supports: () => true,
+          complete: async (_account, req) => {
+            await new Promise((r) => setTimeout(r, 15));
+            return {
+              ok: true,
+              response: {
+                id: "cmpl_bw",
+                model: req.model,
+                content: "ok-burst-wait",
+                finishReason: "stop",
+                usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 },
+              },
+            };
+          },
+        },
+      ]),
+    });
+    expect(burstReport.status).toBe("completed");
+    expect(burstReport.outcomes).toHaveLength(2);
+    expect(burstWaitRes.activeCount(undefined, NOW)).toBe(0);
+    if (acc.quota.windows[0]) acc.quota.windows[0].remainingFraction = origBurst;
+
+    // 1c. Parked slot-waiter woken by sibling failure does NOT dispatch post-abort or emit bogus unassigned/Hive failure
+    acc.maxConcurrency = 1;
+    const parkedDispatched: string[] = [];
+    const parkedPlan = makeWavePlan("plan_parked_abort", ["p1", "p2"]);
+    const parkedReport = await executeComposedPlan(parkedPlan, {
+      accounts: [acc],
+      hiveStore,
+      workspaceId: "ws-parked-abort",
+      maxParallelStages: 2,
+      nowMs: () => NOW,
+      verifyStage: async (node) => node.id !== "p1",
+      adapters: new AdapterRegistry([
+        {
+          name: "parked-abort-mock",
+          supports: () => true,
+          complete: async (_account, req) => {
+            const txt = req.messages[0]?.content ?? "";
+            if (txt.includes("Stage p1")) parkedDispatched.push("p1");
+            if (txt.includes("Stage p2")) parkedDispatched.push("p2");
+            await new Promise((r) => setTimeout(r, 20));
+            return {
+              ok: true,
+              response: {
+                id: "cmpl_pa",
+                model: req.model,
+                content: "ok",
+                finishReason: "stop",
+                usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 },
+              },
+            };
+          },
+        },
+      ]),
+    });
+    expect(parkedReport.status).toBe("failed");
+    expect(parkedDispatched).toEqual(["p1"]);
+    expect(parkedReport.outcomes.some((o) => o.nodeId === "p2" && o.status === "unassigned")).toBe(
+      false,
+    );
+    const parkedHive = hiveStore.loadWorkspace("ws-parked-abort").records;
+    expect(parkedHive.some((r) => r.title.includes("'p2'"))).toBe(false);
+
+    // 1d. Pre-wave human approval gate pauses before launching parallel siblings, then approveAndResumeDagRun completes with maxParallelStages=2
+    acc.maxConcurrency = 2;
+    const approvalPlan = makeWavePlan("plan_par_approval", ["a1", "a2"]);
+    if (approvalPlan.nodes[1]) approvalPlan.nodes[1].requiresHumanApproval = true;
+    const approvalDispatched: string[] = [];
+    const pausedApproval = await startPersistedDagRun(store, approvalPlan, {
+      accounts: [acc],
+      maxParallelStages: 2,
+      nowMs: () => NOW,
+      adapters: new AdapterRegistry([
+        {
+          name: "approval-mock",
+          supports: () => true,
+          complete: async (_account, req) => {
+            approvalDispatched.push(req.messages[0]?.content ?? "");
+            return {
+              ok: true,
+              response: {
+                id: "cmpl_app",
+                model: req.model,
+                content: "ok",
+                finishReason: "stop",
+                usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 },
+              },
+            };
+          },
+        },
+      ]),
+    });
+    expect(pausedApproval.status).toBe("paused_for_approval");
+    expect(approvalDispatched).toHaveLength(0);
+    const digest = pausedApproval.outcomes.find((o) => o.nodeId === "a2")?.approvalDigest;
+    expect(digest).toBeTruthy();
+    const approvedReport = await approveAndResumeDagRun(store, pausedApproval.runId, digest ?? "", {
+      accounts: [acc],
+      maxParallelStages: 2,
+      nowMs: () => NOW,
+      adapters: new AdapterRegistry([
+        {
+          name: "approval-resume-mock",
+          supports: () => true,
+          complete: async (_account, req) => ({
+            ok: true,
+            response: {
+              id: "cmpl_app2",
+              model: req.model,
+              content: "approved-ok",
+              finishReason: "stop",
+              usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 },
+            },
+          }),
+        },
+      ]),
+    });
+    expect(approvedReport.status).toBe("completed");
+    expect(approvedReport.outcomes.filter((o) => o.status === "completed")).toHaveLength(2);
 
     // 2. Worker throws in verifyStage while sibling is in flight -> waits for sibling settle, does NOT dispatch s3, persists status="failed"
     acc.maxConcurrency = 4;
@@ -784,7 +979,8 @@ describe("v0.7.0 Ed25519 Signed QA Evidence Packs, Parallel DAG Waves & Broker R
     expect(resumed.status).toBe("completed");
     expect(s1Calls).toBe(1);
 
-    // 4. AbortSignal mid-parallel-wave releases all reservations & activeTasks cleanly
+    // 4. AbortSignal mid-parallel-wave (including a stage parked in waitForSlotRelease) releases all reservations & activeTasks cleanly
+    acc.maxConcurrency = 1;
     const abortCtrl = new AbortController();
     const reservations3 = new QuotaReservationBook();
     const abortPlan = makeWavePlan("plan_abort", ["s1", "s2"]);

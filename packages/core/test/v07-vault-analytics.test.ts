@@ -134,7 +134,7 @@ describe("v0.7.0 Vault Envelope Crypto, Per-Install Token, Spillover Analytics &
         fs.chmodSync(secretPath, 0o600);
       }
 
-      // Consistent 48 KiB plaintext cap: 48 KiB round-trips cleanly, > 48 KiB rejected at write time
+      // Consistent 47 KiB plaintext cap: 47 KiB round-trips cleanly, > 47 KiB rejected at write time
       const maxPlaintext = "a".repeat(MAX_SECRET_PLAINTEXT_BYTES);
       await saveVaultSecret("max-size-secret", maxPlaintext, { headraceHome: home });
       expect(loadVaultSecret("max-size-secret", { headraceHome: home })).toBe(maxPlaintext);
@@ -143,6 +143,12 @@ describe("v0.7.0 Vault Envelope Crypto, Per-Install Token, Spillover Analytics &
           headraceHome: home,
         }),
       ).rejects.toThrow(/exceeds/i);
+      // RFC 4648 §3.5: non-zero trailing base64 padding bits rejected
+      const validB64Key = randomBytes(32).toString("base64"); // 44 chars ending in "="
+      const nonCanonicalB64Key = `${validB64Key.slice(0, -2)}B=`;
+      expect(() => parseVaultMasterKey(`base64:${nonCanonicalB64Key}`)).toThrow(
+        /Invalid HEADRACE_VAULT_KEY base64/,
+      );
 
       expect(await deleteVaultSecret("openai-prod", { headraceHome: home })).toBe(true);
       expect(await deleteVaultSecret("openai-prod", { headraceHome: home })).toBe(false);
