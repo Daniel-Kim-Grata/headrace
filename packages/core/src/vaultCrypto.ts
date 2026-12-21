@@ -573,9 +573,9 @@ export async function ensureGatewayTokenFile(headraceHome?: string): Promise<Gat
       const existing = readRegularUtf8Bounded(paths.gatewayTokenPath, MAX_TOKEN_FILE_BYTES);
       if (existing !== null) {
         const token = existing.trim();
-        if (token.length < 32) {
+        if (!/^[\x21-\x7e]{32,}$/.test(token)) {
           throw new Error(
-            `Gateway token file ${paths.gatewayTokenPath} is too short (< 32 chars); remove or replace it.`,
+            `Gateway token file ${paths.gatewayTokenPath} must contain a single-line printable ASCII token (>= 32 chars); remove or replace it.`,
           );
         }
         return { tokenPath: paths.gatewayTokenPath, token, created: false };
@@ -583,7 +583,7 @@ export async function ensureGatewayTokenFile(headraceHome?: string): Promise<Gat
       const freshToken = randomBytes(32).toString("hex");
       const created = writeExclusivePrivateFile(paths.gatewayTokenPath, `${freshToken}\n`);
       const persisted = readRegularUtf8Bounded(paths.gatewayTokenPath, MAX_TOKEN_FILE_BYTES);
-      if (!persisted || persisted.trim().length < 32) {
+      if (!persisted || !/^[\x21-\x7e]{32,}$/.test(persisted.trim())) {
         throw new Error(`Failed to persist gateway token at ${paths.gatewayTokenPath}`);
       }
       return { tokenPath: paths.gatewayTokenPath, token: persisted.trim(), created };

@@ -85,7 +85,10 @@ async function readBoundedText(res: Response, maxBytes: number): Promise<string>
   ).toString("utf8");
 }
 
-function extractUpstreamErrorDetails(rawBody: string): { code?: string; message: string } {
+function extractUpstreamErrorDetails(
+  rawBody: string,
+  scrub: (text: string) => string = (t) => t,
+): { code?: string; message: string } {
   try {
     const parsed = JSON.parse(rawBody) as {
       error?: { code?: unknown; type?: unknown; message?: unknown };
@@ -94,17 +97,18 @@ function extractUpstreamErrorDetails(rawBody: string): { code?: string; message:
       message?: unknown;
     };
     const errObj = parsed.error ?? parsed;
-    const code =
+    const rawCode =
       typeof errObj.code === "string"
         ? errObj.code
         : typeof errObj.type === "string"
           ? errObj.type
           : undefined;
-    const message =
-      typeof errObj.message === "string" ? errObj.message.slice(0, 400) : rawBody.slice(0, 400);
+    const code = rawCode ? scrub(rawCode) : undefined;
+    const rawMsg = typeof errObj.message === "string" ? errObj.message : rawBody;
+    const message = scrub(rawMsg).slice(0, 400);
     return { code, message };
   } catch {
-    return { message: rawBody.slice(0, 400) };
+    return { message: scrub(rawBody).slice(0, 400) };
   }
 }
 
@@ -337,22 +341,18 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
 
       if (!res.ok) {
         const rawError = await readBoundedText(res, MAX_ERROR_BODY_BYTES).catch(() => "");
-        const details = extractUpstreamErrorDetails(rawError);
-        const safeCode = details.code ? this.scrubSecret(details.code, apiKey) : undefined;
-        const safeMsg = details.message
-          ? this.scrubSecret(details.message, apiKey)
-          : `Upstream returned HTTP ${res.status}`;
+        const details = extractUpstreamErrorDetails(rawError, (s) => this.scrubSecret(s, apiKey));
         return {
           ok: false,
           error: {
             accountId: account.id,
             provider: account.provider,
             httpStatus: res.status,
-            code: safeCode,
+            code: details.code,
             modelId: request.model,
             retryAfterMs: rateMeta.retryAfterMs,
             resetsAt: rateMeta.resetsAt,
-            message: safeMsg,
+            message: details.message || `Upstream returned HTTP ${res.status}`,
           },
         };
       }
@@ -531,22 +531,18 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
 
       if (!res.ok) {
         const rawError = await readBoundedText(res, MAX_ERROR_BODY_BYTES).catch(() => "");
-        const details = extractUpstreamErrorDetails(rawError);
-        const safeCode = details.code ? this.scrubSecret(details.code, apiKey) : undefined;
-        const safeMsg = details.message
-          ? this.scrubSecret(details.message, apiKey)
-          : `Upstream returned HTTP ${res.status}`;
+        const details = extractUpstreamErrorDetails(rawError, (s) => this.scrubSecret(s, apiKey));
         return {
           ok: false,
           error: {
             accountId: account.id,
             provider: account.provider,
             httpStatus: res.status,
-            code: safeCode,
+            code: details.code,
             modelId: request.model,
             retryAfterMs: rateMeta.retryAfterMs,
             resetsAt: rateMeta.resetsAt,
-            message: safeMsg,
+            message: details.message || `Upstream returned HTTP ${res.status}`,
           },
         };
       }
@@ -637,7 +633,10 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
           rawParsed = JSON.parse(payload);
         } catch {
           if (currentEvent === "error") {
-            streamError = { httpStatus: 502, message: payload.slice(0, 400) };
+            streamError = {
+              httpStatus: 502,
+              message: this.scrubSecret(payload, apiKey).slice(0, 400),
+            };
             return true;
           }
           return false;
@@ -686,17 +685,18 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
               : typeof errObj.code === "number" && errObj.code >= 400 && errObj.code <= 599
                 ? errObj.code
                 : 502;
-          const code =
+          const rawCode =
             typeof errObj.code === "string"
               ? errObj.code
               : typeof errObj.type === "string"
                 ? errObj.type
                 : undefined;
+          const code = rawCode ? this.scrubSecret(rawCode, apiKey) : undefined;
           const message =
             typeof errObj.message === "string"
-              ? errObj.message.slice(0, 400)
+              ? this.scrubSecret(errObj.message, apiKey).slice(0, 400)
               : typeof parsed.error === "string"
-                ? parsed.error.slice(0, 400)
+                ? this.scrubSecret(parsed.error, apiKey).slice(0, 400)
                 : "Upstream SSE emitted an error event.";
           streamError = { httpStatus, code, message };
           return true;

@@ -672,13 +672,21 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         return 1;
       }
 
-      const rawApiKeyEnv =
-        typeof flags["api-key-env"] === "string" ? flags["api-key-env"].trim() : undefined;
-      if (rawApiKeyEnv && !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(rawApiKeyEnv)) {
-        io.stderr(
-          "Flag '--api-key-env' must be an environment variable name matching ^[A-Za-z_][A-Za-z0-9_]*$ (never pass a raw API key).",
-        );
-        return 1;
+      let rawApiKeyEnv: string | undefined;
+      if (flags["api-key-env"] !== undefined) {
+        if (typeof flags["api-key-env"] !== "string" || !flags["api-key-env"].trim()) {
+          io.stderr(
+            "Flag '--api-key-env' must be an environment variable name matching ^[A-Za-z_][A-Za-z0-9_]*$ (never pass a raw API key).",
+          );
+          return 1;
+        }
+        rawApiKeyEnv = flags["api-key-env"].trim();
+        if (!/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(rawApiKeyEnv)) {
+          io.stderr(
+            "Flag '--api-key-env' must be an environment variable name matching ^[A-Za-z_][A-Za-z0-9_]*$ (never pass a raw API key).",
+          );
+          return 1;
+        }
       }
 
       let apiKeySecretRef: string | undefined;
@@ -1464,6 +1472,12 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         io.stderr(
           "Refusing raw secret value in command-line arguments (visible in process list). Pipe the secret via stdin.",
         );
+        return 1;
+      }
+      try {
+        assertSafeSecretName(secretName);
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
         return 1;
       }
       if (!io.stdin && process.stdin.isTTY) {
@@ -2926,6 +2940,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       }
 
       const verified = verifyEvidencePack(result.packDir, {
+        requireSigned: true,
         headraceHome: homeOverride ?? store.homeDir,
       });
       if (asJson) {

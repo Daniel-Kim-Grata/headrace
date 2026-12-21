@@ -429,7 +429,12 @@ export async function executeComposedPlan(
     return preserved;
   };
 
-  const executeSingleStage = async (nodeId: string): Promise<StageRunResult> => {
+  const executeSingleStage = async (
+    nodeId: string,
+    pendingWaveNodeCount: number,
+    wavePacingSignal: AbortSignal,
+    abortWave: () => void,
+  ): Promise<StageRunResult> => {
     const node = currentPlan.nodes.find((n) => n.id === nodeId);
     if (!node) return { ok: true };
 
@@ -438,7 +443,6 @@ export async function executeComposedPlan(
       let succeeded = false;
       let dispatchAttempts = 0;
       let slotWaitRetries = 0;
-      const maxSlotWaitRetries = Math.max(8, maxParallelStages * 8);
       let lastError = "No eligible account available.";
       let lastCompiledMeta: StageCompiledContextMeta | undefined;
       let lastStageZdrTainted = false;
@@ -451,6 +455,7 @@ export async function executeComposedPlan(
         0,
       );
       const maxLoops = Math.max(1, Math.min(totalModels + 2, 10));
+      const maxSlotWaitRetries = Math.max(16, pendingWaveNodeCount * (maxLoops + 2));
 
       for (let loop = 1; loop <= maxLoops; loop += 1) {
         if (waveAborted) {
@@ -460,8 +465,7 @@ export async function executeComposedPlan(
           break;
         }
         if (options.signal?.aborted) {
-          waveAborted = true;
-          notifySlotWaiters();
+          abortWave();
           lastError = "Stage aborted by caller.";
           outcomes.push({
             nodeId,
@@ -723,6 +727,7 @@ export async function executeComposedPlan(
           null;
         let result: AdapterExecutionResult | null = null;
         let abortedDuringPacing = false;
+        let cancelledByWaveAbort = false;
         let skippedAfterWake = false;
         let dispatchStartedMs = 0;
 
@@ -738,19 +743,21 @@ export async function executeComposedPlan(
               : null;
           let pacingFailed = false;
           try {
-            await pacer.waitForSlot(account, options.signal);
+            await pacer.waitForSlot(account, wavePacingSignal);
           } catch (err) {
             lastError = err instanceof Error ? err.message : String(err);
             if (options.signal?.aborted) {
               abortedDuringPacing = true;
+            } else if (waveAborted) {
+              cancelledByWaveAbort = true;
             } else {
-              // Pacer reset (not a caller abort): retry the stage within its attempt budget,
+              // Pacer reset (not a caller or wave abort): retry the stage within its attempt budget,
               // matching the gateway, instead of failing the whole run.
               pacingFailed = true;
             }
           }
 
-          if (!abortedDuringPacing && !pacingFailed) {
+          if (!abortedDuringPacing && !cancelledByWaveAbort && !pacingFailed && !waveAborted) {
             const wakeNow = nowFn();
             if (UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, wakeNow))) {
               skippedAfterWake = true;
@@ -780,6 +787,8 @@ export async function executeComposedPlan(
                 };
               }
             }
+          } else if (!abortedDuringPacing && !pacingFailed && waveAborted) {
+            cancelledByWaveAbort = true;
           }
         } finally {
           if (stageReservation) quotaReservations.release(stageReservation.id);
@@ -788,8 +797,7 @@ export async function executeComposedPlan(
         }
 
         if (abortedDuringPacing) {
-          waveAborted = true;
-          notifySlotWaiters();
+          abortWave();
           outcomes.push({
             nodeId,
             status: "failed",
@@ -798,6 +806,13 @@ export async function executeComposedPlan(
             ...(lastCompiledMeta ? { compiledContext: lastCompiledMeta } : {}),
           });
           return { ok: false };
+        }
+
+        if (cancelledByWaveAbort) {
+          if (dispatchAttempts === 0) {
+            return { ok: false };
+          }
+          break;
         }
 
         if (skippedAfterWake || !result) {
@@ -869,8 +884,7 @@ export async function executeComposedPlan(
           );
 
           if (!verified) {
-            waveAborted = true;
-            notifySlotWaiters();
+            abortWave();
             lastError = `Stage '${nodeId}' output failed verification check.`;
             outcomes.push({
               nodeId,
@@ -971,8 +985,7 @@ export async function executeComposedPlan(
         }
 
         if (result.error.aborted || options.signal?.aborted) {
-          waveAborted = true;
-          notifySlotWaiters();
+          abortWave();
           outcomes.push({
             nodeId,
             status: "failed",
@@ -998,35 +1011,36 @@ export async function executeComposedPlan(
           excludedAccountIds.push(account.id);
         }
 
-        const planForErrorReplan =
-          (requireZdr || stageZdrTainted) && !currentPlan.requireZeroDataRetention
-            ? { ...currentPlan, requireZeroDataRetention: true }
-            : currentPlan;
-        currentPlan = replanRemainingNodes(
-          planForErrorReplan,
-          buildPreserveIdsForReplan(nodeId),
-          options.accounts,
-          {
-            nowMs: completedNow,
-            observations,
-            customModelCatalog: customModels.models,
-            customBenchmarkPriors: customModels.benchmarkPriors,
-            workspaceId: resolvedWorkspaceId,
-            trajectories: trajectoryTracker.forecastPool(options.accounts, completedNow),
-            providerHealthMultipliers: authBroker.getProviderHealthMultipliers(completedNow),
-            quotaReservations,
-            excludeAccountIdsByStage: { [nodeId]: excludedAccountIds },
-          },
-        );
-        notifySlotWaiters();
+        if (loop < maxLoops) {
+          const planForErrorReplan =
+            (requireZdr || stageZdrTainted) && !currentPlan.requireZeroDataRetention
+              ? { ...currentPlan, requireZeroDataRetention: true }
+              : currentPlan;
+          currentPlan = replanRemainingNodes(
+            planForErrorReplan,
+            buildPreserveIdsForReplan(nodeId),
+            options.accounts,
+            {
+              nowMs: completedNow,
+              observations,
+              customModelCatalog: customModels.models,
+              customBenchmarkPriors: customModels.benchmarkPriors,
+              workspaceId: resolvedWorkspaceId,
+              trajectories: trajectoryTracker.forecastPool(options.accounts, completedNow),
+              providerHealthMultipliers: authBroker.getProviderHealthMultipliers(completedNow),
+              quotaReservations,
+              excludeAccountIdsByStage: { [nodeId]: excludedAccountIds },
+            },
+          );
+          notifySlotWaiters();
+        }
       }
 
       if (!succeeded) {
         if (waveAborted && dispatchAttempts === 0) {
           return { ok: false };
         }
-        waveAborted = true;
-        notifySlotWaiters();
+        abortWave();
         outcomes.push({
           nodeId,
           status: dispatchAttempts === 0 ? "unassigned" : "failed",
@@ -1047,8 +1061,7 @@ export async function executeComposedPlan(
 
       return { ok: true };
     } catch (err) {
-      waveAborted = true;
-      notifySlotWaiters();
+      abortWave();
       throw err;
     } finally {
       inFlightNodeIds.delete(nodeId);
@@ -1095,22 +1108,41 @@ export async function executeComposedPlan(
       let hasThrownError = false;
       let firstFailureCapsule: HandoffCapsule | undefined;
 
+      const wavePacingAbort = new AbortController();
+      const onCallerAbort = () => wavePacingAbort.abort();
+      if (options.signal?.aborted) {
+        wavePacingAbort.abort();
+      } else {
+        options.signal?.addEventListener("abort", onCallerAbort, { once: true });
+      }
+      const abortWave = (): void => {
+        waveAborted = true;
+        if (!wavePacingAbort.signal.aborted) {
+          wavePacingAbort.abort();
+        }
+        notifySlotWaiters();
+      };
+
       const runWorker = async (): Promise<void> => {
-        while (!waveFailed) {
+        while (!waveFailed && !waveAborted) {
           const nextIdx = cursor;
           if (nextIdx >= pendingWaveNodeIds.length) break;
           cursor += 1;
           const stageId = pendingWaveNodeIds[nextIdx];
           if (!stageId) break;
           try {
-            const res = await executeSingleStage(stageId);
+            const res = await executeSingleStage(
+              stageId,
+              pendingWaveNodeIds.length,
+              wavePacingAbort.signal,
+              abortWave,
+            );
             if (!res.ok) {
               if (!firstFailureCapsule && res.handoffCapsule) {
                 firstFailureCapsule = res.handoffCapsule;
               }
               waveFailed = true;
-              waveAborted = true;
-              notifySlotWaiters();
+              abortWave();
             }
           } catch (err) {
             if (!hasThrownError) {
@@ -1118,16 +1150,19 @@ export async function executeComposedPlan(
               hasThrownError = true;
             }
             waveFailed = true;
-            waveAborted = true;
-            notifySlotWaiters();
+            abortWave();
           }
         }
       };
 
-      if (workerCount <= 1) {
-        await runWorker();
-      } else {
-        await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+      try {
+        if (workerCount <= 1) {
+          await runWorker();
+        } else {
+          await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+        }
+      } finally {
+        options.signal?.removeEventListener("abort", onCallerAbort);
       }
 
       if (hasThrownError) {

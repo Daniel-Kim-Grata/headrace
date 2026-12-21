@@ -699,7 +699,7 @@ export function buildSpilloverTimeSeries(
   }
 
   const ordered = [...byBucket.values()]
-    .sort((a, b) => a.bucketStart.localeCompare(b.bucketStart))
+    .sort((a, b) => (a.bucketStart < b.bucketStart ? -1 : a.bucketStart > b.bucketStart ? 1 : 0))
     .slice(-limitBuckets)
     .map((b) => {
       const roundedProviders = Object.create(null) as Record<

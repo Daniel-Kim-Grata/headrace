@@ -213,5 +213,53 @@ describe("v0.7.0 OpenAICompatibleAdapter encrypted vault secret resolution", () 
       expect(sseErr.error.code).not.toContain("sk-scrub-me-777");
       expect(sseErr.error.message).toContain("[REDACTED]");
     }
+
+    // Secret straddling character offset 400 is scrubbed BEFORE truncation on sync 401, stream 401, and SSE error
+    const padded400 = `${"x".repeat(390)}sk-scrub-me-777 trailing`;
+    const straddleHttpAdapter = new OpenAICompatibleAdapter({
+      headraceHome: home,
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ error: { message: padded400 } }), {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+    const straddleSync = await straddleHttpAdapter.complete(
+      { ...account, apiKeySecretRef: "scrub-key" },
+      { model: "gpt-5.3-codex", messages: [{ role: "user", content: "hi" }] },
+    );
+    expect(straddleSync.ok).toBe(false);
+    if (!straddleSync.ok) {
+      expect(straddleSync.error.message).not.toContain("sk-scrub");
+      expect(straddleSync.error.message).toContain("[REDACTED]");
+    }
+    const straddleStream = await straddleHttpAdapter.completeStream(
+      { ...account, apiKeySecretRef: "scrub-key" },
+      { model: "gpt-5.3-codex", messages: [{ role: "user", content: "hi" }] },
+      { onDelta: () => {} },
+    );
+    expect(straddleStream.ok).toBe(false);
+    if (!straddleStream.ok) {
+      expect(straddleStream.error.message).not.toContain("sk-scrub");
+      expect(straddleStream.error.message).toContain("[REDACTED]");
+    }
+    const straddleSseAdapter = new OpenAICompatibleAdapter({
+      headraceHome: home,
+      fetchImpl: async () =>
+        new Response(`data: ${JSON.stringify({ error: { message: padded400 } })}\n\n`, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        }),
+    });
+    const straddleSse = await straddleSseAdapter.completeStream(
+      { ...account, apiKeySecretRef: "scrub-key" },
+      { model: "gpt-5.3-codex", messages: [{ role: "user", content: "hi" }] },
+      { onDelta: () => {} },
+    );
+    expect(straddleSse.ok).toBe(false);
+    if (!straddleSse.ok) {
+      expect(straddleSse.error.message).not.toContain("sk-scrub");
+      expect(straddleSse.error.message).toContain("[REDACTED]");
+    }
   });
 });

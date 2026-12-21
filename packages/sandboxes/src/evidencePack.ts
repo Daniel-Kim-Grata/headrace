@@ -212,11 +212,38 @@ function writePrivateFile(packDir: string, relativePath: string, content: Buffer
 
 type ReadFileModePolicy = "any" | "private_0600" | "no_group_other_write";
 
+function hashRegularFileNoFollow(filePath: string): { sizeBytes: number; sha256: string } {
+  assertNotSymlink(filePath);
+  const fd = fs.openSync(
+    filePath,
+    fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
+  );
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) {
+      throw new Error(`Target is not a regular file: ${filePath}`);
+    }
+    const hash = createHash("sha256");
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    let totalBytes = 0;
+    while (true) {
+      const n = fs.readSync(fd, chunk, 0, chunk.length, null);
+      if (n <= 0) break;
+      hash.update(chunk.subarray(0, n));
+      totalBytes += n;
+    }
+    return { sizeBytes: totalBytes, sha256: hash.digest("hex") };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 function readRegularFileNoFollow(
   filePath: string,
   maxBytes?: number,
   modePolicy: ReadFileModePolicy = "any",
 ): Buffer {
+  assertNotSymlink(filePath);
   const fd = fs.openSync(
     filePath,
     fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
@@ -794,13 +821,12 @@ export function verifyEvidencePack(
         continue;
       }
 
-      const data = readRegularFileNoFollow(target);
-      if (data.byteLength !== rec.sizeBytes) {
+      const { sizeBytes: actualSize, sha256: actualHash } = hashRegularFileNoFollow(target);
+      if (actualSize !== rec.sizeBytes) {
         errors.push(
-          `Size mismatch for ${rec.relativePath}: expected ${rec.sizeBytes}, got ${data.byteLength}`,
+          `Size mismatch for ${rec.relativePath}: expected ${rec.sizeBytes}, got ${actualSize}`,
         );
       }
-      const actualHash = sha256Buffer(data);
       if (actualHash !== rec.sha256) {
         errors.push(
           `SHA-256 mismatch for ${rec.relativePath}: expected ${rec.sha256}, got ${actualHash}`,

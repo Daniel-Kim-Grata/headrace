@@ -1020,5 +1020,162 @@ describe("v0.7.0 Ed25519 Signed QA Evidence Packs, Parallel DAG Waves & Broker R
     expect(abortReport.status).toBe("failed");
     expect(acc.activeTasks).toBe(0);
     expect(reservations3.activeCount(undefined, NOW)).toBe(0);
+
+    // 5. Pacing-queued sibling (minPacingMs > 0) cancels immediately on wave abort without post-abort dispatch or Hive pollution
+    acc.maxConcurrency = 2;
+    acc.minPacingMs = 300;
+    const pacingDispatched: string[] = [];
+    const pacingRes = new QuotaReservationBook();
+    const pacingPlan = makeWavePlan("plan_pacing_abort", ["m1", "m2"]);
+    const pacingStart = Date.now();
+    const pacingReport = await executeComposedPlan(pacingPlan, {
+      accounts: [acc],
+      hiveStore,
+      workspaceId: "ws-pacing-abort",
+      quotaReservations: pacingRes,
+      maxParallelStages: 2,
+      nowMs: () => NOW,
+      verifyStage: async (node) => node.id !== "m1",
+      adapters: new AdapterRegistry([
+        {
+          name: "pacing-abort-mock",
+          supports: () => true,
+          complete: async (_account, req) => {
+            const txt = req.messages[0]?.content ?? "";
+            if (txt.includes("Stage m1")) pacingDispatched.push("m1");
+            if (txt.includes("Stage m2")) pacingDispatched.push("m2");
+            return {
+              ok: true,
+              response: {
+                id: "cmpl_pm",
+                model: req.model,
+                content: "ok",
+                finishReason: "stop",
+                usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 },
+              },
+            };
+          },
+        },
+      ]),
+    });
+    const pacingElapsed = Date.now() - pacingStart;
+    acc.minPacingMs = 0;
+    expect(pacingReport.status).toBe("failed");
+    expect(pacingDispatched).toEqual(["m1"]);
+    expect(pacingElapsed).toBeLessThan(260);
+    expect(pacingReport.outcomes.some((o) => o.nodeId === "m2")).toBe(false);
+    expect(pacingRes.activeCount(undefined, NOW)).toBe(0);
+    expect(acc.activeTasks).toBe(0);
+    expect(
+      hiveStore.loadWorkspace("ws-pacing-abort").records.some((r) => r.title.includes("'m2'")),
+    ).toBe(false);
+
+    // 6. Large heterogeneous wave (>24 fast sibling completions) does not falsely evict a parked slot-waiter
+    const accSpecial = structuredClone(acc);
+    accSpecial.id = "special-video-1";
+    accSpecial.provider = "google";
+    accSpecial.maxConcurrency = 1;
+    accSpecial.models = ["gemini-2.5-pro"];
+    const accFast = structuredClone(acc);
+    accFast.id = "fast-worker-1";
+    accFast.maxConcurrency = 2;
+    accFast.models = ["gpt-5-mini"];
+    const routeSpec = routeTask(
+      [accSpecial, accFast],
+      {
+        promptSummary: "Deep reasoning",
+        taskClass: "architecture_planning",
+        requiredCapabilities: ["extended_thinking"],
+      },
+      { nowMs: NOW },
+    );
+    const routeFast = routeTask(
+      [accSpecial, accFast],
+      {
+        promptSummary: "Fast",
+        taskClass: "fast_indexing_grep",
+        preferredModel: "gpt-5-mini",
+      },
+      { nowMs: NOW },
+    );
+    const heteroNodes = [
+      {
+        id: "spec-1",
+        title: "Special 1",
+        description: "Slow special stage 1",
+        taskClass: "architecture_planning" as const,
+        weight: "light" as const,
+        requiredCapabilities: ["extended_thinking" as const],
+        dependsOn: [],
+        requiresHumanApproval: false,
+        routing: structuredClone(routeSpec),
+        sandbox,
+      },
+      {
+        id: "spec-2",
+        title: "Special 2",
+        description: "Waiting special stage 2",
+        taskClass: "architecture_planning" as const,
+        weight: "light" as const,
+        requiredCapabilities: ["extended_thinking" as const],
+        dependsOn: [],
+        requiresHumanApproval: false,
+        routing: structuredClone(routeSpec),
+        sandbox,
+      },
+      ...Array.from({ length: 26 }, (_, idx) => ({
+        id: `fast-${idx + 1}`,
+        title: `Fast ${idx + 1}`,
+        description: `Fast stage ${idx + 1}`,
+        taskClass: "fast_indexing_grep" as const,
+        weight: "light" as const,
+        dependsOn: [],
+        requiresHumanApproval: false,
+        routing: structuredClone(routeFast),
+        sandbox,
+      })),
+    ];
+    let releaseSpec1!: () => void;
+    const spec1Done = new Promise<void>((r) => {
+      releaseSpec1 = r;
+    });
+    let fastCompleted = 0;
+    const heteroPlan: ComposedPlan = {
+      ...makeWavePlan("plan_hetero_28", []),
+      nodes: heteroNodes,
+    };
+    const heteroReport = await executeComposedPlan(heteroPlan, {
+      accounts: [accSpecial, accFast],
+      maxParallelStages: 3,
+      nowMs: () => NOW,
+      adapters: new AdapterRegistry([
+        {
+          name: "hetero-mock",
+          supports: () => true,
+          complete: async (account, req) => {
+            const txt = req.messages[0]?.content ?? "";
+            if (txt.includes("Special 1")) {
+              await spec1Done;
+            } else if (account.id === accFast.id) {
+              fastCompleted += 1;
+              if (fastCompleted >= 26) releaseSpec1();
+            }
+            return {
+              ok: true,
+              response: {
+                id: "cmpl_h",
+                model: req.model,
+                content: "ok",
+                finishReason: "stop",
+                usage: { promptTokens: 2, completionTokens: 2, totalTokens: 4 },
+              },
+            };
+          },
+        },
+      ]),
+    });
+    expect(heteroReport.status).toBe("completed");
+    expect(heteroReport.outcomes.filter((o) => o.status === "completed")).toHaveLength(28);
+    expect(heteroReport.outcomes.find((o) => o.nodeId === "spec-2")?.accountId).toBe(accSpecial.id);
   });
 });

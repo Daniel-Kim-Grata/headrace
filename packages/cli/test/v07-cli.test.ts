@@ -318,6 +318,48 @@ describe("@headrace/cli v0.7.0 vault secrets, gateway init-token, savings series
     expect(addConflict.code).toBe(1);
     expect(addConflict.err).toMatch(/not both/i);
 
+    const addWhitespaceEnv = await execCli([
+      "pool",
+      "add",
+      "--home",
+      home,
+      "--id",
+      "vault-ws-env",
+      "--provider",
+      "openai",
+      "--adapter",
+      "openai_compat",
+      "--base-url",
+      "https://api.openai.com/v1",
+      "--api-key-env",
+      "   ",
+      "--models",
+      "gpt-5.3-codex",
+    ]);
+    expect(addWhitespaceEnv.code).toBe(1);
+
+    const addWhitespaceEnvConflict = await execCli([
+      "pool",
+      "add",
+      "--home",
+      home,
+      "--id",
+      "vault-ws-env-conflict",
+      "--provider",
+      "openai",
+      "--adapter",
+      "openai_compat",
+      "--base-url",
+      "https://api.openai.com/v1",
+      "--api-key-env",
+      "   ",
+      "--api-key-secret",
+      "prod-key",
+      "--models",
+      "gpt-5.3-codex",
+    ]);
+    expect(addWhitespaceEnvConflict.code).toBe(1);
+
     // runs resume/approve reject invalid --parallel 0
     const badResumePar = await execCli([
       "runs",
