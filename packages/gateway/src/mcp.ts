@@ -862,8 +862,8 @@ export async function handleMcpJsonRpcRequest(
           payload = ctx.getCachedHostHeadroom(ctx.nowMs);
         } else {
           const snap = probeHostHeadroom(os.tmpdir(), ctx.nowMs);
-          const evaluation = evaluateHostHeadroom(snap);
           const { diskPath: _omitted, ...safeSnapshot } = snap;
+          const evaluation = evaluateHostHeadroom(safeSnapshot);
           payload = {
             snapshot: safeSnapshot,
             evaluation: { admitted: evaluation.admitted, reasons: evaluation.reasons },

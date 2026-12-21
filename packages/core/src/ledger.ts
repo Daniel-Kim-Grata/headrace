@@ -618,6 +618,8 @@ function floorTimestampToBucketIso(tsMs: number, bucket: SpilloverSeriesBucketKi
   ).toISOString();
 }
 
+const VALID_SERIES_BUCKETS = new Set<SpilloverSeriesBucketKind>(["hour", "day", "week"]);
+
 /**
  * Aggregates Spillover-Rescue Ledger entries into chronological UTC hour/day/week
  * buckets for multi-week trend charts and external billing telemetry.
@@ -627,7 +629,15 @@ export function buildSpilloverTimeSeries(
   options: { bucket?: SpilloverSeriesBucketKind; limitBuckets?: number; nowMs?: number } = {},
 ): SpilloverTimeSeriesReport {
   const bucket: SpilloverSeriesBucketKind = options.bucket ?? "day";
-  const limitBuckets = Math.max(1, Math.min(365, Math.floor(options.limitBuckets ?? 90)));
+  if (!VALID_SERIES_BUCKETS.has(bucket)) {
+    throw new Error(
+      `Invalid spillover time-series bucket '${String(bucket)}': expected hour, day, or week.`,
+    );
+  }
+  const limitBuckets =
+    typeof options.limitBuckets === "number" && Number.isFinite(options.limitBuckets)
+      ? Math.max(1, Math.min(365, Math.floor(options.limitBuckets)))
+      : 90;
   const byBucket = new Map<string, SpilloverTimeSeriesBucket>();
 
   for (const entry of entries) {
@@ -668,11 +678,11 @@ export function buildSpilloverTimeSeries(
 
     rec.requestCount += 1;
     rec.totalTokens += tokens;
-    rec.estimatedAvoidedPaygUsd = round4(rec.estimatedAvoidedPaygUsd + usd);
+    rec.estimatedAvoidedPaygUsd += usd;
     if (rescued) {
       rec.rescuedRequestCount += 1;
       rec.rescuedTokens += tokens;
-      rec.estimatedRescuedSpilloverUsd = round4(rec.estimatedRescuedSpilloverUsd + usd);
+      rec.estimatedRescuedSpilloverUsd += usd;
     }
 
     const providerKey =
@@ -683,14 +693,33 @@ export function buildSpilloverTimeSeries(
     prov.requests += 1;
     prov.totalTokens += tokens;
     if (rescued) {
-      prov.rescuedUsd = round4(prov.rescuedUsd + usd);
+      prov.rescuedUsd += usd;
     }
     rec.byProvider[providerKey] = prov;
   }
 
   const ordered = [...byBucket.values()]
     .sort((a, b) => a.bucketStart.localeCompare(b.bucketStart))
-    .slice(-limitBuckets);
+    .slice(-limitBuckets)
+    .map((b) => {
+      const roundedProviders = Object.create(null) as Record<
+        string,
+        { requests: number; totalTokens: number; rescuedUsd: number }
+      >;
+      for (const [k, v] of Object.entries(b.byProvider)) {
+        roundedProviders[k] = {
+          requests: v.requests,
+          totalTokens: v.totalTokens,
+          rescuedUsd: round4(v.rescuedUsd),
+        };
+      }
+      return {
+        ...b,
+        estimatedAvoidedPaygUsd: round4(b.estimatedAvoidedPaygUsd),
+        estimatedRescuedSpilloverUsd: round4(b.estimatedRescuedSpilloverUsd),
+        byProvider: roundedProviders,
+      };
+    });
 
   return {
     capturedAt: new Date(options.nowMs ?? Date.now()).toISOString(),
@@ -700,10 +729,16 @@ export function buildSpilloverTimeSeries(
   };
 }
 
+// Neutralize spreadsheet formula triggers (`=`, `+`, `-`, `@`, `\t`, `\r`) even when
+// preceded by Unicode whitespace, BOM, or ASCII control characters, as well as any
+// cell starting directly with an ASCII control character.
+// biome-ignore lint/suspicious/noControlCharactersInRegex: deliberate neutralization of leading ASCII control characters before CSV formula triggers
+const CSV_FORMULA_PREFIX_REGEX = /^(?:[\s\u0000-\u001f\ufeff]*[=+\-@\t\r]|[\u0000-\u001f])/;
+
 function escapeCsvCell(value: unknown, neutralizeFormula = true): string {
   if (value === null || value === undefined) return "";
   let str = String(value);
-  if (neutralizeFormula && /^[ \t\r\n]*[=+\-@\t\r]/.test(str)) {
+  if (neutralizeFormula && CSV_FORMULA_PREFIX_REGEX.test(str)) {
     str = `'${str}`;
   }
   if (/[",\r\n]/.test(str)) {
@@ -712,7 +747,7 @@ function escapeCsvCell(value: unknown, neutralizeFormula = true): string {
   return str;
 }
 
-const LEDGER_CSV_HEADER = [
+export const SPILLOVER_LEDGER_CSV_HEADER = [
   "timestamp",
   "accountId",
   "accountLabel",
@@ -730,34 +765,41 @@ const LEDGER_CSV_HEADER = [
 ].join(",");
 
 /**
+ * Formats a single Spillover-Rescue Ledger entry as an RFC-4180 CSV row (without trailing CRLF)
+ * with spreadsheet formula-injection neutralization for constant-memory streaming exports.
+ */
+export function formatSpilloverLedgerCsvRow(e: SpilloverLedgerEntry): string | null {
+  if (!e || typeof e !== "object" || Array.isArray(e)) return null;
+  return [
+    escapeCsvCell(e.timestamp, true),
+    escapeCsvCell(e.accountId, true),
+    escapeCsvCell(e.accountLabel, true),
+    escapeCsvCell(e.provider, true),
+    escapeCsvCell(e.billingKind, true),
+    escapeCsvCell(e.modelId, true),
+    escapeCsvCell(e.taskClass, true),
+    escapeCsvCell(Number.isFinite(e.promptTokens) ? e.promptTokens : 0, false),
+    escapeCsvCell(Number.isFinite(e.completionTokens) ? e.completionTokens : 0, false),
+    escapeCsvCell(Number.isFinite(e.totalTokens) ? e.totalTokens : 0, false),
+    escapeCsvCell(Number.isFinite(e.spilloverUrgency) ? e.spilloverUrgency : 0, false),
+    escapeCsvCell(Number.isFinite(e.paceRatio) ? e.paceRatio : 0, false),
+    escapeCsvCell(e.rescuedSpillover === true ? "true" : "false", false),
+    escapeCsvCell(
+      Number.isFinite(e.estimatedAvoidedPaygUsd) ? e.estimatedAvoidedPaygUsd : 0,
+      false,
+    ),
+  ].join(",");
+}
+
+/**
  * Exports Spillover-Rescue Ledger entries as RFC-4180 CSV with spreadsheet
- * formula-injection neutralization (`=`, `+`, `-`, `@`, tab, CR prefixed with `'`).
+ * formula-injection neutralization (`=`, `+`, `-`, `@`, tab, CR, control/BOM prefixes).
  */
 export function exportSpilloverLedgerCsv(entries: Iterable<SpilloverLedgerEntry>): string {
-  const lines = [LEDGER_CSV_HEADER];
+  const lines = [SPILLOVER_LEDGER_CSV_HEADER];
   for (const e of entries) {
-    if (!e || typeof e !== "object" || Array.isArray(e)) continue;
-    lines.push(
-      [
-        escapeCsvCell(e.timestamp, true),
-        escapeCsvCell(e.accountId, true),
-        escapeCsvCell(e.accountLabel, true),
-        escapeCsvCell(e.provider, true),
-        escapeCsvCell(e.billingKind, true),
-        escapeCsvCell(e.modelId, true),
-        escapeCsvCell(e.taskClass, true),
-        escapeCsvCell(Number.isFinite(e.promptTokens) ? e.promptTokens : 0, false),
-        escapeCsvCell(Number.isFinite(e.completionTokens) ? e.completionTokens : 0, false),
-        escapeCsvCell(Number.isFinite(e.totalTokens) ? e.totalTokens : 0, false),
-        escapeCsvCell(Number.isFinite(e.spilloverUrgency) ? e.spilloverUrgency : 0, false),
-        escapeCsvCell(Number.isFinite(e.paceRatio) ? e.paceRatio : 0, false),
-        escapeCsvCell(e.rescuedSpillover === true ? "true" : "false", false),
-        escapeCsvCell(
-          Number.isFinite(e.estimatedAvoidedPaygUsd) ? e.estimatedAvoidedPaygUsd : 0,
-          false,
-        ),
-      ].join(","),
-    );
+    const row = formatSpilloverLedgerCsvRow(e);
+    if (row !== null) lines.push(row);
   }
   return `${lines.join("\r\n")}\r\n`;
 }

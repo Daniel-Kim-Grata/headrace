@@ -44,6 +44,7 @@ import {
   RequestPacer,
   type RoutingPreset,
   type RoutingRequest,
+  SPILLOVER_LEDGER_CSV_HEADER,
   type SpilloverSeriesBucketKind,
   type TaskClass,
   type TaskWeight,
@@ -64,7 +65,7 @@ import {
   consolidateHiveMemory,
   createDemoPool,
   effectiveHealthState,
-  exportSpilloverLedgerCsv,
+  formatSpilloverLedgerCsvRow,
   isTrustTierAllowed,
   listWorkflowPacks,
   lookupModelSpec,
@@ -1169,8 +1170,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       return cachedHeadroom.value;
     }
     const snap = probeHostHeadroom(os.tmpdir(), nowMs);
-    const evaluation = evaluateHostHeadroom(snap);
     const { diskPath: _omittedHostPath, ...safeSnapshot } = snap;
+    const evaluation = evaluateHostHeadroom(safeSnapshot);
     const report: SanitizedHostHeadroomReport = {
       snapshot: safeSnapshot,
       evaluation: {
@@ -1957,29 +1958,44 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         if (rawFormat !== "csv" && rawFormat !== "ndjson") {
           throw httpError(400, "Query parameter 'format' must be 'csv' or 'ndjson'.");
         }
-        const entries = store.readLedgerEntries(5000);
+        const MAX_HTTP_EXPORT_ENTRIES = 50_000;
+        const chunks: string[] = [];
+        let exportedCount = 0;
+        let truncated = false;
         if (rawFormat === "csv") {
-          const csv = exportSpilloverLedgerCsv(entries);
-          res.writeHead(200, {
-            "content-type": "text/csv; charset=utf-8",
-            "content-length": Buffer.byteLength(csv, "utf8"),
-            "content-disposition": 'attachment; filename="headrace-spillover-ledger.csv"',
-            "cache-control": "no-store",
-            "x-content-type-options": "nosniff",
-          });
-          res.end(csv);
-          return;
+          chunks.push(`${SPILLOVER_LEDGER_CSV_HEADER}\r\n`);
         }
-        const ndjson =
-          entries.length > 0 ? `${entries.map((e) => JSON.stringify(e)).join("\n")}\n` : "";
+        for (const entry of store.iterateLedgerEntries()) {
+          if (exportedCount >= MAX_HTTP_EXPORT_ENTRIES) {
+            truncated = true;
+            break;
+          }
+          if (rawFormat === "csv") {
+            const row = formatSpilloverLedgerCsvRow(entry);
+            if (row !== null) {
+              chunks.push(`${row}\r\n`);
+              exportedCount += 1;
+            }
+          } else {
+            chunks.push(`${JSON.stringify(entry)}\n`);
+            exportedCount += 1;
+          }
+        }
+        const body = chunks.join("");
         res.writeHead(200, {
-          "content-type": "application/x-ndjson; charset=utf-8",
-          "content-length": Buffer.byteLength(ndjson, "utf8"),
-          "content-disposition": 'attachment; filename="headrace-spillover-ledger.ndjson"',
+          "content-type":
+            rawFormat === "csv" ? "text/csv; charset=utf-8" : "application/x-ndjson; charset=utf-8",
+          "content-length": Buffer.byteLength(body, "utf8"),
+          "content-disposition":
+            rawFormat === "csv"
+              ? 'attachment; filename="headrace-spillover-ledger.csv"'
+              : 'attachment; filename="headrace-spillover-ledger.ndjson"',
           "cache-control": "no-store",
           "x-content-type-options": "nosniff",
+          "x-headrace-exported-entries": String(exportedCount),
+          "x-headrace-truncated": truncated ? "true" : "false",
         });
-        res.end(ndjson);
+        res.end(body);
         return;
       }
 

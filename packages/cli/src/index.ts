@@ -27,10 +27,12 @@ import {
   type HiveScope,
   type HiveSignalKind,
   type HiveSourceOrigin,
+  MAX_SECRET_PLAINTEXT_BYTES,
   type ProviderKind,
   QuotaTrajectoryTracker,
   RequestPacer,
   type RoutingPreset,
+  SPILLOVER_LEDGER_CSV_HEADER,
   type SpilloverSeriesBucketKind,
   type TaskClass,
   type TaskWeight,
@@ -53,7 +55,7 @@ import {
   deleteVaultSecret,
   effectiveHealthState,
   ensureGatewayTokenFile,
-  exportSpilloverLedgerCsv,
+  formatSpilloverLedgerCsvRow,
   listVaultSecrets,
   listWorkflowPacks,
   mergeQuotaSnapshot,
@@ -460,7 +462,8 @@ Usage:
   headrace pool add --id <id> --provider <openai|anthropic|google|openrouter|local>
                     --adapter <codex_cli|claude_cli|gemini_cli|openai_compat>
                     --models <m1,m2> [--plan <name>] [--base-url <url>]
-                    [--api-key-env <ENV>] [--zero-retention] [--home <dir>] [--json]
+                    [--api-key-env <ENV> | --api-key-secret <vaultName>]
+                    [--zero-retention] [--home <dir>] [--json]
       Register a subscription CLI vault or API account into pool.json.
 
   headrace pool probe [--home <dir>] [--json]
@@ -483,10 +486,11 @@ Usage:
       Explain the optimal (account, model) routing choice and score breakdown.
 
   headrace compose "<goal>" [--pack <packId>] [--preset <preset>] [--trust <tier>]
-                            [--workspace <id>] [--cwd <dir>] [--zero-retention] [--run] [--json]
+                            [--workspace <id>] [--cwd <dir>] [--zero-retention]
+                            [--run [--parallel <1..16>]] [--json]
       Run Auto-Composer to generate (or with --run, execute & persist) a multi-model DAG.
 
-  headrace runs <list|show <runId>|approve <runId> --digest <sha256>|resume <runId> [--force]> [--home <dir>] [--json]
+  headrace runs <list|show <runId>|approve <runId> --digest <sha256> [--parallel <1..16>]|resume <runId> [--force] [--parallel <1..16>]> [--home <dir>] [--json]
       Inspect persisted DAG runs and resume runs paused at SHA-256 human approval gates.
 
   headrace hive blackboard [--workspace <id>] [--cwd <dir>] [--kind <k1,k2>] [--trust <tier>] [--include-quarantined] [--json]
@@ -505,10 +509,7 @@ Usage:
   headrace verify [--tier 0|1|2|3|4|5] [--cwd <dir>] [--image <oci-image>] [--runtime gvisor|tart|firecracker]
                   [--cpus <n>] [--memory <mb>] [--heldout <dir>] [--base-url <url>] [--platform ios|android]
                   [--device <id>] [--flow <path>] [--video <path>] [--fps <n>] [--commit <sha>] [--home <dir>] [--json] -- <command...>
-      Run a Tier 0-5 verification check and emit a SHA-256 verified QA Evidence Pack.
-
-  headrace savings [--audit] [--home <dir>] [--json]
-      Show (or with --audit, independently verify) the Spillover-Rescue Savings Ledger.
+      Run a Tier 0-5 verification check and emit a SHA-256 + Ed25519 attested QA Evidence Pack.
 
   headrace eval blind --fixtures <json> [--task "<prompt>"] [--seed <seed>] [--verdicts <json>]
                       [--min-recall <0..1>] [--max-fp <0..1>] [--json]
@@ -681,7 +682,11 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       }
 
       let apiKeySecretRef: string | undefined;
-      if (typeof flags["api-key-secret"] === "string" && flags["api-key-secret"].trim()) {
+      if (flags["api-key-secret"] !== undefined) {
+        if (typeof flags["api-key-secret"] !== "string" || !flags["api-key-secret"].trim()) {
+          io.stderr("Flag '--api-key-secret' must be a non-empty vault secret name.");
+          return 1;
+        }
         try {
           apiKeySecretRef = assertSafeSecretName(flags["api-key-secret"]);
         } catch (err) {
@@ -1450,22 +1455,38 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         io.stderr("Usage: printf '%s' \"$API_KEY\" | headrace auth set-secret <name>");
         return 1;
       }
-      if (positionals.length > 3) {
+      if (positionals.length > 3 || afterDoubleDash.length > 0) {
         io.stderr(
           "Refusing raw secret value in command-line arguments (visible in process list). Pipe the secret via stdin.",
         );
         return 1;
       }
+      if (!io.stdin && process.stdin.isTTY) {
+        io.stderr(
+          "Refusing to read a secret from an interactive TTY (would echo plaintext). Pipe via stdin, e.g.: printf '%s' \"$API_KEY\" | headrace auth set-secret <name>",
+        );
+        return 1;
+      }
       try {
         const readStdinBounded = async (): Promise<string> => {
-          if (io.stdin) return io.stdin();
+          if (io.stdin) {
+            const supplied = await io.stdin();
+            if (Buffer.byteLength(supplied, "utf8") > MAX_SECRET_PLAINTEXT_BYTES + 2) {
+              throw new Error(
+                `Vault secret input exceeds ${MAX_SECRET_PLAINTEXT_BYTES}-byte limit.`,
+              );
+            }
+            return supplied;
+          }
           const chunks: Buffer[] = [];
           let total = 0;
           for await (const chunk of process.stdin) {
             const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
             total += buf.byteLength;
-            if (total > 64 * 1024) {
-              throw new Error("Vault secret input exceeds 64 KiB limit.");
+            if (total > MAX_SECRET_PLAINTEXT_BYTES + 2) {
+              throw new Error(
+                `Vault secret input exceeds ${MAX_SECRET_PLAINTEXT_BYTES}-byte limit.`,
+              );
             }
             chunks.push(buf);
           }
@@ -1596,8 +1617,17 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       const runId = positionals[2] ?? "";
       const digest = typeof flags.digest === "string" ? flags.digest.trim() : "";
       if (!runId || !digest) {
-        io.stderr("Usage: headrace runs approve <runId> --digest <sha256>");
+        io.stderr("Usage: headrace runs approve <runId> --digest <sha256> [--parallel <1..16>]");
         return 1;
+      }
+      let maxParallelStages = 1;
+      if (flags.parallel !== undefined) {
+        const parRes = parseStrictIntFlag(flags.parallel, "parallel", 1, 16);
+        if (!parRes.ok) {
+          io.stderr(parRes.error);
+          return 1;
+        }
+        maxParallelStages = parRes.value;
       }
       const { pool, authBroker, trajectoryTracker } = loadHydratedPoolContext(store, nowMs);
       const adapters = new AdapterRegistry(undefined, { headraceHome: homeOverride });
@@ -1608,6 +1638,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
             adapters,
             authBroker,
             trajectoryTracker,
+            maxParallelStages,
             signal,
           }),
         );
@@ -1640,8 +1671,17 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
     if (sub === "resume") {
       const runId = positionals[2] ?? "";
       if (!runId) {
-        io.stderr("Usage: headrace runs resume <runId> [--force]");
+        io.stderr("Usage: headrace runs resume <runId> [--force] [--parallel <1..16>]");
         return 1;
+      }
+      let maxParallelStages = 1;
+      if (flags.parallel !== undefined) {
+        const parRes = parseStrictIntFlag(flags.parallel, "parallel", 1, 16);
+        if (!parRes.ok) {
+          io.stderr(parRes.error);
+          return 1;
+        }
+        maxParallelStages = parRes.value;
       }
       const { pool, authBroker, trajectoryTracker } = loadHydratedPoolContext(store, nowMs);
       const adapters = new AdapterRegistry(undefined, { headraceHome: homeOverride });
@@ -1652,6 +1692,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
             adapters,
             authBroker,
             trajectoryTracker,
+            maxParallelStages,
             signal,
             force: flags.force === true,
           }),
@@ -2617,20 +2658,11 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         io.stderr("Flag '--export' must be 'csv' or 'ndjson'.");
         return 1;
       }
-      let entries: ReturnType<HeadraceStore["readLedgerEntries"]>;
-      try {
-        entries = store.readLedgerEntries(5000);
-      } catch (err) {
-        io.stderr(err instanceof Error ? err.message : String(err));
-        return 1;
-      }
-      const body =
-        rawFormat === "csv"
-          ? exportSpilloverLedgerCsv(entries)
-          : entries.length > 0
-            ? `${entries.map((e) => JSON.stringify(e)).join("\n")}\n`
-            : "";
-      if (typeof flags.out === "string" && flags.out.trim()) {
+      if (flags.out !== undefined) {
+        if (typeof flags.out !== "string" || !flags.out.trim()) {
+          io.stderr("Flag '--out' must be a non-empty file path.");
+          return 1;
+        }
         let tmpPath: string | undefined;
         try {
           const outPath = path.resolve(flags.out.trim());
@@ -2649,8 +2681,23 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
               (fs.constants.O_NOFOLLOW ?? 0),
             0o600,
           );
+          let exportedCount = 0;
           try {
-            fs.writeSync(fd, body, undefined, "utf8");
+            if (rawFormat === "csv") {
+              fs.writeSync(fd, `${SPILLOVER_LEDGER_CSV_HEADER}\r\n`, undefined, "utf8");
+            }
+            for (const entry of store.iterateLedgerEntries()) {
+              if (rawFormat === "csv") {
+                const row = formatSpilloverLedgerCsvRow(entry);
+                if (row !== null) {
+                  fs.writeSync(fd, `${row}\r\n`, undefined, "utf8");
+                  exportedCount += 1;
+                }
+              } else {
+                fs.writeSync(fd, `${JSON.stringify(entry)}\n`, undefined, "utf8");
+                exportedCount += 1;
+              }
+            }
             fs.fsyncSync(fd);
           } finally {
             fs.closeSync(fd);
@@ -2660,13 +2707,13 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           if (asJson) {
             io.stdout(
               JSON.stringify(
-                { exported: outPath, format: rawFormat, entries: entries.length },
+                { exported: outPath, format: rawFormat, entries: exportedCount },
                 null,
                 2,
               ),
             );
           } else {
-            io.stdout(`Exported ${entries.length} ledger entries (${rawFormat}) to ${outPath}`);
+            io.stdout(`Exported ${exportedCount} ledger entries (${rawFormat}) to ${outPath}`);
           }
           return 0;
         } catch (err) {
@@ -2681,8 +2728,25 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           return 1;
         }
       }
-      io.stdout(body.replace(/\r?\n$/, ""));
-      return 0;
+      try {
+        const lines: string[] = [];
+        if (rawFormat === "csv") {
+          lines.push(SPILLOVER_LEDGER_CSV_HEADER);
+        }
+        for (const entry of store.iterateLedgerEntries()) {
+          if (rawFormat === "csv") {
+            const row = formatSpilloverLedgerCsvRow(entry);
+            if (row !== null) lines.push(row);
+          } else {
+            lines.push(JSON.stringify(entry));
+          }
+        }
+        io.stdout(lines.join(rawFormat === "csv" ? "\r\n" : "\n"));
+        return 0;
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
     }
     const summary = summarizeStoreLedger(store, nowMs);
     if (asJson) {
@@ -2854,7 +2918,9 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         });
       }
 
-      const verified = verifyEvidencePack(result.packDir, { headraceHome: homeOverride });
+      const verified = verifyEvidencePack(result.packDir, {
+        headraceHome: homeOverride ?? store.homeDir,
+      });
       if (asJson) {
         io.stdout(
           JSON.stringify(
@@ -2928,7 +2994,13 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       }
       try {
         let trustedPublicKeysPem: string[] | undefined;
-        if (typeof flags.pubkey === "string" && flags.pubkey.trim()) {
+        if (flags.pubkey !== undefined) {
+          if (typeof flags.pubkey !== "string" || !flags.pubkey.trim()) {
+            io.stderr(
+              "Flag '--pubkey' must be a non-empty path to an Ed25519 SPKI public key PEM.",
+            );
+            return 1;
+          }
           const pemPath = flags.pubkey.trim();
           assertNotSymlink(pemPath);
           const fd = fs.openSync(

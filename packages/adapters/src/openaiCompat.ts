@@ -133,14 +133,68 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
   private resolveAccountApiKey(
     account: AccountRecord,
   ): { ok: true; apiKey?: string } | { ok: false; error: AdapterExecutionResult & { ok: false } } {
+    const validateHeaderToken = (
+      raw: string,
+      sourceLabel: string,
+    ):
+      | { ok: true; apiKey: string }
+      | { ok: false; error: AdapterExecutionResult & { ok: false } } => {
+      const trimmed = raw.trim();
+      // Single-line printable ASCII only (0x21..0x7e): rejects CR/LF/NUL/whitespace/non-ASCII
+      // so undici Headers.append can never throw an error echoing the raw secret.
+      if (!trimmed || !/^[\x21-\x7e]+$/.test(trimmed)) {
+        return {
+          ok: false,
+          error: {
+            ok: false,
+            error: {
+              accountId: account.id,
+              provider: account.provider,
+              httpStatus: 401,
+              localCode: "account_misconfigured",
+              message: `Configured ${sourceLabel} contains invalid HTTP Authorization header characters (single-line printable ASCII required).`,
+            },
+          },
+        };
+      }
+      return { ok: true, apiKey: trimmed };
+    };
+
     if (account.apiKeySecretRef) {
       try {
         const secret = loadVaultSecret(account.apiKeySecretRef, {
           headraceHome: this.headraceHome,
         });
-        const trimmedSecret = secret?.trim();
-        if (trimmedSecret) {
-          return { ok: true, apiKey: trimmedSecret };
+        if (secret === null || !secret.trim()) {
+          return {
+            ok: false,
+            error: {
+              ok: false,
+              error: {
+                accountId: account.id,
+                provider: account.provider,
+                httpStatus: 401,
+                localCode: "account_misconfigured",
+                message: `Missing encrypted vault secret '${account.apiKeySecretRef}'.`,
+              },
+            },
+          };
+        }
+        return validateHeaderToken(secret, `vault secret '${account.apiKeySecretRef}'`);
+      } catch (err) {
+        // Classify vault errors without exposing host filesystem paths into account.lastHealthMessage.
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        let safeReason = "vault decryption failed";
+        if (/master key mismatch/i.test(rawMsg)) {
+          safeReason = "vault master key mismatch";
+        } else if (/no vault master key/i.test(rawMsg)) {
+          safeReason = "vault master key unavailable";
+        } else if (/authentication failed/i.test(rawMsg)) {
+          safeReason = "vault authentication tag verification failed";
+        } else if (/chmod 600|group or others|owned by/i.test(rawMsg)) {
+          safeReason = "vault file permissions or ownership check failed";
+        } else if (/symlink/i.test(rawMsg)) {
+          safeReason = "vault symlink safety check failed";
         }
         return {
           ok: false,
@@ -151,29 +205,15 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
               provider: account.provider,
               httpStatus: 401,
               localCode: "account_misconfigured",
-              message: `Missing encrypted vault secret '${account.apiKeySecretRef}'.`,
-            },
-          },
-        };
-      } catch (err) {
-        return {
-          ok: false,
-          error: {
-            ok: false,
-            error: {
-              accountId: account.id,
-              provider: account.provider,
-              httpStatus: 401,
-              localCode: "account_misconfigured",
-              message: `Failed to decrypt vault secret '${account.apiKeySecretRef}': ${err instanceof Error ? err.message : String(err)}`,
+              message: `Failed to decrypt vault secret '${account.apiKeySecretRef}': ${safeReason}.`,
             },
           },
         };
       }
     }
 
-    const apiKey = account.apiKeyEnvVar ? process.env[account.apiKeyEnvVar] : undefined;
-    if (account.billingKind !== "local_free" && !apiKey) {
+    const rawEnvKey = account.apiKeyEnvVar ? process.env[account.apiKeyEnvVar] : undefined;
+    if (account.billingKind !== "local_free" && !rawEnvKey) {
       return {
         ok: false,
         error: {
@@ -187,7 +227,18 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
         },
       };
     }
-    return { ok: true, apiKey };
+    if (rawEnvKey !== undefined && rawEnvKey !== "") {
+      return validateHeaderToken(
+        rawEnvKey,
+        `environment variable '${account.apiKeyEnvVar ?? "API_KEY"}'`,
+      );
+    }
+    return { ok: true, apiKey: undefined };
+  }
+
+  private scrubSecret(message: string, apiKey?: string): string {
+    if (!apiKey) return message;
+    return message.split(apiKey).join("[REDACTED]");
   }
 
   supports(account: AccountRecord): boolean {
@@ -349,7 +400,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
           },
         };
       }
-      const message = err instanceof Error ? err.message : String(err);
+      const message = this.scrubSecret(err instanceof Error ? err.message : String(err), apiKey);
       return {
         ok: false,
         error: {
@@ -806,7 +857,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
           },
         };
       }
-      const message = err instanceof Error ? err.message : String(err);
+      const message = this.scrubSecret(err instanceof Error ? err.message : String(err), apiKey);
       return {
         ok: false,
         error: {

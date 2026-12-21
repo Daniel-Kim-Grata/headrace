@@ -134,7 +134,11 @@ function applySimulatedDrain(
     if (stepDrain <= 0) continue;
     const resetMs = Date.parse(w.resetsAt);
     const rolledOver = Number.isFinite(resetMs) && resetMs <= nowMs;
-    const baseRemaining = rolledOver ? 1 : Math.max(0, Math.min(1, w.remainingFraction));
+    const baseRemaining = rolledOver
+      ? 1
+      : Number.isFinite(w.remainingFraction)
+        ? Math.max(0, Math.min(1, w.remainingFraction))
+        : 0;
     w.remainingFraction = Math.max(0, Math.round((baseRemaining - stepDrain) * 10_000) / 10_000);
     if (rolledOver) {
       w.resetsAt = new Date(nowMs + getQuotaWindowDurationMs(w)).toISOString();

@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   HEADRACE_VAULT_KEY_ENV,
+  MAX_SECRET_PLAINTEXT_BYTES,
   type SpilloverLedgerEntry,
   auditSpilloverLedger,
   buildSpilloverTimeSeries,
@@ -126,15 +127,35 @@ describe("v0.7.0 Vault Envelope Crypto, Per-Install Token, Spillover Analytics &
       fs.symlinkSync(secretPath, symlinkPath);
       expect(() => loadVaultSecret("sym-secret", { headraceHome: home })).toThrow(/symlink/i);
 
+      // Permissive 0644 secret/key/token files fail closed on POSIX
+      if (process.platform !== "win32") {
+        fs.chmodSync(secretPath, 0o644);
+        expect(() => loadVaultSecret("openai-prod", { headraceHome: home })).toThrow(/chmod 600/i);
+        fs.chmodSync(secretPath, 0o600);
+      }
+
+      // Consistent 48 KiB plaintext cap: 48 KiB round-trips cleanly, > 48 KiB rejected at write time
+      const maxPlaintext = "a".repeat(MAX_SECRET_PLAINTEXT_BYTES);
+      await saveVaultSecret("max-size-secret", maxPlaintext, { headraceHome: home });
+      expect(loadVaultSecret("max-size-secret", { headraceHome: home })).toBe(maxPlaintext);
+      await expect(
+        saveVaultSecret("too-big-secret", "b".repeat(MAX_SECRET_PLAINTEXT_BYTES + 1), {
+          headraceHome: home,
+        }),
+      ).rejects.toThrow(/exceeds/i);
+
       expect(await deleteVaultSecret("openai-prod", { headraceHome: home })).toBe(true);
       expect(await deleteVaultSecret("openai-prod", { headraceHome: home })).toBe(false);
 
-      // Atomic per-install 0600 gateway token
+      // Atomic per-install 0600 gateway token (and rejects permissive 0644 on POSIX)
       const tok1 = await ensureGatewayTokenFile(home);
       expect(tok1.created).toBe(true);
       expect(tok1.token).toMatch(/^[0-9a-f]{64}$/);
       if (process.platform !== "win32") {
         expect(fs.statSync(tok1.tokenPath).mode & 0o777).toBe(0o600);
+        fs.chmodSync(tok1.tokenPath, 0o644);
+        await expect(ensureGatewayTokenFile(home)).rejects.toThrow(/chmod 600/i);
+        fs.chmodSync(tok1.tokenPath, 0o600);
       }
       const tok2 = await ensureGatewayTokenFile(home);
       expect(tok2.created).toBe(false);
@@ -215,14 +236,39 @@ describe("v0.7.0 Vault Envelope Crypto, Per-Install Token, Spillover Analytics &
     expect(byWeek.buckets[0]?.bucketStart).toBe("2026-12-14T00:00:00.000Z");
     expect(byWeek.buckets[1]?.bucketStart).toBe("2026-12-21T00:00:00.000Z");
 
-    const csv = exportSpilloverLedgerCsv(entries);
+    const firstEntry = entries[0];
+    if (!firstEntry) throw new Error("Missing first entry");
+    // Sunday across year boundary maps to prior Monday in previous year; NaN limitBuckets & invalid bucket guarded
+    const yearEdge = buildSpilloverTimeSeries(
+      [
+        { ...firstEntry, timestamp: "2027-01-03T12:00:00.000Z" }, // Sunday -> Monday 2026-12-28
+        { ...firstEntry, timestamp: "not-a-timestamp" },
+      ],
+      { bucket: "week", limitBuckets: Number.NaN, nowMs: NOW },
+    );
+    expect(yearEdge.totalBuckets).toBe(1);
+    expect(yearEdge.buckets[0]?.bucketStart).toBe("2026-12-28T00:00:00.000Z");
+    expect(buildSpilloverTimeSeries([], { bucket: "day", nowMs: NOW }).totalBuckets).toBe(0);
+    expect(() =>
+      buildSpilloverTimeSeries(entries, { bucket: "month" as unknown as "day", nowMs: NOW }),
+    ).toThrow(/Invalid spillover time-series bucket/);
+
+    const csv = exportSpilloverLedgerCsv([
+      ...entries,
+      { ...firstEntry, accountLabel: "\f=CMD|' /C calc'!A0" },
+      { ...firstEntry, accountLabel: "\u00a0=HYPERLINK(1)" },
+      { ...firstEntry, accountLabel: "\ufeff+1" },
+    ]);
     const csvLines = csv.trim().split("\r\n");
-    expect(csvLines).toHaveLength(4);
+    expect(csvLines).toHaveLength(7);
     expect(csvLines[0]).toContain("timestamp,accountId,accountLabel");
-    // Formula-injection neutralization wraps leading =, +, @ (even after spaces) with leading single-quote
+    // Formula-injection neutralization wraps leading =, +, @, control chars, NBSP, and BOM with leading single-quote
     expect(csvLines[1]).toContain(`"'=HYPERLINK(""http://evil"",""Codex"")"`);
     expect(csvLines[2]).toContain(`"'  +CMD|' /C calc'!A0, ""quoted"""`);
     expect(csvLines[3]).toContain("'@SUM(1+1)");
+    expect(csvLines[4]).toContain("'\f=CMD|' /C calc'!A0");
+    expect(csvLines[5]).toContain("'\u00a0=HYPERLINK(1)");
+    expect(csvLines[6]).toContain("'\ufeff+1");
 
     // Untyped non-object elements in auditSpilloverLedger fail cleanly as malformed_entry (no TypeError)
     const badAudit = auditSpilloverLedger([

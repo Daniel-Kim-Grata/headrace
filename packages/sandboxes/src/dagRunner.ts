@@ -340,6 +340,82 @@ export async function executeComposedPlan(
   persistRun("running");
 
   const inFlightNodeIds = new Set<string>();
+  let activeDispatchedCount = 0;
+  let waveAborted = false;
+  let slotWaiters: Array<() => void> = [];
+  let observationsChain: Promise<void> = Promise.resolve();
+
+  const notifySlotWaiters = (): void => {
+    const waiters = slotWaiters;
+    slotWaiters = [];
+    for (const wake of waiters) {
+      wake();
+    }
+  };
+
+  const waitForSlotRelease = (signal?: AbortSignal): Promise<void> =>
+    new Promise<void>((resolve) => {
+      if (signal?.aborted || waveAborted || activeDispatchedCount <= 0) {
+        resolve();
+        return;
+      }
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener("abort", done);
+        const idx = slotWaiters.indexOf(done);
+        if (idx >= 0) slotWaiters.splice(idx, 1);
+        resolve();
+      };
+      slotWaiters.push(done);
+      signal?.addEventListener("abort", done, { once: true });
+    });
+
+  const recordStageObservationSerialized = (
+    nodeId: string,
+    modelId: string,
+    taskClass: ComposedPlan["nodes"][number]["taskClass"],
+    verified: boolean,
+    obsNowIso: string,
+    obsExtra: { workspaceId?: string; latencyMs?: number; tokensUsed?: number },
+  ): Promise<void> => {
+    const next = observationsChain.then(async () => {
+      observations = recordEmpiricalOutcome(
+        observations,
+        modelId,
+        taskClass,
+        verified,
+        obsNowIso,
+        obsExtra,
+      );
+      if (options.store && !observationsPersistFailed) {
+        const storeRef = options.store;
+        try {
+          await withVaultLock(storeRef.locksDir, "eval-observations", async () => {
+            const merged = recordEmpiricalOutcome(
+              storeRef.loadObservations(),
+              modelId,
+              taskClass,
+              verified,
+              obsNowIso,
+              obsExtra,
+            );
+            storeRef.saveObservations(merged);
+            observations = merged;
+          });
+        } catch (err) {
+          observationsPersistFailed = true;
+          process.emitWarning(
+            `Could not persist evaluation observations from stage '${nodeId}' on; this run keeps them in memory only: ${(err as Error).message}`,
+            { code: "HEADRACE_OBSERVATIONS_NOT_SAVED" },
+          );
+        }
+      }
+    });
+    observationsChain = next.catch(() => {});
+    return next;
+  };
 
   type StageRunResult = { ok: true } | { ok: false; handoffCapsule?: HandoffCapsule };
 
@@ -361,6 +437,8 @@ export async function executeComposedPlan(
     try {
       let succeeded = false;
       let dispatchAttempts = 0;
+      let slotWaitRetries = 0;
+      const maxSlotWaitRetries = Math.max(8, maxParallelStages * 8);
       let lastError = "No eligible account available.";
       let lastCompiledMeta: StageCompiledContextMeta | undefined;
       let lastStageZdrTainted = false;
@@ -375,6 +453,17 @@ export async function executeComposedPlan(
       const maxLoops = Math.max(1, Math.min(totalModels + 2, 10));
 
       for (let loop = 1; loop <= maxLoops; loop += 1) {
+        if (options.signal?.aborted) {
+          lastError = "Stage aborted by caller.";
+          outcomes.push({
+            nodeId,
+            status: "failed",
+            attempts: dispatchAttempts,
+            error: lastError,
+            ...(lastCompiledMeta ? { compiledContext: lastCompiledMeta } : {}),
+          });
+          return { ok: false };
+        }
         const tickNow = nowFn();
         authBroker.reconcileClock(options.accounts, tickNow);
 
@@ -444,6 +533,24 @@ export async function executeComposedPlan(
         }
 
         if (!liveNode || !selected || !account) {
+          const tempContention =
+            activeDispatchedCount > 0 &&
+            !waveAborted &&
+            !options.signal?.aborted &&
+            slotWaitRetries < maxSlotWaitRetries &&
+            (liveNode?.routing.disqualified.some(
+              (d) =>
+                d.reasonCode === "concurrency_full" ||
+                (d.reasonCode === "burst_exhausted" &&
+                  quotaReservations.activeCount(d.accountId, tickNow) > 0),
+            ) ??
+              false);
+          if (tempContention) {
+            slotWaitRetries += 1;
+            await waitForSlotRelease(options.signal);
+            loop -= 1;
+            continue;
+          }
           lastError = liveNode?.routing.explanation ?? "No eligible account for stage.";
           break;
         }
@@ -594,16 +701,24 @@ export async function executeComposedPlan(
         };
 
         account.activeTasks += 1;
-        const stageReservation =
-          account.quota.windows.length > 0
-            ? quotaReservations.reserveForTaskWeight(account.id, liveNode.weight, 300_000, tickNow)
-            : null;
+        activeDispatchedCount += 1;
+        let stageReservation: ReturnType<QuotaReservationBook["reserveForTaskWeight"]> | null =
+          null;
         let result: AdapterExecutionResult | null = null;
         let abortedDuringPacing = false;
         let skippedAfterWake = false;
         let dispatchStartedMs = 0;
 
         try {
+          stageReservation =
+            account.quota.windows.length > 0
+              ? quotaReservations.reserveForTaskWeight(
+                  account.id,
+                  liveNode.weight,
+                  300_000,
+                  tickNow,
+                )
+              : null;
           let pacingFailed = false;
           try {
             await pacer.waitForSlot(account, options.signal);
@@ -652,6 +767,8 @@ export async function executeComposedPlan(
         } finally {
           if (stageReservation) quotaReservations.release(stageReservation.id);
           account.activeTasks = Math.max(0, account.activeTasks - 1);
+          activeDispatchedCount = Math.max(0, activeDispatchedCount - 1);
+          notifySlotWaiters();
         }
 
         if (abortedDuringPacing) {
@@ -723,37 +840,14 @@ export async function executeComposedPlan(
             ...(stageLatencyMs !== undefined ? { latencyMs: stageLatencyMs } : {}),
             tokensUsed: result.response.usage.totalTokens,
           };
-          observations = recordEmpiricalOutcome(
-            observations,
+          await recordStageObservationSerialized(
+            nodeId,
             selected.modelId,
             liveNode.taskClass,
             verified,
             obsNowIso,
             obsExtra,
           );
-          if (options.store && !observationsPersistFailed) {
-            const storeRef = options.store;
-            try {
-              await withVaultLock(storeRef.locksDir, "eval-observations", async () => {
-                const merged = recordEmpiricalOutcome(
-                  storeRef.loadObservations(),
-                  selected.modelId,
-                  liveNode.taskClass,
-                  verified,
-                  obsNowIso,
-                  obsExtra,
-                );
-                storeRef.saveObservations(merged);
-                observations = merged;
-              });
-            } catch (err) {
-              observationsPersistFailed = true;
-              process.emitWarning(
-                `Could not persist evaluation observations from stage '${nodeId}' on; this run keeps them in memory only: ${(err as Error).message}`,
-                { code: "HEADRACE_OBSERVATIONS_NOT_SAVED" },
-              );
-            }
-          }
 
           if (!verified) {
             lastError = `Stage '${nodeId}' output failed verification check.`;
@@ -792,7 +886,9 @@ export async function executeComposedPlan(
             output: result.response.content,
             ...(lastCompiledMeta ? { compiledContext: lastCompiledMeta } : {}),
           });
-          persistRun("running");
+          if (!waveAborted) {
+            persistRun("running");
+          }
 
           if (hiveStore && resolvedWorkspaceId && captureToBlackboard && !hivePersistFailed) {
             try {
@@ -960,6 +1056,8 @@ export async function executeComposedPlan(
       const workerCount = Math.min(maxParallelStages, pendingWaveNodeIds.length);
       let cursor = 0;
       let waveFailed = false;
+      let firstThrownError: unknown;
+      let hasThrownError = false;
       let firstFailureCapsule: HandoffCapsule | undefined;
 
       const runWorker = async (): Promise<void> => {
@@ -969,12 +1067,24 @@ export async function executeComposedPlan(
           cursor += 1;
           const stageId = pendingWaveNodeIds[nextIdx];
           if (!stageId) break;
-          const res = await executeSingleStage(stageId);
-          if (!res.ok) {
-            if (!waveFailed) {
-              firstFailureCapsule = res.handoffCapsule;
+          try {
+            const res = await executeSingleStage(stageId);
+            if (!res.ok) {
+              if (!firstFailureCapsule && res.handoffCapsule) {
+                firstFailureCapsule = res.handoffCapsule;
+              }
+              waveFailed = true;
+              waveAborted = true;
+              notifySlotWaiters();
+            }
+          } catch (err) {
+            if (!hasThrownError) {
+              firstThrownError = err;
+              hasThrownError = true;
             }
             waveFailed = true;
+            waveAborted = true;
+            notifySlotWaiters();
           }
         }
       };
@@ -983,6 +1093,11 @@ export async function executeComposedPlan(
         await runWorker();
       } else {
         await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+      }
+
+      if (hasThrownError) {
+        persistRun("failed");
+        throw firstThrownError;
       }
 
       if (waveFailed) {
@@ -1035,12 +1150,14 @@ export async function executeComposedPlan(
           if (acc.activeTasks >= acc.maxConcurrency) {
             return { ok: false, error: `Account '${accountId}' is at concurrency capacity.` };
           }
+          const startMs = nowFn();
           acc.activeTasks += 1;
-          const consRes =
-            acc.quota.windows.length > 0
-              ? quotaReservations.reserveForTaskWeight(acc.id, "light", 300_000, nowFn())
-              : null;
+          let consRes: ReturnType<QuotaReservationBook["reserveForTaskWeight"]> | null = null;
           try {
+            consRes =
+              acc.quota.windows.length > 0
+                ? quotaReservations.reserveForTaskWeight(acc.id, "light", 300_000, startMs)
+                : null;
             await pacer.waitForSlot(acc, sig);
             if (UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(acc, nowFn()))) {
               return { ok: false, error: `Account '${accountId}' became unavailable.` };

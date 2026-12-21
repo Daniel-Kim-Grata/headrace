@@ -6,6 +6,8 @@ import path from "node:path";
 import { AdapterRegistry } from "@headrace/adapters";
 import {
   type ComposedPlan,
+  HeadraceStore,
+  HiveMemoryStore,
   QuotaReservationBook,
   buildSandboxLaunchSpec,
   createDemoPool,
@@ -15,6 +17,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   ensureEvidenceAttestationKey,
   executeComposedPlan,
+  resumeDagRun,
+  startPersistedDagRun,
   startSandboxBrokerProxy,
   verifyEvidencePack,
   writeEvidencePack,
@@ -116,7 +120,8 @@ describe("v0.7.0 Ed25519 Signed QA Evidence Packs, Parallel DAG Waves & Broker R
     expect(vAttacker.trustedSigner).toBe(false);
     expect(vAttacker.errors.some((e) => /not in the trusted signer key set/i.test(e))).toBe(true);
 
-    // 4. Unsigned pack passes when requireSigned=false, FAILS when requireSigned=true
+    // 4. Unsigned pack passes when requireSigned=false with no trust allowlist,
+    // FAILS when requireSigned=true AND FAILS when explicit trustedPublicKeysPem is supplied (anti-downgrade)
     const unsignedPack = writeEvidencePack({
       headraceHome: home,
       sandboxTier: "tier0_worktree",
@@ -136,6 +141,49 @@ describe("v0.7.0 Ed25519 Signed QA Evidence Packs, Parallel DAG Waves & Broker R
     });
     expect(vUnsignedReq.valid).toBe(false);
     expect(vUnsignedReq.errors.some((e) => /unsigned/i.test(e))).toBe(true);
+
+    const vDowngrade = verifyEvidencePack(unsignedPack.packDir, {
+      trustedPublicKeysPem: [hostKey.publicKeyPem],
+    });
+    expect(vDowngrade.valid).toBe(false);
+    expect(vDowngrade.errors.some((e) => /unsigned/i.test(e))).toBe(true);
+
+    // 5. Malformed artifacts: [null] + injected unauthenticated fields fail cleanly without crashing
+    const cleanPack = writeEvidencePack({
+      headraceHome: home,
+      sandboxTier: "tier0_worktree",
+      driver: "git_worktree",
+      verdict: "passed",
+      exitCode: 0,
+      durationMs: 7,
+      command: ["echo", "clean"],
+      stdout: "clean",
+      stderr: "",
+    });
+    const malformedDir = path.join(home, "artifacts", "malformed-null-art");
+    fs.cpSync(cleanPack.packDir, malformedDir, { recursive: true });
+    const malManPath = path.join(malformedDir, "manifest.json");
+    const malMan = JSON.parse(fs.readFileSync(malManPath, "utf8")) as Record<string, unknown>;
+    malMan.artifacts = [null];
+    fs.writeFileSync(malManPath, JSON.stringify(malMan, null, 2));
+    expect(verifyEvidencePack(malformedDir, { headraceHome: home }).valid).toBe(false);
+
+    const extraDir = path.join(home, "artifacts", "extra-field-pack");
+    fs.cpSync(cleanPack.packDir, extraDir, { recursive: true });
+    const extraManPath = path.join(extraDir, "manifest.json");
+    const extraMan = JSON.parse(fs.readFileSync(extraManPath, "utf8")) as Record<string, unknown>;
+    extraMan.injectedNote = "forged-unauthenticated-metadata";
+    fs.writeFileSync(extraManPath, JSON.stringify(extraMan, null, 2));
+    const extraRes = verifyEvidencePack(extraDir, { headraceHome: home });
+    expect(extraRes.valid).toBe(false);
+    expect(extraRes.errors.join(" ")).toMatch(/unauthenticated/i);
+
+    // 6. Permissive 0644 evidence-signing.pem fails closed on POSIX
+    if (process.platform !== "win32" && hostKey.privateKeyPath) {
+      fs.chmodSync(hostKey.privateKeyPath, 0o644);
+      expect(() => ensureEvidenceAttestationKey(home)).toThrow(/chmod 600/i);
+      fs.chmodSync(hostKey.privateKeyPath, 0o600);
+    }
   });
 
   it("fans out independent DAG wave stages concurrently while sharing QuotaReservationBook to avoid burst stacking", async () => {
@@ -458,9 +506,323 @@ describe("v0.7.0 Ed25519 Signed QA Evidence Packs, Parallel DAG Waves & Broker R
       expect(status).toBe(200);
       expect(seenAccounts).toEqual([accB.id]);
       expect(reservations.activeCount(accB.id, NOW)).toBe(0);
+
+      // Broker releases reservation when adapter throws
+      const failBroker = await startSandboxBrokerProxy({
+        socketPath: path.join(udsDir, "b-fail.sock"),
+        accounts: [accB],
+        quotaReservations: reservations,
+        nowMs: () => NOW,
+        adapters: new AdapterRegistry([
+          {
+            name: "uds-throw-mock",
+            supports: () => true,
+            complete: async () => {
+              throw new Error("boom-adapter");
+            },
+          },
+        ]),
+      });
+      try {
+        const errStatus = await new Promise<number>((resolve, reject) => {
+          const req = http.request(
+            {
+              socketPath: failBroker.socketPath,
+              path: "/v1/chat/completions",
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                "content-length": Buffer.byteLength(payload),
+                authorization: `Bearer ${failBroker.sandboxToken}`,
+              },
+            },
+            (res) => {
+              res.resume();
+              res.on("end", () => resolve(res.statusCode ?? 0));
+            },
+          );
+          req.on("error", reject);
+          req.end(payload);
+        });
+        expect(errStatus).toBeGreaterThanOrEqual(500);
+        expect(reservations.activeCount(accB.id, NOW)).toBe(0);
+      } finally {
+        await failBroker.close();
+      }
     } finally {
       reservations.release(hold.id);
       await broker.close();
     }
+  });
+
+  it("settles siblings cleanly when a parallel worker throws, waits on slot contention, serializes observations, resumes partial wave failures, and handles AbortSignal", async () => {
+    const home = makeTmp("headrace-v07-dag-hard-");
+    const store = new HeadraceStore(home);
+    const hiveStore = new HiveMemoryStore(home);
+    const pool = createDemoPool(NOW);
+    const acc = structuredClone(pool[0]);
+    if (!acc) throw new Error("Missing demo account");
+    const model = "gpt-5.3-codex";
+    acc.models = [model];
+    acc.health = "healthy";
+    acc.cooldownUntil = undefined;
+    acc.billingKind = "subscription";
+    acc.maxConcurrency = 1; // Tight concurrency cap to prove parallel wave slot-wait!
+    acc.minPacingMs = 0;
+    acc.allowedTrustTiers = ["public", "private"];
+    acc.quota = {
+      capturedAt: new Date(NOW).toISOString(),
+      source: "cli_rpc",
+      windows: [
+        {
+          kind: "burst_5h",
+          remainingFraction: 0.9,
+          windowDurationMs: 5 * 3_600_000,
+          resetsAt: new Date(NOW + 4 * 3_600_000).toISOString(),
+        },
+        {
+          kind: "weekly",
+          remainingFraction: 0.95,
+          windowDurationMs: 7 * 24 * 3_600_000,
+          resetsAt: new Date(NOW + 12 * 3_600_000).toISOString(),
+        },
+      ],
+    };
+
+    const routing = routeTask(
+      [acc],
+      { promptSummary: "Work", taskClass: "backend_implementation", preset: "drain_first" },
+      { nowMs: NOW },
+    );
+    const sandbox = buildSandboxLaunchSpec("tier0_worktree");
+    const makeWavePlan = (planId: string, nodeIds: string[]): ComposedPlan => ({
+      planId,
+      createdAt: new Date(NOW).toISOString(),
+      goal: "Parallel resilience test",
+      packId: "backend-cicd",
+      packName: "Resilience",
+      preset: "drain_first",
+      trustTier: "private",
+      inventory: {
+        connectedAccounts: 1,
+        dispatchableAccounts: 1,
+        providers: ["openai"],
+        modelFamilies: ["openai"],
+        models: [model],
+        hasCrossFamilyDiversity: false,
+        hasMultimodalVision: false,
+        hasMultimodalVideoAudio: false,
+        advisories: [],
+      },
+      nodes: nodeIds.map((id) => ({
+        id,
+        title: `Stage ${id}`,
+        description: `Work ${id}`,
+        taskClass: "backend_implementation",
+        weight: "medium",
+        dependsOn: [],
+        requiresHumanApproval: false,
+        routing: structuredClone(routing),
+        sandbox,
+      })),
+      advisories: [],
+    });
+
+    // 1. Concurrency saturation (maxParallelStages=2 on maxConcurrency=1 account) waits cleanly + serializes observations + reserves consolidation quota
+    const reservations1 = new QuotaReservationBook();
+    const planSat = makeWavePlan("plan_sat", ["s1", "s2"]);
+    const satReport = await executeComposedPlan(planSat, {
+      accounts: [acc],
+      store,
+      hiveStore,
+      workspaceId: "ws-sat",
+      quotaReservations: reservations1,
+      maxParallelStages: 2,
+      consolidateOnComplete: "auto",
+      nowMs: () => NOW,
+      adapters: new AdapterRegistry([
+        {
+          name: "sat-mock",
+          supports: () => true,
+          complete: async (_account, req) => {
+            await new Promise((r) => setTimeout(r, 15));
+            return {
+              ok: true,
+              response: {
+                id: `cmpl_${Date.now()}`,
+                model: req.model,
+                content: "ok",
+                finishReason: "stop",
+                usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+              },
+            };
+          },
+        },
+      ]),
+    });
+    expect(satReport.status).toBe("completed");
+    expect(satReport.outcomes).toHaveLength(2);
+    expect(reservations1.activeCount(undefined, NOW)).toBe(0);
+    expect(acc.activeTasks).toBe(0);
+    const savedObs = store.loadObservations().find((o) => o.modelId === model);
+    expect(savedObs?.trials).toBe(2);
+
+    // 2. Worker throws in verifyStage while sibling is in flight -> waits for sibling settle, does NOT dispatch s3, persists status="failed"
+    acc.maxConcurrency = 4;
+    let siblingSettledBeforeReject = false;
+    let stage3Dispatched = false;
+    const reservations2 = new QuotaReservationBook();
+    const planThrow = makeWavePlan("plan_throw", ["s1", "s2", "s3"]);
+    const throwRunPromise = startPersistedDagRun(store, planThrow, {
+      accounts: [acc],
+      quotaReservations: reservations2,
+      maxParallelStages: 2,
+      nowMs: () => NOW,
+      verifyStage: async (node) => {
+        if (node.id === "s1") {
+          throw new Error("fatal-verify-crash");
+        }
+        return true;
+      },
+      adapters: new AdapterRegistry([
+        {
+          name: "throw-mock",
+          supports: () => true,
+          complete: async (_account, req) => {
+            const txt = req.messages[0]?.content ?? "";
+            if (txt.includes("Stage s3")) {
+              stage3Dispatched = true;
+            }
+            if (txt.includes("Stage s2")) {
+              await new Promise((r) => setTimeout(r, 60));
+              siblingSettledBeforeReject = true;
+            }
+            return {
+              ok: true,
+              response: {
+                id: "cmpl_t",
+                model: req.model,
+                content: "ok",
+                finishReason: "stop",
+                usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 },
+              },
+            };
+          },
+        },
+      ]),
+    });
+    await expect(throwRunPromise).rejects.toThrow(/fatal-verify-crash/);
+    expect(siblingSettledBeforeReject).toBe(true);
+    expect(stage3Dispatched).toBe(false);
+    expect(acc.activeTasks).toBe(0);
+    expect(reservations2.activeCount(undefined, NOW)).toBe(0);
+    const crashedRun = store.listDagRuns(10).find((r) => r.plan.planId === "plan_throw");
+    expect(crashedRun?.status).toBe("failed");
+
+    // 3. Partial wave failure (s1 passes, s2 fails) -> resumeDagRun skips s1 and completes s2
+    let s1Calls = 0;
+    let failS2Once = true;
+    const planPartial = makeWavePlan("plan_partial", ["s1", "s2"]);
+    const partialRun = await startPersistedDagRun(store, planPartial, {
+      accounts: [acc],
+      maxParallelStages: 2,
+      nowMs: () => NOW,
+      verifyStage: async (node) => {
+        if (node.id === "s2" && failS2Once) {
+          failS2Once = false;
+          return false;
+        }
+        return true;
+      },
+      adapters: new AdapterRegistry([
+        {
+          name: "partial-mock",
+          supports: () => true,
+          complete: async (_account, req) => {
+            if ((req.messages[0]?.content ?? "").includes("Stage s1")) s1Calls += 1;
+            return {
+              ok: true,
+              response: {
+                id: "cmpl_p",
+                model: req.model,
+                content: "ok",
+                finishReason: "stop",
+                usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 },
+              },
+            };
+          },
+        },
+      ]),
+    });
+    expect(partialRun.status).toBe("failed");
+    expect(s1Calls).toBe(1);
+
+    const resumed = await resumeDagRun(store, partialRun.runId, {
+      accounts: [acc],
+      maxParallelStages: 2,
+      nowMs: () => NOW,
+      adapters: new AdapterRegistry([
+        {
+          name: "partial-resume-mock",
+          supports: () => true,
+          complete: async (_account, req) => {
+            if ((req.messages[0]?.content ?? "").includes("Stage s1")) s1Calls += 1;
+            return {
+              ok: true,
+              response: {
+                id: "cmpl_p2",
+                model: req.model,
+                content: "ok-resumed",
+                finishReason: "stop",
+                usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 },
+              },
+            };
+          },
+        },
+      ]),
+    });
+    expect(resumed.status).toBe("completed");
+    expect(s1Calls).toBe(1);
+
+    // 4. AbortSignal mid-parallel-wave releases all reservations & activeTasks cleanly
+    const abortCtrl = new AbortController();
+    const reservations3 = new QuotaReservationBook();
+    const abortPlan = makeWavePlan("plan_abort", ["s1", "s2"]);
+    const abortReport = await executeComposedPlan(abortPlan, {
+      accounts: [acc],
+      quotaReservations: reservations3,
+      maxParallelStages: 2,
+      signal: abortCtrl.signal,
+      nowMs: () => NOW,
+      adapters: new AdapterRegistry([
+        {
+          name: "abort-mock",
+          supports: () => true,
+          complete: async (_account, req, sig) => {
+            setTimeout(() => abortCtrl.abort(), 15);
+            return await new Promise((resolve) => {
+              sig?.addEventListener(
+                "abort",
+                () =>
+                  resolve({
+                    ok: false,
+                    error: {
+                      accountId: acc.id,
+                      provider: acc.provider,
+                      modelId: req.model,
+                      aborted: true,
+                      message: "Aborted",
+                    },
+                  }),
+                { once: true },
+              );
+            });
+          },
+        },
+      ]),
+    });
+    expect(abortReport.status).toBe("failed");
+    expect(acc.activeTasks).toBe(0);
+    expect(reservations3.activeCount(undefined, NOW)).toBe(0);
   });
 });

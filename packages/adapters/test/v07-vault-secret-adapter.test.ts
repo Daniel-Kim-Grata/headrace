@@ -113,6 +113,49 @@ describe("v0.7.0 OpenAICompatibleAdapter encrypted vault secret resolution", () 
     if (!tamperedRes.ok) {
       expect(tamperedRes.error.localCode).toBe("account_misconfigured");
       expect(tamperedRes.error.message).toMatch(/Failed to decrypt vault secret/);
+      // Must never leak host filesystem paths into account.lastHealthMessage
+      expect(tamperedRes.error.message).not.toContain(home);
+    }
+
+    // Multiline / control-char vault secret fails closed before fetch without leaking secret value
+    const multilineSecret = "sk-multiline-secret-do-not-leak\n# accidental note";
+    await saveVaultSecret("multiline-key", multilineSecret, { headraceHome: home });
+    const badHeaderRes = await adapter.complete(
+      { ...account, apiKeySecretRef: "multiline-key" },
+      { model: "gpt-5.3-codex", messages: [{ role: "user", content: "hi" }] },
+    );
+    expect(badHeaderRes.ok).toBe(false);
+    if (!badHeaderRes.ok) {
+      expect(badHeaderRes.error.localCode).toBe("account_misconfigured");
+      expect(badHeaderRes.error.message).not.toContain("sk-multiline-secret-do-not-leak");
+    }
+    const badStreamRes = await adapter.completeStream(
+      { ...account, apiKeySecretRef: "multiline-key" },
+      { model: "gpt-5.3-codex", messages: [{ role: "user", content: "hi" }] },
+      { onDelta: () => {} },
+    );
+    expect(badStreamRes.ok).toBe(false);
+    if (!badStreamRes.ok) {
+      expect(badStreamRes.error.localCode).toBe("account_misconfigured");
+      expect(badStreamRes.error.message).not.toContain("sk-multiline-secret-do-not-leak");
+    }
+
+    // Defense-in-depth: unexpected fetch error echoing apiKey is scrubbed to [REDACTED]
+    await saveVaultSecret("scrub-key", "sk-scrub-me-777", { headraceHome: home });
+    const leakyAdapter = new OpenAICompatibleAdapter({
+      headraceHome: home,
+      fetchImpl: async () => {
+        throw new Error("Simulated undici failure involving Bearer sk-scrub-me-777");
+      },
+    });
+    const scrubbedSync = await leakyAdapter.complete(
+      { ...account, apiKeySecretRef: "scrub-key" },
+      { model: "gpt-5.3-codex", messages: [{ role: "user", content: "hi" }] },
+    );
+    expect(scrubbedSync.ok).toBe(false);
+    if (!scrubbedSync.ok) {
+      expect(scrubbedSync.error.message).not.toContain("sk-scrub-me-777");
+      expect(scrubbedSync.error.message).toContain("[REDACTED]");
     }
   });
 });

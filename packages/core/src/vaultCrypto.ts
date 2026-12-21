@@ -23,9 +23,11 @@ const MASTER_KEY_BYTES = 32;
 const HKDF_SALT_BYTES = 16;
 const GCM_IV_BYTES = 12;
 const GCM_TAG_BYTES = 16;
+export const MAX_SECRET_PLAINTEXT_BYTES = 47 * 1024; // 47 KiB (base64 + JSON envelope always fits under 64 KiB cap)
 const MAX_SECRET_FILE_BYTES = 64 * 1024; // 64 KiB
 const MAX_TOKEN_FILE_BYTES = 4096;
 const SAFE_SECRET_NAME_REGEX = /^[a-zA-Z0-9._-]{1,80}$/;
+const CANONICAL_BASE64_REGEX = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
 export interface VaultEnvelopeV1 {
   schemaVersion: 1;
@@ -69,7 +71,11 @@ export function computeVaultKeyId(masterKey: Buffer): string {
   if (!Buffer.isBuffer(masterKey) || masterKey.byteLength !== MASTER_KEY_BYTES) {
     throw new Error(`Vault master key must be exactly ${MASTER_KEY_BYTES} bytes.`);
   }
-  return createHash("sha256").update(masterKey).digest("hex").slice(0, 16);
+  return createHash("sha256")
+    .update("headrace-vault-keyid-v1:")
+    .update(masterKey)
+    .digest("hex")
+    .slice(0, 16);
 }
 
 /**
@@ -83,7 +89,7 @@ export function parseVaultMasterKey(raw: string): Buffer {
   }
   if (trimmed.startsWith("base64:")) {
     const b64 = trimmed.slice(7).trim();
-    if (!b64 || !/^[A-Za-z0-9+/]+=*$/.test(b64)) {
+    if (!b64 || !CANONICAL_BASE64_REGEX.test(b64)) {
       throw new Error("Invalid HEADRACE_VAULT_KEY base64 encoding.");
     }
     const decoded = Buffer.from(b64, "base64");
@@ -146,8 +152,8 @@ export function sealVaultEnvelope(
 }
 
 function decodeExactBase64(b64: unknown, expectedBytes: number, label: string): Buffer {
-  if (typeof b64 !== "string" || !b64.trim()) {
-    throw new Error(`Vault envelope missing '${label}'.`);
+  if (typeof b64 !== "string" || !b64 || !CANONICAL_BASE64_REGEX.test(b64)) {
+    throw new Error(`Vault envelope has invalid '${label}'.`);
   }
   const buf = Buffer.from(b64, "base64");
   if (buf.byteLength !== expectedBytes) {
@@ -191,8 +197,11 @@ export function openVaultEnvelope(
       `Vault master key mismatch: envelope encrypted with key '${envelope.keyId}', active key is '${expectedKeyId}'.`,
     );
   }
-  if (typeof envelope.ciphertextBase64 !== "string") {
-    throw new Error("Vault envelope missing ciphertext.");
+  if (
+    typeof envelope.ciphertextBase64 !== "string" ||
+    !CANONICAL_BASE64_REGEX.test(envelope.ciphertextBase64)
+  ) {
+    throw new Error("Vault envelope has invalid ciphertext.");
   }
 
   const salt = decodeExactBase64(envelope.saltBase64, HKDF_SALT_BYTES, "saltBase64");
@@ -232,6 +241,16 @@ function readRegularUtf8Bounded(filePath: string, maxBytes: number): string | nu
     if (!stat.isFile()) {
       throw new Error(`Refusing to read non-regular vault file: ${filePath}`);
     }
+    if (process.platform !== "win32") {
+      if ((stat.mode & 0o077) !== 0) {
+        throw new Error(
+          `Vault file must not be accessible to group or others (chmod 600): ${filePath}`,
+        );
+      }
+      if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
+        throw new Error(`Vault file is not owned by the current user: ${filePath}`);
+      }
+    }
     if (stat.size > maxBytes) {
       throw new Error(`Vault file exceeds ${maxBytes}-byte safety limit: ${filePath}`);
     }
@@ -256,15 +275,18 @@ function writeExclusivePrivateFile(targetPath: string, content: string): boolean
     dir,
     `.${path.basename(targetPath)}.tmp.${process.pid}.${randomUUID()}`,
   );
-  const fd = fs.openSync(
-    tmpPath,
-    fs.constants.O_WRONLY |
-      fs.constants.O_CREAT |
-      fs.constants.O_EXCL |
-      (fs.constants.O_NOFOLLOW ?? 0),
-    0o600,
-  );
+  let fd: number | undefined;
+  let tmpCreated = false;
   try {
+    fd = fs.openSync(
+      tmpPath,
+      fs.constants.O_WRONLY |
+        fs.constants.O_CREAT |
+        fs.constants.O_EXCL |
+        (fs.constants.O_NOFOLLOW ?? 0),
+      0o600,
+    );
+    tmpCreated = true;
     try {
       fs.fchmodSync(fd, 0o600);
     } catch {
@@ -272,22 +294,31 @@ function writeExclusivePrivateFile(targetPath: string, content: string): boolean
     }
     fs.writeSync(fd, content, undefined, "utf8");
     fs.fsyncSync(fd);
-  } finally {
     fs.closeSync(fd);
-  }
-  try {
-    fs.linkSync(tmpPath, targetPath);
-    return true;
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "EEXIST") {
-      return false;
-    }
-    throw err;
-  } finally {
+    fd = undefined;
     try {
-      fs.unlinkSync(tmpPath);
-    } catch {
-      // Ignore cleanup race.
+      fs.linkSync(tmpPath, targetPath);
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EEXIST") {
+        return false;
+      }
+      throw err;
+    }
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close cleanup failure.
+      }
+    }
+    if (tmpCreated) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // Ignore cleanup race.
+      }
     }
   }
 }
@@ -375,8 +406,9 @@ export async function ensureVaultMasterKey(headraceHome?: string): Promise<Buffe
 }
 
 function buildSecretLockKey(safeName: string): string {
-  const prefix = safeName.slice(0, 36);
-  const digest = createHash("sha256").update(safeName).digest("hex").slice(0, 16);
+  const normalized = safeName.toLowerCase();
+  const prefix = normalized.slice(0, 36);
+  const digest = createHash("sha256").update(normalized).digest("hex").slice(0, 16);
   return `vault-sec-${prefix}-${digest}`;
 }
 
@@ -393,6 +425,9 @@ export async function saveVaultSecret(
   if (typeof secretValue !== "string" || !secretValue.trim()) {
     throw new Error("Vault secret value must be a non-empty string.");
   }
+  if (Buffer.byteLength(secretValue, "utf8") > MAX_SECRET_PLAINTEXT_BYTES) {
+    throw new Error(`Vault secret value exceeds ${MAX_SECRET_PLAINTEXT_BYTES}-byte limit.`);
+  }
   const paths = vaultPaths(options.headraceHome);
   ensureVaultTree(paths);
 
@@ -405,10 +440,16 @@ export async function saveVaultSecret(
     async () => {
       const envelope = sealVaultEnvelope(secretValue, masterKey, `secret:${safeName}`);
       const updatedAt = new Date().toISOString();
-      writeJsonAtomic(secretPath, {
+      const record = {
         ...envelope,
         updatedAt,
-      });
+      };
+      if (Buffer.byteLength(JSON.stringify(record, null, 2), "utf8") + 1 > MAX_SECRET_FILE_BYTES) {
+        throw new Error(
+          `Encrypted vault secret envelope exceeds ${MAX_SECRET_FILE_BYTES}-byte storage limit.`,
+        );
+      }
+      writeJsonAtomic(secretPath, record);
       return {
         name: safeName,
         keyId: envelope.keyId,

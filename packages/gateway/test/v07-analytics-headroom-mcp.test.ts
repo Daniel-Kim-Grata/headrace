@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { AdapterRegistry } from "@headrace/adapters";
 import { HeadraceStore, createDemoPool } from "@headrace/core";
+import { evaluateHostHeadroom } from "@headrace/sandboxes";
 import { afterEach, describe, expect, it } from "vitest";
 import { startGateway } from "../src/index.js";
 
@@ -80,12 +81,14 @@ describe("v0.7.0 Gateway Savings Analytics/Export, Host Headroom API, Dashboard 
       const badBucket = await fetch(`${gw.url}/api/savings/series?bucket=year`);
       expect(badBucket.status).toBe(400);
 
-      // 3. /api/savings/export?format=csv (RFC-4180 + formula neutralized + nosniff) & ndjson (+ 400 on invalid)
+      // 3. /api/savings/export?format=csv (RFC-4180 + formula neutralized + nosniff + completeness headers) & ndjson (+ 400 on invalid)
       const csvRes = await fetch(`${gw.url}/api/savings/export?format=csv`);
       expect(csvRes.status).toBe(200);
       expect(csvRes.headers.get("content-type")).toContain("text/csv");
       expect(csvRes.headers.get("x-content-type-options")).toBe("nosniff");
       expect(csvRes.headers.get("content-disposition")).toContain("headrace-spillover-ledger.csv");
+      expect(csvRes.headers.get("x-headrace-exported-entries")).toBe("1");
+      expect(csvRes.headers.get("x-headrace-truncated")).toBe("false");
       const csvText = await csvRes.text();
       expect(csvText).toContain("'=CMD|' /C calc'!A0");
 
@@ -159,13 +162,60 @@ describe("v0.7.0 Gateway Savings Analytics/Export, Host Headroom API, Dashboard 
       expect(mcpHr.result.structuredContent.snapshot.diskPath).toBeUndefined();
       expect(typeof mcpHr.result.structuredContent.evaluation.admitted).toBe("boolean");
 
-      // 6. Dashboard HTML contains v0.7.0 telemetry strips and CSV export link
+      // 6. Dashboard HTML contains v0.7.0 telemetry strips and JS-guarded CSV export link
       const dashHtml = await (await fetch(`${gw.url}/`)).text();
       expect(dashHtml).toContain("host-headroom-strip");
       expect(dashHtml).toContain("savings-trend-strip");
       expect(dashHtml).toContain("export-csv-link");
+      expect(dashHtml).toContain("downloadSavingsCsv");
+
+      // 7. Stripped low-disk headroom evaluation never leaks host diskPath in evaluation.reasons
+      const lowDiskEval = evaluateHostHeadroom({
+        capturedAt: new Date(NOW).toISOString(),
+        platform: "darwin",
+        cpuCount: 8,
+        loadAvg1m: 1.0,
+        totalMemMb: 16384,
+        freeMemMb: 8192,
+        memoryFreePercent: 50,
+        freeDiskGb: 0.5,
+      });
+      expect(lowDiskEval.admitted).toBe(false);
+      expect(lowDiskEval.reasons.join(" ")).toContain("(volume)");
+      expect(lowDiskEval.reasons.join(" ")).not.toContain("/Users/");
     } finally {
       await gw.close();
+    }
+
+    // 8. Authenticated gateway enforces Bearer auth on all new v0.7.0 routes & MCP tools
+    const authToken = "a".repeat(64);
+    const authGw = await startGateway({
+      host: "127.0.0.1",
+      port: 0,
+      headraceHome: home,
+      authToken,
+      accounts: pool,
+      adapters: new AdapterRegistry([]),
+      nowMs: () => NOW,
+    });
+    try {
+      for (const route of [
+        "/api/savings/audit",
+        "/api/savings/series?bucket=day",
+        "/api/savings/export?format=csv",
+        "/api/host/headroom",
+      ]) {
+        expect((await fetch(`${authGw.url}${route}`)).status).toBe(401);
+        expect(
+          (
+            await fetch(`${authGw.url}${route}`, {
+              headers: { authorization: `Bearer ${authToken}` },
+            })
+          ).status,
+        ).toBe(200);
+      }
+    } finally {
+      await authGw.close();
     }
   });
 });

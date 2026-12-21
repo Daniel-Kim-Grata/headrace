@@ -19,6 +19,30 @@ import {
 
 const MAX_KEY_FILE_BYTES = 8 * 1024;
 const MAX_MANIFEST_BYTES = 4 * 1024 * 1024;
+const CANONICAL_BASE64_REGEX = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const EVIDENCE_SIGNING_DOMAIN = "headrace-evidence-manifest-v1\n";
+const ALLOWED_MANIFEST_KEYS = new Set([
+  "schemaVersion",
+  "runId",
+  "createdAt",
+  "commitSha",
+  "sandboxTier",
+  "driver",
+  "verdict",
+  "exitCode",
+  "durationMs",
+  "command",
+  "artifacts",
+  "attestation",
+]);
+const ALLOWED_ARTIFACT_KEYS = new Set(["relativePath", "sizeBytes", "sha256"]);
+const ALLOWED_ATTESTATION_KEYS = new Set([
+  "algorithm",
+  "keyId",
+  "publicKeyPem",
+  "signatureBase64",
+  "signedAt",
+]);
 
 export type VerificationVerdict = "passed" | "failed" | "infra_error" | "timed_out";
 
@@ -184,7 +208,13 @@ function writePrivateFile(packDir: string, relativePath: string, content: Buffer
   }
 }
 
-function readRegularFileNoFollow(filePath: string, maxBytes?: number): Buffer {
+type ReadFileModePolicy = "any" | "private_0600" | "no_group_other_write";
+
+function readRegularFileNoFollow(
+  filePath: string,
+  maxBytes?: number,
+  modePolicy: ReadFileModePolicy = "any",
+): Buffer {
   const fd = fs.openSync(
     filePath,
     fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
@@ -193,6 +223,19 @@ function readRegularFileNoFollow(filePath: string, maxBytes?: number): Buffer {
     const stat = fs.fstatSync(fd);
     if (!stat.isFile()) {
       throw new Error(`Target is not a regular file: ${filePath}`);
+    }
+    if (process.platform !== "win32" && modePolicy !== "any") {
+      if (modePolicy === "private_0600" && (stat.mode & 0o077) !== 0) {
+        throw new Error(
+          `Private key file must not be accessible to group or others (chmod 600): ${filePath}`,
+        );
+      }
+      if (modePolicy === "no_group_other_write" && (stat.mode & 0o022) !== 0) {
+        throw new Error(`Public key file must not be writable by group or others: ${filePath}`);
+      }
+      if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
+        throw new Error(`Key file is not owned by the current user: ${filePath}`);
+      }
     }
     if (maxBytes !== undefined && stat.size > maxBytes) {
       throw new Error(`File exceeds ${maxBytes}-byte limit: ${filePath}`);
@@ -213,15 +256,18 @@ function writeFileExclusiveHardlink(targetPath: string, content: string): boolea
     dir,
     `.${path.basename(targetPath)}.tmp.${process.pid}.${randomUUID()}`,
   );
-  const fd = fs.openSync(
-    tmpPath,
-    fs.constants.O_WRONLY |
-      fs.constants.O_CREAT |
-      fs.constants.O_EXCL |
-      (fs.constants.O_NOFOLLOW ?? 0),
-    0o600,
-  );
+  let fd: number | undefined;
+  let tmpCreated = false;
   try {
+    fd = fs.openSync(
+      tmpPath,
+      fs.constants.O_WRONLY |
+        fs.constants.O_CREAT |
+        fs.constants.O_EXCL |
+        (fs.constants.O_NOFOLLOW ?? 0),
+      0o600,
+    );
+    tmpCreated = true;
     try {
       fs.fchmodSync(fd, 0o600);
     } catch {
@@ -229,22 +275,80 @@ function writeFileExclusiveHardlink(targetPath: string, content: string): boolea
     }
     fs.writeSync(fd, content, undefined, "utf8");
     fs.fsyncSync(fd);
-  } finally {
     fs.closeSync(fd);
-  }
-  try {
-    fs.linkSync(tmpPath, targetPath);
-    return true;
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "EEXIST") {
-      return false;
-    }
-    throw err;
-  } finally {
+    fd = undefined;
     try {
-      fs.unlinkSync(tmpPath);
+      fs.linkSync(tmpPath, targetPath);
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EEXIST") {
+        return false;
+      }
+      throw err;
+    }
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close cleanup failure.
+      }
+    }
+    if (tmpCreated) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // Ignore cleanup race.
+      }
+    }
+  }
+}
+
+function writeFileAtomicReplace(targetPath: string, content: string): void {
+  const dir = path.dirname(targetPath);
+  assertNotSymlink(dir);
+  assertNotSymlink(targetPath);
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(targetPath)}.tmp.${process.pid}.${randomUUID()}`,
+  );
+  let fd: number | undefined;
+  let tmpCreated = false;
+  try {
+    fd = fs.openSync(
+      tmpPath,
+      fs.constants.O_WRONLY |
+        fs.constants.O_CREAT |
+        fs.constants.O_EXCL |
+        (fs.constants.O_NOFOLLOW ?? 0),
+      0o600,
+    );
+    tmpCreated = true;
+    try {
+      fs.fchmodSync(fd, 0o600);
     } catch {
-      // Ignore cleanup race.
+      // Ignore on filesystems without POSIX fchmod.
+    }
+    fs.writeSync(fd, content, undefined, "utf8");
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    fs.renameSync(tmpPath, targetPath);
+    tmpCreated = false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close cleanup failure.
+      }
+    }
+    if (tmpCreated) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // Ignore cleanup failure.
+      }
     }
   }
 }
@@ -287,7 +391,11 @@ export function ensureEvidenceAttestationKey(headraceHome?: string): EvidenceSig
 
   let privateKeyPem: string | null = null;
   try {
-    privateKeyPem = readRegularFileNoFollow(privateKeyPath, MAX_KEY_FILE_BYTES).toString("utf8");
+    privateKeyPem = readRegularFileNoFollow(
+      privateKeyPath,
+      MAX_KEY_FILE_BYTES,
+      "private_0600",
+    ).toString("utf8");
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
       throw err;
@@ -298,7 +406,11 @@ export function ensureEvidenceAttestationKey(headraceHome?: string): EvidenceSig
     const { privateKey } = generateKeyPairSync("ed25519");
     const generatedPrivPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
     writeFileExclusiveHardlink(privateKeyPath, generatedPrivPem);
-    privateKeyPem = readRegularFileNoFollow(privateKeyPath, MAX_KEY_FILE_BYTES).toString("utf8");
+    privateKeyPem = readRegularFileNoFollow(
+      privateKeyPath,
+      MAX_KEY_FILE_BYTES,
+      "private_0600",
+    ).toString("utf8");
   }
 
   const privKeyObj = createPrivateKey(privateKeyPem);
@@ -310,9 +422,26 @@ export function ensureEvidenceAttestationKey(headraceHome?: string): EvidenceSig
   const keyId = computeEd25519KeyId(pubKeyObj);
 
   try {
-    writeFileExclusiveHardlink(publicKeyPath, publicKeyPem);
+    const createdPub = writeFileExclusiveHardlink(publicKeyPath, publicKeyPem);
+    if (!createdPub) {
+      // Keep evidence-signing.pub.pem synchronized if evidence-signing.pem was rotated.
+      let existingPubMatches = false;
+      try {
+        const existingPem = readRegularFileNoFollow(
+          publicKeyPath,
+          MAX_KEY_FILE_BYTES,
+          "no_group_other_write",
+        ).toString("utf8");
+        existingPubMatches = existingPem.trim() === publicKeyPem.trim();
+      } catch {
+        existingPubMatches = false;
+      }
+      if (!existingPubMatches) {
+        writeFileAtomicReplace(publicKeyPath, publicKeyPem);
+      }
+    }
   } catch {
-    // Public key may already exist; private key remains authoritative.
+    // Private key remains authoritative if public key sync fails.
   }
 
   return {
@@ -339,9 +468,11 @@ export function readEvidencePublicKey(
   }
   const publicKeyPath = path.join(keysDir, "evidence-signing.pub.pem");
   try {
-    const publicKeyPem = readRegularFileNoFollow(publicKeyPath, MAX_KEY_FILE_BYTES).toString(
-      "utf8",
-    );
+    const publicKeyPem = readRegularFileNoFollow(
+      publicKeyPath,
+      MAX_KEY_FILE_BYTES,
+      "no_group_other_write",
+    ).toString("utf8");
     const keyId = computeEd25519KeyId(publicKeyPem);
     return { keyId, publicKeyPem, publicKeyPath };
   } catch (err) {
@@ -350,11 +481,12 @@ export function readEvidencePublicKey(
   }
 }
 
-function canonicalEvidencePayloadBytes(manifest: QaEvidenceManifest): Buffer {
+function canonicalEvidencePayloadBytes(manifest: QaEvidenceManifest, signedAt: string): Buffer {
   const payload = {
     schemaVersion: manifest.schemaVersion,
     runId: manifest.runId,
     createdAt: manifest.createdAt,
+    signedAt,
     ...(manifest.commitSha !== undefined ? { commitSha: manifest.commitSha } : {}),
     sandboxTier: manifest.sandboxTier,
     driver: manifest.driver,
@@ -368,7 +500,7 @@ function canonicalEvidencePayloadBytes(manifest: QaEvidenceManifest): Buffer {
       sha256: a.sha256,
     })),
   };
-  return Buffer.from(JSON.stringify(payload), "utf8");
+  return Buffer.from(`${EVIDENCE_SIGNING_DOMAIN}${JSON.stringify(payload)}`, "utf8");
 }
 
 /**
@@ -482,7 +614,7 @@ export function writeEvidencePack(input: WriteEvidencePackInput): {
     }
     const publicKeyPem = pubKeyObj.export({ type: "spki", format: "pem" }).toString();
     const keyId = computeEd25519KeyId(pubKeyObj);
-    const sig = signDetached(null, canonicalEvidencePayloadBytes(manifest), privKeyObj);
+    const sig = signDetached(null, canonicalEvidencePayloadBytes(manifest, createdAt), privKeyObj);
     manifest.attestation = {
       algorithm: "ed25519",
       keyId,
@@ -568,7 +700,13 @@ export function verifyEvidencePack(
     };
   }
 
-  if (!manifest || manifest.schemaVersion !== 1 || !Array.isArray(manifest.artifacts)) {
+  if (
+    !manifest ||
+    typeof manifest !== "object" ||
+    Array.isArray(manifest) ||
+    manifest.schemaVersion !== 1 ||
+    !Array.isArray(manifest.artifacts)
+  ) {
     return {
       valid: false,
       signed: false,
@@ -578,10 +716,60 @@ export function verifyEvidencePack(
     };
   }
 
-  for (const entry of manifest.artifacts) {
+  for (const key of Object.keys(manifest)) {
+    if (!ALLOWED_MANIFEST_KEYS.has(key)) {
+      errors.push(`Unexpected unauthenticated manifest field '${key}'.`);
+    }
+  }
+  if (
+    typeof manifest.runId !== "string" ||
+    !manifest.runId.trim() ||
+    typeof manifest.createdAt !== "string" ||
+    !Number.isFinite(Date.parse(manifest.createdAt)) ||
+    (manifest.commitSha !== undefined && typeof manifest.commitSha !== "string") ||
+    typeof manifest.sandboxTier !== "string" ||
+    typeof manifest.driver !== "string" ||
+    typeof manifest.verdict !== "string" ||
+    (manifest.exitCode !== null && typeof manifest.exitCode !== "number") ||
+    typeof manifest.durationMs !== "number" ||
+    !Number.isFinite(manifest.durationMs) ||
+    !Array.isArray(manifest.command) ||
+    !manifest.command.every((c) => typeof c === "string")
+  ) {
+    errors.push("Manifest contains invalid or missing required metadata fields.");
+  }
+
+  let artifactsStructureValid = true;
+  for (let i = 0; i < manifest.artifacts.length; i += 1) {
+    const entry = manifest.artifacts[i] as unknown;
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      artifactsStructureValid = false;
+      errors.push(`Invalid artifact entry at index ${i}: expected object.`);
+      continue;
+    }
+    const rec = entry as Record<string, unknown>;
+    for (const k of Object.keys(rec)) {
+      if (!ALLOWED_ARTIFACT_KEYS.has(k)) {
+        artifactsStructureValid = false;
+        errors.push(`Unexpected unauthenticated artifact field '${k}' at index ${i}.`);
+      }
+    }
+    if (
+      typeof rec.relativePath !== "string" ||
+      typeof rec.sizeBytes !== "number" ||
+      !Number.isFinite(rec.sizeBytes) ||
+      rec.sizeBytes < 0 ||
+      typeof rec.sha256 !== "string" ||
+      !/^[0-9a-f]{64}$/.test(rec.sha256)
+    ) {
+      artifactsStructureValid = false;
+      errors.push(`Malformed artifact descriptor at index ${i}.`);
+      continue;
+    }
+
     let safeRel: string;
     try {
-      safeRel = assertSafeRelativePath(entry.relativePath);
+      safeRel = assertSafeRelativePath(rec.relativePath);
     } catch (err) {
       errors.push(err instanceof Error ? err.message : String(err));
       continue;
@@ -592,35 +780,39 @@ export function verifyEvidencePack(
       assertNotSymlink(target);
       const realTarget = fs.realpathSync(target);
       if (!realTarget.startsWith(`${realPack}${path.sep}`)) {
-        errors.push(`Artifact escapes pack directory: ${entry.relativePath}`);
+        errors.push(`Artifact escapes pack directory: ${rec.relativePath}`);
         continue;
       }
 
       const data = readRegularFileNoFollow(target);
-      if (data.byteLength !== entry.sizeBytes) {
+      if (data.byteLength !== rec.sizeBytes) {
         errors.push(
-          `Size mismatch for ${entry.relativePath}: expected ${entry.sizeBytes}, got ${data.byteLength}`,
+          `Size mismatch for ${rec.relativePath}: expected ${rec.sizeBytes}, got ${data.byteLength}`,
         );
       }
       const actualHash = sha256Buffer(data);
-      if (actualHash !== entry.sha256) {
+      if (actualHash !== rec.sha256) {
         errors.push(
-          `SHA-256 mismatch for ${entry.relativePath}: expected ${entry.sha256}, got ${actualHash}`,
+          `SHA-256 mismatch for ${rec.relativePath}: expected ${rec.sha256}, got ${actualHash}`,
         );
       }
     } catch (err) {
       errors.push(
-        `Invalid or unreadable artifact ${entry.relativePath}: ${err instanceof Error ? err.message : String(err)}`,
+        `Invalid or unreadable artifact ${rec.relativePath}: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
   }
 
   // Verify cryptographic Ed25519 attestation if present or required.
+  // Passing an explicit trustedPublicKeysPem allowlist always requires a valid trusted
+  // signature so deleting "attestation" cannot downgrade verification to PASS.
   let signed = false;
   let signatureVerified = false;
   let trustedSigner = false;
   let keyId: string | undefined;
 
+  const effectiveRequireSigned =
+    options.requireSigned === true || options.trustedPublicKeysPem !== undefined;
   const hasTrustConfig =
     options.trustedPublicKeysPem !== undefined || options.headraceHome !== undefined;
   const trustedKeys = new Map<string, KeyObject>();
@@ -651,25 +843,47 @@ export function verifyEvidencePack(
   }
 
   if (manifest.attestation !== undefined) {
-    const att = manifest.attestation;
+    const att = manifest.attestation as unknown as Record<string, unknown>;
+    const hasUnexpectedAttKey =
+      Boolean(att) &&
+      typeof att === "object" &&
+      !Array.isArray(att) &&
+      Object.keys(att).some((k) => !ALLOWED_ATTESTATION_KEYS.has(k));
     if (
       !att ||
       typeof att !== "object" ||
       Array.isArray(att) ||
+      hasUnexpectedAttKey ||
       att.algorithm !== "ed25519" ||
       typeof att.keyId !== "string" ||
       !/^[0-9a-f]{16}$/.test(att.keyId) ||
       typeof att.signatureBase64 !== "string" ||
-      !att.signatureBase64.trim()
+      !att.signatureBase64 ||
+      !CANONICAL_BASE64_REGEX.test(att.signatureBase64) ||
+      typeof att.signedAt !== "string" ||
+      !Number.isFinite(Date.parse(att.signedAt))
     ) {
       errors.push("Invalid manifest attestation schema.");
+    } else if (!artifactsStructureValid) {
+      signed = true;
+      keyId = att.keyId;
+      errors.push("Cannot verify attestation over malformed manifest artifacts.");
     } else {
       signed = true;
       keyId = att.keyId;
       const sigBuf = Buffer.from(att.signatureBase64, "base64");
-      const payloadBytes = canonicalEvidencePayloadBytes(manifest);
+      let payloadBytes: Buffer | null = null;
+      try {
+        payloadBytes = canonicalEvidencePayloadBytes(manifest, att.signedAt);
+      } catch (err) {
+        errors.push(
+          `Failed to canonicalize manifest for signature verification: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
 
-      if (sigBuf.byteLength !== 64) {
+      if (!payloadBytes) {
+        // Canonicalization failure already recorded.
+      } else if (sigBuf.byteLength !== 64) {
         errors.push(
           `Invalid Ed25519 signature byte length: expected 64, got ${sigBuf.byteLength}.`,
         );
@@ -707,7 +921,7 @@ export function verifyEvidencePack(
             }
           }
         }
-      } else if (options.requireSigned) {
+      } else if (effectiveRequireSigned) {
         errors.push(
           "Signed attestation verification (requireSigned=true) requires trustedPublicKeysPem or headraceHome.",
         );
@@ -736,9 +950,45 @@ export function verifyEvidencePack(
         }
       }
     }
-  } else if (options.requireSigned) {
-    errors.push("Evidence pack is unsigned (requireSigned=true).");
+  } else if (effectiveRequireSigned) {
+    errors.push(
+      options.trustedPublicKeysPem !== undefined
+        ? "Evidence pack is unsigned (trusted public key verification requires a valid Ed25519 attestation)."
+        : "Evidence pack is unsigned (requireSigned=true).",
+    );
   }
+
+  const cleanManifest: QaEvidenceManifest | undefined =
+    errors.length === 0
+      ? {
+          schemaVersion: 1,
+          runId: manifest.runId,
+          createdAt: manifest.createdAt,
+          ...(manifest.commitSha !== undefined ? { commitSha: manifest.commitSha } : {}),
+          sandboxTier: manifest.sandboxTier,
+          driver: manifest.driver,
+          verdict: manifest.verdict,
+          exitCode: manifest.exitCode,
+          durationMs: manifest.durationMs,
+          command: [...manifest.command],
+          artifacts: manifest.artifacts.map((a) => ({
+            relativePath: a.relativePath,
+            sizeBytes: a.sizeBytes,
+            sha256: a.sha256,
+          })),
+          ...(manifest.attestation
+            ? {
+                attestation: {
+                  algorithm: "ed25519" as const,
+                  keyId: manifest.attestation.keyId,
+                  publicKeyPem: manifest.attestation.publicKeyPem,
+                  signatureBase64: manifest.attestation.signatureBase64,
+                  signedAt: manifest.attestation.signedAt,
+                },
+              }
+            : {}),
+        }
+      : undefined;
 
   return {
     valid: errors.length === 0,
@@ -746,7 +996,7 @@ export function verifyEvidencePack(
     signatureVerified,
     trustedSigner,
     ...(keyId ? { keyId } : {}),
-    manifest,
+    ...(cleanManifest ? { manifest: cleanManifest } : {}),
     errors,
   };
 }

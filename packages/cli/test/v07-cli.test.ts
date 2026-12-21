@@ -48,7 +48,7 @@ describe("@headrace/cli v0.7.0 vault secrets, gateway init-token, savings series
     expect(actualToken).toMatch(/^[0-9a-f]{64}$/);
     expect(tok1.out).not.toContain(actualToken);
 
-    // 2. auth set-secret refuses raw secrets on argv, accepts stdin, lists metadata without exposing secret
+    // 2. auth set-secret refuses raw secrets on argv (including after --) and oversized stdin
     const badArgv = await execCli([
       "auth",
       "set-secret",
@@ -59,6 +59,25 @@ describe("@headrace/cli v0.7.0 vault secrets, gateway init-token, savings series
     ]);
     expect(badArgv.code).toBe(1);
     expect(badArgv.err).toMatch(/stdin/i);
+
+    const badDoubleDash = await execCli([
+      "auth",
+      "set-secret",
+      "prod-key",
+      "--home",
+      home,
+      "--",
+      "sk-leaked-after-dd",
+    ]);
+    expect(badDoubleDash.code).toBe(1);
+    expect(badDoubleDash.err).toMatch(/stdin/i);
+
+    const tooBigStdin = await execCli(
+      ["auth", "set-secret", "too-big", "--home", home],
+      "x".repeat(50 * 1024),
+    );
+    expect(tooBigStdin.code).toBe(1);
+    expect(tooBigStdin.err).toMatch(/exceeds/i);
 
     const setRes = await execCli(
       ["auth", "set-secret", "prod-key", "--home", home, "--json"],
@@ -206,7 +225,77 @@ describe("@headrace/cli v0.7.0 vault secrets, gateway init-token, savings series
     ]);
     expect(evFail.code).toBe(1);
 
-    // 5. serve --require-auth rejects conflicting --auth-token
+    // Passing --pubkey without --require-signed STILL rejects unsigned pack (no signature-stripping downgrade)
+    const evPubkeyUnsigned = await execCli([
+      "evidence",
+      "verify",
+      unsignedPack.packDir,
+      "--pubkey",
+      kgJson.publicKeyPath,
+      "--json",
+    ]);
+    expect(evPubkeyUnsigned.code).toBe(1);
+
+    // Whitespace-only --pubkey fails closed instead of falling back to local trust store
+    const evWhitespacePubkey = await execCli([
+      "evidence",
+      "verify",
+      signedPack.packDir,
+      "--pubkey",
+      "   ",
+      "--home",
+      home,
+    ]);
+    expect(evWhitespacePubkey.code).toBe(1);
+
+    // headrace verify WITHOUT --home (using HEADRACE_HOME env) verifies trustedSigner: true
+    const prevEnvHome = process.env.HEADRACE_HOME;
+    process.env.HEADRACE_HOME = home;
+    try {
+      const verifyNoHome = await execCli([
+        "verify",
+        "--tier",
+        "0",
+        "--cwd",
+        home,
+        "--json",
+        "--",
+        "echo",
+        "env-home-ok",
+      ]);
+      expect(verifyNoHome.code).toBe(0);
+      const verifyJson = JSON.parse(verifyNoHome.out) as {
+        evidenceValid: boolean;
+        signed: boolean;
+        trustedSigner: boolean;
+      };
+      expect(verifyJson.evidenceValid).toBe(true);
+      expect(verifyJson.signed).toBe(true);
+      expect(verifyJson.trustedSigner).toBe(true);
+    } finally {
+      if (prevEnvHome === undefined) Reflect.deleteProperty(process.env, "HEADRACE_HOME");
+      else process.env.HEADRACE_HOME = prevEnvHome;
+    }
+
+    // 5. compose --run --parallel 2 runs mock demo pool cleanly and persists completed run
+    const parallelHome = makeTempHome();
+    expect((await execCli(["pool", "demo", "--home", parallelHome])).code).toBe(0);
+    const composePar = await execCli([
+      "compose",
+      "Ship backend API",
+      "--pack",
+      "backend-cicd",
+      "--run",
+      "--parallel",
+      "2",
+      "--home",
+      parallelHome,
+      "--json",
+    ]);
+    expect(composePar.code).toBe(0);
+    expect(JSON.parse(composePar.out).status).toBe("completed");
+
+    // 6. serve --require-auth rejects conflicting --auth-token
     const conflictServe = await execCli([
       "serve",
       "--require-auth",

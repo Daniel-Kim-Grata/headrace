@@ -433,6 +433,8 @@ export function renderDashboardHtml(): string {
         fetchJsonSafe("/api/savings/series?bucket=day"),
       ]);
       if (poolRes.status === 401) {
+        const exportLink = document.getElementById("export-csv-link");
+        if (exportLink) exportLink.style.display = "none";
         showAuthBanner("Gateway authentication is enabled. Send requests with Authorization: Bearer <token> or use 'headrace' CLI.");
         return false;
       }
@@ -440,6 +442,8 @@ export function renderDashboardHtml(): string {
         showAuthBanner(poolRes.error);
         return false;
       }
+      const exportLink = document.getElementById("export-csv-link");
+      if (exportLink) exportLink.style.display = "";
       hideAuthBanner();
       const data = poolRes.data;
       const savings = savingsRes.ok ? savingsRes.data : null;
@@ -1000,6 +1004,38 @@ export function renderDashboardHtml(): string {
       await loadPool();
     }
 
+    async function downloadSavingsCsv(ev) {
+      ev.preventDefault();
+      try {
+        const res = await fetch("/api/savings/export?format=csv", {
+          headers: { accept: "text/csv, application/json" },
+        });
+        if (!res.ok) {
+          let errMsg = "Savings CSV export failed (HTTP " + res.status + ").";
+          try {
+            const data = await res.json();
+            if (data && data.error) {
+              errMsg = typeof data.error === "string" ? data.error : (data.error.message || errMsg);
+            }
+          } catch {}
+          showAuthBanner(errMsg);
+          return;
+        }
+        const blob = await res.blob();
+        const blobUrl = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = blobUrl;
+        a.download = "headrace-spillover-ledger.csv";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+      } catch (err) {
+        showAuthBanner("Savings CSV export error: " + (err && err.message ? err.message : String(err)));
+      }
+    }
+
+    document.getElementById("export-csv-link").addEventListener("click", (ev) => { void downloadSavingsCsv(ev); });
     document.getElementById("probe-pool-btn").addEventListener("click", () => { void runPoolProbe(); });
     document.getElementById("route-btn").addEventListener("click", () => { void runRoute(); });
     document.getElementById("compose-btn").addEventListener("click", () => { void runCompose(); });
