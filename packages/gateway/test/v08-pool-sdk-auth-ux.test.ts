@@ -906,4 +906,406 @@ describe("v0.8.0 Gateway Pool CRUD, Modern OpenAI/Anthropic SDK Compat & Loopbac
       await gwNonLoopback.close();
     }
   });
+
+  it("blocks Hive consolidation TOCTOU during DELETE, rejects stale pre-PATCH updatedQuota, drains mutations on close(), and recovers Dashboard chat button on Lock", async () => {
+    // 1. DELETE TOCTOU vs POST /v1/hive/consolidate + close() mutation drain + 503 shutdown gating
+    const home = makeTempHome();
+    const store = new HeadraceStore(home);
+    store.initDirs();
+    const demo = createDemoPool(NOW);
+    const seed0 = demo[0];
+    if (!seed0) throw new Error("expected demo seed");
+    const expiringAcc: AccountRecord = {
+      ...structuredClone(seed0),
+      id: "cons-delete-target",
+      billingKind: "subscription",
+      health: "healthy",
+      models: ["gpt-5.3-codex"],
+      quota: {
+        capturedAt: new Date(NOW).toISOString(),
+        source: "mock",
+        windows: [
+          {
+            kind: "weekly",
+            remainingFraction: 1,
+            windowDurationMs: 7 * 24 * 3_600_000,
+            resetsAt: new Date(NOW + 24 * 3_600_000).toISOString(),
+          },
+          {
+            kind: "burst_5h",
+            remainingFraction: 1,
+            windowDurationMs: 5 * 3_600_000,
+            resetsAt: new Date(NOW + 4 * 3_600_000).toISOString(),
+          },
+        ],
+      },
+    };
+    store.savePool([expiringAcc]);
+
+    let completeCalledForTarget = 0;
+    const mock = new MockProviderAdapter();
+    const origComplete = mock.complete.bind(mock);
+    mock.complete = async (acc, req) => {
+      if (acc.id === "cons-delete-target") {
+        completeCalledForTarget += 1;
+      }
+      return origComplete(acc, req);
+    };
+
+    const gw = await startGateway({
+      host: "127.0.0.1",
+      port: 0,
+      headraceHome: home,
+      adapters: new AdapterRegistry([mock]),
+      nowMs: () => NOW,
+    });
+    const { acquireVaultLock } = await import("@headrace/core");
+    try {
+      // Seed 2 verified blackboard facts so Phase 2 spillover consolidation would normally run
+      for (let i = 1; i <= 2; i += 1) {
+        const postRes = await fetch(`${gw.url}/v1/hive/blackboard`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            workspaceId: "cons-race-ws",
+            kind: "fact",
+            title: `Invariant ${i}`,
+            summary: `Verified invariant detail ${i} for consolidation test.`,
+            verificationStatus: "verified",
+          }),
+        });
+        expect(postRes.status).toBe(201);
+      }
+
+      const heldLock = await acquireVaultLock(store.locksDir, "pool-state", { timeoutMs: 2_000 });
+      try {
+        const delPromise = fetch(`${gw.url}/api/pool/accounts/cons-delete-target`, {
+          method: "DELETE",
+        });
+        await new Promise((r) => setTimeout(r, 40));
+
+        // Concurrent Hive consolidation MUST NOT see or dispatch onto the deleting account
+        const consRes = await fetch(`${gw.url}/v1/hive/consolidate`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ workspaceId: "cons-race-ws", mode: "spillover" }),
+        });
+        expect(consRes.status).toBe(200);
+        const consBody = (await consRes.json()) as { llmConsolidationRan: boolean };
+        expect(consBody.llmConsolidationRan).toBe(false);
+        expect(completeCalledForTarget).toBe(0);
+
+        heldLock.release();
+        expect((await delPromise).status).toBe(200);
+        expect(gw.trajectoryTracker.exportHistory()["cons-delete-target"]).toBeUndefined();
+      } catch (err) {
+        heldLock.release();
+        throw err;
+      }
+
+      // 2. Stale pre-PATCH updatedQuota returned by an in-flight completion MUST NOT resurrect a cleared window
+      const addRes = await fetch(`${gw.url}/api/pool/accounts`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          id: "stale-quota-acc",
+          provider: "openai",
+          adapterKind: "mock",
+          billingKind: "subscription",
+          models: ["stale-quota-model"],
+        }),
+      });
+      expect(addRes.status).toBe(201);
+      expect(
+        (
+          await fetch(`${gw.url}/api/pool/accounts/stale-quota-acc`, {
+            method: "PATCH",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              quotaUpdate: { kind: "weekly", remainingPercent: 80, resetsIn: "2d" },
+            }),
+          })
+        ).status,
+      ).toBe(200);
+
+      let markEnteredChat!: () => void;
+      const enteredChat = new Promise<void>((resolve) => {
+        markEnteredChat = resolve;
+      });
+      let releaseChat!: () => void;
+      const chatGate = new Promise<void>((resolve) => {
+        releaseChat = resolve;
+      });
+      const preClearQuota = structuredClone(
+        gw.accounts.find((a) => a.id === "stale-quota-acc")?.quota,
+      );
+      if (!preClearQuota) throw new Error("expected preClearQuota");
+      mock.complete = async (acc, req) => {
+        if (acc.id === "stale-quota-acc") {
+          markEnteredChat();
+          await chatGate;
+          const baseRes = await origComplete(acc, req);
+          if (baseRes.ok) {
+            return { ok: true, response: { ...baseRes.response, updatedQuota: preClearQuota } };
+          }
+          return baseRes;
+        }
+        return origComplete(acc, req);
+      };
+
+      const inFlightChat = fetch(`${gw.url}/v1/chat/completions`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-headrace-require-model": "true",
+        },
+        body: JSON.stringify({
+          model: "stale-quota-model",
+          messages: [{ role: "user", content: "In-flight stale quota test" }],
+        }),
+      });
+      await enteredChat;
+
+      // Clear weekly while completion is mid-flight
+      expect(
+        (
+          await fetch(`${gw.url}/api/pool/accounts/stale-quota-acc`, {
+            method: "PATCH",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ clearWindow: "weekly" }),
+          })
+        ).status,
+      ).toBe(200);
+
+      releaseChat();
+      expect((await inFlightChat).status).toBe(200);
+      await gw.persistAuthStateNow();
+
+      const liveAfterStale = gw.accounts.find((a) => a.id === "stale-quota-acc");
+      expect(liveAfterStale?.quota.windows.some((w) => w.kind === "weekly")).toBe(false);
+      const authAfterStale = store.loadAuthState();
+      expect(
+        authAfterStale?.accounts["stale-quota-acc"]?.quota?.windows.some(
+          (w) => w.kind === "weekly",
+        ),
+      ).toBeFalsy();
+
+      // 3. gw.close() drains in-flight pool mutation before resolving and gates new mutations with 503
+      const closeLock = await acquireVaultLock(store.locksDir, "pool-state", { timeoutMs: 2_000 });
+      let closeResolved = false;
+      try {
+        const pendingAdd = fetch(`${gw.url}/api/pool/accounts`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            id: "drain-on-close-acc",
+            provider: "openai",
+            adapterKind: "mock",
+            models: ["gpt-5-mini"],
+          }),
+        });
+        await new Promise((r) => setTimeout(r, 40));
+        const closePromise = gw.close().then(() => {
+          closeResolved = true;
+        });
+        await new Promise((r) => setTimeout(r, 40));
+        expect(closeResolved).toBe(false);
+
+        const shuttingDownPost = await fetch(`${gw.url}/api/pool/accounts`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            id: "rejected-during-close",
+            provider: "openai",
+            adapterKind: "mock",
+            models: ["gpt-5-mini"],
+          }),
+        }).catch(() => null);
+        if (shuttingDownPost) {
+          expect(shuttingDownPost.status).toBe(503);
+        }
+
+        closeLock.release();
+        await Promise.all([pendingAdd.catch(() => null), closePromise]);
+        expect(closeResolved).toBe(true);
+        expect(store.loadPool().some((a) => a.id === "drain-on-close-acc")).toBe(true);
+      } catch (err) {
+        closeLock.release();
+        throw err;
+      }
+    } finally {
+      await gw.close();
+    }
+
+    // 4. Behavioral Dashboard VM test: locking mid-chat aborts fetch, clears sensitive fields,
+    //    and resets #chat-send-btn so it is NOT stuck disabled ("Routing...")!
+    const html = renderDashboardHtml();
+    const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+    expect(scriptMatch?.[1]).toBeTruthy();
+
+    interface MockEl {
+      id: string;
+      value: string;
+      checked: boolean;
+      disabled: boolean;
+      textContent: string;
+      style: Record<string, string>;
+      options: MockEl[];
+      children: MockEl[];
+      childElementCount: number;
+      listeners: Record<string, Array<(ev: unknown) => void>>;
+      append: (...nodes: MockEl[]) => void;
+      replaceChildren: () => void;
+      addEventListener: (ev: string, fn: (e: unknown) => void) => void;
+      remove: () => void;
+    }
+    const elements = new Map<string, MockEl>();
+    const makeEl = (id = ""): MockEl => {
+      const node: MockEl = {
+        id,
+        value: "",
+        checked: false,
+        disabled: false,
+        textContent: "",
+        style: {},
+        options: [],
+        children: [],
+        get childElementCount() {
+          return this.children.length;
+        },
+        listeners: {},
+        append(...nodes: MockEl[]) {
+          this.children.push(...nodes);
+          this.options.push(...nodes);
+        },
+        replaceChildren() {
+          this.children.length = 0;
+          this.options.length = 0;
+        },
+        addEventListener(ev: string, fn: (e: unknown) => void) {
+          this.listeners[ev] ??= [];
+          this.listeners[ev].push(fn);
+        },
+        remove() {},
+      };
+      if (id) elements.set(id, node);
+      return node;
+    };
+    const getEl = (id: string): MockEl => elements.get(id) ?? makeEl(id);
+    for (const id of [
+      "auth-banner",
+      "auth-banner-msg",
+      "auth-unlock-row",
+      "auth-token-input",
+      "auth-unlock-btn",
+      "lock-gateway-btn",
+      "pool-admin-bar",
+      "pool-admin-msg",
+      "admin-token-input",
+      "admin-token-set-btn",
+      "admin-token-clear-btn",
+      "pool-add-box",
+      "pool-action-out",
+      "kpis",
+      "pool-list",
+      "host-headroom-strip",
+      "savings-trend-strip",
+      "runs-strip",
+      "compose-output",
+      "hive-summary",
+      "hive-coord-panel",
+      "hive-output",
+      "hive-action-out",
+      "hive-workspaces-list",
+      "hive-workspace",
+      "chat-model",
+      "chat-class",
+      "chat-stream",
+      "chat-prompt",
+      "chat-send-btn",
+      "chat-provenance",
+      "chat-output",
+      "route-output",
+      "connect-target",
+      "connect-output",
+      "connect-copy-btn",
+      "export-csv-link",
+      "probe-pool-btn",
+      "add-acc-btn",
+      "add-acc-provider",
+      "add-acc-adapter",
+      "route-btn",
+      "compose-btn",
+      "hive-search-btn",
+      "hive-post-btn",
+      "hive-consolidate-btn",
+      "hive-handoff-btn",
+    ]) {
+      getEl(id);
+    }
+    getEl("chat-prompt").value = "Live prompt in flight";
+    getEl("chat-model").value = "auto";
+    getEl("chat-stream").checked = false;
+    getEl("connect-target").value = "env";
+    getEl("admin-token-input").value = "unsubmitted-admin-secret";
+    getEl("hive-action-out").textContent = "Sensitive handoff prompt";
+    getEl("hive-action-out").style.display = "block";
+
+    let capturedChatSignal: AbortSignal | undefined;
+    const mockFetch = async (url: string, init?: { signal?: AbortSignal }) => {
+      if (url === "/v1/chat/completions") {
+        capturedChatSignal = init?.signal;
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            const abortErr = new Error("Aborted");
+            abortErr.name = "AbortError";
+            reject(abortErr);
+          });
+        });
+      }
+      return {
+        ok: false,
+        status: 401,
+        headers: new Headers(),
+        json: async () => ({ error: "Unauthorized" }),
+      };
+    };
+
+    const ctx = vm.createContext({
+      document: {
+        getElementById: getEl,
+        createElement: () => makeEl(),
+        body: makeEl("body"),
+      },
+      window: { location: { origin: "http://127.0.0.1:7842" } },
+      navigator: {},
+      fetch: mockFetch,
+      AbortController,
+      TextDecoder,
+      URL,
+      URLSearchParams,
+      setTimeout,
+      clearTimeout,
+      console,
+    });
+    vm.runInContext(scriptMatch?.[1] ?? "", ctx);
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Trigger sendPlaygroundChat while fetch stays pending
+    getEl("chat-send-btn").listeners.click?.[0]?.({});
+    expect(getEl("chat-send-btn").disabled).toBe(true);
+    expect(getEl("chat-send-btn").textContent).toBe("Routing...");
+    expect(capturedChatSignal?.aborted).toBe(false);
+
+    // Click Lock Session mid-chat
+    getEl("lock-gateway-btn").listeners.click?.[0]?.({});
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(capturedChatSignal?.aborted).toBe(true);
+    expect(getEl("chat-send-btn").disabled).toBe(false);
+    expect(getEl("chat-send-btn").textContent).toBe("Send Routed Prompt");
+    expect(getEl("admin-token-input").value).toBe("");
+    expect(getEl("hive-action-out").textContent).toBe("");
+    expect(getEl("hive-action-out").style.display).toBe("none");
+  });
 });

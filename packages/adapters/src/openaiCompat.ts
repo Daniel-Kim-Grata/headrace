@@ -253,10 +253,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       };
     }
     if (rawEnvKey !== undefined && rawEnvKey !== "") {
-      return validateHeaderToken(
-        rawEnvKey,
-        `environment variable '${account.apiKeyEnvVar ?? "API_KEY"}'`,
-      );
+      return validateHeaderToken(rawEnvKey, `environment variable '${safeEnvVar ?? "API_KEY"}'`);
     }
     return { ok: true, apiKey: undefined };
   }

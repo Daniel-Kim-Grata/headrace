@@ -668,24 +668,29 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
     if (sub === "demo") {
       const demo = createDemoPool(nowMs);
       store.initDirs();
-      await withVaultLock(
-        store.locksDir,
-        "pool-state",
-        async () => {
-          store.savePool(demo);
-        },
-        { timeoutMs: 5_000 },
-      );
-      const existingAuth = store.loadAuthState();
-      const idsToReset = [
-        ...new Set([...demo.map((a) => a.id), ...Object.keys(existingAuth?.accounts ?? {})]),
-      ];
-      if (idsToReset.length > 0) {
-        await new AuthBroker({ lockDir: store.locksDir }).resetAccountsInStore(
-          store,
-          idsToReset,
-          Date.now(),
+      try {
+        await withVaultLock(
+          store.locksDir,
+          "pool-state",
+          async () => {
+            store.savePool(demo);
+          },
+          { timeoutMs: 5_000 },
         );
+        const existingAuth = store.loadAuthState();
+        const idsToReset = [
+          ...new Set([...demo.map((a) => a.id), ...Object.keys(existingAuth?.accounts ?? {})]),
+        ];
+        if (idsToReset.length > 0) {
+          await new AuthBroker({ lockDir: store.locksDir }).resetAccountsInStore(
+            store,
+            idsToReset,
+            Date.now(),
+          );
+        }
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
       }
       if (asJson) {
         io.stdout(JSON.stringify({ saved: store.poolPath, accounts: demo.length }, null, 2));
@@ -971,7 +976,10 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
               target.cooldownUntil = undefined;
               target.lastHealthMessage = undefined;
               target.unsupportedModels = undefined;
-              target.reliabilityScore = Math.max(target.reliabilityScore, 0.95);
+              target.reliabilityScore = Math.max(
+                Number.isFinite(target.reliabilityScore) ? target.reliabilityScore : 0.98,
+                0.95,
+              );
             } else if (sub === "reset-health") {
               if (target.health !== "disabled") {
                 target.health = "healthy";
@@ -979,7 +987,10 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
               target.cooldownUntil = undefined;
               target.lastHealthMessage = undefined;
               target.unsupportedModels = undefined;
-              target.reliabilityScore = Math.max(target.reliabilityScore, 0.95);
+              target.reliabilityScore = Math.max(
+                Number.isFinite(target.reliabilityScore) ? target.reliabilityScore : 0.98,
+                0.95,
+              );
             }
             store.savePool(pool);
             updatedAccount = target;
@@ -2087,6 +2098,9 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
             lastError = failover.summary;
             if (emittedStdoutDelta) {
               // Never silently concatenate a failover response after partial stdout chunks were printed.
+              if (!asJson && io === DEFAULT_IO) {
+                process.stdout.write("\n");
+              }
               return null;
             }
             if (failover.action === "compact_or_fail_fast") {

@@ -406,13 +406,23 @@ export function removeAccountQuotaWindow(
       ...w,
       ...(!w.capturedAt && prevCapturedAt ? { capturedAt: prevCapturedAt } : {}),
     }));
+  const removed = kept.length < before;
+  if (!removed) {
+    return {
+      snapshot: {
+        ...account.quota,
+        windows: account.quota.windows.map((w) => ({ ...w })),
+      },
+      removed: false,
+    };
+  }
   return {
     snapshot: {
       capturedAt: new Date(nowMs).toISOString(),
       source: account.quota.source === "mock" ? "mock" : "manual",
       windows: kept,
     },
-    removed: kept.length < before,
+    removed: true,
   };
 }
 

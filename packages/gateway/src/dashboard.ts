@@ -700,6 +700,20 @@ export function renderDashboardHtml(): string {
         }
         document.getElementById("chat-provenance").replaceChildren();
         document.getElementById("chat-output").textContent = "Unlock the gateway to run live routed prompts.";
+        const chatSendBtn = document.getElementById("chat-send-btn");
+        if (chatSendBtn) {
+          chatSendBtn.disabled = false;
+          chatSendBtn.textContent = "Send Routed Prompt";
+        }
+        const probeBtn = document.getElementById("probe-pool-btn");
+        if (probeBtn) {
+          probeBtn.disabled = false;
+          probeBtn.textContent = "Probe Auth & Quota";
+        }
+        const addBtn = document.getElementById("add-acc-btn");
+        if (addBtn) {
+          addBtn.disabled = false;
+        }
         document.getElementById("route-output").textContent = "Unlock the gateway to simulate routing.";
       }
 

@@ -882,6 +882,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
   const stickySessions = new Map<string, string>();
   const inFlightProbeAccountIds = new Set<string>();
   const deletingAccountIds = new Set<string>();
+  const activeAccountsView = (): AccountRecord[] =>
+    deletingAccountIds.size === 0
+      ? accounts
+      : accounts.filter((a) => !deletingAccountIds.has(a.id));
   const accountQuotaMutationGen = new Map<string, number>();
   const bumpQuotaMutationGen = (accountId: string): void => {
     accountQuotaMutationGen.set(accountId, (accountQuotaMutationGen.get(accountId) ?? 0) + 1);
@@ -1354,7 +1358,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     signal,
   ) => {
     const account = accounts.find((a) => a.id === accountId);
-    if (!account) {
+    if (!account || deletingAccountIds.has(account.id)) {
       return { ok: false, error: `Account '${accountId}' not found.` };
     }
     if (account.activeTasks >= account.maxConcurrency) {
@@ -1367,18 +1371,29 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         : null;
     try {
       await pacer.waitForSlot(account, signal);
-      if (UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, nowFn()))) {
+      if (
+        !accounts.includes(account) ||
+        deletingAccountIds.has(account.id) ||
+        UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, nowFn()))
+      ) {
         return { ok: false, error: `Account '${accountId}' became unavailable.` };
       }
+      const genBeforeDispatch = accountQuotaMutationGen.get(account.id) ?? 0;
       const res = await adapters.complete(account, { model: modelId, messages }, signal);
       const doneMs = nowFn();
+      const stillActiveInPool = accounts.includes(account) && !deletingAccountIds.has(account.id);
       if (res.ok) {
-        authBroker.recordSuccess(account, doneMs);
-        if (res.response.updatedQuota) {
-          account.quota = mergeQuotaSnapshot(account.quota, res.response.updatedQuota);
-          trajectoryTracker.recordSnapshot(account.id, res.response.updatedQuota, doneMs);
+        if (stillActiveInPool) {
+          authBroker.recordSuccess(account, doneMs);
+          if (
+            res.response.updatedQuota &&
+            (accountQuotaMutationGen.get(account.id) ?? 0) === genBeforeDispatch
+          ) {
+            account.quota = mergeQuotaSnapshot(account.quota, res.response.updatedQuota);
+            trajectoryTracker.recordSnapshot(account.id, res.response.updatedQuota, doneMs);
+          }
+          scheduleAuthStatePersist();
         }
-        scheduleAuthStatePersist();
         return {
           ok: true,
           content: res.response.content,
@@ -1386,12 +1401,14 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           completionTokens: res.response.usage.completionTokens,
         };
       }
-      authBroker.recordError(
-        account,
-        { ...res.error, modelId: res.error.modelId ?? modelId },
-        doneMs,
-      );
-      scheduleAuthStatePersist();
+      if (stillActiveInPool) {
+        authBroker.recordError(
+          account,
+          { ...res.error, modelId: res.error.modelId ?? modelId },
+          doneMs,
+        );
+        scheduleAuthStatePersist();
+      }
       return { ok: false, error: res.error.message };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -1446,8 +1463,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     if (cachedRadar && cachedRadar.expiresAt > nowMs) {
       return cachedRadar.value;
     }
-    authBroker.reconcileClock(accounts, nowMs);
-    const report = scanStalledSessions(accounts, {
+    const visibleAccounts = activeAccountsView();
+    authBroker.reconcileClock(visibleAccounts, nowMs);
+    const report = scanStalledSessions(visibleAccounts, {
       nowMs,
       scanRoots: options.radarScanRoots,
       routerOptions: {
@@ -1599,6 +1617,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           account.quota.windows.length > 0
             ? quotaReservations.reserveForTaskWeight(account.id, weight, 300_000, tickNow)
             : null;
+        let completedNow = tickNow;
         let result: AdapterExecutionResult | null = null;
         let skippedAfterWake = false;
         let sseCommitted = false;
@@ -1684,13 +1703,19 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           }
 
           const wakeNow = nowFn();
+          let genBeforeDispatch = accountQuotaMutationGen.get(account.id) ?? 0;
           if (pacingFailure !== null) {
             skippedAfterWake = true;
             lastErrorMessage = `Pacing slot unavailable for account '${account.id}': ${pacingFailure}`;
-          } else if (UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, wakeNow))) {
+          } else if (
+            !accounts.includes(account) ||
+            deletingAccountIds.has(account.id) ||
+            UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, wakeNow))
+          ) {
             skippedAfterWake = true;
             attemptedAccounts.push(account.id);
           } else {
+            genBeforeDispatch = accountQuotaMutationGen.get(account.id) ?? 0;
             try {
               const reqPayload = {
                 model: selected.modelId,
@@ -1745,6 +1770,29 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
               };
             }
           }
+          if (result?.ok) {
+            completedNow = nowFn();
+            const stillActiveInPool =
+              accounts.includes(account) && !deletingAccountIds.has(account.id);
+            if (stillActiveInPool) {
+              authBroker.recordSuccess(account, completedNow);
+              if (
+                result.response.updatedQuota &&
+                (accountQuotaMutationGen.get(account.id) ?? 0) === genBeforeDispatch
+              ) {
+                account.quota = mergeQuotaSnapshot(account.quota, result.response.updatedQuota);
+                trajectoryTracker.recordSnapshot(
+                  account.id,
+                  result.response.updatedQuota,
+                  completedNow,
+                );
+              }
+              scheduleAuthStatePersist();
+              if (sessionId) {
+                setStickySession(stickySessions, sessionId, account.id);
+              }
+            }
+          }
         } finally {
           if (quotaRes) quotaReservations.release(quotaRes.id);
           account.activeTasks = Math.max(0, account.activeTasks - 1);
@@ -1754,22 +1802,11 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           continue;
         }
 
-        const completedNow = nowFn();
+        if (!result.ok) {
+          completedNow = nowFn();
+        }
 
         if (result.ok) {
-          authBroker.recordSuccess(account, completedNow);
-          if (result.response.updatedQuota) {
-            account.quota = mergeQuotaSnapshot(account.quota, result.response.updatedQuota);
-            trajectoryTracker.recordSnapshot(
-              account.id,
-              result.response.updatedQuota,
-              completedNow,
-            );
-          }
-          scheduleAuthStatePersist();
-          if (sessionId) {
-            setStickySession(stickySessions, sessionId, account.id);
-          }
           try {
             store.appendAudit({
               timestamp: new Date(completedNow).toISOString(),
@@ -2853,7 +2890,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           return;
         }
         const mcpRes = await handleMcpJsonRpcRequest(body, {
-          accounts,
+          accounts: activeAccountsView(),
           authBroker,
           store,
           hiveStore,
@@ -2918,13 +2955,14 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           requireZeroDataRetention,
         };
 
+        const visibleAccounts = activeAccountsView();
         const customModels = store.loadCustomModels();
-        const decision = routeTask(accounts, routingRequest, {
+        const decision = routeTask(visibleAccounts, routingRequest, {
           nowMs,
           observations: store.loadObservations(),
           customModelCatalog: customModels.models,
           customBenchmarkPriors: customModels.benchmarkPriors,
-          trajectories: trajectoryTracker.forecastPool(accounts, nowMs),
+          trajectories: trajectoryTracker.forecastPool(visibleAccounts, nowMs),
           providerHealthMultipliers: authBroker.getProviderHealthMultipliers(nowMs),
           quotaReservations,
         });
@@ -2959,9 +2997,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           "requireZeroDataRetention",
         );
 
-        authBroker.reconcileClock(accounts, nowMs);
+        const visibleAccounts = activeAccountsView();
+        authBroker.reconcileClock(visibleAccounts, nowMs);
         const customModels = store.loadCustomModels();
-        const plan = composeGoal(goal, accounts, {
+        const plan = composeGoal(goal, visibleAccounts, {
           nowMs,
           packId,
           preset,
@@ -2971,7 +3010,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           observations: store.loadObservations(),
           customModelCatalog: customModels.models,
           customBenchmarkPriors: customModels.benchmarkPriors,
-          trajectories: trajectoryTracker.forecastPool(accounts, nowMs),
+          trajectories: trajectoryTracker.forecastPool(visibleAccounts, nowMs),
           providerHealthMultipliers: authBroker.getProviderHealthMultipliers(nowMs),
           quotaReservations,
         });
@@ -4001,14 +4040,15 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         const goalOverride =
           typeof body.goal === "string" && body.goal.trim() ? body.goal.trim() : undefined;
 
-        authBroker.reconcileClock(accounts, nowMs);
+        const visibleAccounts = activeAccountsView();
+        authBroker.reconcileClock(visibleAccounts, nowMs);
         const capsule = await buildHandoffCapsule({
           workspaceId,
           sessionId,
           transcriptText: body.transcriptText as string | undefined,
           fromTool,
           goalOverride,
-          pool: accounts,
+          pool: visibleAccounts,
           hiveStore,
           maxTrustTier,
           requireZeroDataRetention,
@@ -4071,7 +4111,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           store,
           mode,
           dryRun,
-          accounts,
+          accounts: activeAccountsView(),
           authBroker,
           quotaReservations,
           completer: consolidationCompleter,

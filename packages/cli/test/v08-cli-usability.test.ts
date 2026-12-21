@@ -587,6 +587,36 @@ describe("v0.8.0 CLI usability: pool lifecycle, quota updates, ask, connect, pin
     expect(
       authAfterClr?.accounts["sibling-guard"]?.quota?.windows.some((w) => w.kind === "weekly"),
     ).toBe(false);
+
+    // Clearing a window that exists ONLY in auth-state.json (absent from pool.json) still reports removed: true
+    const authOnly = store.loadAuthState();
+    if (!authOnly?.accounts["sibling-guard"]?.quota) throw new Error("expected auth-state quota");
+    authOnly.accounts["sibling-guard"].quota.windows.push({
+      kind: "monthly",
+      remainingFraction: 0.75,
+      windowDurationMs: 30 * 24 * 3_600_000,
+      resetsAt: new Date(Date.now() + 10 * 24 * 3_600_000).toISOString(),
+      capturedAt: new Date(t2).toISOString(),
+    });
+    store.saveAuthState(authOnly);
+
+    const authOnlyClr = await execCli([
+      "pool",
+      "quota",
+      "sibling-guard",
+      "--clear-window",
+      "monthly",
+      "--home",
+      home,
+      "--json",
+    ]);
+    expect(authOnlyClr.code).toBe(0);
+    expect(JSON.parse(authOnlyClr.out).removed).toBe(true);
+    expect(
+      store
+        .loadAuthState()
+        ?.accounts["sibling-guard"]?.quota?.windows.some((w) => w.kind === "monthly"),
+    ).toBe(false);
   });
 
   it("handles direct local ask failover when primary account fails and exits 1 on mid-stream SSE event: error", async () => {
@@ -690,5 +720,58 @@ describe("v0.8.0 CLI usability: pool lifecycle, quota updates, ask, connect, pin
     } finally {
       await gw.close();
     }
+  });
+
+  it("validates headrace serve --admin-token-file security checks (missing, 0644, identical to auth-token-file)", async () => {
+    const home = makeTempHome();
+    const authFile = path.join(home, "auth.token");
+    const adminBadPermFile = path.join(home, "admin-world.token");
+    const adminSameFile = path.join(home, "admin-same.token");
+    const syntheticToken = `synthetic-cli-token-${"9".repeat(44)}`;
+    fs.writeFileSync(authFile, `${syntheticToken}\n`, { mode: 0o600 });
+    fs.writeFileSync(adminBadPermFile, "synthetic-admin-token-1234567890\n", { mode: 0o644 });
+    fs.writeFileSync(adminSameFile, `${syntheticToken}\n`, { mode: 0o600 });
+
+    // Missing admin token file exits 1
+    const missingRes = await execCli([
+      "serve",
+      "--port",
+      "0",
+      "--home",
+      home,
+      "--admin-token-file",
+      path.join(home, "does-not-exist.token"),
+    ]);
+    expect(missingRes.code).toBe(1);
+
+    // Non-0600 admin token file exits 1 on POSIX
+    if (process.platform !== "win32") {
+      const badPermRes = await execCli([
+        "serve",
+        "--port",
+        "0",
+        "--home",
+        home,
+        "--admin-token-file",
+        adminBadPermFile,
+      ]);
+      expect(badPermRes.code).toBe(1);
+      expect(badPermRes.err).toMatch(/chmod 600/i);
+    }
+
+    // Identical authToken and adminToken fails closed at boot
+    const identicalRes = await execCli([
+      "serve",
+      "--port",
+      "0",
+      "--home",
+      home,
+      "--auth-token-file",
+      authFile,
+      "--admin-token-file",
+      adminSameFile,
+    ]);
+    expect(identicalRes.code).toBe(1);
+    expect(identicalRes.err).toMatch(/distinct/i);
   });
 });

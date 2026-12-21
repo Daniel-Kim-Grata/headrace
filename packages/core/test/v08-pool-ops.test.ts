@@ -279,6 +279,27 @@ describe("v0.8.0 core pool lifecycle ops, virtual model aliases, and client snip
     expect(afterRemoveWeekly.removed).toBe(true);
     expect(afterRemoveWeekly.snapshot.windows[0]?.capturedAt).toBe(new Date(T1).toISOString());
 
+    // Removing an absent window leaves original capturedAt and source unchanged
+    const cliRpcAcc: AccountRecord = {
+      ...untimestampedAcc,
+      quota: {
+        capturedAt: new Date(T1).toISOString(),
+        source: "cli_rpc",
+        windows: [
+          {
+            kind: "burst_5h",
+            remainingFraction: 0.7,
+            windowDurationMs: 5 * 3_600_000,
+            resetsAt: new Date(T1 + 5 * 3_600_000).toISOString(),
+          },
+        ],
+      },
+    };
+    const noopRemove = removeAccountQuotaWindow(cliRpcAcc, "monthly", T2);
+    expect(noopRemove.removed).toBe(false);
+    expect(noopRemove.snapshot.capturedAt).toBe(new Date(T1).toISOString());
+    expect(noopRemove.snapshot.source).toBe("cli_rpc");
+
     // QuotaTrajectoryTracker.clearWindow clears only the target window, preserving sibling trajectories
     const tracker = new QuotaTrajectoryTracker();
     tracker.recordSnapshot("acc-t", afterUpsertWeekly, T2);
@@ -382,12 +403,54 @@ describe("v0.8.0 core pool lifecycle ops, virtual model aliases, and client snip
     expect(freshAcc.cooldownUntil).toBeUndefined();
     expect(freshAcc.lastHealthMessage).toBe("Disabled by operator");
 
-    // clearQuotaWindowInStore permanently strips weekly window + trajectory while preserving burst_5h
-    await reloadedBroker.clearQuotaWindowInStore(store, acc.id, "weekly", NOW + 5_000);
+    // clearQuotaWindowInStore permanently strips weekly window + trajectory, returns boolean,
+    // and preserves prevCapturedAt on untimestamped sibling windows inside auth-state.json
+    const untimestampedT1 = new Date(NOW + 2_500).toISOString();
+    const rawBeforeClear = store.loadAuthState();
+    if (!rawBeforeClear?.accounts[acc.id]) throw new Error("expected persisted auth-state account");
+    rawBeforeClear.accounts[acc.id] = {
+      ...rawBeforeClear.accounts[acc.id],
+      quota: {
+        capturedAt: untimestampedT1,
+        source: "cli_rpc",
+        windows: [
+          {
+            kind: "burst_5h",
+            remainingFraction: 0.55,
+            windowDurationMs: 5 * 3_600_000,
+            resetsAt: new Date(NOW + 4 * 3_600_000).toISOString(),
+          },
+          {
+            kind: "weekly",
+            remainingFraction: 0.9,
+            windowDurationMs: 7 * 24 * 3_600_000,
+            resetsAt: new Date(NOW + 2 * 24 * 3_600_000).toISOString(),
+          },
+        ],
+      },
+    };
+    store.saveAuthState(rawBeforeClear);
+
+    const clearedFirst = await reloadedBroker.clearQuotaWindowInStore(
+      store,
+      acc.id,
+      "weekly",
+      NOW + 5_000,
+    );
+    expect(clearedFirst).toBe(true);
+    const clearedSecond = await reloadedBroker.clearQuotaWindowInStore(
+      store,
+      acc.id,
+      "weekly",
+      NOW + 5_100,
+    );
+    expect(clearedSecond).toBe(false);
     const afterClear = store.loadAuthState();
     const savedWins = afterClear?.accounts[acc.id]?.quota?.windows ?? [];
     expect(savedWins.some((w) => w.kind === "weekly")).toBe(false);
-    expect(savedWins.some((w) => w.kind === "burst_5h")).toBe(true);
+    const keptBurst = savedWins.find((w) => w.kind === "burst_5h");
+    expect(keptBurst).toBeDefined();
+    expect(keptBurst?.capturedAt).toBe(untimestampedT1);
     expect(afterClear?.trajectories?.[acc.id]?.weekly).toBeUndefined();
 
     // resetAccountHealth preserves disabled when requested
