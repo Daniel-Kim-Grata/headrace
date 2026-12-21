@@ -14,12 +14,10 @@ const DAY_MS = 24 * HOUR_MS;
 const MAX_DURATION_MS = 365 * DAY_MS;
 
 const SAFE_ACCOUNT_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
+const UNSAFE_ACCOUNT_IDS = new Set(["__proto__", "constructor", "prototype"]);
 const SAFE_ENV_VAR_REGEX = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
-const BLOCKED_API_KEY_ENV_PREFIXES = ["HEADRACE_"];
+const BLOCKED_API_KEY_ENV_PREFIXES = ["HEADRACE_", "AWS_"];
 const BLOCKED_API_KEY_ENV_NAMES = new Set([
-  "AWS_ACCESS_KEY_ID",
-  "AWS_SECRET_ACCESS_KEY",
-  "AWS_SESSION_TOKEN",
   "GITHUB_TOKEN",
   "GH_TOKEN",
   "NPM_TOKEN",
@@ -107,9 +105,15 @@ export interface ParsedVirtualModel {
  */
 export function assertSafeAccountId(raw: string): string {
   const trimmed = typeof raw === "string" ? raw.trim() : "";
-  if (!trimmed || trimmed === "." || trimmed === ".." || !SAFE_ACCOUNT_ID_REGEX.test(trimmed)) {
+  if (
+    !trimmed ||
+    trimmed === "." ||
+    trimmed === ".." ||
+    UNSAFE_ACCOUNT_IDS.has(trimmed) ||
+    !SAFE_ACCOUNT_ID_REGEX.test(trimmed)
+  ) {
     throw new Error(
-      "Account ID must start with an alphanumeric character and be 1-80 chars matching [a-zA-Z0-9._-].",
+      "Account ID must start with an alphanumeric character, be 1-80 chars matching [a-zA-Z0-9._-], and not be a reserved prototype key.",
     );
   }
   return trimmed;
@@ -275,6 +279,21 @@ export function upsertAccountQuotaWindow(
     throw new Error("Provide either 'resetsIn' or 'resetsAt', not both.");
   }
 
+  let explicitWindowDurationMs: number | undefined;
+  if (input.windowDurationMs !== undefined) {
+    if (
+      typeof input.windowDurationMs !== "number" ||
+      !Number.isFinite(input.windowDurationMs) ||
+      input.windowDurationMs < MINUTE_MS ||
+      input.windowDurationMs > MAX_DURATION_MS
+    ) {
+      throw new Error(
+        `Quota 'windowDurationMs' must be a finite number between ${MINUTE_MS} (1m) and ${MAX_DURATION_MS} (365d).`,
+      );
+    }
+    explicitWindowDurationMs = Math.round(input.windowDurationMs);
+  }
+
   let resetsAtIso: string;
   if (input.resetsIn !== undefined) {
     const deltaMs = parseDurationToMs(input.resetsIn);
@@ -300,39 +319,33 @@ export function upsertAccountQuotaWindow(
     if (Number.isFinite(existingMs) && existingMs > nowMs) {
       resetsAtIso = new Date(existingMs).toISOString();
     } else {
-      const defaultDuration = getQuotaWindowDurationMs({
-        kind: input.kind,
-        remainingFraction,
-        windowDurationMs: input.windowDurationMs ?? 0,
-        resetsAt: new Date(nowMs).toISOString(),
-      });
+      const defaultDuration =
+        explicitWindowDurationMs ??
+        getQuotaWindowDurationMs({
+          kind: input.kind,
+          remainingFraction,
+          windowDurationMs: 0,
+          resetsAt: new Date(nowMs).toISOString(),
+        });
       resetsAtIso = new Date(nowMs + defaultDuration).toISOString();
     }
   }
 
-  let windowDurationMs: number;
-  if (input.windowDurationMs !== undefined) {
-    if (
-      typeof input.windowDurationMs !== "number" ||
-      !Number.isFinite(input.windowDurationMs) ||
-      input.windowDurationMs < MINUTE_MS ||
-      input.windowDurationMs > MAX_DURATION_MS
-    ) {
-      throw new Error(
-        `Quota 'windowDurationMs' must be a finite number between ${MINUTE_MS} (1m) and ${MAX_DURATION_MS} (365d).`,
-      );
-    }
-    windowDurationMs = Math.round(input.windowDurationMs);
-  } else {
-    windowDurationMs = getQuotaWindowDurationMs({
+  const windowDurationMs =
+    explicitWindowDurationMs ??
+    getQuotaWindowDurationMs({
       kind: input.kind,
       remainingFraction,
       windowDurationMs: 0,
       resetsAt: resetsAtIso,
     });
-  }
 
   const capturedAt = new Date(nowMs).toISOString();
+  const prevCapturedAt =
+    typeof account.quota.capturedAt === "string" &&
+    Number.isFinite(Date.parse(account.quota.capturedAt))
+      ? account.quota.capturedAt
+      : undefined;
   const nextWindow: QuotaWindow = {
     kind: input.kind,
     remainingFraction,
@@ -351,7 +364,14 @@ export function upsertAccountQuotaWindow(
       : {}),
   };
 
-  const kept = account.quota.windows.filter((w) => w.kind !== input.kind).map((w) => ({ ...w }));
+  // Preserve original per-window capturedAt on untouched sibling windows so bumping
+  // the enclosing snapshot capturedAt never forward-dates stale siblings.
+  const kept = account.quota.windows
+    .filter((w) => w.kind !== input.kind)
+    .map((w) => ({
+      ...w,
+      ...(!w.capturedAt && prevCapturedAt ? { capturedAt: prevCapturedAt } : {}),
+    }));
   kept.push(nextWindow);
 
   return {
@@ -375,7 +395,17 @@ export function removeAccountQuotaWindow(
     );
   }
   const before = account.quota.windows.length;
-  const kept = account.quota.windows.filter((w) => w.kind !== kind).map((w) => ({ ...w }));
+  const prevCapturedAt =
+    typeof account.quota.capturedAt === "string" &&
+    Number.isFinite(Date.parse(account.quota.capturedAt))
+      ? account.quota.capturedAt
+      : undefined;
+  const kept = account.quota.windows
+    .filter((w) => w.kind !== kind)
+    .map((w) => ({
+      ...w,
+      ...(!w.capturedAt && prevCapturedAt ? { capturedAt: prevCapturedAt } : {}),
+    }));
   return {
     snapshot: {
       capturedAt: new Date(nowMs).toISOString(),

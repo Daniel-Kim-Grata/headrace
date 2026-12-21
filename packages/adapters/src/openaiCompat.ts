@@ -216,9 +216,10 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       }
     }
 
+    let safeEnvVar: string | undefined;
     if (account.apiKeyEnvVar !== undefined) {
       try {
-        assertSafeApiKeyEnvVarName(account.apiKeyEnvVar);
+        safeEnvVar = assertSafeApiKeyEnvVarName(account.apiKeyEnvVar);
       } catch (err) {
         return {
           ok: false,
@@ -236,7 +237,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       }
     }
 
-    const rawEnvKey = account.apiKeyEnvVar ? process.env[account.apiKeyEnvVar] : undefined;
+    const rawEnvKey = safeEnvVar ? process.env[safeEnvVar] : undefined;
     if (account.billingKind !== "local_free" && !rawEnvKey) {
       return {
         ok: false,
@@ -246,7 +247,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
             accountId: account.id,
             provider: account.provider,
             httpStatus: 401,
-            message: `Missing environment variable '${account.apiKeyEnvVar ?? "API_KEY"}'.`,
+            message: `Missing environment variable '${safeEnvVar ?? "API_KEY"}'.`,
           },
         },
       };

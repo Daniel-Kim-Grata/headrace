@@ -49,6 +49,9 @@ describe("v0.8.0 core pool lifecycle ops, virtual model aliases, and client snip
       "-leading",
       "has space",
       "a".repeat(81),
+      "__proto__",
+      "constructor",
+      "prototype",
     ]) {
       expect(() => assertSafeAccountId(bad)).toThrow();
     }
@@ -121,6 +124,10 @@ describe("v0.8.0 core pool lifecycle ops, virtual model aliases, and client snip
       "HEADRACE_ADMIN_TOKEN",
       "AWS_SECRET_ACCESS_KEY",
       "AWS_SESSION_TOKEN",
+      "AWS_SECURITY_TOKEN",
+      "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+      "AWS_BEARER_TOKEN_BEDROCK",
+      "AWS_WEB_IDENTITY_TOKEN_FILE",
       "GITHUB_TOKEN",
       "GH_TOKEN",
       "NPM_TOKEN",
@@ -221,6 +228,64 @@ describe("v0.8.0 core pool lifecycle ops, virtual model aliases, and client snip
         NOW,
       ),
     ).toThrow();
+    // Oversized windowDurationMs with omitted resetsIn/resetsAt must throw bounds validation error, not RangeError
+    const emptyWinAcc: AccountRecord = {
+      ...acc,
+      quota: { capturedAt: new Date(NOW).toISOString(), source: "manual", windows: [] },
+    };
+    expect(() =>
+      upsertAccountQuotaWindow(
+        emptyWinAcc,
+        { kind: "weekly", remainingPercent: 50, windowDurationMs: 1e16 },
+        NOW,
+      ),
+    ).toThrow(/windowDurationMs.*between/);
+
+    // Updating or clearing one window must preserve prevCapturedAt on untouched untimestamped sibling windows
+    const T1 = NOW - 3_600_000;
+    const T2 = NOW;
+    const untimestampedAcc: AccountRecord = {
+      ...acc,
+      quota: {
+        capturedAt: new Date(T1).toISOString(),
+        source: "manual",
+        windows: [
+          {
+            kind: "burst_5h",
+            remainingFraction: 1,
+            windowDurationMs: 5 * 3_600_000,
+            resetsAt: new Date(T1 + 5 * 3_600_000).toISOString(),
+          },
+          {
+            kind: "weekly",
+            remainingFraction: 1,
+            windowDurationMs: 7 * 24 * 3_600_000,
+            resetsAt: new Date(T1 + 7 * 24 * 3_600_000).toISOString(),
+          },
+        ],
+      },
+    };
+    const afterUpsertWeekly = upsertAccountQuotaWindow(
+      untimestampedAcc,
+      { kind: "weekly", remainingPercent: 60, resetsIn: "3d" },
+      T2,
+    );
+    const keptBurstAfterUpsert = afterUpsertWeekly.windows.find((w) => w.kind === "burst_5h");
+    const updatedWeekly = afterUpsertWeekly.windows.find((w) => w.kind === "weekly");
+    expect(keptBurstAfterUpsert?.capturedAt).toBe(new Date(T1).toISOString());
+    expect(updatedWeekly?.capturedAt).toBe(new Date(T2).toISOString());
+
+    const afterRemoveWeekly = removeAccountQuotaWindow(untimestampedAcc, "weekly", T2);
+    expect(afterRemoveWeekly.removed).toBe(true);
+    expect(afterRemoveWeekly.snapshot.windows[0]?.capturedAt).toBe(new Date(T1).toISOString());
+
+    // QuotaTrajectoryTracker.clearWindow clears only the target window, preserving sibling trajectories
+    const tracker = new QuotaTrajectoryTracker();
+    tracker.recordSnapshot("acc-t", afterUpsertWeekly, T2);
+    tracker.clearWindow("acc-t", "weekly");
+    const hist = tracker.exportHistory();
+    expect(hist["acc-t"]?.weekly).toBeUndefined();
+    expect(hist["acc-t"]?.burst_5h?.length).toBe(1);
 
     const removed = removeAccountQuotaWindow(acc, "weekly", NOW);
     expect(removed.removed).toBe(true);

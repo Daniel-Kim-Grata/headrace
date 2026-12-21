@@ -501,9 +501,12 @@ export function renderDashboardHtml(): string {
       let gatewayAdminToken = "";
       let authRequiredMode = false;
       let poolAdminMode = "open_loopback";
+      let sessionSeq = 0;
       let poolLoadSeq = 0;
       let routeSeq = 0;
       let composeSeq = 0;
+      let chatSeq = 0;
+      let activeChatAbort = null;
       let hiveQuerySeq = 0;
       let hiveCoordSeq = 0;
       const STATIC_VIRTUAL_MODELS = [
@@ -636,11 +639,17 @@ export function renderDashboardHtml(): string {
         gatewayAdminToken = "";
         authRequiredMode = true;
         poolAdminMode = "cli_only";
+        sessionSeq += 1;
         poolLoadSeq += 1;
         routeSeq += 1;
         composeSeq += 1;
+        chatSeq += 1;
         hiveQuerySeq += 1;
         hiveCoordSeq += 1;
+        if (activeChatAbort) {
+          try { activeChatAbort.abort(); } catch {}
+          activeChatAbort = null;
+        }
         renderConnectSnippet();
         updatePoolAdminControls();
         const exportLink = document.getElementById("export-csv-link");
@@ -654,6 +663,10 @@ export function renderDashboardHtml(): string {
       }
 
       function clearDashboardDataViews() {
+        const authInput = document.getElementById("auth-token-input");
+        if (authInput) authInput.value = "";
+        const adminInput = document.getElementById("admin-token-input");
+        if (adminInput) adminInput.value = "";
         document.getElementById("kpis").replaceChildren();
         document.getElementById("pool-list").replaceChildren();
         const headroomStrip = document.getElementById("host-headroom-strip");
@@ -772,7 +785,10 @@ export function renderDashboardHtml(): string {
           fetchJsonSafe("/api/runs"),
         ]);
         if (reqSeq !== poolLoadSeq) return false;
-        if (poolRes.status === 401) {
+        const any401 = [poolRes, savingsRes, reservationsRes, auditRes, headroomRes, seriesRes, modelsRes, runsRes].some(
+          (r) => r.status === 401
+        );
+        if (any401) {
           handleAuthExpired(
             hadTokenAtStart
               ? "Invalid gateway Bearer token (HTTP 401). Enter a valid token from vault/gateway.token."
@@ -1070,6 +1086,7 @@ export function renderDashboardHtml(): string {
       }
 
       async function addPoolAccount() {
+        const reqSession = sessionSeq;
         const btn = document.getElementById("add-acc-btn");
         const id = document.getElementById("add-acc-id").value.trim();
         const provider = document.getElementById("add-acc-provider").value;
@@ -1096,6 +1113,7 @@ export function renderDashboardHtml(): string {
             },
             true
           );
+          if (reqSession !== sessionSeq) return;
           if (res.status === 401) {
             handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
             return;
@@ -1115,6 +1133,7 @@ export function renderDashboardHtml(): string {
       }
 
       async function patchAccount(accountId, body, triggerBtn) {
+        const reqSession = sessionSeq;
         if (triggerBtn) triggerBtn.disabled = true;
         try {
           const res = await fetchJsonSafe(
@@ -1126,6 +1145,7 @@ export function renderDashboardHtml(): string {
             },
             true
           );
+          if (reqSession !== sessionSeq) return;
           if (res.status === 401) {
             handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
             return;
@@ -1142,6 +1162,7 @@ export function renderDashboardHtml(): string {
       }
 
       async function deleteAccount(accountId, triggerBtn) {
+        const reqSession = sessionSeq;
         if (triggerBtn) triggerBtn.disabled = true;
         try {
           const res = await fetchJsonSafe(
@@ -1149,6 +1170,7 @@ export function renderDashboardHtml(): string {
             { method: "DELETE" },
             true
           );
+          if (reqSession !== sessionSeq) return;
           if (res.status === 401) {
             handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
             return;
@@ -1176,6 +1198,16 @@ export function renderDashboardHtml(): string {
           outEl.textContent = "Enter a prompt first.";
           return;
         }
+        if (activeChatAbort) {
+          try { activeChatAbort.abort(); } catch {}
+          activeChatAbort = null;
+        }
+        const controller = new AbortController();
+        activeChatAbort = controller;
+        const reqChatSeq = ++chatSeq;
+        const reqSession = sessionSeq;
+        const isStillCurrent = () => reqChatSeq === chatSeq && reqSession === sessionSeq;
+
         btn.disabled = true;
         btn.textContent = "Routing...";
         provEl.replaceChildren();
@@ -1186,12 +1218,18 @@ export function renderDashboardHtml(): string {
           const res = await fetch("/v1/chat/completions", {
             method: "POST",
             headers,
+            signal: controller.signal,
             body: JSON.stringify({
               model,
               stream,
               messages: [{ role: "user", content: prompt }],
             }),
           });
+          if (!isStillCurrent()) return;
+          if (res.status === 401) {
+            handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
+            return;
+          }
           const acc = res.headers.get("x-headrace-account");
           const mod = res.headers.get("x-headrace-model");
           const pre = res.headers.get("x-headrace-preset");
@@ -1205,18 +1243,16 @@ export function renderDashboardHtml(): string {
           if (scr) provEl.append(el("span", "badge family", "score: " + scr));
           if (urg) provEl.append(el("span", "badge critical", "spillover: " + urg));
 
-          if (res.status === 401) {
-            handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
-            return;
-          }
           if (!res.ok) {
             const errBody = await res.json().catch(() => null);
+            if (!isStillCurrent()) return;
             outEl.textContent = extractApiError(errBody, res.status);
             return;
           }
 
           if (!stream) {
             const data = await res.json();
+            if (!isStillCurrent()) return;
             const text = data && data.choices && data.choices[0] && data.choices[0].message ? data.choices[0].message.content : "";
             outEl.textContent = text || "(empty response)";
           } else {
@@ -1230,6 +1266,7 @@ export function renderDashboardHtml(): string {
               let currentEvent = "";
               let streamErrorMsg = "";
               const processSseLine = (rawLine) => {
+                if (!isStillCurrent()) return;
                 const line = rawLine.trim();
                 if (!line) {
                   currentEvent = "";
@@ -1242,45 +1279,67 @@ export function renderDashboardHtml(): string {
                 if (!line.startsWith("data:")) return;
                 const payload = line.slice(5).trim();
                 if (!payload || payload === "[DONE]") return;
+                let chunk;
                 try {
-                  const chunk = JSON.parse(payload);
-                  if (currentEvent === "error" || (chunk && (chunk.type === "error" || chunk.error))) {
-                    const errDetail =
-                      chunk && chunk.error
-                        ? typeof chunk.error === "string"
-                          ? chunk.error
-                          : chunk.error.message || JSON.stringify(chunk.error)
-                        : payload;
-                    streamErrorMsg = String(errDetail || "Stream interrupted.");
+                  chunk = JSON.parse(payload);
+                } catch {
+                  if (currentEvent === "error") {
+                    streamErrorMsg = payload;
                     outEl.textContent = (text ? text + "\\n\\n" : "") + "[Stream error] " + streamErrorMsg;
-                    return;
                   }
-                  const delta = chunk && chunk.choices && chunk.choices[0] && chunk.choices[0].delta ? chunk.choices[0].delta.content : "";
-                  if (typeof delta === "string" && delta) {
-                    text += delta;
-                    outEl.textContent = text;
-                  }
-                } catch {}
+                  return;
+                }
+                if (currentEvent === "error" || (chunk && (chunk.type === "error" || chunk.error))) {
+                  const errDetail =
+                    chunk && chunk.error
+                      ? typeof chunk.error === "string"
+                        ? chunk.error
+                        : chunk.error.message || JSON.stringify(chunk.error)
+                      : payload;
+                  streamErrorMsg = String(errDetail || "Stream interrupted.");
+                  outEl.textContent = (text ? text + "\\n\\n" : "") + "[Stream error] " + streamErrorMsg;
+                  return;
+                }
+                const delta = chunk && chunk.choices && chunk.choices[0] && chunk.choices[0].delta ? chunk.choices[0].delta.content : "";
+                if (typeof delta === "string" && delta) {
+                  text += delta;
+                  outEl.textContent = text;
+                }
               };
-              while (true) {
-                const { value, done } = await reader.read();
-                if (done) break;
-                buf += decoder.decode(value, { stream: true });
-                const lines = buf.split("\\n");
-                buf = lines.pop() || "";
-                for (const rawLine of lines) processSseLine(rawLine);
+              try {
+                while (true) {
+                  const { value, done } = await reader.read();
+                  if (done || !isStillCurrent()) break;
+                  buf += decoder.decode(value, { stream: true });
+                  const lines = buf.split("\\n");
+                  buf = lines.pop() || "";
+                  for (const rawLine of lines) processSseLine(rawLine);
+                }
+                if (isStillCurrent()) {
+                  buf += decoder.decode();
+                  if (buf.trim()) processSseLine(buf);
+                  if (!text && !streamErrorMsg) outEl.textContent = "(stream completed with empty text)";
+                }
+              } finally {
+                try { await reader.cancel(); } catch {}
               }
-              buf += decoder.decode();
-              if (buf.trim()) processSseLine(buf);
-              if (!text && !streamErrorMsg) outEl.textContent = "(stream completed with empty text)";
             }
           }
-          await loadPool();
+          if (isStillCurrent()) {
+            await loadPool();
+          }
         } catch (err) {
+          if (!isStillCurrent()) return;
+          if (err && err.name === "AbortError") return;
           outEl.textContent = "Chat request failed: " + (err && err.message ? err.message : String(err));
         } finally {
-          btn.disabled = false;
-          btn.textContent = "Send Routed Prompt";
+          if (activeChatAbort === controller) {
+            activeChatAbort = null;
+          }
+          if (reqChatSeq === chatSeq) {
+            btn.disabled = false;
+            btn.textContent = "Send Routed Prompt";
+          }
         }
       }
 
@@ -1496,6 +1555,7 @@ export function renderDashboardHtml(): string {
       }
 
       async function promoteHiveRecord(workspaceId, recordId, toMemory, maxTrustTier) {
+        const reqSession = sessionSeq;
         const payload = { workspaceId, recordId, maxTrustTier: maxTrustTier || "private" };
         if (toMemory) payload.targetScope = "memory";
         const res = await fetchJsonSafe("/v1/hive/blackboard/promote", {
@@ -1503,6 +1563,11 @@ export function renderDashboardHtml(): string {
           headers: { "content-type": "application/json" },
           body: JSON.stringify(payload),
         });
+        if (reqSession !== sessionSeq) return;
+        if (res.status === 401) {
+          handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
+          return;
+        }
         if (!res.ok) {
           showHiveAction("Promote error: " + res.error);
           return;
@@ -1513,11 +1578,17 @@ export function renderDashboardHtml(): string {
       }
 
       async function rejectHiveRecord(workspaceId, recordId, maxTrustTier) {
+        const reqSession = sessionSeq;
         const res = await fetchJsonSafe("/v1/hive/blackboard/reject", {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ workspaceId, recordId, maxTrustTier: maxTrustTier || "private", reason: "Rejected via dashboard" }),
         });
+        if (reqSession !== sessionSeq) return;
+        if (res.status === 401) {
+          handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
+          return;
+        }
         if (!res.ok) {
           showHiveAction("Reject error: " + res.error);
           return;
@@ -1528,6 +1599,7 @@ export function renderDashboardHtml(): string {
       }
 
       async function postHiveRecord() {
+        const reqSession = sessionSeq;
         const workspaceId = currentHiveWorkspace();
         const kind = document.getElementById("hive-post-kind").value;
         const trustTier = document.getElementById("hive-post-trust").value;
@@ -1546,6 +1618,11 @@ export function renderDashboardHtml(): string {
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ workspaceId, kind, trustTier, title, summary, relatedFiles }),
         });
+        if (reqSession !== sessionSeq) return;
+        if (res.status === 401) {
+          handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
+          return;
+        }
         if (!res.ok) {
           showHiveAction("Post error: " + res.error);
           return;
@@ -1564,12 +1641,18 @@ export function renderDashboardHtml(): string {
       }
 
       async function runHiveConsolidate() {
+        const reqSession = sessionSeq;
         const workspaceId = currentHiveWorkspace();
         const res = await fetchJsonSafe("/v1/hive/consolidate", {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ workspaceId, mode: "auto" }),
         });
+        if (reqSession !== sessionSeq) return;
+        if (res.status === 401) {
+          handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
+          return;
+        }
         if (!res.ok) {
           showHiveAction("Consolidate error: " + res.error);
           return;
@@ -1589,6 +1672,7 @@ export function renderDashboardHtml(): string {
       }
 
       async function runHiveHandoff() {
+        const reqSession = sessionSeq;
         const workspaceId = currentHiveWorkspace();
         const goal = document.getElementById("hive-query").value.trim() || undefined;
         const maxTrustTier = document.getElementById("hive-trust").value;
@@ -1597,6 +1681,11 @@ export function renderDashboardHtml(): string {
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ workspaceId, goal, maxTrustTier }),
         });
+        if (reqSession !== sessionSeq) return;
+        if (res.status === 401) {
+          handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
+          return;
+        }
         if (!res.ok) {
           showHiveAction("Handoff error: " + res.error);
           return;
@@ -1606,6 +1695,7 @@ export function renderDashboardHtml(): string {
 
       async function loadHiveCoordination(workspaceId, maxTrustTier, includeQuarantined) {
         const reqSeq = ++hiveCoordSeq;
+        const reqSession = sessionSeq;
         const panel = document.getElementById("hive-coord-panel");
         let sinceSeq = 0;
         let latestSeq = 0;
@@ -1621,7 +1711,11 @@ export function renderDashboardHtml(): string {
             limit: "100",
           });
           const res = await fetchJsonSafe("/v1/hive/signals?" + qs.toString());
-          if (reqSeq !== hiveCoordSeq) return;
+          if (reqSeq !== hiveCoordSeq || reqSession !== sessionSeq) return;
+          if (res.status === 401) {
+            handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
+            return;
+          }
           if (!res.ok) {
             if (page === 0) panel.replaceChildren();
             return;
@@ -1635,6 +1729,7 @@ export function renderDashboardHtml(): string {
           if (pageSignals.length < 100 || nextCursor >= latestSeq) break;
           sinceSeq = nextCursor;
         }
+        if (reqSeq !== hiveCoordSeq || reqSession !== sessionSeq) return;
         panel.replaceChildren();
         if (leases.length === 0 && signals.length === 0) return;
 
@@ -1673,11 +1768,17 @@ export function renderDashboardHtml(): string {
       }
 
       async function releaseHiveLease(workspaceId, leaseId) {
+        const reqSession = sessionSeq;
         const res = await fetchJsonSafe("/v1/hive/leases/release", {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ workspaceId, leaseId, force: true }),
         });
+        if (reqSession !== sessionSeq) return;
+        if (res.status === 401) {
+          handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
+          return;
+        }
         if (!res.ok) {
           showHiveAction("Release lease error: " + res.error);
           return;
@@ -1687,6 +1788,7 @@ export function renderDashboardHtml(): string {
       }
 
       async function runPoolProbe() {
+        const reqSession = sessionSeq;
         const btn = document.getElementById("probe-pool-btn");
         btn.disabled = true;
         btn.textContent = "Probing...";
@@ -1697,6 +1799,7 @@ export function renderDashboardHtml(): string {
         });
         btn.disabled = false;
         btn.textContent = "Probe Auth & Quota";
+        if (reqSession !== sessionSeq) return;
         if (res.status === 401) {
           handleAuthExpired("Pool probe failed (HTTP 401). Unlock the gateway again.");
           return;
@@ -1710,10 +1813,12 @@ export function renderDashboardHtml(): string {
 
       async function downloadSavingsCsv(ev) {
         ev.preventDefault();
+        const reqSession = sessionSeq;
         try {
           const res = await fetch("/api/savings/export?format=csv", {
             headers: authHeaders({ accept: "text/csv, application/json" }),
           });
+          if (reqSession !== sessionSeq) return;
           if (res.status === 401) {
             handleAuthExpired("Savings CSV export failed (HTTP 401). Unlock the gateway again.");
             return;
@@ -1730,6 +1835,7 @@ export function renderDashboardHtml(): string {
             return;
           }
           const blob = await res.blob();
+          if (reqSession !== sessionSeq) return;
           const blobUrl = URL.createObjectURL(blob);
           const a = document.createElement("a");
           a.href = blobUrl;
@@ -1739,6 +1845,7 @@ export function renderDashboardHtml(): string {
           a.remove();
           setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
         } catch (err) {
+          if (reqSession !== sessionSeq) return;
           showAuthBanner("Savings CSV export error: " + (err && err.message ? err.message : String(err)), authRequiredMode && !gatewayAuthToken);
         }
       }
@@ -1778,6 +1885,8 @@ export function renderDashboardHtml(): string {
 
       function clearAdminToken() {
         gatewayAdminToken = "";
+        const adminInput = document.getElementById("admin-token-input");
+        if (adminInput) adminInput.value = "";
         updatePoolAdminControls();
         void loadPool();
       }
@@ -1785,11 +1894,17 @@ export function renderDashboardHtml(): string {
       function lockDashboard() {
         gatewayAuthToken = "";
         gatewayAdminToken = "";
+        sessionSeq += 1;
         poolLoadSeq += 1;
         routeSeq += 1;
         composeSeq += 1;
+        chatSeq += 1;
         hiveQuerySeq += 1;
         hiveCoordSeq += 1;
+        if (activeChatAbort) {
+          try { activeChatAbort.abort(); } catch {}
+          activeChatAbort = null;
+        }
         poolAdminMode = "cli_only";
         updatePoolAdminControls();
         const exportLink = document.getElementById("export-csv-link");
@@ -1798,6 +1913,12 @@ export function renderDashboardHtml(): string {
         clearDashboardDataViews();
         showAuthBanner("Dashboard locked. Paste your Bearer token to unlock again.", true);
       }
+
+      document.getElementById("add-acc-provider").addEventListener("change", (ev) => {
+        const p = ev.target.value;
+        const adapterSel = document.getElementById("add-acc-adapter");
+        adapterSel.value = p === "anthropic" ? "claude_cli" : p === "google" ? "gemini_cli" : p === "openai" ? "codex_cli" : "mock";
+      });
 
       document.getElementById("auth-unlock-btn").addEventListener("click", () => { void unlockWithToken(); });
       document.getElementById("auth-token-input").addEventListener("keydown", (ev) => {

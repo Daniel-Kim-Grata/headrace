@@ -291,6 +291,15 @@ export class QuotaTrajectoryTracker {
     this.history.delete(accountId);
   }
 
+  clearWindow(accountId: string, kind: QuotaWindowKind): void {
+    const byWindow = this.history.get(accountId);
+    if (!byWindow) return;
+    byWindow.delete(kind);
+    if (byWindow.size === 0) {
+      this.history.delete(accountId);
+    }
+  }
+
   forecastAccount(account: AccountRecord, nowMs = Date.now()): AccountTrajectoryForecast {
     const byWindow = this.history.get(account.id);
     const snapshotCapturedMs = Date.parse(account.quota.capturedAt);

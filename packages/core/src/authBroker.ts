@@ -1649,9 +1649,10 @@ export class AuthBroker {
     accountId: string,
     kind: QuotaWindowKind,
     nowMs = Date.now(),
-  ): Promise<void> {
-    if (!accountId) return;
+  ): Promise<boolean> {
+    if (!accountId) return false;
     store.initDirs();
+    let changed = false;
     await withVaultLock(
       store.locksDir,
       "auth-state",
@@ -1659,13 +1660,22 @@ export class AuthBroker {
         const existing = store.loadAuthState();
         if (!existing) return;
 
-        let changed = false;
         const nextAccounts: Record<string, PersistedAccountAuthState> = Object.create(null);
         for (const key of Object.keys(existing.accounts ?? {})) {
           const entry = existing.accounts[key];
           if (!entry) continue;
           if (key === accountId && entry.quota && Array.isArray(entry.quota.windows)) {
-            const keptWindows = entry.quota.windows.filter((w) => w && w.kind !== kind);
+            const prevCapturedAt =
+              typeof entry.quota.capturedAt === "string" &&
+              Number.isFinite(Date.parse(entry.quota.capturedAt))
+                ? entry.quota.capturedAt
+                : undefined;
+            const keptWindows = entry.quota.windows
+              .filter((w) => w && w.kind !== kind)
+              .map((w) => ({
+                ...w,
+                ...(!w.capturedAt && prevCapturedAt ? { capturedAt: prevCapturedAt } : {}),
+              }));
             if (keptWindows.length !== entry.quota.windows.length) {
               changed = true;
             }
@@ -1720,6 +1730,7 @@ export class AuthBroker {
       },
       { timeoutMs: 5_000 },
     );
+    return changed;
   }
 
   /**

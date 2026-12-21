@@ -696,11 +696,11 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
     }
 
     if (sub === "add") {
-      const id = typeof flags.id === "string" ? flags.id.trim() : "";
-      if (!id || id === "." || id === ".." || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/.test(id)) {
-        io.stderr(
-          "Flag '--id' is required and must start with an alphanumeric char and be 1-80 chars matching [a-zA-Z0-9._-].",
-        );
+      let id: string;
+      try {
+        id = assertSafeAccountId(typeof flags.id === "string" ? flags.id : "");
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : "Flag '--id' is required.");
         return 1;
       }
       const providerRes = validateEnumFlag(flags.provider, VALID_PROVIDERS, "provider", "openai");
@@ -752,7 +752,8 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           return 1;
         }
         try {
-          validatedBaseUrl = validateUpstreamBaseUrl(rawBaseUrl).toString().replace(/\/+$/, "");
+          const parsedUrl = validateUpstreamBaseUrl(rawBaseUrl);
+          validatedBaseUrl = `${parsedUrl.origin}${parsedUrl.pathname.replace(/\/+$/, "")}`;
         } catch (err) {
           io.stderr(err instanceof Error ? err.message : "Invalid '--base-url'.");
           return 1;
@@ -859,22 +860,27 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
 
       store.initDirs();
       let totalAccounts = 0;
-      await withVaultLock(
-        store.locksDir,
-        "pool-state",
-        async () => {
-          const pool = store.loadPool().filter((a) => a.id !== id);
-          pool.push(record);
-          totalAccounts = pool.length;
-          store.savePool(pool);
-        },
-        { timeoutMs: 5_000 },
-      );
-      await new AuthBroker({ lockDir: store.locksDir }).resetAccountsInStore(
-        store,
-        [record.id],
-        Date.now(),
-      );
+      try {
+        await withVaultLock(
+          store.locksDir,
+          "pool-state",
+          async () => {
+            const pool = store.loadPool().filter((a) => a.id !== id);
+            pool.push(record);
+            totalAccounts = pool.length;
+            store.savePool(pool);
+          },
+          { timeoutMs: 5_000 },
+        );
+        await new AuthBroker({ lockDir: store.locksDir }).resetAccountsInStore(
+          store,
+          [record.id],
+          Date.now(),
+        );
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
 
       if (asJson) {
         io.stdout(JSON.stringify({ added: record, totalAccounts }, null, 2));
@@ -898,29 +904,34 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       store.initDirs();
       let removed = false;
       let remaining = 0;
-      await withVaultLock(
-        store.locksDir,
-        "pool-state",
-        async () => {
-          const pool = store.loadPool();
-          const next = pool.filter((a) => a.id !== accountId);
-          removed = next.length < pool.length;
-          remaining = next.length;
-          if (removed) {
-            store.savePool(next);
-          }
-        },
-        { timeoutMs: 5_000 },
-      );
-      if (!removed) {
-        io.stderr(`Account '${accountId}' not found in ${store.poolPath}.`);
+      try {
+        await withVaultLock(
+          store.locksDir,
+          "pool-state",
+          async () => {
+            const pool = store.loadPool();
+            const next = pool.filter((a) => a.id !== accountId);
+            removed = next.length < pool.length;
+            remaining = next.length;
+            if (removed) {
+              store.savePool(next);
+            }
+          },
+          { timeoutMs: 5_000 },
+        );
+        if (!removed) {
+          io.stderr(`Account '${accountId}' not found in ${store.poolPath}.`);
+          return 1;
+        }
+        await new AuthBroker({ lockDir: store.locksDir }).resetAccountsInStore(
+          store,
+          [accountId],
+          Date.now(),
+        );
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
         return 1;
       }
-      await new AuthBroker({ lockDir: store.locksDir }).resetAccountsInStore(
-        store,
-        [accountId],
-        Date.now(),
-      );
       if (asJson) {
         io.stdout(JSON.stringify({ removed: accountId, remainingAccounts: remaining }, null, 2));
       } else {
@@ -943,67 +954,72 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       store.initDirs();
       let updatedAccount: AccountRecord | undefined;
       let updatedPool: AccountRecord[] = [];
-      await withVaultLock(
-        store.locksDir,
-        "pool-state",
-        async () => {
-          const pool = store.loadPool();
-          const target = pool.find((a) => a.id === accountId);
-          if (!target) return;
-          if (sub === "disable") {
-            target.health = "disabled";
-            target.cooldownUntil = undefined;
-            target.lastHealthMessage = "Disabled by operator";
-          } else if (sub === "enable") {
-            target.health = "healthy";
-            target.cooldownUntil = undefined;
-            target.lastHealthMessage = undefined;
-            target.unsupportedModels = undefined;
-            target.reliabilityScore = Math.max(target.reliabilityScore, 0.95);
-          } else if (sub === "reset-health") {
-            if (target.health !== "disabled") {
+      try {
+        await withVaultLock(
+          store.locksDir,
+          "pool-state",
+          async () => {
+            const pool = store.loadPool();
+            const target = pool.find((a) => a.id === accountId);
+            if (!target) return;
+            if (sub === "disable") {
+              target.health = "disabled";
+              target.cooldownUntil = undefined;
+              target.lastHealthMessage = "Disabled by operator";
+            } else if (sub === "enable") {
               target.health = "healthy";
+              target.cooldownUntil = undefined;
+              target.lastHealthMessage = undefined;
+              target.unsupportedModels = undefined;
+              target.reliabilityScore = Math.max(target.reliabilityScore, 0.95);
+            } else if (sub === "reset-health") {
+              if (target.health !== "disabled") {
+                target.health = "healthy";
+              }
+              target.cooldownUntil = undefined;
+              target.lastHealthMessage = undefined;
+              target.unsupportedModels = undefined;
+              target.reliabilityScore = Math.max(target.reliabilityScore, 0.95);
             }
-            target.cooldownUntil = undefined;
-            target.lastHealthMessage = undefined;
-            target.unsupportedModels = undefined;
-            target.reliabilityScore = Math.max(target.reliabilityScore, 0.95);
-          }
-          store.savePool(pool);
-          updatedAccount = target;
-          updatedPool = pool;
-        },
-        { timeoutMs: 5_000 },
-      );
-      if (!updatedAccount) {
-        io.stderr(`Account '${accountId}' not found in ${store.poolPath}.`);
-        return 1;
-      }
-      if (sub === "enable" || sub === "reset-health") {
-        await new AuthBroker({ lockDir: store.locksDir }).resetAccountsInStore(
-          store,
-          [accountId],
-          Date.now(),
+            store.savePool(pool);
+            updatedAccount = target;
+            updatedPool = pool;
+          },
+          { timeoutMs: 5_000 },
         );
-      } else if (sub === "disable") {
-        try {
-          const syncNow = Date.now();
-          const syncPool = structuredClone(updatedPool);
-          const syncBroker = new AuthBroker({ lockDir: store.locksDir });
-          const syncTraj = new QuotaTrajectoryTracker();
-          try {
-            syncBroker.loadFromStore(store, syncPool, syncTraj, syncNow);
-          } catch {
-            // Ignore unreadable auth-state.
-          }
-          const syncTarget = syncPool.find((a) => a.id === accountId);
-          if (syncTarget) {
-            syncBroker.markAccountDisabled(syncTarget, syncNow);
-            await syncBroker.saveToStore(store, syncPool, syncTraj, syncNow);
-          }
-        } catch {
-          // Best-effort auth-state sync; pool.json already persisted disabled state.
+        if (!updatedAccount) {
+          io.stderr(`Account '${accountId}' not found in ${store.poolPath}.`);
+          return 1;
         }
+        if (sub === "enable" || sub === "reset-health") {
+          await new AuthBroker({ lockDir: store.locksDir }).resetAccountsInStore(
+            store,
+            [accountId],
+            Date.now(),
+          );
+        } else if (sub === "disable") {
+          try {
+            const syncNow = Date.now();
+            const syncPool = structuredClone(updatedPool);
+            const syncBroker = new AuthBroker({ lockDir: store.locksDir });
+            const syncTraj = new QuotaTrajectoryTracker();
+            try {
+              syncBroker.loadFromStore(store, syncPool, syncTraj, syncNow);
+            } catch {
+              // Ignore unreadable auth-state.
+            }
+            const syncTarget = syncPool.find((a) => a.id === accountId);
+            if (syncTarget) {
+              syncBroker.markAccountDisabled(syncTarget, syncNow);
+              await syncBroker.saveToStore(store, syncPool, syncTraj, syncNow);
+            }
+          } catch {
+            // Best-effort auth-state sync; pool.json already persisted disabled state.
+          }
+        }
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
       }
       if (asJson) {
         io.stdout(
@@ -1144,12 +1160,13 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       try {
         const authBroker = new AuthBroker({ lockDir: store.locksDir });
         if (hasClearWindowFlag) {
-          await authBroker.clearQuotaWindowInStore(
+          const authCleared = await authBroker.clearQuotaWindowInStore(
             store,
             accountId,
             clearWindowRaw as QuotaWindowKind,
             effectiveUpdateNow,
           );
+          if (authCleared) cleared = true;
         } else {
           const trajectoryTracker = new QuotaTrajectoryTracker();
           const syncPool = structuredClone(updatedPool);
@@ -1158,22 +1175,24 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           } catch {
             // Ignore unreadable auth-state.
           }
+          const targetKind = (flags.window as string).trim() as QuotaWindowKind;
+          const freshWin = updatedAccount.quota.windows.find((w) => w.kind === targetKind);
           const syncTarget = syncPool.find((a) => a.id === accountId);
-          if (syncTarget) {
-            const targetKind = (flags.window as string).trim() as QuotaWindowKind;
-            const freshWin = updatedAccount.quota.windows.find((w) => w.kind === targetKind);
-            if (freshWin) {
-              syncTarget.quota = {
-                ...syncTarget.quota,
-                capturedAt: updatedAccount.quota.capturedAt,
-                windows: [
-                  ...syncTarget.quota.windows.filter((w) => w.kind !== targetKind),
-                  { ...freshWin },
-                ],
-              };
-            }
+          if (syncTarget && freshWin) {
+            syncTarget.quota = {
+              ...syncTarget.quota,
+              capturedAt: updatedAccount.quota.capturedAt,
+              windows: [
+                ...syncTarget.quota.windows.filter((w) => w.kind !== targetKind),
+                { ...freshWin },
+              ],
+            };
+            trajectoryTracker.recordSnapshot(
+              accountId,
+              { ...updatedAccount.quota, windows: [{ ...freshWin }] },
+              effectiveUpdateNow,
+            );
           }
-          trajectoryTracker.recordSnapshot(accountId, updatedAccount.quota, effectiveUpdateNow);
           await authBroker.saveToStore(store, syncPool, trajectoryTracker, effectiveUpdateNow);
         }
       } catch {
@@ -1449,7 +1468,8 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
     const rawUrl = typeof flags.url === "string" ? flags.url.trim() : "http://127.0.0.1:7842";
     let safeUrl: string;
     try {
-      safeUrl = validateUpstreamBaseUrl(rawUrl).toString().replace(/\/+$/, "");
+      const parsedUrl = validateUpstreamBaseUrl(rawUrl);
+      safeUrl = `${parsedUrl.origin}${parsedUrl.pathname.replace(/\/+$/, "")}`;
     } catch (err) {
       io.stderr(err instanceof Error ? err.message : "Invalid '--url'.");
       return 1;
@@ -1511,6 +1531,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 5_000);
       let res: Response;
+      let rawHealthText: string;
       try {
         res = await fetch(`${baseUrl}/health`, {
           method: "GET",
@@ -1521,11 +1542,11 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           redirect: "error",
           signal: controller.signal,
         });
+        rawHealthText = await readBoundedResponseText(res, 64 * 1024);
       } finally {
         clearTimeout(timer);
       }
       const latencyMs = Date.now() - started;
-      const rawHealthText = await readBoundedResponseText(res, 64 * 1024);
       let body: Record<string, unknown> | null = null;
       try {
         const parsedBody = JSON.parse(rawHealthText) as unknown;
@@ -1549,6 +1570,21 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           );
         } else {
           io.stderr(`Gateway ping failed (${baseUrl}, HTTP ${res.status}): ${errMsg}`);
+        }
+        return 1;
+      }
+      if (!body || body.service !== "headrace-gateway" || body.status !== "ok") {
+        const errMsg = `Endpoint at ${baseUrl}/health did not return a valid Headrace gateway health payload.`;
+        if (asJson) {
+          io.stdout(
+            JSON.stringify(
+              { ok: false, url: baseUrl, status: res.status, latencyMs, error: errMsg },
+              null,
+              2,
+            ),
+          );
+        } else {
+          io.stderr(errMsg);
         }
         return 1;
       }
@@ -1784,7 +1820,9 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
                   }
                 }
               } catch {
-                // Ignore non-JSON SSE control frames.
+                if (currentEvent === "error") {
+                  streamError = scrubBearer(payload);
+                }
               }
             };
             try {

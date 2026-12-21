@@ -205,6 +205,7 @@ const FORBIDDEN_HTTP_POOL_PRIVILEGED_FIELDS = new Set([
   "apiKeyEnvVar",
   "apiKeySecretRef",
   "allowedTrustTiers",
+  "vaultDir",
 ]);
 
 export type PoolAdminMode = "open_loopback" | "admin_token" | "cli_only";
@@ -880,10 +881,18 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
   const persistPoolState = options.persistPoolState ?? !options.accounts;
   const stickySessions = new Map<string, string>();
   const inFlightProbeAccountIds = new Set<string>();
+  const deletingAccountIds = new Set<string>();
+  const accountQuotaMutationGen = new Map<string, number>();
+  const bumpQuotaMutationGen = (accountId: string): void => {
+    accountQuotaMutationGen.set(accountId, (accountQuotaMutationGen.get(accountId) ?? 0) + 1);
+  };
   let lastPoolMutationMs = 0;
   let poolMutationChain: Promise<void> = Promise.resolve();
 
   const withPoolMutation = async <T>(fn: () => Promise<T>): Promise<T> => {
+    if (closingGateway) {
+      throw httpError(503, "Gateway is shutting down.");
+    }
     const prev = poolMutationChain;
     let release!: () => void;
     poolMutationChain = new Promise<void>((resolve) => {
@@ -891,6 +900,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     });
     await prev;
     try {
+      if (closingGateway) {
+        throw httpError(503, "Gateway is shutting down.");
+      }
       return await fn();
     } finally {
       release();
@@ -992,7 +1004,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
 
       const probeSnapshot = [...accounts];
       const isCurrentActiveAccount = (target: AccountRecord): boolean =>
-        !closingGateway && accounts.includes(target) && !isDisabledHealth(target.health);
+        !closingGateway &&
+        !deletingAccountIds.has(target.id) &&
+        accounts.includes(target) &&
+        !isDisabledHealth(target.health);
 
       for (const account of probeSnapshot) {
         if (closingGateway) break;
@@ -1035,9 +1050,13 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           if (account.billingKind === "api_payg" || account.billingKind === "local_free") continue;
           if (account.health === "auth_refreshing" || !isCurrentActiveAccount(account)) continue;
           try {
+            const genBeforeProbe = accountQuotaMutationGen.get(account.id) ?? 0;
             const quotaRes = await adapters.probeQuota(account, 8_000);
             if (!isCurrentActiveAccount(account)) continue;
             if (quotaRes.ok) {
+              if ((accountQuotaMutationGen.get(account.id) ?? 0) !== genBeforeProbe) {
+                continue;
+              }
               const doneMs = nowFn();
               account.quota = mergeQuotaSnapshot(account.quota, quotaRes.quota);
               account.lastProbedAt = new Date(doneMs).toISOString();
@@ -1062,7 +1081,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
                     () => refreshFn(account),
                     nowFn,
                   );
-                  if (!accounts.includes(account)) continue;
+                  if (!accounts.includes(account) || deletingAccountIds.has(account.id)) continue;
                   if (healRes.refreshed) {
                     refreshed += 1;
                     authStateChanged = true;
@@ -1070,9 +1089,15 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
                       isCurrentActiveAccount(account) &&
                       isActiveHealthForProbeError(account.health)
                     ) {
+                      const genBeforeRetryProbe = accountQuotaMutationGen.get(account.id) ?? 0;
                       const retryProbe = await adapters.probeQuota(account, 8_000);
                       if (!isCurrentActiveAccount(account)) continue;
                       if (retryProbe.ok) {
+                        if (
+                          (accountQuotaMutationGen.get(account.id) ?? 0) !== genBeforeRetryProbe
+                        ) {
+                          continue;
+                        }
                         const retryMs = nowFn();
                         account.quota = mergeQuotaSnapshot(account.quota, retryProbe.quota);
                         account.lastProbedAt = new Date(retryMs).toISOString();
@@ -1542,7 +1567,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             requireModel,
             sessionId,
             stickyAccountId: sessionId ? stickySessions.get(sessionId) : undefined,
-            excludeAccountIds: attemptedAccounts,
+            excludeAccountIds:
+              deletingAccountIds.size > 0
+                ? [...attemptedAccounts, ...deletingAccountIds]
+                : attemptedAccounts,
           },
           {
             nowMs: tickNow,
@@ -1562,7 +1590,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
 
         const selected = decision.selected;
         const account = accounts.find((a) => a.id === selected.accountId);
-        if (!account) break;
+        if (!account || deletingAccountIds.has(account.id)) break;
 
         // Reserve concurrency slot and estimated fractional quota synchronously BEFORE awaiting
         // RequestPacer so concurrent bursts never bypass maxConcurrency or thundering-herd a near-empty burst window.
@@ -2047,7 +2075,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         const virtualSet = new Set<string>(HEADRACE_VIRTUAL_MODELS);
         const modelIds = new Set<string>(HEADRACE_VIRTUAL_MODELS);
         for (const acc of accounts) {
-          if (acc.health === "disabled") continue;
+          if (acc.health === "disabled" || deletingAccountIds.has(acc.id)) continue;
           const unsupported = new Set(acc.unsupportedModels ?? []);
           for (const m of acc.models) {
             if (!unsupported.has(m)) modelIds.add(m);
@@ -2305,19 +2333,30 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
               );
             }
             const nextAccounts = accounts.filter((_, i) => i !== idx);
-            await persistPoolSnapshot(nextAccounts);
+            // Synchronously block new dispatch/probes BEFORE yielding at persistPoolSnapshot so
+            // no in-flight task or probe can start on `target` during disk I/O (TOCTOU guard).
+            deletingAccountIds.add(target.id);
+            try {
+              await persistPoolSnapshot(nextAccounts);
 
-            accounts.splice(idx, 1);
-            lastPoolMutationMs = mutNow + 1;
-            for (const [sid, aid] of stickySessions.entries()) {
-              if (aid === accountId) stickySessions.delete(sid);
+              const liveIdx = accounts.indexOf(target);
+              if (liveIdx >= 0) {
+                accounts.splice(liveIdx, 1);
+              }
+              lastPoolMutationMs = mutNow + 1;
+              for (const [sid, aid] of stickySessions.entries()) {
+                if (aid === accountId) stickySessions.delete(sid);
+              }
+              accountQuotaMutationGen.delete(accountId);
+              trajectoryTracker.clearAccount(accountId);
+              authBroker.clearAccountInMemory(accountId);
+              if (persistAuthState) {
+                await authBroker.resetAccountsInStore(store, [accountId], mutNow);
+              }
+              return { deleted: accountId, totalAccounts: accounts.length };
+            } finally {
+              deletingAccountIds.delete(target.id);
             }
-            trajectoryTracker.clearAccount(accountId);
-            authBroker.clearAccountInMemory(accountId);
-            if (persistAuthState) {
-              await authBroker.resetAccountsInStore(store, [accountId], mutNow);
-            }
-            return { deleted: accountId, totalAccounts: accounts.length };
           });
           sendJson(res, 200, delResult);
           return;
@@ -2480,30 +2519,57 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           const nextAccounts = accounts.map((a) => (a.id === accountId ? candidate : a));
           await persistPoolSnapshot(nextAccounts);
 
-          // Commit in-memory health/auth/trajectory transitions & auth-state.json cleanly.
+          // Commit ALL in-memory transitions synchronously BEFORE any auth-state disk awaits
+          // so live state never diverges from pool.json and `{ enabled: false, resetHealth: true }`
+          // never transiently exposes `health: "healthy"` to concurrent requests or probes.
           lastPoolMutationMs = postResetNow + 1;
 
-          if (needsStoreReset) {
-            if (body.enabled === true) {
-              authBroker.resetAccountHealth(account, mutNow, false);
-            } else if (body.resetHealth === true) {
-              authBroker.resetAccountHealth(account, mutNow, body.enabled !== true);
+          if (body.enabled === false) {
+            account.health = "disabled";
+            account.cooldownUntil = undefined;
+            account.lastHealthMessage = "Disabled by operator";
+            if (needsStoreReset) {
+              authBroker.resetAccountHealth(account, mutNow, true);
+              trajectoryTracker.clearAccount(account.id);
             }
-            trajectoryTracker.clearAccount(account.id);
-            if (persistAuthState) {
-              await authBroker.resetAccountsInStore(store, [account.id], mutNow);
-            }
-            if (body.enabled === false) {
-              authBroker.markAccountDisabled(account, postResetNow);
-            }
-          } else if (body.enabled === false) {
             authBroker.markAccountDisabled(account, postResetNow);
+          } else if (needsStoreReset) {
+            authBroker.resetAccountHealth(account, mutNow, body.enabled !== true);
+            trajectoryTracker.clearAccount(account.id);
           }
 
           if (typeof body.clearWindow === "string") {
-            account.quota = candidate.quota;
-            trajectoryTracker.clearAccount(account.id);
-            if (persistAuthState) {
+            const clearKind = body.clearWindow as QuotaWindowKind;
+            account.quota = removeAccountQuotaWindow(account, clearKind, postResetNow).snapshot;
+            trajectoryTracker.clearWindow(account.id, clearKind);
+            bumpQuotaMutationGen(account.id);
+          }
+          if (validatedQuotaUpdate) {
+            account.quota = upsertAccountQuotaWindow(account, validatedQuotaUpdate, postResetNow);
+            const updatedWin = account.quota.windows.find(
+              (w) => w.kind === validatedQuotaUpdate.kind,
+            );
+            if (updatedWin) {
+              trajectoryTracker.recordSnapshot(
+                account.id,
+                { ...account.quota, windows: [{ ...updatedWin }] },
+                postResetNow,
+              );
+            }
+            bumpQuotaMutationGen(account.id);
+          }
+
+          if (persistAuthState) {
+            if (needsStoreReset) {
+              try {
+                await authBroker.resetAccountsInStore(store, [account.id], mutNow);
+              } finally {
+                if (body.enabled === false) {
+                  authBroker.markAccountDisabled(account, postResetNow);
+                }
+              }
+            }
+            if (typeof body.clearWindow === "string") {
               await authBroker.clearQuotaWindowInStore(
                 store,
                 account.id,
@@ -2511,15 +2577,6 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
                 postResetNow,
               );
             }
-            if (account.quota.windows.length > 0) {
-              trajectoryTracker.recordSnapshot(account.id, account.quota, postResetNow);
-            }
-          } else if (validatedQuotaUpdate) {
-            account.quota = candidate.quota;
-            trajectoryTracker.recordSnapshot(account.id, account.quota, postResetNow);
-          }
-
-          if (persistAuthState) {
             await persistAuthStateNow();
           }
 
@@ -4174,7 +4231,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         message = err.message;
       } else if (err instanceof VaultLockTimeoutError) {
         statusCode = 503;
-        message = "Hive workspace is temporarily busy; retry shortly.";
+        message = "Gateway state store is temporarily busy; retry shortly.";
       }
 
       if (isAnthropicPath) {
@@ -4254,6 +4311,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             // Best-effort wait so in-flight probes finish before final auth-state persistence.
           }
         }
+        await poolMutationChain.catch(() => {});
         await persistAuthStateNow();
         server.closeIdleConnections();
         await new Promise<void>((resolve, reject) => {

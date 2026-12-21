@@ -2,10 +2,11 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import vm from "node:vm";
 import { AdapterRegistry, MockProviderAdapter, type ProviderAdapter } from "@headrace/adapters";
 import { type AccountRecord, HeadraceStore, createDemoPool } from "@headrace/core";
 import { afterEach, describe, expect, it } from "vitest";
-import { startGateway } from "../src/index.js";
+import { renderDashboardHtml, startGateway } from "../src/index.js";
 
 function rawHttpStatus(
   port: number,
@@ -359,6 +360,13 @@ describe("v0.8.0 Gateway Pool CRUD, Modern OpenAI/Anthropic SDK Compat & Loopbac
       });
       expect(patchZdr.status).toBe(403);
 
+      const patchVaultDir = await fetch(`${gw.url}/api/pool/accounts/live-custom-1`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ enabled: true, vaultDir: "../escape" }),
+      });
+      expect(patchVaultDir.status).toBe(403);
+
       // Update weekly + burst_5h quota windows via PATCH -> drives high spillover urgency
       const quotaRes = await fetch(`${gw.url}/api/pool/accounts/live-custom-1`, {
         method: "PATCH",
@@ -526,16 +534,35 @@ describe("v0.8.0 Gateway Pool CRUD, Modern OpenAI/Anthropic SDK Compat & Loopbac
       expect(persisted?.account.quota.windows.some((w) => w.kind === "weekly")).toBe(false);
       expect(persisted?.account.quota.windows.some((w) => w.kind === "burst_5h")).toBe(true);
 
-      // Re-enable live-custom-1 and verify DELETE returns 409 while probePoolNow() is in flight
+      // Re-enable live-custom-1 and verify DELETE returns 409 while probePoolNow() is in flight,
+      // AND a concurrent PATCH { clearWindow: "weekly" } during probePoolNow() is NOT resurrected
+      // when the pre-clear probe resolves!
       expect(
         (
           await fetch(`${gw2.url}/api/pool/accounts/live-custom-1`, {
             method: "PATCH",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ enabled: true }),
+            body: JSON.stringify({
+              enabled: true,
+              quotaUpdate: { kind: "weekly", remainingPercent: 80, resetsIn: "2d" },
+            }),
           })
         ).status,
       ).toBe(200);
+
+      const preClearSnapshot = structuredClone(
+        gw2.accounts.find((a) => a.id === "live-custom-1")?.quota,
+      );
+      if (!preClearSnapshot) throw new Error("expected preClearSnapshot");
+      slowMock.probeQuota = async (acc: AccountRecord) => {
+        if (holdProbe && acc.id === "live-custom-1") {
+          markEnteredProbe();
+          await probeGate;
+          // Return pre-clear snapshot containing weekly window
+          return { ok: true as const, quota: preClearSnapshot };
+        }
+        return { ok: true as const, quota: acc.quota };
+      };
 
       holdProbe = true;
       probeGate = new Promise<void>((resolve) => {
@@ -552,9 +579,36 @@ describe("v0.8.0 Gateway Pool CRUD, Modern OpenAI/Anthropic SDK Compat & Loopbac
       });
       expect(probeConflictDel.status).toBe(409);
 
+      // Clear weekly while probe is still suspended mid-flight
+      const concurrentClear = await fetch(`${gw2.url}/api/pool/accounts/live-custom-1`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ clearWindow: "weekly" }),
+      });
+      expect(concurrentClear.status).toBe(200);
+
       holdProbe = false;
       releaseProbe();
       await probePromise;
+
+      // Weekly must NOT be resurrected by the stale pre-clear probe result
+      const afterStaleProbe = gw2.accounts.find((a) => a.id === "live-custom-1");
+      expect(afterStaleProbe?.quota.windows.some((w) => w.kind === "weekly")).toBe(false);
+
+      // PATCH { enabled: false, resetHealth: true } on a throttled account must NEVER expose
+      // transient healthy state and must persist disabled cleanly with cleared unsupportedModels
+      if (!afterStaleProbe) throw new Error("expected afterStaleProbe");
+      afterStaleProbe.health = "throttled_burst";
+      afterStaleProbe.unsupportedModels = ["stale-model"];
+      const disableAndReset = await fetch(`${gw2.url}/api/pool/accounts/live-custom-1`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ enabled: false, resetHealth: true }),
+      });
+      expect(disableAndReset.status).toBe(200);
+      expect(afterStaleProbe.health).toBe("disabled");
+      expect(afterStaleProbe.unsupportedModels).toBeUndefined();
+      expect(afterStaleProbe.lastHealthMessage).toBe("Disabled by operator");
 
       // Now delete cleanly
       const delRes = await fetch(`${gw2.url}/api/pool/accounts/live-custom-1`, {
@@ -564,6 +618,78 @@ describe("v0.8.0 Gateway Pool CRUD, Modern OpenAI/Anthropic SDK Compat & Loopbac
       expect(store.loadPool().some((a) => a.id === "live-custom-1")).toBe(false);
     } finally {
       await gw2.close();
+    }
+  });
+
+  it("validates generated Dashboard inline script syntax and guards DELETE TOCTOU against concurrent dispatch", async () => {
+    // 1. Validate Dashboard inline JS syntax cleanly via vm.Script + key session-hygiene hooks
+    const html = renderDashboardHtml();
+    const match = html.match(/<script>([\s\S]*?)<\/script>/);
+    expect(match?.[1]).toBeTruthy();
+    expect(
+      () => new vm.Script(match?.[1] ?? "", { filename: "dashboard-inline.js" }),
+    ).not.toThrow();
+    expect(html).toContain("activeChatAbort");
+    expect(html).toContain("sessionSeq");
+    expect(html).toContain("handleAuthExpired");
+
+    // 2. DELETE TOCTOU guard: while DELETE is suspended at persistPoolSnapshot (waiting on pool-state lock),
+    //    concurrent /v1/chat/completions must NOT route onto the deleting account!
+    const home = makeTempHome();
+    const store = new HeadraceStore(home);
+    store.initDirs();
+    const demo = createDemoPool(NOW);
+    const seed0 = demo[0];
+    if (!seed0) throw new Error("expected demo seed");
+    const targetAcc: AccountRecord = {
+      ...structuredClone(seed0),
+      id: "toctou-target",
+      models: ["toctou-only-model"],
+      health: "healthy",
+    };
+    store.savePool([targetAcc]);
+
+    const gw = await startGateway({
+      host: "127.0.0.1",
+      port: 0,
+      headraceHome: home,
+      adapters: new AdapterRegistry([new MockProviderAdapter()]),
+      nowMs: () => NOW,
+    });
+    try {
+      // Hold the pool-state lock externally for 150ms so DELETE yields inside persistPoolSnapshot
+      const { acquireVaultLock } = await import("@headrace/core");
+      const heldLock = await acquireVaultLock(store.locksDir, "pool-state", { timeoutMs: 2_000 });
+      try {
+        const deletePromise = fetch(`${gw.url}/api/pool/accounts/toctou-target`, {
+          method: "DELETE",
+        });
+        // Give DELETE a moment to enter withPoolMutation, mark deletingAccountIds, and wait on lock
+        await new Promise((r) => setTimeout(r, 40));
+
+        // Concurrent request targeting toctou-only-model must NOT dispatch onto the deleting account!
+        const concurrentChat = await fetch(`${gw.url}/v1/chat/completions`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-headrace-require-model": "true",
+          },
+          body: JSON.stringify({
+            model: "toctou-only-model",
+            messages: [{ role: "user", content: "Must not route to deleting account" }],
+          }),
+        });
+        expect(concurrentChat.status).toBe(503);
+
+        heldLock.release();
+        const delRes = await deletePromise;
+        expect(delRes.status).toBe(200);
+      } catch (err) {
+        heldLock.release();
+        throw err;
+      }
+    } finally {
+      await gw.close();
     }
   });
 

@@ -1,8 +1,16 @@
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { AdapterRegistry, MockProviderAdapter } from "@headrace/adapters";
-import { AuthBroker, HeadraceStore, createDemoPool, ensureGatewayTokenFile } from "@headrace/core";
+import {
+  type AccountRecord,
+  AuthBroker,
+  HeadraceStore,
+  QuotaTrajectoryTracker,
+  createDemoPool,
+  ensureGatewayTokenFile,
+} from "@headrace/core";
 import { startGateway } from "@headrace/gateway";
 import { afterEach, describe, expect, it } from "vitest";
 import { runCli } from "../src/index.js";
@@ -213,6 +221,44 @@ describe("v0.8.0 CLI usability: pool lifecycle, quota updates, ask, connect, pin
     expect(badEnvRes.code).toBe(1);
     expect(badEnvRes.err).toMatch(/sensitive host environment variable/i);
 
+    // pool add rejects reserved prototype account IDs and AWS_* env vars
+    const protoIdRes = await execCli([
+      "pool",
+      "add",
+      "--id",
+      "constructor",
+      "--provider",
+      "openai",
+      "--adapter",
+      "mock",
+      "--models",
+      "gpt-5-mini",
+      "--home",
+      home,
+    ]);
+    expect(protoIdRes.code).toBe(1);
+
+    const awsEnvRes = await execCli([
+      "pool",
+      "add",
+      "--id",
+      "aws-leak-acc",
+      "--provider",
+      "custom",
+      "--adapter",
+      "openai_compat",
+      "--base-url",
+      "https://api.example.test/v1",
+      "--api-key-env",
+      "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+      "--models",
+      "gpt-5-mini",
+      "--home",
+      home,
+    ]);
+    expect(awsEnvRes.code).toBe(1);
+    expect(awsEnvRes.err).toMatch(/sensitive host environment variable/i);
+
     const wrongAdapterEnv = await execCli([
       "pool",
       "add",
@@ -374,11 +420,173 @@ describe("v0.8.0 CLI usability: pool lifecycle, quota updates, ask, connect, pin
       expect(connRes.out).not.toContain(tokenInfo.token);
       expect(JSON.parse(connRes.out).snippets[0].target).toBe("mcp");
 
+      // Gateway streaming ask without --class lets gateway infer task class (does not force backend_implementation)
+      const inferredAsk = await execCli([
+        "ask",
+        "Review this pull request for security vulnerabilities and audit findings",
+        "--gateway",
+        gw.url,
+        "--auth-token-file",
+        tokenInfo.tokenPath,
+        "--model",
+        "headrace/balanced",
+        "--json",
+      ]);
+      expect(inferredAsk.code).toBe(0);
+      expect(JSON.parse(inferredAsk.out).taskClass).toBe("adversarial_code_review");
+
+      // headrace connect strips query/hash fragments cleanly
+      const queryUrlConn = await execCli([
+        "connect",
+        "env",
+        "--url",
+        `${gw.url}/?foo=bar#frag`,
+        "--json",
+      ]);
+      expect(queryUrlConn.code).toBe(0);
+      expect(queryUrlConn.out).not.toContain("foo=bar");
+      expect(queryUrlConn.out).not.toContain("#frag");
+
       const badUrl = await execCli(["connect", "env", "--url", "http://example.com:7842"]);
       expect(badUrl.code).toBe(1);
     } finally {
       await gw.close();
     }
+
+    // headrace ping exits 1 against a non-Headrace HTTP 200 endpoint
+    const bogusServer = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end("<html>not headrace</html>");
+    });
+    await new Promise<void>((resolve) => bogusServer.listen(0, "127.0.0.1", () => resolve()));
+    try {
+      const addr = bogusServer.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      const bogusPing = await execCli(["ping", "--url", `http://127.0.0.1:${port}`, "--json"]);
+      expect(bogusPing.code).toBe(1);
+      expect(JSON.parse(bogusPing.out).ok).toBe(false);
+    } finally {
+      await new Promise<void>((resolve) => bogusServer.close(() => resolve()));
+    }
+  });
+
+  it("updating or clearing weekly via pool quota preserves fresher sibling burst_5h and its trajectory in auth-state.json", async () => {
+    const home = makeTempHome();
+    const store = new HeadraceStore(home);
+    store.initDirs();
+
+    const t1 = Date.now() - 3_600_000;
+    const t2 = Date.now() - 600_000;
+    const demo = createDemoPool(t1);
+    const seed = demo[0];
+    if (!seed) throw new Error("expected demo account");
+    // pool.json has untimestamped burst_5h = 100% at T1
+    const acc: AccountRecord = {
+      ...structuredClone(seed),
+      id: "sibling-guard",
+      quota: {
+        capturedAt: new Date(t1).toISOString(),
+        source: "mock" as const,
+        windows: [
+          {
+            kind: "burst_5h" as const,
+            remainingFraction: 1,
+            windowDurationMs: 5 * 3_600_000,
+            resetsAt: new Date(t1 + 5 * 3_600_000).toISOString(),
+          },
+          {
+            kind: "weekly" as const,
+            remainingFraction: 1,
+            windowDurationMs: 7 * 24 * 3_600_000,
+            resetsAt: new Date(t1 + 7 * 24 * 3_600_000).toISOString(),
+          },
+        ],
+      },
+    };
+    store.savePool([acc]);
+
+    // auth-state.json has fresher live burst_5h = 20% at T2 with a 2-sample burn trajectory
+    const broker = new AuthBroker({ lockDir: store.locksDir });
+    const traj = new QuotaTrajectoryTracker();
+    const liveAcc = structuredClone(acc);
+    const snap1 = {
+      capturedAt: new Date(t2 - 300_000).toISOString(),
+      source: "cli_rpc" as const,
+      windows: [
+        {
+          kind: "burst_5h" as const,
+          remainingFraction: 0.6,
+          windowDurationMs: 5 * 3_600_000,
+          resetsAt: new Date(t1 + 5 * 3_600_000).toISOString(),
+          capturedAt: new Date(t2 - 300_000).toISOString(),
+        },
+      ],
+    };
+    const snap2 = {
+      capturedAt: new Date(t2).toISOString(),
+      source: "cli_rpc" as const,
+      windows: [
+        {
+          kind: "burst_5h" as const,
+          remainingFraction: 0.2,
+          windowDurationMs: 5 * 3_600_000,
+          resetsAt: new Date(t1 + 5 * 3_600_000).toISOString(),
+          capturedAt: new Date(t2).toISOString(),
+        },
+      ],
+    };
+    traj.recordSnapshot("sibling-guard", snap1, t2 - 300_000);
+    traj.recordSnapshot("sibling-guard", snap2, t2);
+    liveAcc.quota = snap2;
+    await broker.saveToStore(store, [liveAcc], traj, t2);
+
+    // Update ONLY weekly at T3 -> burst_5h in auth-state.json must STAY at 20% with 2 trajectory samples!
+    const updRes = await execCli([
+      "pool",
+      "quota",
+      "sibling-guard",
+      "--window",
+      "weekly",
+      "--remaining",
+      "60",
+      "--resets-in",
+      "3d",
+      "--home",
+      home,
+      "--json",
+    ]);
+    expect(updRes.code).toBe(0);
+
+    const authAfterUpd = store.loadAuthState();
+    const burstAfterUpd = authAfterUpd?.accounts["sibling-guard"]?.quota?.windows.find(
+      (w) => w.kind === "burst_5h",
+    );
+    expect(burstAfterUpd?.remainingFraction).toBeCloseTo(0.2, 5);
+    expect(authAfterUpd?.trajectories?.["sibling-guard"]?.burst_5h?.length).toBe(2);
+
+    // Now clear weekly -> burst_5h in auth-state.json must STILL stay at 20% with 2 samples!
+    const clrRes = await execCli([
+      "pool",
+      "quota",
+      "sibling-guard",
+      "--clear-window",
+      "weekly",
+      "--home",
+      home,
+      "--json",
+    ]);
+    expect(clrRes.code).toBe(0);
+    expect(JSON.parse(clrRes.out).removed).toBe(true);
+
+    const authAfterClr = store.loadAuthState();
+    const burstAfterClr = authAfterClr?.accounts["sibling-guard"]?.quota?.windows.find(
+      (w) => w.kind === "burst_5h",
+    );
+    expect(burstAfterClr?.remainingFraction).toBeCloseTo(0.2, 5);
+    expect(authAfterClr?.trajectories?.["sibling-guard"]?.burst_5h?.length).toBe(2);
+    expect(
+      authAfterClr?.accounts["sibling-guard"]?.quota?.windows.some((w) => w.kind === "weekly"),
+    ).toBe(false);
   });
 
   it("handles direct local ask failover when primary account fails and exits 1 on mid-stream SSE event: error", async () => {
