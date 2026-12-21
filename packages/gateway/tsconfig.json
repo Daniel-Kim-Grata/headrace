@@ -4,6 +4,6 @@
     "rootDir": "src",
     "outDir": "dist"
   },
-  "references": [{ "path": "../core" }, { "path": "../adapters" }],
+  "references": [{ "path": "../core" }, { "path": "../adapters" }, { "path": "../sandboxes" }],
   "include": ["src/**/*.ts"]
 }

@@ -44,7 +44,11 @@ export interface ConsolidateHiveOptions {
   /** Pool accounts eligible for expiring-spillover consolidation. */
   accounts?: AccountRecord[];
   authBroker?: AuthBroker;
-  /** Optional in-flight quota reservation book so background consolidation avoids burst-exhausted accounts. */
+  /**
+   * Optional in-flight quota reservation book so background consolidation avoids burst-exhausted accounts.
+   * Note: direct library callers supplying a custom `completer` should reserve `"light"` capacity inside
+   * `completer` (and release in `finally`) if multiple consolidations may run concurrently.
+   */
   quotaReservations?: QuotaReservationBook;
   /** Injected completion callback (wired to AdapterRegistry by gateway/sandboxes/cli). */
   completer?: ConsolidationCompleter;

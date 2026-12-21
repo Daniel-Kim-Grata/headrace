@@ -23,6 +23,7 @@ import {
   type HiveSignalKind,
   HiveValidationError,
   type ModelFamily,
+  type QuotaReservationBook,
   type QuotaTrajectoryTracker,
   RequestPacer,
   type RoutingPreset,
@@ -88,6 +89,8 @@ export interface SandboxBrokerProxyOptions {
   sandboxAgentId?: string;
   /** Optional trajectory tracker supplying burn-velocity forecasts to sandbox completions. */
   trajectoryTracker?: QuotaTrajectoryTracker;
+  /** Optional shared in-flight quota reservation book so sandbox completions respect concurrent reservations. */
+  quotaReservations?: QuotaReservationBook;
   workspaceId?: string;
   /** Maximum Hive blackboard operations permitted for this sandbox session (default 100). */
   maxHiveRequests?: number;
@@ -600,6 +603,7 @@ export async function startSandboxBrokerProxy(
               nowMs: tickNow,
               trajectories: options.trajectoryTracker?.forecastPool(options.accounts, tickNow),
               providerHealthMultipliers: authBroker.getProviderHealthMultipliers(tickNow),
+              quotaReservations: options.quotaReservations,
             },
           );
 
@@ -614,6 +618,15 @@ export async function startSandboxBrokerProxy(
           if (!account) break;
 
           account.activeTasks += 1;
+          const brokerRes =
+            options.quotaReservations && account.quota.windows.length > 0
+              ? options.quotaReservations.reserveForTaskWeight(
+                  account.id,
+                  "medium",
+                  300_000,
+                  tickNow,
+                )
+              : null;
           let result: Awaited<ReturnType<AdapterRegistry["complete"]>> | null = null;
           let skipped = false;
           try {
@@ -648,6 +661,7 @@ export async function startSandboxBrokerProxy(
               }
             }
           } finally {
+            if (brokerRes) options.quotaReservations?.release(brokerRes.id);
             account.activeTasks = Math.max(0, account.activeTasks - 1);
           }
 

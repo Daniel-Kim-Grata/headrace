@@ -307,6 +307,10 @@ function createLedgerEntryAuditor(options: LedgerAuditOptions = {}) {
   const inspectEntry = (entry: SpilloverLedgerEntry, indexOverride?: number): void => {
     const idx = indexOverride ?? checkedCount;
     checkedCount += 1;
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      recordAnomaly(idx, "<ledger>", "malformed_entry", "Entry must be a JSON object.");
+      return;
+    }
     const previousAnomalyCount = anomalyCount;
 
     const accId =
@@ -572,4 +576,188 @@ export function auditStoreLedger(
   }
 
   return auditor.finish();
+}
+
+export type SpilloverSeriesBucketKind = "hour" | "day" | "week";
+
+export interface SpilloverTimeSeriesBucket {
+  bucketStart: string;
+  requestCount: number;
+  rescuedRequestCount: number;
+  totalTokens: number;
+  rescuedTokens: number;
+  estimatedAvoidedPaygUsd: number;
+  estimatedRescuedSpilloverUsd: number;
+  byProvider: Record<string, { requests: number; totalTokens: number; rescuedUsd: number }>;
+}
+
+export interface SpilloverTimeSeriesReport {
+  capturedAt: string;
+  bucket: SpilloverSeriesBucketKind;
+  totalBuckets: number;
+  buckets: SpilloverTimeSeriesBucket[];
+}
+
+function floorTimestampToBucketIso(tsMs: number, bucket: SpilloverSeriesBucketKind): string {
+  const d = new Date(tsMs);
+  if (bucket === "hour") {
+    return new Date(
+      Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), d.getUTCHours(), 0, 0, 0),
+    ).toISOString();
+  }
+  if (bucket === "day") {
+    return new Date(
+      Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 0, 0, 0, 0),
+    ).toISOString();
+  }
+  // ISO week starting Monday 00:00:00.000Z
+  const utcDay = d.getUTCDay(); // 0=Sun..6=Sat
+  const daysSinceMonday = (utcDay + 6) % 7;
+  return new Date(
+    Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - daysSinceMonday, 0, 0, 0, 0),
+  ).toISOString();
+}
+
+/**
+ * Aggregates Spillover-Rescue Ledger entries into chronological UTC hour/day/week
+ * buckets for multi-week trend charts and external billing telemetry.
+ */
+export function buildSpilloverTimeSeries(
+  entries: Iterable<SpilloverLedgerEntry>,
+  options: { bucket?: SpilloverSeriesBucketKind; limitBuckets?: number; nowMs?: number } = {},
+): SpilloverTimeSeriesReport {
+  const bucket: SpilloverSeriesBucketKind = options.bucket ?? "day";
+  const limitBuckets = Math.max(1, Math.min(365, Math.floor(options.limitBuckets ?? 90)));
+  const byBucket = new Map<string, SpilloverTimeSeriesBucket>();
+
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const tsMs = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : Number.NaN;
+    if (!Number.isFinite(tsMs)) continue;
+    const key = floorTimestampToBucketIso(tsMs, bucket);
+    let rec = byBucket.get(key);
+    if (!rec) {
+      rec = {
+        bucketStart: key,
+        requestCount: 0,
+        rescuedRequestCount: 0,
+        totalTokens: 0,
+        rescuedTokens: 0,
+        estimatedAvoidedPaygUsd: 0,
+        estimatedRescuedSpilloverUsd: 0,
+        byProvider: Object.create(null) as Record<
+          string,
+          { requests: number; totalTokens: number; rescuedUsd: number }
+        >,
+      };
+      byBucket.set(key, rec);
+    }
+    const tokens =
+      typeof entry.totalTokens === "number" &&
+      Number.isFinite(entry.totalTokens) &&
+      entry.totalTokens > 0
+        ? Math.floor(entry.totalTokens)
+        : 0;
+    const usd =
+      typeof entry.estimatedAvoidedPaygUsd === "number" &&
+      Number.isFinite(entry.estimatedAvoidedPaygUsd) &&
+      entry.estimatedAvoidedPaygUsd > 0
+        ? entry.estimatedAvoidedPaygUsd
+        : 0;
+    const rescued = entry.rescuedSpillover === true;
+
+    rec.requestCount += 1;
+    rec.totalTokens += tokens;
+    rec.estimatedAvoidedPaygUsd = round4(rec.estimatedAvoidedPaygUsd + usd);
+    if (rescued) {
+      rec.rescuedRequestCount += 1;
+      rec.rescuedTokens += tokens;
+      rec.estimatedRescuedSpilloverUsd = round4(rec.estimatedRescuedSpilloverUsd + usd);
+    }
+
+    const providerKey =
+      typeof entry.provider === "string" && VALID_LEDGER_PROVIDERS.has(entry.provider)
+        ? entry.provider
+        : "custom";
+    const prov = rec.byProvider[providerKey] ?? { requests: 0, totalTokens: 0, rescuedUsd: 0 };
+    prov.requests += 1;
+    prov.totalTokens += tokens;
+    if (rescued) {
+      prov.rescuedUsd = round4(prov.rescuedUsd + usd);
+    }
+    rec.byProvider[providerKey] = prov;
+  }
+
+  const ordered = [...byBucket.values()]
+    .sort((a, b) => a.bucketStart.localeCompare(b.bucketStart))
+    .slice(-limitBuckets);
+
+  return {
+    capturedAt: new Date(options.nowMs ?? Date.now()).toISOString(),
+    bucket,
+    totalBuckets: ordered.length,
+    buckets: ordered,
+  };
+}
+
+function escapeCsvCell(value: unknown, neutralizeFormula = true): string {
+  if (value === null || value === undefined) return "";
+  let str = String(value);
+  if (neutralizeFormula && /^[ \t\r\n]*[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+const LEDGER_CSV_HEADER = [
+  "timestamp",
+  "accountId",
+  "accountLabel",
+  "provider",
+  "billingKind",
+  "modelId",
+  "taskClass",
+  "promptTokens",
+  "completionTokens",
+  "totalTokens",
+  "spilloverUrgency",
+  "paceRatio",
+  "rescuedSpillover",
+  "estimatedAvoidedPaygUsd",
+].join(",");
+
+/**
+ * Exports Spillover-Rescue Ledger entries as RFC-4180 CSV with spreadsheet
+ * formula-injection neutralization (`=`, `+`, `-`, `@`, tab, CR prefixed with `'`).
+ */
+export function exportSpilloverLedgerCsv(entries: Iterable<SpilloverLedgerEntry>): string {
+  const lines = [LEDGER_CSV_HEADER];
+  for (const e of entries) {
+    if (!e || typeof e !== "object" || Array.isArray(e)) continue;
+    lines.push(
+      [
+        escapeCsvCell(e.timestamp, true),
+        escapeCsvCell(e.accountId, true),
+        escapeCsvCell(e.accountLabel, true),
+        escapeCsvCell(e.provider, true),
+        escapeCsvCell(e.billingKind, true),
+        escapeCsvCell(e.modelId, true),
+        escapeCsvCell(e.taskClass, true),
+        escapeCsvCell(Number.isFinite(e.promptTokens) ? e.promptTokens : 0, false),
+        escapeCsvCell(Number.isFinite(e.completionTokens) ? e.completionTokens : 0, false),
+        escapeCsvCell(Number.isFinite(e.totalTokens) ? e.totalTokens : 0, false),
+        escapeCsvCell(Number.isFinite(e.spilloverUrgency) ? e.spilloverUrgency : 0, false),
+        escapeCsvCell(Number.isFinite(e.paceRatio) ? e.paceRatio : 0, false),
+        escapeCsvCell(e.rescuedSpillover === true ? "true" : "false", false),
+        escapeCsvCell(
+          Number.isFinite(e.estimatedAvoidedPaygUsd) ? e.estimatedAvoidedPaygUsd : 0,
+          false,
+        ),
+      ].join(","),
+    );
+  }
+  return `${lines.join("\r\n")}\r\n`;
 }

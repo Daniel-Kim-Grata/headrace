@@ -1,4 +1,6 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import path from "node:path";
 import {
   AdapterRegistry,
   assertSafeModelId,
@@ -29,27 +31,36 @@ import {
   QuotaTrajectoryTracker,
   RequestPacer,
   type RoutingPreset,
+  type SpilloverSeriesBucketKind,
   type TaskClass,
   type TaskWeight,
   type TrustTier,
   UNAVAILABLE_HEALTH_STATES,
   WORKFLOW_PACKS,
   type WorkflowPackId,
+  assertNotSymlink,
   assertSafeRecordId,
+  assertSafeSecretName,
   assertSafeWorkspaceId,
   auditStoreLedger,
   buildHandoffCapsule,
+  buildSpilloverTimeSeries,
   classifyProviderError,
   composeGoal,
   computeAccountSpilloverUrgency,
   consolidateHiveMemory,
   createDemoPool,
+  deleteVaultSecret,
   effectiveHealthState,
+  ensureGatewayTokenFile,
+  exportSpilloverLedgerCsv,
+  listVaultSecrets,
   listWorkflowPacks,
   mergeQuotaSnapshot,
   probeHostCapabilities,
   resolveWorkspaceId,
   routeTask,
+  saveVaultSecret,
   scanStalledSessions,
   summarizePoolSpillover,
   summarizeStoreLedger,
@@ -62,6 +73,7 @@ import {
   type MicroVmRuntime,
   approveAndResumeDagRun,
   buildBlindEvalPacket,
+  ensureEvidenceAttestationKey,
   gradeBlindEval,
   probeHostHeadroom,
   resumeDagRun,
@@ -78,6 +90,7 @@ import {
 export interface CliIo {
   stdout: (line: string) => void;
   stderr: (line: string) => void;
+  stdin?: () => Promise<string>;
 }
 
 const DEFAULT_IO: CliIo = {
@@ -100,6 +113,8 @@ const BOOLEAN_FLAGS = new Set([
   "allow-payg",
   "allow-conflict",
   "audit",
+  "require-signed",
+  "require-auth",
 ]);
 /**
  * Reads a gateway token from a file (first line, trimmed). Refuses symlinks, non-regular
@@ -169,6 +184,12 @@ const VALUE_FLAGS = new Set([
   "models",
   "base-url",
   "api-key-env",
+  "api-key-secret",
+  "parallel",
+  "export",
+  "series",
+  "out",
+  "pubkey",
   "tier",
   "image",
   "runtime",
@@ -503,8 +524,21 @@ Usage:
   headrace doctor [--json]
       Probe local container, MicroVM, mobile simulator, browser, media, and AI CLI runtimes.
 
-  headrace serve [--port 7842] [--host 127.0.0.1] [--probe-interval 300] [--auth-token-file <path> | --auth-token <token>] [--home <dir>]
-      Start the local OpenAI + Anthropic SSE gateway, MCP endpoint (/mcp), Hive API (/v1/hive/*), & Reservoir Dashboard.
+  headrace evidence keygen [--home <dir>] [--json]
+  headrace evidence verify <packDir> [--require-signed] [--pubkey <pemPath>] [--home <dir>] [--json]
+      Manage local Ed25519 QA Evidence Pack signing keys and verify signed/attested evidence packs.
+
+  headrace auth init-token [--home <dir>] [--json]
+  headrace auth set-secret <name> [--home <dir>] [--json]    (reads secret from stdin)
+  headrace auth list-secrets [--home <dir>] [--json]
+  headrace auth delete-secret <name> [--home <dir>] [--json]
+      Manage per-install 0600 gateway auth tokens and AES-256-GCM encrypted vault API secrets.
+
+  headrace savings [--audit] [--series hour|day|week] [--export csv|ndjson] [--out <file>] [--home <dir>] [--json]
+      Inspect, audit, trend-bucket, or export the Spillover-Rescue Savings Ledger.
+
+  headrace serve [--port 7842] [--host 127.0.0.1] [--probe-interval 300] [--require-auth | --auth-token-file <path> | --auth-token <token>] [--home <dir>]
+      Start the local OpenAI + Anthropic SSE gateway, 17-tool MCP endpoint (/mcp), Hive API (/v1/hive/*), & Reservoir Dashboard.
 `);
 }
 
@@ -646,6 +680,16 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         return 1;
       }
 
+      let apiKeySecretRef: string | undefined;
+      if (typeof flags["api-key-secret"] === "string" && flags["api-key-secret"].trim()) {
+        try {
+          apiKeySecretRef = assertSafeSecretName(flags["api-key-secret"]);
+        } catch (err) {
+          io.stderr(err instanceof Error ? err.message : String(err));
+          return 1;
+        }
+      }
+
       const billingKind: AccountBillingKind =
         providerRes.value === "local" ? "local_free" : isCli ? "subscription" : "api_payg";
       const zdr = flags["zero-retention"] === true;
@@ -665,6 +709,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         vaultDir: isCli ? id : undefined,
         baseUrl: validatedBaseUrl,
         apiKeyEnvVar: rawApiKeyEnv,
+        ...(apiKeySecretRef ? { apiKeySecretRef } : {}),
         models,
         maxConcurrency: 2,
         activeTasks: 0,
@@ -1094,6 +1139,15 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
     });
 
     if (flags.run === true) {
+      let maxParallelStages = 1;
+      if (flags.parallel !== undefined) {
+        const parRes = parseStrictIntFlag(flags.parallel, "parallel", 1, 16);
+        if (!parRes.ok) {
+          io.stderr(parRes.error);
+          return 1;
+        }
+        maxParallelStages = parRes.value;
+      }
       let runWorkspaceId: string;
       try {
         runWorkspaceId = resolveCliWorkspace(flags);
@@ -1116,6 +1170,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
             adapters,
             authBroker,
             trajectoryTracker,
+            maxParallelStages,
             workspaceId: runWorkspaceId,
             cwd: runCwd,
             signal,
@@ -1369,8 +1424,115 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       return 0;
     }
 
+    if (sub === "init-token") {
+      try {
+        const info = await ensureGatewayTokenFile(homeOverride);
+        if (asJson) {
+          io.stdout(JSON.stringify({ tokenPath: info.tokenPath, created: info.created }, null, 2));
+        } else {
+          io.stdout(
+            `${info.created ? "Created" : "Verified"} 0600 gateway auth token at ${info.tokenPath}`,
+          );
+          io.stdout(
+            `Start authenticated gateway with: headrace serve --require-auth${homeOverride ? ` --home ${homeOverride}` : ""}`,
+          );
+        }
+        return 0;
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+    }
+
+    if (sub === "set-secret") {
+      const secretName = positionals[2] ?? "";
+      if (!secretName) {
+        io.stderr("Usage: printf '%s' \"$API_KEY\" | headrace auth set-secret <name>");
+        return 1;
+      }
+      if (positionals.length > 3) {
+        io.stderr(
+          "Refusing raw secret value in command-line arguments (visible in process list). Pipe the secret via stdin.",
+        );
+        return 1;
+      }
+      try {
+        const readStdinBounded = async (): Promise<string> => {
+          if (io.stdin) return io.stdin();
+          const chunks: Buffer[] = [];
+          let total = 0;
+          for await (const chunk of process.stdin) {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+            total += buf.byteLength;
+            if (total > 64 * 1024) {
+              throw new Error("Vault secret input exceeds 64 KiB limit.");
+            }
+            chunks.push(buf);
+          }
+          return Buffer.concat(chunks).toString("utf8");
+        };
+        const rawSecret = (await readStdinBounded()).replace(/\r?\n$/, "");
+        if (!rawSecret.trim()) {
+          io.stderr("No secret received on stdin.");
+          return 1;
+        }
+        const meta = await saveVaultSecret(secretName, rawSecret, { headraceHome: homeOverride });
+        if (asJson) {
+          io.stdout(JSON.stringify(meta, null, 2));
+        } else {
+          io.stdout(`Encrypted vault secret '${meta.name}' stored (keyId=${meta.keyId}).`);
+        }
+        return 0;
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+    }
+
+    if (sub === "list-secrets") {
+      try {
+        const secrets = listVaultSecrets(homeOverride);
+        if (asJson) {
+          io.stdout(JSON.stringify({ secrets }, null, 2));
+          return 0;
+        }
+        io.stdout(`ENCRYPTED VAULT SECRETS (${secrets.length})`);
+        for (const s of secrets) {
+          io.stdout(`  • ${s.name.padEnd(28)} keyId=${s.keyId} updated=${s.updatedAt}`);
+        }
+        return 0;
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+    }
+
+    if (sub === "delete-secret") {
+      const secretName = positionals[2] ?? "";
+      if (!secretName) {
+        io.stderr("Usage: headrace auth delete-secret <name>");
+        return 1;
+      }
+      try {
+        const deleted = await deleteVaultSecret(secretName, { headraceHome: homeOverride });
+        if (asJson) {
+          io.stdout(JSON.stringify({ name: secretName, deleted }, null, 2));
+        } else {
+          io.stdout(
+            deleted
+              ? `Deleted encrypted vault secret '${secretName}'.`
+              : `Vault secret '${secretName}' not found.`,
+          );
+        }
+        return 0;
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+    }
+
     io.stderr(
-      `Unknown auth subcommand '${sub}'. Use 'headrace auth login <id>', 'headrace auth status', or 'headrace auth health'.`,
+      `Unknown auth subcommand '${sub}'. Use login, status, health, init-token, set-secret, list-secrets, or delete-secret.`,
     );
     return 1;
   }
@@ -2420,6 +2582,108 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         return 1;
       }
     }
+    if (flags.series !== undefined) {
+      const rawBucket = typeof flags.series === "string" ? flags.series.trim().toLowerCase() : "";
+      if (rawBucket !== "hour" && rawBucket !== "day" && rawBucket !== "week") {
+        io.stderr("Flag '--series' must be one of: hour, day, week.");
+        return 1;
+      }
+      try {
+        const report = buildSpilloverTimeSeries(store.iterateLedgerEntries(), {
+          bucket: rawBucket as SpilloverSeriesBucketKind,
+          nowMs,
+        });
+        if (asJson) {
+          io.stdout(JSON.stringify(report, null, 2));
+          return 0;
+        }
+        io.stdout(
+          `HEADRACE SPILLOVER TIME SERIES (bucket=${report.bucket}, ${report.totalBuckets} buckets)`,
+        );
+        for (const b of report.buckets) {
+          io.stdout(
+            `  • ${b.bucketStart.slice(0, 16)}  reqs=${String(b.requestCount).padStart(4)}  rescued=${String(b.rescuedRequestCount).padStart(4)}  tokens=${b.totalTokens.toLocaleString().padStart(9)}  rescued=$${b.estimatedRescuedSpilloverUsd.toFixed(4)}`,
+          );
+        }
+        return 0;
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+    }
+    if (flags.export !== undefined) {
+      const rawFormat = typeof flags.export === "string" ? flags.export.trim().toLowerCase() : "";
+      if (rawFormat !== "csv" && rawFormat !== "ndjson") {
+        io.stderr("Flag '--export' must be 'csv' or 'ndjson'.");
+        return 1;
+      }
+      let entries: ReturnType<HeadraceStore["readLedgerEntries"]>;
+      try {
+        entries = store.readLedgerEntries(5000);
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+      const body =
+        rawFormat === "csv"
+          ? exportSpilloverLedgerCsv(entries)
+          : entries.length > 0
+            ? `${entries.map((e) => JSON.stringify(e)).join("\n")}\n`
+            : "";
+      if (typeof flags.out === "string" && flags.out.trim()) {
+        let tmpPath: string | undefined;
+        try {
+          const outPath = path.resolve(flags.out.trim());
+          assertNotSymlink(outPath);
+          const parent = path.dirname(outPath);
+          assertNotSymlink(parent);
+          tmpPath = path.join(
+            parent,
+            `.${path.basename(outPath)}.tmp.${process.pid}.${randomUUID()}`,
+          );
+          const fd = fs.openSync(
+            tmpPath,
+            fs.constants.O_WRONLY |
+              fs.constants.O_CREAT |
+              fs.constants.O_EXCL |
+              (fs.constants.O_NOFOLLOW ?? 0),
+            0o600,
+          );
+          try {
+            fs.writeSync(fd, body, undefined, "utf8");
+            fs.fsyncSync(fd);
+          } finally {
+            fs.closeSync(fd);
+          }
+          fs.renameSync(tmpPath, outPath);
+          tmpPath = undefined;
+          if (asJson) {
+            io.stdout(
+              JSON.stringify(
+                { exported: outPath, format: rawFormat, entries: entries.length },
+                null,
+                2,
+              ),
+            );
+          } else {
+            io.stdout(`Exported ${entries.length} ledger entries (${rawFormat}) to ${outPath}`);
+          }
+          return 0;
+        } catch (err) {
+          if (tmpPath) {
+            try {
+              fs.unlinkSync(tmpPath);
+            } catch {
+              // Ignore temp cleanup failure.
+            }
+          }
+          io.stderr(err instanceof Error ? err.message : String(err));
+          return 1;
+        }
+      }
+      io.stdout(body.replace(/\r?\n$/, ""));
+      return 0;
+    }
     const summary = summarizeStoreLedger(store, nowMs);
     if (asJson) {
       io.stdout(JSON.stringify(summary, null, 2));
@@ -2590,7 +2854,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         });
       }
 
-      const verified = verifyEvidencePack(result.packDir);
+      const verified = verifyEvidencePack(result.packDir, { headraceHome: homeOverride });
       if (asJson) {
         io.stdout(
           JSON.stringify(
@@ -2600,6 +2864,9 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
               durationMs: result.durationMs,
               packDir: result.packDir,
               evidenceValid: verified.valid,
+              signed: verified.signed,
+              trustedSigner: verified.trustedSigner,
+              keyId: verified.keyId,
               manifest: result.manifest,
             },
             null,
@@ -2611,7 +2878,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           `Verification ${result.verdict.toUpperCase()} (tier=${tier}, exit=${String(result.exitCode)}, ${result.durationMs}ms)`,
         );
         io.stdout(
-          `  QA Evidence Pack: ${result.packDir} (SHA-256 verified=${String(verified.valid)})`,
+          `  QA Evidence Pack: ${result.packDir} (SHA-256 verified=${String(verified.valid)}, signed=${String(verified.signed)}, trusted=${String(verified.trustedSigner)})`,
         );
       }
       return result.verdict === "passed" && verified.valid ? 0 : 1;
@@ -2619,6 +2886,89 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       io.stderr(err instanceof Error ? err.message : String(err));
       return 1;
     }
+  }
+
+  if (cmd === "evidence") {
+    const sub = positionals[1] ?? "";
+    if (sub === "keygen") {
+      try {
+        const key = ensureEvidenceAttestationKey(homeOverride);
+        if (asJson) {
+          io.stdout(
+            JSON.stringify(
+              {
+                keyId: key.keyId,
+                publicKeyPath: key.publicKeyPath,
+                publicKeyPem: key.publicKeyPem,
+              },
+              null,
+              2,
+            ),
+          );
+        } else {
+          io.stdout(`Ed25519 QA Evidence Attestation Key ready (keyId=${key.keyId})`);
+          if (key.publicKeyPath) {
+            io.stdout(`  Public key: ${key.publicKeyPath}`);
+          }
+        }
+        return 0;
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+    }
+
+    if (sub === "verify") {
+      const packDir = positionals[2] ?? "";
+      if (!packDir) {
+        io.stderr(
+          "Usage: headrace evidence verify <packDir> [--require-signed] [--pubkey <pemPath>] [--home <dir>] [--json]",
+        );
+        return 1;
+      }
+      try {
+        let trustedPublicKeysPem: string[] | undefined;
+        if (typeof flags.pubkey === "string" && flags.pubkey.trim()) {
+          const pemPath = flags.pubkey.trim();
+          assertNotSymlink(pemPath);
+          const fd = fs.openSync(
+            pemPath,
+            fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
+          );
+          try {
+            const st = fs.fstatSync(fd);
+            if (!st.isFile() || st.size === 0 || st.size > 8192) {
+              throw new Error(`Invalid public key PEM file '${pemPath}'.`);
+            }
+            trustedPublicKeysPem = [fs.readFileSync(fd, "utf8")];
+          } finally {
+            fs.closeSync(fd);
+          }
+        }
+        const res = verifyEvidencePack(packDir, {
+          requireSigned: flags["require-signed"] === true,
+          trustedPublicKeysPem,
+          headraceHome: trustedPublicKeysPem ? undefined : (homeOverride ?? store.homeDir),
+        });
+        if (asJson) {
+          io.stdout(JSON.stringify(res, null, 2));
+        } else {
+          io.stdout(
+            `EVIDENCE VERIFY: ${res.valid ? "PASS" : "FAIL"} (signed=${String(res.signed)}, trusted=${String(res.trustedSigner)}${res.keyId ? `, keyId=${res.keyId}` : ""})`,
+          );
+          for (const e of res.errors) {
+            io.stdout(`  [!] ${e}`);
+          }
+        }
+        return res.valid ? 0 : 1;
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+    }
+
+    io.stderr("Usage: headrace evidence <keygen|verify> [args]");
+    return 1;
   }
 
   if (cmd === "radar") {
@@ -2855,7 +3205,21 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
     }
     const host = typeof flags.host === "string" ? flags.host : "127.0.0.1";
     let authToken = typeof flags["auth-token"] === "string" ? flags["auth-token"] : undefined;
-    if (typeof flags["auth-token-file"] === "string") {
+    let managedTokenPath: string | undefined;
+    if (flags["require-auth"] === true) {
+      if (authToken !== undefined || typeof flags["auth-token-file"] === "string") {
+        io.stderr("Use only one of '--require-auth', '--auth-token-file', or '--auth-token'.");
+        return 1;
+      }
+      try {
+        const info = await ensureGatewayTokenFile(homeOverride);
+        authToken = info.token;
+        managedTokenPath = info.tokenPath;
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+    } else if (typeof flags["auth-token-file"] === "string") {
       if (authToken !== undefined) {
         io.stderr("Use either '--auth-token' or '--auth-token-file', not both.");
         return 1;
@@ -2901,7 +3265,11 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       io.stdout(`  Auth Health API:   ${gw.url}/api/auth/health`);
       io.stdout(`  Trajectories API:  ${gw.url}/api/routing/trajectories`);
       io.stdout(`  Reservations API:  ${gw.url}/api/routing/reservations`);
-      io.stdout(`  Savings Ledger:    ${gw.url}/api/savings`);
+      io.stdout(`  Host Headroom API: ${gw.url}/api/host/headroom`);
+      io.stdout(`  Savings Ledger:    ${gw.url}/api/savings (audit/series/export)`);
+      if (managedTokenPath) {
+        io.stdout(`  Auth Token File:   ${managedTokenPath} (0600, Bearer auth required)`);
+      }
       io.stdout(`  DAG Runs API:      ${gw.url}/api/runs`);
       io.stdout(`  Session Radar API: ${gw.url}/api/radar`);
       io.stdout(

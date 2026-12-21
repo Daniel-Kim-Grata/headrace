@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { lookupModelSpec } from "./benchmarks.js";
+import { getQuotaWindowDurationMs } from "./quotaWindow.js";
 import {
   type RouterOptions,
   UNAVAILABLE_HEALTH_STATES,
@@ -118,15 +119,25 @@ function applySimulatedDrain(
   simPool: AccountRecord[],
   accountId: string,
   weight: "light" | "medium" | "heavy",
+  nowMs: number,
 ): void {
   const target = simPool.find((a) => a.id === accountId);
   if (!target) return;
   const drain = SIMULATED_BURST_DRAIN[weight];
   for (const w of target.quota.windows) {
-    if (w.kind === "burst_5h") {
-      w.remainingFraction = Math.max(0, w.remainingFraction - drain);
-    } else if (w.kind === "weekly" || w.kind === "monthly") {
-      w.remainingFraction = Math.max(0, w.remainingFraction - drain * 0.25);
+    const stepDrain =
+      w.kind === "burst_5h"
+        ? drain
+        : w.kind === "weekly" || w.kind === "monthly"
+          ? drain * 0.25
+          : 0;
+    if (stepDrain <= 0) continue;
+    const resetMs = Date.parse(w.resetsAt);
+    const rolledOver = Number.isFinite(resetMs) && resetMs <= nowMs;
+    const baseRemaining = rolledOver ? 1 : Math.max(0, Math.min(1, w.remainingFraction));
+    w.remainingFraction = Math.max(0, Math.round((baseRemaining - stepDrain) * 10_000) / 10_000);
+    if (rolledOver) {
+      w.resetsAt = new Date(nowMs + getQuotaWindowDurationMs(w)).toISOString();
     }
   }
 }
@@ -352,7 +363,7 @@ export function composeGoal(
           targetAcc.activeTasks += 1;
           waveActiveAccountIds.push(targetAcc.id);
         }
-        applySimulatedDrain(simPool, routing.selected.accountId, stage.weight);
+        applySimulatedDrain(simPool, routing.selected.accountId, stage.weight, nowMs);
       }
 
       const sandbox = buildSandboxLaunchSpec(stage.sandboxTier, {
@@ -475,7 +486,7 @@ export function replanRemainingNodes(
           targetAcc.activeTasks += 1;
           waveActiveAccountIds.push(targetAcc.id);
         }
-        applySimulatedDrain(simPool, routing.selected.accountId, node.weight);
+        applySimulatedDrain(simPool, routing.selected.accountId, node.weight, nowMs);
       }
 
       updatedById.set(node.id, {

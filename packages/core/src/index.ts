@@ -8,6 +8,7 @@ export * from "./router.js";
 export * from "./ledger.js";
 export * from "./authBroker.js";
 export * from "./vaultLock.js";
+export * from "./vaultCrypto.js";
 export * from "./pacing.js";
 export * from "./sessionRadar.js";
 export * from "./sandbox.js";

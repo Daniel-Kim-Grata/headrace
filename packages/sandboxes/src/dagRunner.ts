@@ -20,6 +20,7 @@ import {
   type HiveSignal,
   type ModelFamily,
   type PersistedDagRun,
+  QuotaReservationBook,
   QuotaTrajectoryTracker,
   RequestPacer,
   UNAVAILABLE_HEALTH_STATES,
@@ -94,6 +95,10 @@ export interface ExecuteDagOptions {
   coordinationStore?: HiveCoordinationStore;
   /** Optional QuotaTrajectoryTracker for burn-velocity-aware dynamic replanning. */
   trajectoryTracker?: QuotaTrajectoryTracker;
+  /** Optional shared QuotaReservationBook so parallel DAG stages and concurrent callers never over-book burst windows. */
+  quotaReservations?: QuotaReservationBook;
+  /** Maximum independent stages to execute concurrently within a topological wave (integer in [1, 16]; default `1`). */
+  maxParallelStages?: number;
   /** Override per-stage ContextCompiler token budget. */
   contextTokenBudget?: number;
   /** Automatically post stage completions and `failed_attempt` diagnostics to Hive Blackboard (default true when hiveStore/workspaceId is active). */
@@ -181,6 +186,16 @@ export async function executeComposedPlan(
     options.coordinationStore ??
     (options.store && resolvedWorkspaceId ? new HiveCoordinationStore(options.store) : undefined);
   const trajectoryTracker = options.trajectoryTracker ?? new QuotaTrajectoryTracker();
+  const quotaReservations = options.quotaReservations ?? new QuotaReservationBook();
+  const maxParallelStages = options.maxParallelStages ?? 1;
+  if (
+    typeof maxParallelStages !== "number" ||
+    !Number.isInteger(maxParallelStages) ||
+    maxParallelStages < 1 ||
+    maxParallelStages > 16
+  ) {
+    throw new Error("Invalid ExecuteDagOptions.maxParallelStages: must be an integer in [1, 16].");
+  }
   const customModels = options.store?.loadCustomModels() ?? {};
   trajectoryTracker.recordPool(options.accounts, nowFn());
   const captureToBlackboard = options.captureToBlackboard !== false && Boolean(hiveStore);
@@ -295,6 +310,11 @@ export async function executeComposedPlan(
         maxTrustTier: effectiveTrustTier,
         requireZeroDataRetention: planRequireZdr,
         recordOnBlackboard: captureToBlackboard && !hivePersistFailed,
+        routerOptions: {
+          observations,
+          providerHealthMultipliers: authBroker.getProviderHealthMultipliers(params.atMs),
+          quotaReservations,
+        },
         nowMs: params.atMs,
       });
     } catch {
@@ -319,98 +339,92 @@ export async function executeComposedPlan(
 
   persistRun("running");
 
-  try {
-    for (let wave = 0; wave <= maxDepth; wave += 1) {
-      const waveNodeIds = currentPlan.nodes
-        .filter((n) => depths.get(n.id) === wave)
-        .map((n) => n.id);
+  const inFlightNodeIds = new Set<string>();
 
-      for (const nodeId of waveNodeIds) {
-        if (completedIds.has(nodeId)) {
-          continue;
-        }
+  type StageRunResult = { ok: true } | { ok: false; handoffCapsule?: HandoffCapsule };
 
-        const node = currentPlan.nodes.find((n) => n.id === nodeId);
-        if (!node) continue;
+  const buildPreserveIdsForReplan = (currentStageId: string): Set<string> => {
+    const preserved = new Set<string>(completedIds);
+    for (const activeId of inFlightNodeIds) {
+      if (activeId !== currentStageId) {
+        preserved.add(activeId);
+      }
+    }
+    return preserved;
+  };
 
-        if (node.requiresHumanApproval) {
-          const digest = computeApprovalDigest(currentPlan, node, outputsByNode);
-          if (!options.approvedDigests?.has(digest)) {
-            outcomes.push({
-              nodeId: node.id,
-              status: "awaiting_approval",
-              attempts: 0,
-              approvalDigest: digest,
-            });
-            persistRun("paused_for_approval");
-            return {
-              runId,
-              planId: currentPlan.planId,
-              ...(resolvedWorkspaceId ? { workspaceId: resolvedWorkspaceId } : {}),
-              status: "paused_for_approval",
-              plan: currentPlan,
-              outcomes,
-              updatedObservations: observations,
-            };
-          }
-        }
+  const executeSingleStage = async (nodeId: string): Promise<StageRunResult> => {
+    const node = currentPlan.nodes.find((n) => n.id === nodeId);
+    if (!node) return { ok: true };
 
-        let succeeded = false;
-        let dispatchAttempts = 0;
-        let lastError = "No eligible account available.";
-        let lastCompiledMeta: StageCompiledContextMeta | undefined;
-        let lastStageZdrTainted = false;
-        let lastAccountId: string | undefined;
-        let lastModelId: string | undefined;
-        const excludedAccountIds: string[] = [];
-        const upstreamZdrTainted = node.dependsOn.some((dep) => zdrTaintedNodes.has(dep));
-        const totalModels = options.accounts.reduce(
-          (sum, a) => sum + Math.max(1, a.models.length),
-          0,
-        );
-        const maxLoops = Math.max(1, Math.min(totalModels + 2, 10));
+    inFlightNodeIds.add(nodeId);
+    try {
+      let succeeded = false;
+      let dispatchAttempts = 0;
+      let lastError = "No eligible account available.";
+      let lastCompiledMeta: StageCompiledContextMeta | undefined;
+      let lastStageZdrTainted = false;
+      let lastAccountId: string | undefined;
+      let lastModelId: string | undefined;
+      const excludedAccountIds: string[] = [];
+      const upstreamZdrTainted = node.dependsOn.some((dep) => zdrTaintedNodes.has(dep));
+      const totalModels = options.accounts.reduce(
+        (sum, a) => sum + Math.max(1, a.models.length),
+        0,
+      );
+      const maxLoops = Math.max(1, Math.min(totalModels + 2, 10));
 
-        for (let loop = 1; loop <= maxLoops; loop += 1) {
-          const tickNow = nowFn();
-          authBroker.reconcileClock(options.accounts, tickNow);
+      for (let loop = 1; loop <= maxLoops; loop += 1) {
+        const tickNow = nowFn();
+        authBroker.reconcileClock(options.accounts, tickNow);
 
-          let liveNode = currentPlan.nodes.find((n) => n.id === nodeId);
-          let selected = liveNode?.routing.selected ?? null;
-          let account = selected
-            ? options.accounts.find((a) => a.id === selected?.accountId)
-            : undefined;
+        let liveNode = currentPlan.nodes.find((n) => n.id === nodeId);
+        let selected = liveNode?.routing.selected ?? null;
+        let account = selected
+          ? options.accounts.find((a) => a.id === selected?.accountId)
+          : undefined;
 
-          const quotaExhausted =
-            account && liveNode
-              ? computeBurstHeadroomScore(account, liveNode.weight, tickNow).exhausted
-              : false;
-          const effectiveTrustTier = currentPlan.trustTier ?? "private";
-          const requireZdr =
-            currentPlan.requireZeroDataRetention === true ||
-            effectiveTrustTier === "regulated" ||
-            upstreamZdrTainted;
-          const policyViolated = account
-            ? (requireZdr && !account.zeroDataRetention) ||
-              !account.allowedTrustTiers.includes(effectiveTrustTier)
+        const quotaExhausted =
+          account && liveNode
+            ? computeBurstHeadroomScore(
+                account,
+                liveNode.weight,
+                tickNow,
+                undefined,
+                quotaReservations,
+              ).exhausted
             : false;
+        const effectiveTrustTier = currentPlan.trustTier ?? "private";
+        const requireZdr =
+          currentPlan.requireZeroDataRetention === true ||
+          effectiveTrustTier === "regulated" ||
+          upstreamZdrTainted;
+        const policyViolated = account
+          ? (requireZdr && !account.zeroDataRetention) ||
+            !account.allowedTrustTiers.includes(effectiveTrustTier)
+          : false;
 
-          const needsFreshPlan =
-            !selected ||
-            !account ||
-            excludedAccountIds.includes(account.id) ||
-            !account.models.includes(selected.modelId) ||
-            account.unsupportedModels?.includes(selected.modelId) === true ||
-            policyViolated ||
-            quotaExhausted ||
-            UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, tickNow)) ||
-            account.activeTasks >= account.maxConcurrency;
+        const needsFreshPlan =
+          !selected ||
+          !account ||
+          excludedAccountIds.includes(account.id) ||
+          !account.models.includes(selected.modelId) ||
+          account.unsupportedModels?.includes(selected.modelId) === true ||
+          policyViolated ||
+          quotaExhausted ||
+          UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, tickNow)) ||
+          account.activeTasks >= account.maxConcurrency;
 
-          if (needsFreshPlan) {
-            const planForReplan =
-              requireZdr && !currentPlan.requireZeroDataRetention
-                ? { ...currentPlan, requireZeroDataRetention: true }
-                : currentPlan;
-            currentPlan = replanRemainingNodes(planForReplan, completedIds, options.accounts, {
+        if (needsFreshPlan) {
+          const planForReplan =
+            requireZdr && !currentPlan.requireZeroDataRetention
+              ? { ...currentPlan, requireZeroDataRetention: true }
+              : currentPlan;
+          currentPlan = replanRemainingNodes(
+            planForReplan,
+            buildPreserveIdsForReplan(nodeId),
+            options.accounts,
+            {
               nowMs: tickNow,
               observations,
               customModelCatalog: customModels.models,
@@ -418,485 +432,461 @@ export async function executeComposedPlan(
               workspaceId: resolvedWorkspaceId,
               trajectories: trajectoryTracker.forecastPool(options.accounts, tickNow),
               providerHealthMultipliers: authBroker.getProviderHealthMultipliers(tickNow),
+              quotaReservations,
               excludeAccountIdsByStage: { [nodeId]: excludedAccountIds },
-            });
-            liveNode = currentPlan.nodes.find((n) => n.id === nodeId);
-            selected = liveNode?.routing.selected ?? null;
-            account = selected
-              ? options.accounts.find((a) => a.id === selected?.accountId)
-              : undefined;
+            },
+          );
+          liveNode = currentPlan.nodes.find((n) => n.id === nodeId);
+          selected = liveNode?.routing.selected ?? null;
+          account = selected
+            ? options.accounts.find((a) => a.id === selected?.accountId)
+            : undefined;
+        }
+
+        if (!liveNode || !selected || !account) {
+          lastError = liveNode?.routing.explanation ?? "No eligible account for stage.";
+          break;
+        }
+
+        lastAccountId = account.id;
+        lastModelId = selected.modelId;
+
+        let reviewedAuthorFamily: ModelFamily | undefined;
+        let reviewedAuthorAccountId: string | undefined;
+        if (liveNode.crossFamilyReviewOf) {
+          const reviewedOutcome = outcomes.find(
+            (o) => o.nodeId === liveNode.crossFamilyReviewOf && o.status === "completed",
+          );
+          const reviewedPlanNode = currentPlan.nodes.find(
+            (n) => n.id === liveNode?.crossFamilyReviewOf,
+          );
+          reviewedAuthorAccountId =
+            reviewedOutcome?.accountId ?? reviewedPlanNode?.routing.selected?.accountId;
+          if (reviewedOutcome?.modelId) {
+            reviewedAuthorFamily = lookupModelSpec(
+              reviewedOutcome.modelId,
+              customModels.models,
+            ).family;
+          } else if (reviewedPlanNode?.routing.selected?.family) {
+            reviewedAuthorFamily = reviewedPlanNode.routing.selected.family;
           }
+        }
 
-          if (!liveNode || !selected || !account) {
-            lastError = liveNode?.routing.explanation ?? "No eligible account for stage.";
-            break;
-          }
-
-          lastAccountId = account.id;
-          lastModelId = selected.modelId;
-
-          let reviewedAuthorFamily: ModelFamily | undefined;
-          let reviewedAuthorAccountId: string | undefined;
-          if (liveNode.crossFamilyReviewOf) {
-            const reviewedOutcome = outcomes.find(
-              (o) => o.nodeId === liveNode.crossFamilyReviewOf && o.status === "completed",
-            );
-            const reviewedPlanNode = currentPlan.nodes.find(
-              (n) => n.id === liveNode?.crossFamilyReviewOf,
-            );
-            reviewedAuthorAccountId =
-              reviewedOutcome?.accountId ?? reviewedPlanNode?.routing.selected?.accountId;
-            if (reviewedOutcome?.modelId) {
-              reviewedAuthorFamily = lookupModelSpec(
-                reviewedOutcome.modelId,
-                customModels.models,
-              ).family;
-            } else if (reviewedPlanNode?.routing.selected?.family) {
-              reviewedAuthorFamily = reviewedPlanNode.routing.selected.family;
-            }
-          }
-
-          const reviewerFamily = lookupModelSpec(selected.modelId, customModels.models).family;
-          // Sticky ZDR Hive records may ONLY enter a DAG stage when the stage/plan enforces ZDR
-          // end-to-end AND the selected account is ZDR-capable, preventing ZDR taint laundering
-          // into downstream non-ZDR stages or non-ZDR blackboard captures.
-          const allowZdrHiveRecords = requireZdr && account.zeroDataRetention;
-          let hiveHits: HiveSearchHit[] | undefined;
-          let preFilteredIsolationCount = 0;
-          let preFilteredTrustCount = 0;
-          if (hiveStore && resolvedWorkspaceId) {
-            try {
-              const stageRef = liveNode;
-              const reviewerAccId = account.id;
-              hiveHits = hiveStore.query({
-                workspaceId: resolvedWorkspaceId,
-                query: `${currentPlan.goal} ${liveNode.title} ${liveNode.description}`,
-                maxTrustTier: effectiveTrustTier,
-                allowZeroDataRetention: true,
-                includeStale: true,
-                includeQuarantined: false,
-                filter: (rec) => {
-                  if (
-                    !allowZdrHiveRecords &&
-                    (rec.requireZeroDataRetention === true || rec.trustTier === "regulated")
-                  ) {
-                    preFilteredTrustCount += 1;
-                    return false;
-                  }
-                  if (
-                    stageRef.crossFamilyReviewOf &&
-                    isIsolatedFromAdversarialReview(
-                      rec,
-                      stageRef,
-                      runId,
-                      reviewedAuthorFamily,
-                      reviewedAuthorAccountId,
-                      reviewerFamily,
-                      reviewerAccId,
-                    )
-                  ) {
-                    preFilteredIsolationCount += 1;
-                    return false;
-                  }
-                  return true;
-                },
-                limit: 16,
-                nowMs: tickNow,
-              });
-            } catch {
-              hiveHits = undefined;
-            }
-          }
-
-          const coordScopeKey = `${liveNode.taskClass}:${allowZdrHiveRecords ? "zdr" : "std"}`;
-          const prevCoordCursor = coordCursorByScope.get(coordScopeKey) ?? 0;
-          let peerLeases: HiveScopeLease[] | undefined;
-          let unreadSignals: HiveSignal[] | undefined;
-          let polledDeltaCursor = prevCoordCursor;
-          if (coordinationStore && resolvedWorkspaceId && !liveNode.crossFamilyReviewOf) {
-            try {
-              const delta = coordinationStore.pollDelta({
-                workspaceId: resolvedWorkspaceId,
-                agentId: `dag:${runId}:${liveNode.id}`,
-                role: liveNode.taskClass,
-                sinceSeq: prevCoordCursor,
-                maxTrustTier: effectiveTrustTier,
-                allowZeroDataRetention: allowZdrHiveRecords,
-                includeQuarantined: false,
-                limit: 8,
-                nowMs: tickNow,
-              });
-              peerLeases = delta.activePeerLeases;
-              unreadSignals = delta.signals;
-              polledDeltaCursor = delta.cursor;
-            } catch {
-              // Best-effort peer coordination delta; never block stage dispatch.
-            }
-          }
-
-          const compiled = compileStageContext({
-            goal: currentPlan.goal,
-            runId,
-            stage: liveNode,
-            targetModelId: selected.modelId,
-            reviewerAccountId: account.id,
-            trustTier: effectiveTrustTier,
-            accountZeroDataRetention: allowZdrHiveRecords,
-            customModelCatalog: customModels.models,
-            dependencies: liveNode.dependsOn.map((dep) => {
-              const depOutcome = outcomes.find((o) => o.nodeId === dep && o.status === "completed");
-              return {
-                nodeId: dep,
-                output: Object.hasOwn(outputsByNode, dep)
-                  ? (outputsByNode[dep] ?? "(empty)")
-                  : "(empty)",
-                authorModelId: depOutcome?.modelId,
-                authorFamily: depOutcome?.modelId
-                  ? lookupModelSpec(depOutcome.modelId, customModels.models).family
-                  : undefined,
-              };
-            }),
-            hiveHits,
-            peerLeases,
-            unreadSignals,
-            reviewedAuthorFamily,
-            reviewedAuthorAccountId,
-            tokenBudget: options.contextTokenBudget,
-          });
-          const stagePrompt = compiled.prompt;
-          const stageZdrTainted = requireZdr || compiled.includedZeroDataRetentionRecord === true;
-          lastStageZdrTainted = stageZdrTainted;
-          lastCompiledMeta = {
-            estimatedTokens: compiled.estimatedTokens,
-            tokenBudget: compiled.tokenBudget,
-            includedRecordIds: compiled.includedRecordIds,
-            compactedDependencies: compiled.compactedDependencies,
-            excludedForIsolationCount:
-              compiled.excludedForIsolationCount + preFilteredIsolationCount,
-            excludedForTrustTierCount: compiled.excludedForTrustTierCount + preFilteredTrustCount,
-            adversarialIsolationActive: compiled.adversarialIsolationActive,
-            ...(stageZdrTainted ? { zdrTainted: true } : {}),
-          };
-
-          account.activeTasks += 1;
-          let result: AdapterExecutionResult | null = null;
-          let abortedDuringPacing = false;
-          let skippedAfterWake = false;
-          let dispatchStartedMs = 0;
-
+        const reviewerFamily = lookupModelSpec(selected.modelId, customModels.models).family;
+        // Sticky ZDR Hive records may ONLY enter a DAG stage when the stage/plan enforces ZDR
+        // end-to-end AND the selected account is ZDR-capable, preventing ZDR taint laundering
+        // into downstream non-ZDR stages or non-ZDR blackboard captures.
+        const allowZdrHiveRecords = requireZdr && account.zeroDataRetention;
+        let hiveHits: HiveSearchHit[] | undefined;
+        let preFilteredIsolationCount = 0;
+        let preFilteredTrustCount = 0;
+        if (hiveStore && resolvedWorkspaceId) {
           try {
-            let pacingFailed = false;
-            try {
-              await pacer.waitForSlot(account, options.signal);
-            } catch (err) {
-              lastError = err instanceof Error ? err.message : String(err);
-              if (options.signal?.aborted) {
-                abortedDuringPacing = true;
-              } else {
-                // Pacer reset (not a caller abort): retry the stage within its attempt budget,
-                // matching the gateway, instead of failing the whole run.
-                pacingFailed = true;
-              }
-            }
-
-            if (!abortedDuringPacing && !pacingFailed) {
-              const wakeNow = nowFn();
-              if (UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, wakeNow))) {
-                skippedAfterWake = true;
-                excludedAccountIds.push(account.id);
-                lastError = `Account '${account.id}' became unavailable while waiting for pacing slot.`;
-              } else {
-                dispatchAttempts += 1;
-                dispatchStartedMs = wakeNow;
-                try {
-                  result = await options.adapters.complete(
-                    account,
-                    {
-                      model: selected.modelId,
-                      messages: [{ role: "user", content: stagePrompt }],
-                    },
-                    options.signal,
-                  );
-                } catch (err) {
-                  result = {
-                    ok: false,
-                    error: {
-                      accountId: account.id,
-                      provider: account.provider,
-                      modelId: selected.modelId,
-                      message: err instanceof Error ? err.message : String(err),
-                    },
-                  };
+            const stageRef = liveNode;
+            const reviewerAccId = account.id;
+            hiveHits = hiveStore.query({
+              workspaceId: resolvedWorkspaceId,
+              query: `${currentPlan.goal} ${liveNode.title} ${liveNode.description}`,
+              maxTrustTier: effectiveTrustTier,
+              allowZeroDataRetention: true,
+              includeStale: true,
+              includeQuarantined: false,
+              filter: (rec) => {
+                if (
+                  !allowZdrHiveRecords &&
+                  (rec.requireZeroDataRetention === true || rec.trustTier === "regulated")
+                ) {
+                  preFilteredTrustCount += 1;
+                  return false;
                 }
-              }
-            }
-          } finally {
-            account.activeTasks = Math.max(0, account.activeTasks - 1);
-          }
-
-          if (abortedDuringPacing) {
-            outcomes.push({
-              nodeId,
-              status: "failed",
-              attempts: dispatchAttempts,
-              error: lastError,
-              ...(lastCompiledMeta ? { compiledContext: lastCompiledMeta } : {}),
+                if (
+                  stageRef.crossFamilyReviewOf &&
+                  isIsolatedFromAdversarialReview(
+                    rec,
+                    stageRef,
+                    runId,
+                    reviewedAuthorFamily,
+                    reviewedAuthorAccountId,
+                    reviewerFamily,
+                    reviewerAccId,
+                  )
+                ) {
+                  preFilteredIsolationCount += 1;
+                  return false;
+                }
+                return true;
+              },
+              limit: 16,
+              nowMs: tickNow,
             });
-            persistRun("failed");
+          } catch {
+            hiveHits = undefined;
+          }
+        }
+
+        const coordScopeKey = `${liveNode.taskClass}:${allowZdrHiveRecords ? "zdr" : "std"}`;
+        const prevCoordCursor = coordCursorByScope.get(coordScopeKey) ?? 0;
+        let peerLeases: HiveScopeLease[] | undefined;
+        let unreadSignals: HiveSignal[] | undefined;
+        let polledDeltaCursor = prevCoordCursor;
+        if (coordinationStore && resolvedWorkspaceId && !liveNode.crossFamilyReviewOf) {
+          try {
+            const delta = coordinationStore.pollDelta({
+              workspaceId: resolvedWorkspaceId,
+              agentId: `dag:${runId}:${liveNode.id}`,
+              role: liveNode.taskClass,
+              sinceSeq: prevCoordCursor,
+              maxTrustTier: effectiveTrustTier,
+              allowZeroDataRetention: allowZdrHiveRecords,
+              includeQuarantined: false,
+              limit: 8,
+              nowMs: tickNow,
+            });
+            peerLeases = delta.activePeerLeases;
+            unreadSignals = delta.signals;
+            polledDeltaCursor = delta.cursor;
+          } catch {
+            // Best-effort peer coordination delta; never block stage dispatch.
+          }
+        }
+
+        const compiled = compileStageContext({
+          goal: currentPlan.goal,
+          runId,
+          stage: liveNode,
+          targetModelId: selected.modelId,
+          reviewerAccountId: account.id,
+          trustTier: effectiveTrustTier,
+          accountZeroDataRetention: allowZdrHiveRecords,
+          customModelCatalog: customModels.models,
+          dependencies: liveNode.dependsOn.map((dep) => {
+            const depOutcome = outcomes.find((o) => o.nodeId === dep && o.status === "completed");
             return {
-              runId,
-              planId: currentPlan.planId,
-              ...(resolvedWorkspaceId ? { workspaceId: resolvedWorkspaceId } : {}),
-              status: "failed",
-              plan: currentPlan,
-              outcomes,
-              updatedObservations: observations,
+              nodeId: dep,
+              output: Object.hasOwn(outputsByNode, dep)
+                ? (outputsByNode[dep] ?? "(empty)")
+                : "(empty)",
+              authorModelId: depOutcome?.modelId,
+              authorFamily: depOutcome?.modelId
+                ? lookupModelSpec(depOutcome.modelId, customModels.models).family
+                : undefined,
             };
+          }),
+          hiveHits,
+          peerLeases,
+          unreadSignals,
+          reviewedAuthorFamily,
+          reviewedAuthorAccountId,
+          tokenBudget: options.contextTokenBudget,
+        });
+        const stagePrompt = compiled.prompt;
+        const stageZdrTainted = requireZdr || compiled.includedZeroDataRetentionRecord === true;
+        lastStageZdrTainted = stageZdrTainted;
+        lastCompiledMeta = {
+          estimatedTokens: compiled.estimatedTokens,
+          tokenBudget: compiled.tokenBudget,
+          includedRecordIds: compiled.includedRecordIds,
+          compactedDependencies: compiled.compactedDependencies,
+          excludedForIsolationCount: compiled.excludedForIsolationCount + preFilteredIsolationCount,
+          excludedForTrustTierCount: compiled.excludedForTrustTierCount + preFilteredTrustCount,
+          adversarialIsolationActive: compiled.adversarialIsolationActive,
+          ...(stageZdrTainted ? { zdrTainted: true } : {}),
+        };
+
+        account.activeTasks += 1;
+        const stageReservation =
+          account.quota.windows.length > 0
+            ? quotaReservations.reserveForTaskWeight(account.id, liveNode.weight, 300_000, tickNow)
+            : null;
+        let result: AdapterExecutionResult | null = null;
+        let abortedDuringPacing = false;
+        let skippedAfterWake = false;
+        let dispatchStartedMs = 0;
+
+        try {
+          let pacingFailed = false;
+          try {
+            await pacer.waitForSlot(account, options.signal);
+          } catch (err) {
+            lastError = err instanceof Error ? err.message : String(err);
+            if (options.signal?.aborted) {
+              abortedDuringPacing = true;
+            } else {
+              // Pacer reset (not a caller abort): retry the stage within its attempt budget,
+              // matching the gateway, instead of failing the whole run.
+              pacingFailed = true;
+            }
           }
 
-          if (skippedAfterWake || !result) {
-            continue;
-          }
-
-          const completedNow = nowFn();
-
-          if (result.ok) {
-            if (!liveNode.crossFamilyReviewOf && unreadSignals !== undefined) {
-              const includedSeqs = compiled.includedSignalSeqs ?? [];
-              let consumedCursor = prevCoordCursor;
-              if (unreadSignals.length === 0) {
-                consumedCursor = polledDeltaCursor;
-              } else if (includedSeqs.length >= unreadSignals.length) {
-                consumedCursor = polledDeltaCursor;
-              } else if (includedSeqs.length > 0) {
-                consumedCursor = Math.max(...includedSeqs);
-              }
-              if (consumedCursor > prevCoordCursor) {
-                coordCursorByScope.set(coordScopeKey, consumedCursor);
+          if (!abortedDuringPacing && !pacingFailed) {
+            const wakeNow = nowFn();
+            if (UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, wakeNow))) {
+              skippedAfterWake = true;
+              excludedAccountIds.push(account.id);
+              lastError = `Account '${account.id}' became unavailable while waiting for pacing slot.`;
+            } else {
+              dispatchAttempts += 1;
+              dispatchStartedMs = wakeNow;
+              try {
+                result = await options.adapters.complete(
+                  account,
+                  {
+                    model: selected.modelId,
+                    messages: [{ role: "user", content: stagePrompt }],
+                  },
+                  options.signal,
+                );
+              } catch (err) {
+                result = {
+                  ok: false,
+                  error: {
+                    accountId: account.id,
+                    provider: account.provider,
+                    modelId: selected.modelId,
+                    message: err instanceof Error ? err.message : String(err),
+                  },
+                };
               }
             }
-            authBroker.recordSuccess(account, completedNow);
-            if (result.response.updatedQuota) {
-              account.quota = mergeQuotaSnapshot(account.quota, result.response.updatedQuota);
-              trajectoryTracker.recordSnapshot(
-                account.id,
-                result.response.updatedQuota,
-                completedNow,
+          }
+        } finally {
+          if (stageReservation) quotaReservations.release(stageReservation.id);
+          account.activeTasks = Math.max(0, account.activeTasks - 1);
+        }
+
+        if (abortedDuringPacing) {
+          outcomes.push({
+            nodeId,
+            status: "failed",
+            attempts: dispatchAttempts,
+            error: lastError,
+            ...(lastCompiledMeta ? { compiledContext: lastCompiledMeta } : {}),
+          });
+          return { ok: false };
+        }
+
+        if (skippedAfterWake || !result) {
+          continue;
+        }
+
+        const completedNow = nowFn();
+
+        if (result.ok) {
+          if (!liveNode.crossFamilyReviewOf && unreadSignals !== undefined) {
+            const includedSeqs = compiled.includedSignalSeqs ?? [];
+            let consumedCursor = prevCoordCursor;
+            if (unreadSignals.length === 0) {
+              consumedCursor = polledDeltaCursor;
+            } else if (includedSeqs.length >= unreadSignals.length) {
+              consumedCursor = polledDeltaCursor;
+            } else if (includedSeqs.length > 0) {
+              consumedCursor = Math.max(...includedSeqs);
+            }
+            const currentCursor = coordCursorByScope.get(coordScopeKey) ?? 0;
+            if (consumedCursor > currentCursor) {
+              coordCursorByScope.set(coordScopeKey, consumedCursor);
+            }
+          }
+          authBroker.recordSuccess(account, completedNow);
+          if (result.response.updatedQuota) {
+            account.quota = mergeQuotaSnapshot(account.quota, result.response.updatedQuota);
+            trajectoryTracker.recordSnapshot(
+              account.id,
+              result.response.updatedQuota,
+              completedNow,
+            );
+          }
+          if (options.store) {
+            try {
+              options.store.appendLedgerEntry(
+                buildSpilloverLedgerEntry({
+                  account,
+                  modelId: selected.modelId,
+                  taskClass: liveNode.taskClass,
+                  promptTokens: result.response.usage.promptTokens,
+                  completionTokens: result.response.usage.completionTokens,
+                  nowMs: completedNow,
+                }),
+              );
+            } catch {
+              // A ledger write failure must not fail a stage that already completed.
+            }
+          }
+          const verified = options.verifyStage
+            ? await options.verifyStage(liveNode, result.response.content)
+            : true;
+          const obsNowIso = new Date(completedNow).toISOString();
+          const stageLatencyMs =
+            dispatchStartedMs > 0 ? Math.max(1, completedNow - dispatchStartedMs) : undefined;
+          const obsExtra = {
+            ...(resolvedWorkspaceId ? { workspaceId: resolvedWorkspaceId } : {}),
+            ...(stageLatencyMs !== undefined ? { latencyMs: stageLatencyMs } : {}),
+            tokensUsed: result.response.usage.totalTokens,
+          };
+          observations = recordEmpiricalOutcome(
+            observations,
+            selected.modelId,
+            liveNode.taskClass,
+            verified,
+            obsNowIso,
+            obsExtra,
+          );
+          if (options.store && !observationsPersistFailed) {
+            const storeRef = options.store;
+            try {
+              await withVaultLock(storeRef.locksDir, "eval-observations", async () => {
+                const merged = recordEmpiricalOutcome(
+                  storeRef.loadObservations(),
+                  selected.modelId,
+                  liveNode.taskClass,
+                  verified,
+                  obsNowIso,
+                  obsExtra,
+                );
+                storeRef.saveObservations(merged);
+                observations = merged;
+              });
+            } catch (err) {
+              observationsPersistFailed = true;
+              process.emitWarning(
+                `Could not persist evaluation observations from stage '${nodeId}' on; this run keeps them in memory only: ${(err as Error).message}`,
+                { code: "HEADRACE_OBSERVATIONS_NOT_SAVED" },
               );
             }
-            if (options.store) {
-              try {
-                options.store.appendLedgerEntry(
-                  buildSpilloverLedgerEntry({
-                    account,
-                    modelId: selected.modelId,
-                    taskClass: liveNode.taskClass,
-                    promptTokens: result.response.usage.promptTokens,
-                    completionTokens: result.response.usage.completionTokens,
-                    nowMs: completedNow,
-                  }),
-                );
-              } catch {
-                // A ledger write failure must not fail a stage that already completed.
-              }
-            }
-            const verified = options.verifyStage
-              ? await options.verifyStage(liveNode, result.response.content)
-              : true;
-            const obsNowIso = new Date(completedNow).toISOString();
-            const stageLatencyMs =
-              dispatchStartedMs > 0 ? Math.max(1, completedNow - dispatchStartedMs) : undefined;
-            const obsExtra = {
-              ...(resolvedWorkspaceId ? { workspaceId: resolvedWorkspaceId } : {}),
-              ...(stageLatencyMs !== undefined ? { latencyMs: stageLatencyMs } : {}),
-              tokensUsed: result.response.usage.totalTokens,
-            };
-            observations = recordEmpiricalOutcome(
-              observations,
-              selected.modelId,
-              liveNode.taskClass,
-              verified,
-              obsNowIso,
-              obsExtra,
-            );
-            if (options.store && !observationsPersistFailed) {
-              // Merge into fresh on-disk observations under lock so concurrent DAG runs
-              // or callers passing empty initial observations never wipe persisted history.
-              // Best effort, like the ledger write: a stage that already completed (and was paid
-              // for) must not fail because the observations lock or file is unavailable.
-              const storeRef = options.store;
-              try {
-                await withVaultLock(storeRef.locksDir, "eval-observations", async () => {
-                  const merged = recordEmpiricalOutcome(
-                    storeRef.loadObservations(),
-                    selected.modelId,
-                    liveNode.taskClass,
-                    verified,
-                    obsNowIso,
-                    obsExtra,
-                  );
-                  storeRef.saveObservations(merged);
-                  observations = merged;
-                });
-              } catch (err) {
-                // Stop trying for the rest of this run so later stages do not each wait out the
-                // lock timeout again.
-                observationsPersistFailed = true;
-                process.emitWarning(
-                  `Could not persist evaluation observations from stage '${nodeId}' on; this run keeps them in memory only: ${(err as Error).message}`,
-                  { code: "HEADRACE_OBSERVATIONS_NOT_SAVED" },
-                );
-              }
-            }
+          }
 
-            if (!verified) {
-              lastError = `Stage '${nodeId}' output failed verification check.`;
-              outcomes.push({
-                nodeId,
-                status: "failed",
-                accountId: account.id,
-                modelId: selected.modelId,
-                attempts: dispatchAttempts,
-                output: result.response.content,
-                error: lastError,
-                ...(lastCompiledMeta ? { compiledContext: lastCompiledMeta } : {}),
-              });
-              persistRun("failed");
-              const handoffCapsule = await recordStageFailureToHive({
-                node: liveNode,
-                error: lastError,
-                accountId: account.id,
-                modelId: selected.modelId,
-                requireZdr: stageZdrTainted,
-                atMs: completedNow,
-              });
-              return {
-                runId,
-                planId: currentPlan.planId,
-                ...(resolvedWorkspaceId ? { workspaceId: resolvedWorkspaceId } : {}),
-                status: "failed",
-                plan: currentPlan,
-                outcomes,
-                updatedObservations: observations,
-                ...(handoffCapsule ? { handoffCapsule } : {}),
-              };
-            }
-
-            outputsByNode[nodeId] = result.response.content;
-            if (stageZdrTainted) {
-              zdrTaintedNodes.add(nodeId);
-            }
-            completedIds.add(nodeId);
+          if (!verified) {
+            lastError = `Stage '${nodeId}' output failed verification check.`;
             outcomes.push({
               nodeId,
-              status: "completed",
+              status: "failed",
               accountId: account.id,
               modelId: selected.modelId,
               attempts: dispatchAttempts,
               output: result.response.content,
+              error: lastError,
               ...(lastCompiledMeta ? { compiledContext: lastCompiledMeta } : {}),
             });
-            persistRun("running");
+            const handoffCapsule = await recordStageFailureToHive({
+              node: liveNode,
+              error: lastError,
+              accountId: account.id,
+              modelId: selected.modelId,
+              requireZdr: stageZdrTainted,
+              atMs: completedNow,
+            });
+            return { ok: false, ...(handoffCapsule ? { handoffCapsule } : {}) };
+          }
 
-            if (hiveStore && resolvedWorkspaceId && captureToBlackboard && !hivePersistFailed) {
-              try {
-                const recordKind =
-                  liveNode.taskClass === "architecture_planning" ? "interface_contract" : "fact";
-                const posted = await hiveStore.post(
+          outputsByNode[nodeId] = result.response.content;
+          if (stageZdrTainted) {
+            zdrTaintedNodes.add(nodeId);
+          }
+          completedIds.add(nodeId);
+          outcomes.push({
+            nodeId,
+            status: "completed",
+            accountId: account.id,
+            modelId: selected.modelId,
+            attempts: dispatchAttempts,
+            output: result.response.content,
+            ...(lastCompiledMeta ? { compiledContext: lastCompiledMeta } : {}),
+          });
+          persistRun("running");
+
+          if (hiveStore && resolvedWorkspaceId && captureToBlackboard && !hivePersistFailed) {
+            try {
+              const recordKind =
+                liveNode.taskClass === "architecture_planning" ? "interface_contract" : "fact";
+              const posted = await hiveStore.post(
+                {
+                  workspaceId: resolvedWorkspaceId,
+                  scope: "blackboard",
+                  kind: recordKind,
+                  title: `Stage '${liveNode.id}' (${liveNode.title})`.slice(0, 140),
+                  summary: redactPotentialSecrets(result.response.content).slice(0, 1200),
+                  tags: ["dag", liveNode.id, liveNode.taskClass],
+                  trustTier: effectiveTrustTier,
+                  requireZeroDataRetention: stageZdrTainted,
+                  verificationStatus: options.verifyStage ? "verified" : "unverified",
+                  provenance: {
+                    origin: "dag",
+                    runId,
+                    stageId: liveNode.id,
+                    accountId: account.id,
+                    modelId: selected.modelId,
+                    modelFamily: lookupModelSpec(selected.modelId, customModels.models).family,
+                  },
+                },
+                completedNow,
+              );
+              if (coordinationStore) {
+                await coordinationStore.emitSignal(
                   {
                     workspaceId: resolvedWorkspaceId,
-                    scope: "blackboard",
-                    kind: recordKind,
-                    title: `Stage '${liveNode.id}' (${liveNode.title})`.slice(0, 140),
-                    summary: redactPotentialSecrets(result.response.content).slice(0, 1200),
-                    tags: ["dag", liveNode.id, liveNode.taskClass],
+                    kind:
+                      liveNode.taskClass === "architecture_planning"
+                        ? "contract_ready"
+                        : "verification_result",
+                    origin: "dag",
+                    fromAgentId: `dag:${runId}:${liveNode.id}`,
+                    fromRole: liveNode.taskClass,
+                    fromModelFamily: lookupModelSpec(selected.modelId, customModels.models).family,
+                    runId,
+                    stageId: liveNode.id,
+                    refRecordId: posted.record.id,
+                    idempotencyKey: `${runId}:${liveNode.id}:completed`,
                     trustTier: effectiveTrustTier,
                     requireZeroDataRetention: stageZdrTainted,
-                    verificationStatus: options.verifyStage ? "verified" : "unverified",
-                    provenance: {
-                      origin: "dag",
-                      runId,
-                      stageId: liveNode.id,
-                      accountId: account.id,
-                      modelId: selected.modelId,
-                      modelFamily: lookupModelSpec(selected.modelId, customModels.models).family,
-                    },
+                    summary: `Stage '${liveNode.id}' (${liveNode.title}) completed (${selected.modelId}).`,
                   },
                   completedNow,
                 );
-                if (coordinationStore) {
-                  await coordinationStore.emitSignal(
-                    {
-                      workspaceId: resolvedWorkspaceId,
-                      kind:
-                        liveNode.taskClass === "architecture_planning"
-                          ? "contract_ready"
-                          : "verification_result",
-                      origin: "dag",
-                      fromAgentId: `dag:${runId}:${liveNode.id}`,
-                      fromRole: liveNode.taskClass,
-                      fromModelFamily: lookupModelSpec(selected.modelId, customModels.models)
-                        .family,
-                      runId,
-                      stageId: liveNode.id,
-                      refRecordId: posted.record.id,
-                      idempotencyKey: `${runId}:${liveNode.id}:completed`,
-                      trustTier: effectiveTrustTier,
-                      requireZeroDataRetention: stageZdrTainted,
-                      summary: `Stage '${liveNode.id}' (${liveNode.title}) completed (${selected.modelId}).`,
-                    },
-                    completedNow,
-                  );
-                }
-              } catch {
-                hivePersistFailed = true;
               }
+            } catch {
+              hivePersistFailed = true;
             }
-
-            succeeded = true;
-            break;
           }
 
-          if (result.error.aborted || options.signal?.aborted) {
-            outcomes.push({
-              nodeId,
-              status: "failed",
-              attempts: dispatchAttempts,
-              error: result.error.message,
-              ...(lastCompiledMeta ? { compiledContext: lastCompiledMeta } : {}),
-            });
-            persistRun("failed");
-            return {
-              runId,
-              planId: currentPlan.planId,
-              ...(resolvedWorkspaceId ? { workspaceId: resolvedWorkspaceId } : {}),
-              status: "failed",
-              plan: currentPlan,
-              outcomes,
-              updatedObservations: observations,
-            };
-          }
+          succeeded = true;
+          break;
+        }
 
-          const failover = authBroker.recordError(
-            account,
-            { ...result.error, modelId: result.error.modelId ?? selected.modelId },
-            completedNow,
-          );
-          lastError = failover.summary;
+        if (result.error.aborted || options.signal?.aborted) {
+          outcomes.push({
+            nodeId,
+            status: "failed",
+            attempts: dispatchAttempts,
+            error: result.error.message,
+            ...(lastCompiledMeta ? { compiledContext: lastCompiledMeta } : {}),
+          });
+          return { ok: false };
+        }
 
-          if (failover.action === "compact_or_fail_fast") {
-            break;
-          }
+        const failover = authBroker.recordError(
+          account,
+          { ...result.error, modelId: result.error.modelId ?? selected.modelId },
+          completedNow,
+        );
+        lastError = failover.summary;
 
-          if (failover.action !== "reroute_capable_model") {
-            excludedAccountIds.push(account.id);
-          }
+        if (failover.action === "compact_or_fail_fast") {
+          break;
+        }
 
-          const planForErrorReplan =
-            (requireZdr || stageZdrTainted) && !currentPlan.requireZeroDataRetention
-              ? { ...currentPlan, requireZeroDataRetention: true }
-              : currentPlan;
-          currentPlan = replanRemainingNodes(planForErrorReplan, completedIds, options.accounts, {
+        if (failover.action !== "reroute_capable_model") {
+          excludedAccountIds.push(account.id);
+        }
+
+        const planForErrorReplan =
+          (requireZdr || stageZdrTainted) && !currentPlan.requireZeroDataRetention
+            ? { ...currentPlan, requireZeroDataRetention: true }
+            : currentPlan;
+        currentPlan = replanRemainingNodes(
+          planForErrorReplan,
+          buildPreserveIdsForReplan(nodeId),
+          options.accounts,
+          {
             nowMs: completedNow,
             observations,
             customModelCatalog: customModels.models,
@@ -904,38 +894,109 @@ export async function executeComposedPlan(
             workspaceId: resolvedWorkspaceId,
             trajectories: trajectoryTracker.forecastPool(options.accounts, completedNow),
             providerHealthMultipliers: authBroker.getProviderHealthMultipliers(completedNow),
+            quotaReservations,
             excludeAccountIdsByStage: { [nodeId]: excludedAccountIds },
-          });
-        }
+          },
+        );
+      }
 
-        if (!succeeded) {
+      if (!succeeded) {
+        outcomes.push({
+          nodeId,
+          status: dispatchAttempts === 0 ? "unassigned" : "failed",
+          attempts: dispatchAttempts,
+          error: lastError,
+          ...(lastCompiledMeta ? { compiledContext: lastCompiledMeta } : {}),
+        });
+        const handoffCapsule = await recordStageFailureToHive({
+          node,
+          error: lastError,
+          accountId: lastAccountId,
+          modelId: lastModelId,
+          requireZdr: lastStageZdrTainted || upstreamZdrTainted,
+          atMs: nowFn(),
+        });
+        return { ok: false, ...(handoffCapsule ? { handoffCapsule } : {}) };
+      }
+
+      return { ok: true };
+    } finally {
+      inFlightNodeIds.delete(nodeId);
+    }
+  };
+
+  try {
+    for (let wave = 0; wave <= maxDepth; wave += 1) {
+      const pendingWaveNodeIds = currentPlan.nodes
+        .filter((n) => depths.get(n.id) === wave && !completedIds.has(n.id))
+        .map((n) => n.id);
+      if (pendingWaveNodeIds.length === 0) continue;
+
+      // Check human approval gates deterministically before launching parallel siblings in this wave.
+      for (const nodeId of pendingWaveNodeIds) {
+        const node = currentPlan.nodes.find((n) => n.id === nodeId);
+        if (!node || !node.requiresHumanApproval) continue;
+        const digest = computeApprovalDigest(currentPlan, node, outputsByNode);
+        if (!options.approvedDigests?.has(digest)) {
           outcomes.push({
-            nodeId,
-            status: dispatchAttempts === 0 ? "unassigned" : "failed",
-            attempts: dispatchAttempts,
-            error: lastError,
-            ...(lastCompiledMeta ? { compiledContext: lastCompiledMeta } : {}),
+            nodeId: node.id,
+            status: "awaiting_approval",
+            attempts: 0,
+            approvalDigest: digest,
           });
-          persistRun("failed");
-          const handoffCapsule = await recordStageFailureToHive({
-            node,
-            error: lastError,
-            accountId: lastAccountId,
-            modelId: lastModelId,
-            requireZdr: lastStageZdrTainted || upstreamZdrTainted,
-            atMs: nowFn(),
-          });
+          persistRun("paused_for_approval");
           return {
             runId,
             planId: currentPlan.planId,
             ...(resolvedWorkspaceId ? { workspaceId: resolvedWorkspaceId } : {}),
-            status: "failed",
+            status: "paused_for_approval",
             plan: currentPlan,
             outcomes,
             updatedObservations: observations,
-            ...(handoffCapsule ? { handoffCapsule } : {}),
           };
         }
+      }
+
+      const workerCount = Math.min(maxParallelStages, pendingWaveNodeIds.length);
+      let cursor = 0;
+      let waveFailed = false;
+      let firstFailureCapsule: HandoffCapsule | undefined;
+
+      const runWorker = async (): Promise<void> => {
+        while (!waveFailed) {
+          const nextIdx = cursor;
+          if (nextIdx >= pendingWaveNodeIds.length) break;
+          cursor += 1;
+          const stageId = pendingWaveNodeIds[nextIdx];
+          if (!stageId) break;
+          const res = await executeSingleStage(stageId);
+          if (!res.ok) {
+            if (!waveFailed) {
+              firstFailureCapsule = res.handoffCapsule;
+            }
+            waveFailed = true;
+          }
+        }
+      };
+
+      if (workerCount <= 1) {
+        await runWorker();
+      } else {
+        await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+      }
+
+      if (waveFailed) {
+        persistRun("failed");
+        return {
+          runId,
+          planId: currentPlan.planId,
+          ...(resolvedWorkspaceId ? { workspaceId: resolvedWorkspaceId } : {}),
+          status: "failed",
+          plan: currentPlan,
+          outcomes,
+          updatedObservations: observations,
+          ...(firstFailureCapsule ? { handoffCapsule: firstFailureCapsule } : {}),
+        };
       }
     }
   } catch (err) {
@@ -965,6 +1026,7 @@ export async function executeComposedPlan(
         requireZeroDataRetention: finalRequireZdr,
         accounts: options.accounts,
         authBroker,
+        quotaReservations,
         nowMs: nowFn(),
         signal: options.signal,
         completer: async (accountId, modelId, messages, sig) => {
@@ -974,6 +1036,10 @@ export async function executeComposedPlan(
             return { ok: false, error: `Account '${accountId}' is at concurrency capacity.` };
           }
           acc.activeTasks += 1;
+          const consRes =
+            acc.quota.windows.length > 0
+              ? quotaReservations.reserveForTaskWeight(acc.id, "light", 300_000, nowFn())
+              : null;
           try {
             await pacer.waitForSlot(acc, sig);
             if (UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(acc, nowFn()))) {
@@ -999,6 +1065,7 @@ export async function executeComposedPlan(
           } catch (e) {
             return { ok: false, error: e instanceof Error ? e.message : String(e) };
           } finally {
+            if (consRes) quotaReservations.release(consRes.id);
             acc.activeTasks = Math.max(0, acc.activeTasks - 1);
           }
         },

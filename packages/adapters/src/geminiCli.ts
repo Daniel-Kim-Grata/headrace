@@ -289,7 +289,7 @@ export function parseGeminiJsonOutput(raw: string, safeModel?: string): ParsedGe
         if (e === undefined || e <= s) continue;
         const sliceLen = e + 1 - s;
         if (parsedBytes >= MAX_FALLBACK_PARSE_BYTES) break outer;
-        if (parsedBytes + sliceLen > MAX_FALLBACK_PARSE_BYTES) continue;
+        if (parsedBytes + sliceLen > MAX_FALLBACK_PARSE_BYTES) break;
         triedForStart += 1;
         attempts += 1;
         if (attempts > 48) break outer;

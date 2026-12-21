@@ -12,7 +12,10 @@ const DEFAULT_DURATION_BY_KIND: Record<QuotaWindowKind, number> = {
 };
 
 export function getQuotaWindowDurationMs(window: QuotaWindow): number {
-  return Number.isFinite(window.windowDurationMs) && window.windowDurationMs > 0
-    ? window.windowDurationMs
-    : DEFAULT_DURATION_BY_KIND[window.kind];
+  if (Number.isFinite(window.windowDurationMs) && window.windowDurationMs > 0) {
+    return window.windowDurationMs;
+  }
+  return Object.hasOwn(DEFAULT_DURATION_BY_KIND, window.kind)
+    ? DEFAULT_DURATION_BY_KIND[window.kind]
+    : 5 * HOUR_MS;
 }

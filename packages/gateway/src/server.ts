@@ -1,6 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import os from "node:os";
 import path from "node:path";
 import {
   type AdapterExecutionResult,
@@ -43,6 +44,7 @@ import {
   RequestPacer,
   type RoutingPreset,
   type RoutingRequest,
+  type SpilloverSeriesBucketKind,
   type TaskClass,
   type TaskWeight,
   type TrustTier,
@@ -52,14 +54,17 @@ import {
   type WorkflowPackId,
   assertSafeRecordId,
   assertSafeWorkspaceId,
+  auditStoreLedger,
   buildHandoffCapsule,
   buildSpilloverLedgerEntry,
+  buildSpilloverTimeSeries,
   classifyProviderError,
   composeGoal,
   computeAccountSpilloverUrgency,
   consolidateHiveMemory,
   createDemoPool,
   effectiveHealthState,
+  exportSpilloverLedgerCsv,
   isTrustTierAllowed,
   listWorkflowPacks,
   lookupModelSpec,
@@ -72,8 +77,14 @@ import {
   summarizePoolSpillover,
   summarizeStoreLedger,
 } from "@headrace/core";
+import { evaluateHostHeadroom, probeHostHeadroom } from "@headrace/sandboxes";
 import { renderDashboardHtml } from "./dashboard.js";
-import { type HiveLiveEvent, handleMcpJsonRpcRequest, projectSafeComposedPlan } from "./mcp.js";
+import {
+  type HiveLiveEvent,
+  type SanitizedHostHeadroomReport,
+  handleMcpJsonRpcRequest,
+  projectSafeComposedPlan,
+} from "./mcp.js";
 
 const SAFE_RUN_ID_REGEX = /^[a-zA-Z0-9._-]{1,96}$/;
 
@@ -85,6 +96,7 @@ const MAX_SSE_BUFFER_BYTES = 256 * 1024; // 256 KiB per-subscriber backpressure 
 const HIVE_SSE_HEARTBEAT_MS = 15_000;
 const PROBE_CACHE_TTL_MS = 30_000;
 const RADAR_CACHE_TTL_MS = 15_000;
+const HEADROOM_CACHE_TTL_MS = 5_000;
 const AUTH_PERSIST_DEBOUNCE_MS = 250;
 
 const LOOPBACK_BIND_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
@@ -1149,7 +1161,26 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
   let cachedProbe: { value: HostCapabilities; expiresAt: number } | null = null;
   let probeInFlight: Promise<HostCapabilities> | null = null;
   let cachedRadar: { value: RadarReport; expiresAt: number } | null = null;
+  let cachedHeadroom: { value: SanitizedHostHeadroomReport; expiresAt: number } | null = null;
   let actualPort = port;
+
+  const getCachedHostHeadroom = (nowMs: number): SanitizedHostHeadroomReport => {
+    if (cachedHeadroom && cachedHeadroom.expiresAt > nowMs) {
+      return cachedHeadroom.value;
+    }
+    const snap = probeHostHeadroom(os.tmpdir(), nowMs);
+    const evaluation = evaluateHostHeadroom(snap);
+    const { diskPath: _omittedHostPath, ...safeSnapshot } = snap;
+    const report: SanitizedHostHeadroomReport = {
+      snapshot: safeSnapshot,
+      evaluation: {
+        admitted: evaluation.admitted,
+        reasons: evaluation.reasons,
+      },
+    };
+    cachedHeadroom = { value: report, expiresAt: nowMs + HEADROOM_CACHE_TTL_MS };
+    return report;
+  };
 
   const getCachedProbe = async (nowMs: number): Promise<HostCapabilities> => {
     if (cachedProbe && cachedProbe.expiresAt > nowMs) {
@@ -1900,6 +1931,63 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         return;
       }
 
+      if (method === "GET" && url.pathname === "/api/savings/audit") {
+        sendJson(res, 200, auditStoreLedger(store, { accounts, nowMs }));
+        return;
+      }
+
+      if (method === "GET" && url.pathname === "/api/savings/series") {
+        const rawBucket = (url.searchParams.get("bucket") ?? "day").trim().toLowerCase();
+        if (rawBucket !== "hour" && rawBucket !== "day" && rawBucket !== "week") {
+          throw httpError(400, "Query parameter 'bucket' must be one of: hour, day, week.");
+        }
+        sendJson(
+          res,
+          200,
+          buildSpilloverTimeSeries(store.iterateLedgerEntries(), {
+            bucket: rawBucket as SpilloverSeriesBucketKind,
+            nowMs,
+          }),
+        );
+        return;
+      }
+
+      if (method === "GET" && url.pathname === "/api/savings/export") {
+        const rawFormat = (url.searchParams.get("format") ?? "csv").trim().toLowerCase();
+        if (rawFormat !== "csv" && rawFormat !== "ndjson") {
+          throw httpError(400, "Query parameter 'format' must be 'csv' or 'ndjson'.");
+        }
+        const entries = store.readLedgerEntries(5000);
+        if (rawFormat === "csv") {
+          const csv = exportSpilloverLedgerCsv(entries);
+          res.writeHead(200, {
+            "content-type": "text/csv; charset=utf-8",
+            "content-length": Buffer.byteLength(csv, "utf8"),
+            "content-disposition": 'attachment; filename="headrace-spillover-ledger.csv"',
+            "cache-control": "no-store",
+            "x-content-type-options": "nosniff",
+          });
+          res.end(csv);
+          return;
+        }
+        const ndjson =
+          entries.length > 0 ? `${entries.map((e) => JSON.stringify(e)).join("\n")}\n` : "";
+        res.writeHead(200, {
+          "content-type": "application/x-ndjson; charset=utf-8",
+          "content-length": Buffer.byteLength(ndjson, "utf8"),
+          "content-disposition": 'attachment; filename="headrace-spillover-ledger.ndjson"',
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+        });
+        res.end(ndjson);
+        return;
+      }
+
+      if (method === "GET" && url.pathname === "/api/host/headroom") {
+        sendJson(res, 200, getCachedHostHeadroom(nowMs));
+        return;
+      }
+
       if (method === "GET" && url.pathname === "/api/runs") {
         const runs = store.listDagRuns(50).map((r) => ({
           runId: r.runId,
@@ -2005,6 +2093,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           headraceHome: options.headraceHome,
           nowMs,
           getCachedRadar,
+          getCachedHostHeadroom,
           projectSafeAccount,
         });
         if (mcpRes.response === null) {

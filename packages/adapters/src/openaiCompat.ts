@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { AccountRecord } from "@headrace/core";
+import { type AccountRecord, loadVaultSecret } from "@headrace/core";
 import { parseHttpRateLimitHeaders } from "./parsers.js";
 import type {
   AdapterExecutionResult,
@@ -20,6 +20,8 @@ export interface OpenAICompatOptions {
   streamIdleTimeoutMs?: number;
   /** Streaming: absolute cap on a single stream's total duration. */
   maxStreamDurationMs?: number;
+  /** Optional Headrace home directory used to decrypt `account.apiKeySecretRef` secrets. */
+  headraceHome?: string;
   fetchImpl?: typeof fetch;
 }
 
@@ -117,13 +119,75 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
   private readonly timeoutMs: number;
   private readonly streamIdleTimeoutMs: number;
   private readonly maxStreamDurationMs: number;
+  private readonly headraceHome?: string;
   private readonly fetchImpl: typeof fetch;
 
   constructor(options: OpenAICompatOptions = {}) {
     this.timeoutMs = options.timeoutMs ?? 60_000;
     this.streamIdleTimeoutMs = options.streamIdleTimeoutMs ?? options.timeoutMs ?? 60_000;
     this.maxStreamDurationMs = options.maxStreamDurationMs ?? 30 * 60_000;
+    this.headraceHome = options.headraceHome;
     this.fetchImpl = options.fetchImpl ?? fetch;
+  }
+
+  private resolveAccountApiKey(
+    account: AccountRecord,
+  ): { ok: true; apiKey?: string } | { ok: false; error: AdapterExecutionResult & { ok: false } } {
+    if (account.apiKeySecretRef) {
+      try {
+        const secret = loadVaultSecret(account.apiKeySecretRef, {
+          headraceHome: this.headraceHome,
+        });
+        const trimmedSecret = secret?.trim();
+        if (trimmedSecret) {
+          return { ok: true, apiKey: trimmedSecret };
+        }
+        return {
+          ok: false,
+          error: {
+            ok: false,
+            error: {
+              accountId: account.id,
+              provider: account.provider,
+              httpStatus: 401,
+              localCode: "account_misconfigured",
+              message: `Missing encrypted vault secret '${account.apiKeySecretRef}'.`,
+            },
+          },
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          error: {
+            ok: false,
+            error: {
+              accountId: account.id,
+              provider: account.provider,
+              httpStatus: 401,
+              localCode: "account_misconfigured",
+              message: `Failed to decrypt vault secret '${account.apiKeySecretRef}': ${err instanceof Error ? err.message : String(err)}`,
+            },
+          },
+        };
+      }
+    }
+
+    const apiKey = account.apiKeyEnvVar ? process.env[account.apiKeyEnvVar] : undefined;
+    if (account.billingKind !== "local_free" && !apiKey) {
+      return {
+        ok: false,
+        error: {
+          ok: false,
+          error: {
+            accountId: account.id,
+            provider: account.provider,
+            httpStatus: 401,
+            message: `Missing environment variable '${account.apiKeyEnvVar ?? "API_KEY"}'.`,
+          },
+        },
+      };
+    }
+    return { ok: true, apiKey };
   }
 
   supports(account: AccountRecord): boolean {
@@ -181,18 +245,11 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       };
     }
 
-    const apiKey = account.apiKeyEnvVar ? process.env[account.apiKeyEnvVar] : undefined;
-    if (account.billingKind !== "local_free" && !apiKey) {
-      return {
-        ok: false,
-        error: {
-          accountId: account.id,
-          provider: account.provider,
-          httpStatus: 401,
-          message: `Missing environment variable '${account.apiKeyEnvVar ?? "API_KEY"}'.`,
-        },
-      };
+    const resolvedKey = this.resolveAccountApiKey(account);
+    if (!resolvedKey.ok) {
+      return resolvedKey.error;
     }
+    const apiKey = resolvedKey.apiKey;
 
     const cleanPath = parsedBase.pathname.replace(/\/+$/, "");
     const targetUrl = `${parsedBase.origin}${cleanPath}/chat/completions`;
@@ -361,18 +418,11 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       };
     }
 
-    const apiKey = account.apiKeyEnvVar ? process.env[account.apiKeyEnvVar] : undefined;
-    if (account.billingKind !== "local_free" && !apiKey) {
-      return {
-        ok: false,
-        error: {
-          accountId: account.id,
-          provider: account.provider,
-          httpStatus: 401,
-          message: `Missing environment variable '${account.apiKeyEnvVar ?? "API_KEY"}'.`,
-        },
-      };
+    const resolvedKey = this.resolveAccountApiKey(account);
+    if (!resolvedKey.ok) {
+      return resolvedKey.error;
     }
+    const apiKey = resolvedKey.apiKey;
 
     const cleanPath = parsedBase.pathname.replace(/\/+$/, "");
     const targetUrl = `${parsedBase.origin}${cleanPath}/chat/completions`;

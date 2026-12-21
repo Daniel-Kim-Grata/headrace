@@ -21,7 +21,7 @@ export class AdapterRegistry {
 
   constructor(adapters?: ProviderAdapter[], options: AdapterRegistryOptions = {}) {
     this.adapters = adapters ?? [
-      new OpenAICompatibleAdapter(),
+      new OpenAICompatibleAdapter({ headraceHome: options.headraceHome }),
       new CodexCliAdapter({ headraceHome: options.headraceHome }),
       new ClaudeCliAdapter({ headraceHome: options.headraceHome }),
       new GeminiCliAdapter({ headraceHome: options.headraceHome }),

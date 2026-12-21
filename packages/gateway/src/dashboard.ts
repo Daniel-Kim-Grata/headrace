@@ -151,11 +151,31 @@ export function renderDashboardHtml(): string {
       cursor: pointer;
     }
     button:hover { filter: brightness(1.08); }
-    button.secondary {
+    button.secondary, a.btn-link {
       background: var(--surface-2);
       color: var(--text);
       border: 1px solid var(--border);
       font-weight: 600;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      border-radius: 6px;
+      padding: 4px 9px;
+      font-size: 11px;
+    }
+    a.btn-link:hover { filter: brightness(1.12); }
+    .telemetry-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      padding: 10px 12px;
+      background: #0e131d;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      margin-top: 12px;
+      font-family: var(--mono);
+      font-size: 12px;
     }
     button.small {
       padding: 4px 9px;
@@ -229,10 +249,15 @@ export function renderDashboardHtml(): string {
 
     <section class="card">
       <div class="dag-head" style="margin-bottom:12px;">
-        <h2 style="margin:0;">Reservoir Pool, Burn Trajectories &amp; Auth Health</h2>
-        <button class="secondary small" id="probe-pool-btn">Probe Auth &amp; Quota</button>
+        <h2 style="margin:0;">Reservoir Pool, Burn Trajectories, Reservations &amp; Host Headroom</h2>
+        <div style="display:flex; gap:8px; align-items:center;">
+          <a class="btn-link" id="export-csv-link" href="/api/savings/export?format=csv" download="headrace-spillover-ledger.csv">Export Savings CSV</a>
+          <button class="secondary small" id="probe-pool-btn">Probe Auth &amp; Quota</button>
+        </div>
       </div>
       <div class="kpis" id="kpis"></div>
+      <div class="telemetry-strip" id="host-headroom-strip" style="display:none;"></div>
+      <div class="telemetry-strip" id="savings-trend-strip" style="display:none;"></div>
       <div style="height:14px"></div>
       <div class="pool-list" id="pool-list"></div>
     </section>
@@ -399,9 +424,13 @@ export function renderDashboardHtml(): string {
     }
 
     async function loadPool() {
-      const [poolRes, savingsRes] = await Promise.all([
+      const [poolRes, savingsRes, reservationsRes, auditRes, headroomRes, seriesRes] = await Promise.all([
         fetchJsonSafe("/api/pool/status"),
         fetchJsonSafe("/api/savings"),
+        fetchJsonSafe("/api/routing/reservations"),
+        fetchJsonSafe("/api/savings/audit"),
+        fetchJsonSafe("/api/host/headroom"),
+        fetchJsonSafe("/api/savings/series?bucket=day"),
       ]);
       if (poolRes.status === 401) {
         showAuthBanner("Gateway authentication is enabled. Send requests with Authorization: Bearer <token> or use 'headrace' CLI.");
@@ -414,21 +443,61 @@ export function renderDashboardHtml(): string {
       hideAuthBanner();
       const data = poolRes.data;
       const savings = savingsRes.ok ? savingsRes.data : null;
+      const reservations = reservationsRes.ok ? reservationsRes.data : null;
+      const ledgerAudit = auditRes.ok ? auditRes.data : null;
+      const headroom = headroomRes.ok ? headroomRes.data : null;
+      const series = seriesRes.ok ? seriesRes.data : null;
       const kpis = document.getElementById("kpis");
       kpis.replaceChildren();
+      const auditLabel = ledgerAudit
+        ? (ledgerAudit.valid ? "CLEAN (" + ledgerAudit.checkedCount + ")" : ledgerAudit.anomalyCount + " ANOMALIES")
+        : "—";
       const items = [
         ["Connected Accounts", String(data.summary.totalAccounts)],
         ["Healthy", String(data.summary.healthyAccounts)],
         ["Urgent Drain Risk", String(data.summary.urgentDrainAccounts.length)],
+        ["In-Flight Reserved", reservations ? String(reservations.activeCount || 0) : "0"],
         ["Throttled / Auth Alert", String(data.summary.throttledAccounts + data.summary.authExpiredAccounts)],
         ["Hive Blackboard / Mem", data.hive ? data.hive.activeBlackboardCount + " / " + data.hive.activeMemoryCount : "0 / 0"],
         ["Rescued Spillover", savings ? "$" + Number(savings.estimatedRescuedSpilloverUsd || 0).toFixed(2) : "$0.00"],
-        ["Est. Avoided PAYG", savings ? "$" + Number(savings.estimatedAvoidedPaygUsd || 0).toFixed(2) : "$0.00"],
+        ["Ledger Integrity", auditLabel],
       ];
       for (const [label, val] of items) {
         const box = el("div", "kpi");
         box.append(el("div", "label", label), el("div", "value", val));
         kpis.append(box);
+      }
+
+      const headroomStrip = document.getElementById("host-headroom-strip");
+      headroomStrip.replaceChildren();
+      if (headroom && headroom.snapshot && headroom.evaluation) {
+        const s = headroom.snapshot;
+        const admitted = headroom.evaluation.admitted === true;
+        headroomStrip.style.display = "flex";
+        headroomStrip.append(
+          el("span", "badge " + (admitted ? "healthy" : "critical"), admitted ? "HEADROOM ADMITTED" : "HEADROOM PRESSURED"),
+          el("span", "", "RAM free: " + Number(s.memoryFreePercent || 0).toFixed(0) + "% (" + Math.round(s.freeMemMb || 0) + "/" + Math.round(s.totalMemMb || 0) + " MiB)"),
+          el("span", "", s.swapUsedPercent !== undefined ? "Swap: " + Number(s.swapUsedPercent).toFixed(1) + "%" : "Swap: n/a"),
+          el("span", "", s.freeDiskGb !== undefined ? "Disk free: " + Number(s.freeDiskGb).toFixed(1) + " GiB" : "Disk: n/a"),
+          el("span", "", "Load 1m: " + Number(s.loadAvg1m || 0).toFixed(2) + "/" + String(s.cpuCount || 1) + " CPUs")
+        );
+      } else {
+        headroomStrip.style.display = "none";
+      }
+
+      const trendStrip = document.getElementById("savings-trend-strip");
+      trendStrip.replaceChildren();
+      if (series && Array.isArray(series.buckets) && series.buckets.length > 0) {
+        trendStrip.style.display = "flex";
+        trendStrip.append(el("span", "badge memory", "DAILY SPILLOVER TREND"));
+        for (const b of series.buckets.slice(-5)) {
+          const day = String(b.bucketStart || "").slice(0, 10);
+          trendStrip.append(
+            el("span", "badge family", day + ": " + b.requestCount + " req · $" + Number(b.estimatedRescuedSpilloverUsd || 0).toFixed(3))
+          );
+        }
+      } else {
+        trendStrip.style.display = "none";
       }
 
       const list = document.getElementById("pool-list");
@@ -484,6 +553,10 @@ export function renderDashboardHtml(): string {
           ? (weekly && (weekly.riskLevel === "critical" || weekly.riskLevel === "high") ? "critical" : "healthy")
           : "throttled";
         right.append(el("span", "badge " + stateCls, item.account.health));
+        const accRes = reservations && reservations.reservations ? reservations.reservations[item.account.id] : null;
+        if (accRes && accRes.activeCount > 0) {
+          right.append(el("span", "badge family", "reserved: " + accRes.activeCount));
+        }
         const diag = Array.isArray(data.authDiagnostics)
           ? data.authDiagnostics.find(d => d.accountId === item.account.id)
           : null;

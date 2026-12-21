@@ -1,3 +1,4 @@
+import { getQuotaWindowDurationMs } from "./quotaWindow.js";
 import type {
   AccountRecord,
   AccountTrajectoryForecast,
@@ -10,7 +11,6 @@ import type {
 } from "./types.js";
 
 const HOUR_MS = 60 * 60 * 1000;
-const DAY_MS = 24 * HOUR_MS;
 const MIN_SAMPLE_SPAN_MS = 60_000; // 1 minute minimum span for reliable slope
 const DEDUPE_INTERVAL_MS = 10_000;
 const MAX_SAMPLES_PER_WINDOW = 48;
@@ -24,14 +24,6 @@ const VALID_WINDOW_KINDS = new Set<QuotaWindowKind>([
   "monthly",
   "credits",
 ]);
-
-const DEFAULT_DURATION_BY_KIND: Record<QuotaWindowKind, number> = {
-  burst_5h: 5 * HOUR_MS,
-  daily: DAY_MS,
-  weekly: 7 * DAY_MS,
-  monthly: 30 * DAY_MS,
-  credits: 30 * DAY_MS,
-};
 
 function clamp01(value: number): number {
   if (!Number.isFinite(value)) return 0;
@@ -64,10 +56,7 @@ export function forecastWindowTrajectory(
   nowMs = Date.now(),
   capturedAtMs?: number,
 ): WindowTrajectoryForecast {
-  const durationMs =
-    Number.isFinite(window.windowDurationMs) && window.windowDurationMs > 0
-      ? window.windowDurationMs
-      : DEFAULT_DURATION_BY_KIND[window.kind];
+  const durationMs = getQuotaWindowDurationMs(window);
   const resetMs = Date.parse(window.resetsAt);
 
   // If the quota cycle already rolled over, match `computeWindowUrgency` / `computeBurstHeadroomScore`

@@ -1,6 +1,6 @@
 {
   "name": "headrace",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": true,
   "description": "Pool AI subscriptions and API quotas, route by reset-window urgency and live benchmarks, share repo-scoped Hive memory across agents, and execute multi-agent workflows in workload-matched QA and runtime sandboxes.",
   "license": "Apache-2.0",

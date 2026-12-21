@@ -79,6 +79,8 @@ export interface AccountRecord {
   baseUrl?: string;
   /** Environment variable name holding an API key (never persisted inline in pool.json). */
   apiKeyEnvVar?: string;
+  /** Encrypted vault secret name under $HEADRACE_HOME/vault/secrets/<name>.enc.json (never persisted inline). */
+  apiKeySecretRef?: string;
   /** Models currently confirmed available on this account. */
   models: string[];
   /** Models explicitly marked unsupported by upstream responses. */

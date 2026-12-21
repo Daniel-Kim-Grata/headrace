@@ -1,3 +1,4 @@
+import os from "node:os";
 import path from "node:path";
 import {
   type AccountRecord,
@@ -37,6 +38,7 @@ import {
   type WorkflowPackId,
   assertSafeRecordId,
   assertSafeWorkspaceId,
+  auditStoreLedger,
   buildHandoffCapsule,
   composeGoal,
   computeAccountSpilloverUrgency,
@@ -46,6 +48,19 @@ import {
   summarizePoolSpillover,
   summarizeStoreLedger,
 } from "@headrace/core";
+import {
+  type HostHeadroomSnapshot,
+  evaluateHostHeadroom,
+  probeHostHeadroom,
+} from "@headrace/sandboxes";
+
+export interface SanitizedHostHeadroomReport {
+  snapshot: Omit<HostHeadroomSnapshot, "diskPath">;
+  evaluation: {
+    admitted: boolean;
+    reasons: string[];
+  };
+}
 
 export type HiveLiveEvent =
   | { type: "hive_signal"; workspaceId: string; signal: HiveSignal }
@@ -87,6 +102,7 @@ export interface McpContext {
   headraceHome?: string;
   nowMs: number;
   getCachedRadar: (nowMs: number) => RadarReport;
+  getCachedHostHeadroom?: (nowMs: number) => SanitizedHostHeadroomReport;
   projectSafeAccount: (account: AccountRecord) => Record<string, unknown>;
 }
 
@@ -437,6 +453,26 @@ export const HEADRACE_MCP_TOOLS: McpToolDefinition[] = [
         includeQuarantined: { type: "boolean" },
         limit: { type: "integer", minimum: 1, maximum: 100 },
       },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "headrace_savings_audit",
+    description:
+      "Independently audit the Spillover-Rescue Savings Ledger for corrupt lines, schema tampering, token arithmetic mismatches, timestamp regressions, and billing-kind anomalies.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "headrace_host_headroom",
+    description:
+      "Check live host CPU load, free RAM, swap pressure, free disk GiB, and sandbox headroom admission verdict before launching heavy builds, browsers, or renders.",
+    inputSchema: {
+      type: "object",
+      properties: {},
       additionalProperties: false,
     },
   },
@@ -819,6 +855,20 @@ export async function handleMcpJsonRpcRequest(
         };
       } else if (toolName === "headrace_spillover_savings") {
         payload = summarizeStoreLedger(ctx.store, ctx.nowMs);
+      } else if (toolName === "headrace_savings_audit") {
+        payload = auditStoreLedger(ctx.store, { accounts: ctx.accounts, nowMs: ctx.nowMs });
+      } else if (toolName === "headrace_host_headroom") {
+        if (ctx.getCachedHostHeadroom) {
+          payload = ctx.getCachedHostHeadroom(ctx.nowMs);
+        } else {
+          const snap = probeHostHeadroom(os.tmpdir(), ctx.nowMs);
+          const evaluation = evaluateHostHeadroom(snap);
+          const { diskPath: _omitted, ...safeSnapshot } = snap;
+          payload = {
+            snapshot: safeSnapshot,
+            evaluation: { admitted: evaluation.admitted, reasons: evaluation.reasons },
+          };
+        }
       } else if (toolName === "headrace_memory_query") {
         if (Object.hasOwn(args, "cwd") || Object.hasOwn(args, "repoDir")) {
           throw new McpParamError("Host filesystem paths are not accepted over MCP.");

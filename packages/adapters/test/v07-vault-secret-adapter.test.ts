@@ -1,0 +1,118 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { type AccountRecord, createDemoPool, saveVaultSecret } from "@headrace/core";
+import { afterEach, describe, expect, it } from "vitest";
+import { OpenAICompatibleAdapter } from "../src/index.js";
+
+const tempHomes: string[] = [];
+
+function makeTempHome(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempHomes.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempHomes.length > 0) {
+    const dir = tempHomes.pop();
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("v0.7.0 OpenAICompatibleAdapter encrypted vault secret resolution", () => {
+  it("decrypts apiKeySecretRef for both complete() and completeStream() and fails closed on missing or tampered secrets", async () => {
+    const home = makeTempHome("headrace-v07-adapter-");
+    await saveVaultSecret("my-openai-key", "sk-vault-decrypted-999", { headraceHome: home });
+
+    const baseAcc = createDemoPool()[0];
+    if (!baseAcc) throw new Error("Missing demo account");
+    const account: AccountRecord = {
+      ...baseAcc,
+      id: "vault-http-1",
+      adapterKind: "openai_compat",
+      billingKind: "api_payg",
+      baseUrl: "https://api.example.test/v1",
+      apiKeyEnvVar: undefined,
+      apiKeySecretRef: "my-openai-key",
+      models: ["gpt-5.3-codex"],
+    };
+
+    const seenAuthHeaders: string[] = [];
+    const mockFetch: typeof fetch = async (_input, init) => {
+      const headers = new Headers(init?.headers);
+      seenAuthHeaders.push(headers.get("authorization") ?? "");
+      const reqBody = JSON.parse(String(init?.body ?? "{}")) as { stream?: boolean };
+      if (reqBody.stream) {
+        const sse = [
+          'data: {"id":"cmpl_s1","model":"gpt-5.3-codex","choices":[{"delta":{"content":"stream-ok"}}]}',
+          'data: {"id":"cmpl_s1","model":"gpt-5.3-codex","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}',
+          "data: [DONE]",
+          "",
+        ].join("\n\n");
+        return new Response(sse, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          id: "cmpl_1",
+          model: "gpt-5.3-codex",
+          choices: [{ message: { content: "sync-ok" }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const adapter = new OpenAICompatibleAdapter({ headraceHome: home, fetchImpl: mockFetch });
+
+    const syncRes = await adapter.complete(account, {
+      model: "gpt-5.3-codex",
+      messages: [{ role: "user", content: "hi" }],
+    });
+    expect(syncRes.ok).toBe(true);
+
+    const deltas: string[] = [];
+    const streamRes = await adapter.completeStream(
+      account,
+      { model: "gpt-5.3-codex", messages: [{ role: "user", content: "hi stream" }] },
+      { onDelta: (d) => deltas.push(d) },
+    );
+    expect(streamRes.ok).toBe(true);
+    expect(deltas.join("")).toBe("stream-ok");
+    expect(seenAuthHeaders).toEqual([
+      "Bearer sk-vault-decrypted-999",
+      "Bearer sk-vault-decrypted-999",
+    ]);
+
+    // Missing vault secret fails closed with localCode: account_misconfigured
+    const missingRes = await adapter.complete(
+      { ...account, apiKeySecretRef: "nonexistent-ref" },
+      { model: "gpt-5.3-codex", messages: [{ role: "user", content: "hi" }] },
+    );
+    expect(missingRes.ok).toBe(false);
+    if (!missingRes.ok) {
+      expect(missingRes.error.localCode).toBe("account_misconfigured");
+      expect(missingRes.error.message).toMatch(/nonexistent-ref/);
+      expect(missingRes.error.message).not.toContain("sk-vault-decrypted-999");
+    }
+
+    // Tampered encrypted secret fails closed with localCode: account_misconfigured
+    const secretFile = path.join(home, "vault", "secrets", "my-openai-key.enc.json");
+    const envObj = JSON.parse(fs.readFileSync(secretFile, "utf8")) as { tagBase64: string };
+    envObj.tagBase64 = Buffer.alloc(16, 0xaa).toString("base64");
+    fs.writeFileSync(secretFile, JSON.stringify(envObj), { mode: 0o600 });
+
+    const tamperedRes = await adapter.complete(account, {
+      model: "gpt-5.3-codex",
+      messages: [{ role: "user", content: "hi" }],
+    });
+    expect(tamperedRes.ok).toBe(false);
+    if (!tamperedRes.ok) {
+      expect(tamperedRes.error.localCode).toBe("account_misconfigured");
+      expect(tamperedRes.error.message).toMatch(/Failed to decrypt vault secret/);
+    }
+  });
+});
