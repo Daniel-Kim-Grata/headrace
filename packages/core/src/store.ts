@@ -164,7 +164,11 @@ export function ensurePrivateDir(dirPath: string): void {
  * Crash-safe atomic JSON writer with O_EXCL, O_NOFOLLOW, strict 0600 permissions,
  * fsync, and guaranteed temp-file cleanup on failure.
  */
-export function writeJsonAtomic(filePath: string, data: unknown): void {
+export function writeJsonAtomic(
+  filePath: string,
+  data: unknown,
+  options?: { createOnly?: boolean },
+): void {
   ensurePrivateDir(path.dirname(filePath));
   assertNotSymlink(filePath);
   const tmpPath = `${filePath}.tmp.${process.pid}.${randomUUID()}`;
@@ -187,7 +191,13 @@ export function writeJsonAtomic(filePath: string, data: unknown): void {
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = undefined;
-    fs.renameSync(tmpPath, filePath);
+    if (options?.createOnly) {
+      // Publish the completed file only if the destination is still absent.
+      fs.linkSync(tmpPath, filePath);
+      fs.unlinkSync(tmpPath);
+    } else {
+      fs.renameSync(tmpPath, filePath);
+    }
   } catch (err) {
     if (fd !== undefined) {
       try {
@@ -286,9 +296,9 @@ export class HeadraceStore {
     return readJsonIfExists<AccountRecord[]>(this.poolPath, []);
   }
 
-  savePool(accounts: AccountRecord[]): void {
+  savePool(accounts: AccountRecord[], options?: { createOnly?: boolean }): void {
     this.initDirs();
-    writeJsonAtomic(this.poolPath, accounts);
+    writeJsonAtomic(this.poolPath, accounts, options);
   }
 
   loadObservations(): EmpiricalObservation[] {

@@ -244,7 +244,7 @@ describe("headrace CLI", () => {
     expect(plan.vaultHome).toContain("my-codex");
 
     // Seed demo pool (zero pacing delay in test home) and execute a composed DAG with approval gate
-    expect((await run(["pool", "demo"])).code).toBe(0);
+    expect((await run(["pool", "demo", "--force"])).code).toBe(0);
     const poolPath = path.join(tmpHome, "pool.json");
     const seeded = JSON.parse(fs.readFileSync(poolPath, "utf8")) as Array<{ minPacingMs?: number }>;
     for (const acc of seeded) acc.minPacingMs = 0;

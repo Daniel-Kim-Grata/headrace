@@ -453,8 +453,11 @@ function printHelp(io: CliIo): void {
   io.stdout(`Headrace v${HEADRACE_VERSION} — Zero-Spillover AI Subscription Router, Auto-Composer, Hive Memory & QA Sandboxes
 
 Usage:
-  headrace pool demo [--home <dir>] [--json]
-      Write a realistic 5-account demo reservoir pool (synthetic mock accounts).
+  headrace demo [--class <taskClass>] [--json]
+      Simulate routing and a retry offline, without reading or writing your saved pool.
+
+  headrace pool demo [--home <dir>] [--force] [--json]
+      Save 5 synthetic accounts. Replacing a pool or resetting existing account state requires --force.
 
   headrace pool status [--home <dir>] [--json]
       Display connected reservoirs, reset countdowns, and spillover drain urgency.
@@ -543,6 +546,48 @@ Usage:
 `);
 }
 
+function runDemo({ positionals, afterDoubleDash, flags }: ParsedArgs, io: CliIo, nowMs: number) {
+  if (
+    positionals.length !== 1 ||
+    afterDoubleDash.length > 0 ||
+    Object.keys(flags).some((key) => !["class", "json", "home"].includes(key))
+  ) {
+    io.stderr("Usage: headrace demo [--class <taskClass>] [--json]");
+    return 1;
+  }
+  const task = validateEnumFlag(flags.class, VALID_TASK_CLASSES, "class", "backend_implementation");
+  if (!task.ok) {
+    io.stderr(task.error);
+    return 1;
+  }
+
+  const pool = createDemoPool(nowMs);
+  const summary = summarizePoolSpillover(pool, nowMs);
+  const request = { promptSummary: "Offline demo", taskClass: task.value };
+  const first = routeTask(pool, request, { nowMs });
+  if (!first.selected) {
+    io.stderr(first.explanation);
+    return 1;
+  }
+  const skip = first.selected.accountId;
+  const retry = routeTask(pool, { ...request, excludeAccountIds: [skip] }, { nowMs });
+  if (flags.json === true) {
+    io.stdout(JSON.stringify({ summary, first, retry }, null, 2));
+  } else {
+    io.stdout(`Offline demo · ${task.value} · ${summary.totalAccounts} synthetic accounts`);
+    io.stdout(`First choice: ${skip} / ${first.selected.modelId}`);
+    io.stdout(`  ${first.selected.reasons.join(", ")}`);
+    if (retry.selected) {
+      io.stdout(`Retry without ${skip}: ${retry.selected.accountId} / ${retry.selected.modelId}`);
+      io.stdout(`  ${retry.selected.reasons.join(", ")}`);
+    } else {
+      io.stdout(retry.explanation);
+    }
+    io.stdout("No provider requests or changes to saved accounts. Use --json for full rankings.");
+  }
+  return retry.selected ? 0 : 1;
+}
+
 export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<number> {
   const parsed = parseArgs(argv);
   if (parsed.error) {
@@ -553,8 +598,6 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
   const { positionals, afterDoubleDash, flags } = parsed;
   const cmd = positionals[0];
   const asJson = flags.json === true;
-  const homeOverride = typeof flags.home === "string" ? flags.home : undefined;
-  const store = new HeadraceStore(homeOverride);
   const nowMs = Date.now();
 
   if (cmd === "version" || flags.version === true) {
@@ -571,24 +614,59 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
     return 0;
   }
 
+  if (cmd === "demo") return runDemo(parsed, io, nowMs);
+
+  const homeOverride = typeof flags.home === "string" ? flags.home : undefined;
+  const store = new HeadraceStore(homeOverride);
   if (cmd === "pool") {
     const sub = positionals[1] ?? "status";
     if (sub === "demo") {
+      // A stray "false" after --force or an unsupported --dry-run must never authorize a reset.
+      if (
+        positionals.length !== 2 ||
+        afterDoubleDash.length > 0 ||
+        Object.keys(flags).some((key) => !["home", "force", "json"].includes(key))
+      ) {
+        io.stderr("Usage: headrace pool demo [--home <dir>] [--force] [--json]");
+        return 1;
+      }
       const demo = createDemoPool(nowMs);
       store.initDirs();
-      await withVaultLock(
+      const saved = await withVaultLock(
         store.locksDir,
         "pool-state",
         async () => {
-          store.savePool(demo);
+          // Check under the same lock as pool add and other demo writers.
+          if (
+            flags.force !== true &&
+            (fs.lstatSync(store.poolPath, { throwIfNoEntry: false }) ||
+              fs.lstatSync(store.authStatePath, { throwIfNoEntry: false }))
+          ) {
+            return false;
+          }
+          try {
+            store.savePool(demo, { createOnly: flags.force !== true });
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
+            throw err;
+          }
+          return true;
         },
         { timeoutMs: 5_000 },
       );
-      const existingAuth = store.loadAuthState();
-      const idsToReset = [
-        ...new Set([...demo.map((a) => a.id), ...Object.keys(existingAuth?.accounts ?? {})]),
-      ];
-      if (idsToReset.length > 0) {
+      if (!saved) {
+        io.stderr(
+          "Found a saved pool or account state. Use 'headrace demo' for an offline preview, " +
+            "choose an empty --home, or pass --force to replace the pool and reset account state.",
+        );
+        return 1;
+      }
+      // A fresh seed has nothing to clear. Don't reset state another writer just created.
+      if (flags.force === true) {
+        const existingAuth = store.loadAuthState();
+        const idsToReset = [
+          ...new Set([...demo.map((a) => a.id), ...Object.keys(existingAuth?.accounts ?? {})]),
+        ];
         await new AuthBroker({ lockDir: store.locksDir }).resetAccountsInStore(
           store,
           idsToReset,
