@@ -4,10 +4,30 @@
 [![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D22-339933.svg)](package.json)
 [![Release v0.7.0](https://img.shields.io/badge/Release-v0.7.0-38bdf8.svg)](https://github.com/Daniel-Kim-Grata/headrace/releases)
 
-**Pool every AI subscription and API plan you pay for. Route work by quota burn trajectories, reset-window urgency, and live benchmarks so zero paid capacity expires unused. Coordinate multi-agent swarms via Hybrid RRF Hive Memory, cooperative scope leases, and zero-token SSE delta signals without groupthink or chatter waste.**
+**Headrace picks an account and model for each coding task.** It weighs model performance, remaining quota and reset times. If your first choice is unavailable, it can reroute the work to another account.
 
-> In hydropower engineering, a **headrace** channels water from multiple upstream reservoirs into working turbines at optimal pressure so zero capacity spills over unused.
-> **Headrace** does the same for AI engineering capacity.
+## Try it offline
+
+Use Node.js 24 or 26 for the source checkout. The demo runs in memory on five synthetic accounts and leaves your configuration alone. No API keys or subscriptions are needed.
+
+```bash
+git clone https://github.com/Daniel-Kim-Grata/headrace.git
+cd headrace
+npm ci
+npm run build
+npm run headrace -- demo
+```
+
+```text
+Offline demo · backend_implementation · 5 synthetic accounts
+First choice: codex-pro-2 / gpt-5.3-codex
+  100% weekly quota resets in 2d 18h (2.55x drain urgency), eval(backend_implementation)=0.95
+Retry without codex-pro-2: gemini-pro-1 / gemini-2.5-pro
+  92% weekly quota resets in 2d 3h (3.00x drain urgency), eval(backend_implementation)=0.88
+No provider requests or changes to saved accounts. Use --json for full rankings.
+```
+
+The second pass excludes the first account and ranks the remaining options for the same task. Try `npm run headrace -- demo --class multimodal_creative_review` to see how the choice changes for a different task. Use `npm run --silent headrace -- demo --json` to pipe the pool summary and both decisions to another program.
 
 ---
 
@@ -48,36 +68,30 @@ flowchart TB
 
 ---
 
-## Quick Start
+## Explore a saved demo pool
 
-Requires **Node.js 22+**. Zero third-party runtime dependencies in core packages.
-
-```bash
-git clone https://github.com/Daniel-Kim-Grata/headrace.git
-cd headrace
-npm install
-npm run build
-npm test
-```
+After building the CLI above, use a separate shell and a fresh directory for the rest of this walkthrough. `pool demo` saves synthetic accounts on disk. It refuses to replace a saved pool or reset existing account state unless you explicitly pass `--force`.
 
 ### 1. Load a realistic multi-subscription demo pool and inspect spillover urgency
 
 ```bash
+HEADRACE_HOME=$(mktemp -d) || exit 1
+export HEADRACE_HOME
 npm run headrace -- pool demo
 npm run headrace -- pool status
 ```
 
-Example output:
+The first table shows the remaining quota and reset time for each account.
 
 ```text
-HEADRACE RESERVOIR POOL (5 accounts: 4 healthy, 1 throttled_burst)
-──────────────────────────────────────────────────────────────────────────────────────────
-ACCOUNT            PROVIDER    PLAN         WEEKLY       RESET     URGENCY  BURST    STATE
-codex-pro-2        openai      chatgpt-pro  100% ██████  2d 18h    2.55x!!  100%     healthy
-gemini-pro-1       google      ai-pro        92% █████▌  2d 04h    2.97x!!   95%     healthy
-claude-max-1       anthropic   claude-max    38% ██▎     5d 12h    0.48x     72%     healthy
-codex-pro-1        openai      chatgpt-pro   84% █████   6d 16h    0.88x     14%     throttled_burst
-enterprise-zdr-1   openai      api_payg      —         0.00x     100%    healthy
+HEADRACE RESERVOIR POOL (5 accounts: 4 healthy, 1 throttled, 0 auth_expired)
+────────────────────────────────────────────────────────────────────────────────────────────────
+ACCOUNT            PROVIDER    WEEKLY          RESETS    URGENCY    BURST    STATE
+codex-pro-2        openai      100% ██████     2d 18h    2.55x!!    100%     healthy
+claude-max-1       anthropic    38% ██░░░░     5d 12h    0.48x      72%      healthy
+gemini-pro-1       google       92% ██████     2d 3h     3.00x!!    95%      healthy
+codex-pro-1        openai       84% █████░     6d 15h    0.88x      0%       throttled_burst
+enterprise-zdr-1   openai      api_payg        —         0.00x      100%     healthy
 ```
 
 ### 2. Explain an intelligent routing decision
@@ -88,7 +102,7 @@ npm run headrace -- route "Refactor Stripe webhook idempotency and add Postgres 
   --weight heavy
 ```
 
-Headrace prints the winning `(account, model)`, exact score breakdown (`eval`, `spillover`, `headroom`, `affinity`, `health`, `cost`), runner-ups, and exact disqualification reasons for gated accounts.
+Headrace explains the winning account and model, ranks the alternatives and lists excluded accounts. Add `--json` for the full score breakdown.
 
 ### 3. Run Auto-Composer on a multi-step goal
 

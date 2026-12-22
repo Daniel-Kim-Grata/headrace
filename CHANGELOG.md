@@ -2,6 +2,11 @@
 
 All notable changes to Headrace are documented in this file.
 
+## Unreleased
+
+- Try routing and a simulated retry with `headrace demo`. This runs entirely in memory.
+- `headrace pool demo` now requires `--force` to replace a saved pool or reset existing account state. Scripts that reuse a demo directory can pass `--force` or use a fresh `--home`.
+
 ## [0.7.0] - 2026-12-20
 
 ### Added
