@@ -4,6 +4,10 @@ All notable changes to Headrace are documented in this file.
 
 ## Unreleased
 
+- Coding agents can use their tools through the gateway. `/v1/chat/completions` and `/v1/messages` now carry tool definitions, tool calls and tool results, streaming included, to API-key and local accounts. Before, tools were dropped without an error.
+- **Changed:** A request with `tools` or `response_format` now returns `400` when only Codex, Claude or Gemini logins are connected, instead of a plain text answer.
+- Accept `developer` messages, text content parts, `max_completion_tokens` and `null` options from OpenAI clients, and request bodies up to 32 MiB on both completion routes.
+- Send `max_completion_tokens` to `api.openai.com`, whose reasoning models reject `max_tokens`.
 - Try routing and a simulated retry with `headrace demo`. This runs entirely in memory.
 - `headrace pool demo` now requires `--force` to replace a saved pool or reset existing account state. Scripts that reuse a demo directory can pass `--force` or use a fresh `--home`.
 - **Changed:** `headrace serve` with no saved accounts now returns `503` instead of synthetic answers. Pass `--demo` for the old behavior.

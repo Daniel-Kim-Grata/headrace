@@ -79,7 +79,18 @@ import {
   summarizeStoreLedger,
 } from "@headrace/core";
 import { evaluateHostHeadroom, probeHostHeadroom } from "@headrace/sandboxes";
+import {
+  AnthropicBlockWriter,
+  type ParsedCompletionBody,
+  anthropicStopReason,
+  formatAnthropicContent,
+  formatOpenAiMessage,
+  formatOpenAiToolCallDelta,
+  parseAnthropicMessagesBody,
+  parseOpenAiChatBody,
+} from "./completionProtocols.js";
 import { renderDashboardHtml } from "./dashboard.js";
+import { httpError } from "./httpError.js";
 import {
   type HiveLiveEvent,
   type SanitizedHostHeadroomReport,
@@ -90,6 +101,8 @@ import {
 const SAFE_RUN_ID_REGEX = /^[a-zA-Z0-9._-]{1,96}$/;
 
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
+// A coding agent resends its whole conversation each turn, which passes 1 MiB in ordinary use.
+const MAX_COMPLETION_BODY_BYTES = 32 * 1024 * 1024; // 32 MiB
 const MAX_STICKY_SESSIONS = 1000;
 const MAX_SESSION_ID_LENGTH = 128;
 const MAX_HIVE_SSE_SUBSCRIBERS = 64;
@@ -150,13 +163,6 @@ const VALID_CONSOLIDATE_MODES = new Set<"auto" | "local" | "spillover">([
   "local",
   "spillover",
 ]);
-const VALID_MESSAGE_ROLES = new Set<CompletionMessage["role"]>([
-  "system",
-  "user",
-  "assistant",
-  "tool",
-]);
-
 export interface GatewayOptions {
   host?: string;
   port?: number;
@@ -195,10 +201,6 @@ export interface RunningGateway {
   persistAuthStateNow(): Promise<void>;
   probePoolNow(): Promise<{ probed: number; refreshed: number; transitions: string[] }>;
   close(): Promise<void>;
-}
-
-function httpError(statusCode: number, message: string): Error & { statusCode: number } {
-  return Object.assign(new Error(message), { statusCode });
 }
 
 function formatHostForUrl(host: string): string {
@@ -296,7 +298,10 @@ function assertLoopbackAndOriginSafety(
   }
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readJsonBody(
+  req: IncomingMessage,
+  maxBytes = MAX_BODY_BYTES,
+): Promise<Record<string, unknown>> {
   const contentType =
     typeof req.headers["content-type"] === "string"
       ? req.headers["content-type"].toLowerCase()
@@ -306,15 +311,18 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
     throw httpError(415, "Content-Type must be application/json.");
   }
 
+  const tooLarge = () =>
+    httpError(413, `Request body exceeds ${maxBytes / (1024 * 1024)} MiB limit.`);
+  // Refusing before the first read leaves the socket open, so the client gets this answer.
+  if (Number(req.headers["content-length"]) > maxBytes) throw tooLarge();
+
   const chunks: Buffer[] = [];
   let total = 0;
 
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
-    if (total > MAX_BODY_BYTES) {
-      throw httpError(413, "Request body exceeds 1 MiB limit.");
-    }
+    if (total > maxBytes) throw tooLarge();
     chunks.push(buf);
   }
 
@@ -556,120 +564,6 @@ function projectSafeAccount(account: AccountRecord) {
     cooldownUntil: account.cooldownUntil,
     quota: account.quota,
   };
-}
-
-function extractAnthropicTextContent(raw: unknown): string {
-  if (typeof raw === "string") return raw;
-  if (!Array.isArray(raw) || raw.length === 0) {
-    throw httpError(
-      400,
-      "Anthropic message content must be a string or a non-empty array of content blocks.",
-    );
-  }
-
-  const parts: string[] = [];
-  for (const block of raw) {
-    if (!block || typeof block !== "object" || Array.isArray(block)) {
-      throw httpError(400, "Each Anthropic content block must be an object with a 'type' field.");
-    }
-    const type = (block as { type?: unknown }).type;
-    if (type === "text") {
-      const text = (block as { text?: unknown }).text;
-      if (typeof text !== "string") {
-        throw httpError(400, "Anthropic 'text' content block must include string 'text'.");
-      }
-      parts.push(text);
-    } else if (type === "tool_result") {
-      const content = (block as { content?: unknown }).content;
-      const toolId =
-        typeof (block as { tool_use_id?: unknown }).tool_use_id === "string"
-          ? (block as { tool_use_id: string }).tool_use_id
-          : "unknown";
-      const serialized = typeof content === "string" ? content : JSON.stringify(content ?? "");
-      parts.push(`[tool_result:${toolId}] ${serialized}`);
-    } else if (type === "tool_use") {
-      const name =
-        typeof (block as { name?: unknown }).name === "string"
-          ? (block as { name: string }).name
-          : "unknown";
-      parts.push(
-        `[tool_use:${name}] ${JSON.stringify((block as { input?: unknown }).input ?? {})}`,
-      );
-    } else {
-      throw httpError(
-        400,
-        `Unsupported Anthropic content block type '${String(type)}' in v${HEADRACE_VERSION} (supported: text, tool_use, tool_result).`,
-      );
-    }
-  }
-  return parts.join("\n");
-}
-
-function parseAnthropicMessagesBody(body: Record<string, unknown>): {
-  messages: CompletionMessage[];
-  requestedModel?: string;
-  temperature?: number;
-  maxTokens?: number;
-  stream: boolean;
-} {
-  if (body.stream !== undefined && typeof body.stream !== "boolean") {
-    throw httpError(400, "Field 'stream' must be a boolean.");
-  }
-  const stream = body.stream === true;
-
-  const messages: CompletionMessage[] = [];
-  if (body.system !== undefined) {
-    const sysText = extractAnthropicTextContent(body.system);
-    if (sysText.trim()) {
-      messages.push({ role: "system", content: sysText });
-    }
-  }
-
-  if (!Array.isArray(body.messages) || body.messages.length === 0) {
-    throw httpError(400, "Field 'messages' must be a non-empty array.");
-  }
-
-  for (const rawMsg of body.messages) {
-    if (!rawMsg || typeof rawMsg !== "object" || Array.isArray(rawMsg)) {
-      throw httpError(400, "Each Anthropic message must be an object.");
-    }
-    const role = (rawMsg as { role?: unknown }).role;
-    if (role !== "user" && role !== "assistant") {
-      throw httpError(400, "Anthropic message role must be 'user' or 'assistant'.");
-    }
-    const text = extractAnthropicTextContent((rawMsg as { content?: unknown }).content);
-    messages.push({ role, content: text });
-  }
-
-  let temperature: number | undefined;
-  if (body.temperature !== undefined) {
-    if (
-      typeof body.temperature !== "number" ||
-      !Number.isFinite(body.temperature) ||
-      body.temperature < 0 ||
-      body.temperature > 1
-    ) {
-      throw httpError(400, "Field 'temperature' must be a finite number in [0, 1].");
-    }
-    temperature = body.temperature;
-  }
-
-  let maxTokens: number | undefined;
-  if (body.max_tokens !== undefined) {
-    if (
-      typeof body.max_tokens !== "number" ||
-      !Number.isInteger(body.max_tokens) ||
-      body.max_tokens <= 0
-    ) {
-      throw httpError(400, "Field 'max_tokens' must be a positive integer.");
-    }
-    maxTokens = body.max_tokens;
-  }
-
-  const requestedModel =
-    typeof body.model === "string" && body.model !== "auto" ? body.model : undefined;
-
-  return { messages, requestedModel, temperature, maxTokens, stream };
 }
 
 /**
@@ -1241,24 +1135,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     req: IncomingMessage;
     res: ServerResponse;
     protocol: "openai" | "anthropic";
-    messages: CompletionMessage[];
-    requestedModel?: string;
-    temperature?: number;
-    maxTokens?: number;
-    stream?: boolean;
+    body: ParsedCompletionBody;
     includeUsageInStream?: boolean;
   }): Promise<void> {
-    const {
-      req,
-      res,
-      protocol,
-      messages,
-      requestedModel,
-      temperature,
-      maxTokens,
-      stream = false,
-      includeUsageInStream = false,
-    } = params;
+    const { req, res, protocol, body, includeUsageInStream = false } = params;
+    const { messages, requestedModel, stream } = body;
+    const needsClientTools = Boolean(body.tools || body.responseFormat);
 
     const taskClass = parseStrictHeaderEnum(
       req.headers["x-headrace-task-class"],
@@ -1323,6 +1205,17 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       return;
     }
 
+    if (needsClientTools && !accounts.some((a) => adapters.supportsClientTools(a))) {
+      res.removeListener("close", onClientClose);
+      // Answering in plain text would look like success to an agent that waits for a tool call.
+      throw httpError(
+        400,
+        "This request uses tools or a response format, and no connected account can carry them. " +
+          "Codex, Claude and Gemini logins only exchange text here. " +
+          "Add an API key or a local server with 'headrace pool add --adapter openai_compat'.",
+      );
+    }
+
     try {
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
         if (abortController.signal.aborted) {
@@ -1346,9 +1239,15 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             sessionId,
             stickyAccountId: sessionId ? stickySessions.get(sessionId) : undefined,
             excludeAccountIds: attemptedAccounts,
+            requireClientTools: needsClientTools,
+            requiredCapabilities: [
+              ...(body.tools ? (["tool_use"] as const) : []),
+              ...(body.responseFormat ? (["structured_output"] as const) : []),
+            ],
           },
           {
             nowMs: tickNow,
+            supportsClientTools: (a) => adapters.supportsClientTools(a),
             observations: store.loadObservations(),
             customModelCatalog: customModels.models,
             customBenchmarkPriors: customModels.benchmarkPriors,
@@ -1388,6 +1287,21 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           "x-headrace-reason": sanitizeHeaderValue(decision.explanation),
         };
 
+        const anthropicBlocks = new AnthropicBlockWriter((event, data) => {
+          res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+        });
+        const writeOpenAiDelta = (delta: Record<string, unknown>) => {
+          res.write(
+            `data: ${JSON.stringify({
+              id: streamMetaId,
+              object: "chat.completion.chunk",
+              created: streamCreatedSec,
+              model: streamMetaModel,
+              choices: [{ index: 0, delta, finish_reason: null }],
+            })}\n\n`,
+          );
+        };
+
         const commitSseHeaders = (meta: { id: string; model: string }) => {
           if (sseCommitted || res.writableEnded) return;
           sseCommitted = true;
@@ -1415,13 +1329,6 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
                   stop_sequence: null,
                   usage: { input_tokens: 0, output_tokens: 0 },
                 },
-              })}\n\n`,
-            );
-            res.write(
-              `event: content_block_start\ndata: ${JSON.stringify({
-                type: "content_block_start",
-                index: 0,
-                content_block: { type: "text", text: "" },
               })}\n\n`,
             );
           } else {
@@ -1467,8 +1374,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
               const reqPayload = {
                 model: selected.modelId,
                 messages,
-                temperature,
-                maxTokens,
+                temperature: body.temperature,
+                maxTokens: body.maxTokens,
+                tools: body.tools,
+                toolChoice: body.toolChoice,
+                parallelToolCalls: body.parallelToolCalls,
+                responseFormat: body.responseFormat,
               };
               if (stream) {
                 result = await adapters.completeStream(
@@ -1479,25 +1390,14 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
                     onDelta: (delta) => {
                       if (res.writableEnded || abortController.signal.aborted) return;
                       commitSseHeaders({ id: streamMetaId, model: streamMetaModel });
-                      if (protocol === "anthropic") {
-                        res.write(
-                          `event: content_block_delta\ndata: ${JSON.stringify({
-                            type: "content_block_delta",
-                            index: 0,
-                            delta: { type: "text_delta", text: delta },
-                          })}\n\n`,
-                        );
-                      } else {
-                        res.write(
-                          `data: ${JSON.stringify({
-                            id: streamMetaId,
-                            object: "chat.completion.chunk",
-                            created: streamCreatedSec,
-                            model: streamMetaModel,
-                            choices: [{ index: 0, delta: { content: delta }, finish_reason: null }],
-                          })}\n\n`,
-                        );
-                      }
+                      if (protocol === "anthropic") anthropicBlocks.text(delta);
+                      else writeOpenAiDelta({ content: delta });
+                    },
+                    onToolCallDelta: (delta) => {
+                      if (res.writableEnded || abortController.signal.aborted) return;
+                      commitSseHeaders({ id: streamMetaId, model: streamMetaModel });
+                      if (protocol === "anthropic") anthropicBlocks.toolCall(delta);
+                      else writeOpenAiDelta({ tool_calls: [formatOpenAiToolCallDelta(delta)] });
                     },
                   },
                   abortController.signal,
@@ -1575,22 +1475,14 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             commitSseHeaders({ id: result.response.id, model: result.response.model });
             if (!res.writableEnded) {
               if (protocol === "anthropic") {
-                const stopReason =
-                  result.response.finishReason === "length"
-                    ? "max_tokens"
-                    : result.response.finishReason === "tool_calls"
-                      ? "tool_use"
-                      : "end_turn";
-                res.write(
-                  `event: content_block_stop\ndata: ${JSON.stringify({
-                    type: "content_block_stop",
-                    index: 0,
-                  })}\n\n`,
-                );
+                anthropicBlocks.finish();
                 res.write(
                   `event: message_delta\ndata: ${JSON.stringify({
                     type: "message_delta",
-                    delta: { stop_reason: stopReason, stop_sequence: null },
+                    delta: {
+                      stop_reason: anthropicStopReason(result.response),
+                      stop_sequence: null,
+                    },
                     // input_tokens is only known after the upstream finishes, so it is
                     // reported here rather than in message_start.
                     usage: {
@@ -1636,16 +1528,6 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           const headraceHeaders = attemptHeadraceHeaders;
 
           if (protocol === "anthropic") {
-            const stopReason =
-              result.response.finishReason === "length"
-                ? "max_tokens"
-                : result.response.finishReason === "tool_calls"
-                  ? "tool_use"
-                  : "end_turn";
-            const contentBlocks =
-              result.response.content.length > 0
-                ? [{ type: "text", text: result.response.content }]
-                : [];
             sendJson(
               res,
               200,
@@ -1654,8 +1536,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
                 type: "message",
                 role: "assistant",
                 model: result.response.model,
-                content: contentBlocks,
-                stop_reason: stopReason,
+                content: formatAnthropicContent(result.response),
+                stop_reason: anthropicStopReason(result.response),
                 stop_sequence: null,
                 usage: {
                   input_tokens: result.response.usage.promptTokens,
@@ -1687,10 +1569,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
               choices: [
                 {
                   index: 0,
-                  message: {
-                    role: "assistant",
-                    content: result.response.content,
-                  },
+                  message: formatOpenAiMessage(result.response),
                   finish_reason: result.response.finishReason,
                 },
               ],
@@ -3371,101 +3250,16 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       }
 
       if (method === "POST" && url.pathname === "/v1/chat/completions") {
-        const body = await readJsonBody(req);
-        if (body.stream !== undefined && typeof body.stream !== "boolean") {
-          throw httpError(400, "Field 'stream' must be a boolean.");
-        }
-        const stream = body.stream === true;
-        const includeUsageInStream = Boolean(
-          body.stream_options &&
-            typeof body.stream_options === "object" &&
-            (body.stream_options as { include_usage?: unknown }).include_usage === true,
+        const { includeUsageInStream, ...body } = parseOpenAiChatBody(
+          await readJsonBody(req, MAX_COMPLETION_BODY_BYTES),
         );
-        if (!Array.isArray(body.messages) || body.messages.length === 0) {
-          sendJson(res, 400, {
-            error: {
-              message: "Field 'messages' must be a non-empty array.",
-              type: "invalid_request_error",
-            },
-          });
-          return;
-        }
-
-        const messages: CompletionMessage[] = [];
-        for (const rawMsg of body.messages) {
-          if (
-            !rawMsg ||
-            typeof rawMsg !== "object" ||
-            typeof (rawMsg as { role?: unknown }).role !== "string" ||
-            !VALID_MESSAGE_ROLES.has((rawMsg as { role: CompletionMessage["role"] }).role) ||
-            typeof (rawMsg as { content?: unknown }).content !== "string"
-          ) {
-            throw httpError(
-              400,
-              "Each message must include a valid role (system|user|assistant|tool) and string content.",
-            );
-          }
-          messages.push({
-            role: (rawMsg as { role: CompletionMessage["role"] }).role,
-            content: (rawMsg as { content: string }).content,
-          });
-        }
-
-        let temperature: number | undefined;
-        if (body.temperature !== undefined) {
-          if (
-            typeof body.temperature !== "number" ||
-            !Number.isFinite(body.temperature) ||
-            body.temperature < 0 ||
-            body.temperature > 2
-          ) {
-            throw httpError(400, "Field 'temperature' must be a finite number in [0, 2].");
-          }
-          temperature = body.temperature;
-        }
-
-        let maxTokens: number | undefined;
-        if (body.max_tokens !== undefined) {
-          if (
-            typeof body.max_tokens !== "number" ||
-            !Number.isInteger(body.max_tokens) ||
-            body.max_tokens <= 0
-          ) {
-            throw httpError(400, "Field 'max_tokens' must be a positive integer.");
-          }
-          maxTokens = body.max_tokens;
-        }
-
-        const requestedModel =
-          typeof body.model === "string" && body.model !== "auto" ? body.model : undefined;
-
-        await executeRoutedCompletion({
-          req,
-          res,
-          protocol: "openai",
-          messages,
-          requestedModel,
-          temperature,
-          maxTokens,
-          stream,
-          includeUsageInStream,
-        });
+        await executeRoutedCompletion({ req, res, protocol: "openai", body, includeUsageInStream });
         return;
       }
 
       if (method === "POST" && url.pathname === "/v1/messages") {
-        const body = await readJsonBody(req);
-        const parsed = parseAnthropicMessagesBody(body);
-        await executeRoutedCompletion({
-          req,
-          res,
-          protocol: "anthropic",
-          messages: parsed.messages,
-          requestedModel: parsed.requestedModel,
-          temperature: parsed.temperature,
-          maxTokens: parsed.maxTokens,
-          stream: parsed.stream,
-        });
+        const body = parseAnthropicMessagesBody(await readJsonBody(req, MAX_COMPLETION_BODY_BYTES));
+        await executeRoutedCompletion({ req, res, protocol: "anthropic", body });
         return;
       }
 

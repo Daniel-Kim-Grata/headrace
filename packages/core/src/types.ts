@@ -158,6 +158,8 @@ export interface RoutingRequest {
   stickyAccountId?: string;
   /** Exclude specific model families (e.g., enforce cross-family adversarial review). */
   excludeFamilies?: ModelFamily[];
+  /** The client sends its own tools or a response format, and expects tool calls back. */
+  requireClientTools?: boolean;
   /** Exclude specific account IDs (e.g., already attempted during failover). */
   excludeAccountIds?: string[];
   trustTier?: TrustTier;
@@ -302,6 +304,7 @@ export interface DisqualifiedCandidate {
     | "family_excluded"
     | "model_unsupported"
     | "missing_capability"
+    | "client_tools_unsupported"
     | "context_too_small"
     | "trust_tier_denied"
     | "zero_retention_required"

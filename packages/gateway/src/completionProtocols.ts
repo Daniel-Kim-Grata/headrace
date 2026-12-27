@@ -1,0 +1,525 @@
+import type {
+  CompletionMessage,
+  CompletionResponse,
+  ResponseFormat,
+  ToolCall,
+  ToolCallDelta,
+  ToolChoice,
+  ToolDefinition,
+} from "@headrace/adapters";
+import { HEADRACE_VERSION } from "@headrace/core";
+import { httpError } from "./httpError.js";
+
+/** One completion request, whichever of the two client protocols it arrived in. */
+export interface ParsedCompletionBody {
+  messages: CompletionMessage[];
+  requestedModel?: string;
+  temperature?: number;
+  maxTokens?: number;
+  stream: boolean;
+  tools?: ToolDefinition[];
+  toolChoice?: ToolChoice;
+  parallelToolCalls?: boolean;
+  responseFormat?: ResponseFormat;
+}
+
+type JsonObject = Record<string, unknown>;
+
+function isObject(value: unknown): value is JsonObject {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function nonEmptyString(value: unknown, field: string): string {
+  if (typeof value !== "string" || !value) {
+    throw httpError(400, `Field '${field}' must be a non-empty string.`);
+  }
+  return value;
+}
+
+function parseStream(raw: unknown): boolean {
+  if (raw !== undefined && raw !== null && typeof raw !== "boolean") {
+    throw httpError(400, "Field 'stream' must be a boolean.");
+  }
+  return raw === true;
+}
+
+function parseTemperature(raw: unknown, max: number): number | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0 || raw > max) {
+    throw httpError(400, `Field 'temperature' must be a finite number in [0, ${max}].`);
+  }
+  return raw;
+}
+
+function parsePositiveInt(raw: unknown, field: string): number | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw <= 0) {
+    throw httpError(400, `Field '${field}' must be a positive integer.`);
+  }
+  return raw;
+}
+
+function parseRequestedModel(raw: unknown): string | undefined {
+  return typeof raw === "string" && raw !== "auto" ? raw : undefined;
+}
+
+function requireMessages(raw: unknown): unknown[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw httpError(400, "Field 'messages' must be a non-empty array.");
+  }
+  return raw;
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI Chat Completions
+// ---------------------------------------------------------------------------
+
+function openAiText(raw: unknown): string | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw === "string") return raw;
+  if (!Array.isArray(raw)) {
+    throw httpError(400, "Message content must be a string or an array of content parts.");
+  }
+  return raw
+    .map((part) => {
+      if (isObject(part) && part.type === "text" && typeof part.text === "string") return part.text;
+      if (isObject(part) && part.type === "refusal" && typeof part.refusal === "string") {
+        return part.refusal;
+      }
+      const type = isObject(part) ? String(part.type) : typeof part;
+      throw httpError(
+        400,
+        `Unsupported content part '${type}' in v${HEADRACE_VERSION} (supported: text).`,
+      );
+    })
+    .join("\n");
+}
+
+function parseOpenAiToolCalls(raw: unknown): ToolCall[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw)) throw httpError(400, "Field 'tool_calls' must be an array.");
+  const calls = raw.map((call): ToolCall => {
+    if (!isObject(call) || !isObject(call.function) || (call.type ?? "function") !== "function") {
+      throw httpError(400, "Each entry in 'tool_calls' must be a function call.");
+    }
+    if (typeof call.function.arguments !== "string") {
+      throw httpError(400, "Field 'tool_calls[].function.arguments' must be a string.");
+    }
+    return {
+      id: nonEmptyString(call.id, "tool_calls[].id"),
+      name: nonEmptyString(call.function.name, "tool_calls[].function.name"),
+      arguments: call.function.arguments,
+    };
+  });
+  return calls.length > 0 ? calls : undefined;
+}
+
+function parseOpenAiMessage(raw: unknown): CompletionMessage {
+  if (!isObject(raw)) throw httpError(400, "Each message must be an object.");
+  const content = openAiText(raw.content);
+  switch (raw.role) {
+    // "developer" is the current name for the same instructions.
+    case "system":
+    case "developer":
+    case "user":
+      if (content === null) throw httpError(400, `A '${raw.role}' message needs content.`);
+      return { role: raw.role === "user" ? "user" : "system", content };
+    case "assistant": {
+      const toolCalls = parseOpenAiToolCalls(raw.tool_calls);
+      if (content === null && !toolCalls) {
+        throw httpError(400, "An 'assistant' message needs content or 'tool_calls'.");
+      }
+      return { role: "assistant", content: content ?? "", ...(toolCalls ? { toolCalls } : {}) };
+    }
+    case "tool":
+      return {
+        role: "tool",
+        content: content ?? "",
+        ...(raw.tool_call_id === undefined
+          ? {}
+          : { toolCallId: nonEmptyString(raw.tool_call_id, "tool_call_id") }),
+      };
+    default:
+      throw httpError(
+        400,
+        "Each message must include a valid role (system|developer|user|assistant|tool).",
+      );
+  }
+}
+
+function parseOpenAiTools(raw: unknown): ToolDefinition[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw)) throw httpError(400, "Field 'tools' must be an array.");
+  const tools = raw.map((tool): ToolDefinition => {
+    if (!isObject(tool) || tool.type !== "function" || !isObject(tool.function)) {
+      throw httpError(400, "Only tools of type 'function' are supported.");
+    }
+    const fn = tool.function;
+    if (fn.parameters !== undefined && fn.parameters !== null && !isObject(fn.parameters)) {
+      throw httpError(400, "Field 'tools[].function.parameters' must be a JSON Schema object.");
+    }
+    return {
+      name: nonEmptyString(fn.name, "tools[].function.name"),
+      ...(typeof fn.description === "string" ? { description: fn.description } : {}),
+      ...(isObject(fn.parameters) ? { parameters: fn.parameters } : {}),
+      ...(typeof fn.strict === "boolean" ? { strict: fn.strict } : {}),
+    };
+  });
+  return tools.length > 0 ? tools : undefined;
+}
+
+function parseOpenAiToolChoice(raw: unknown): ToolChoice | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (raw === "auto" || raw === "none" || raw === "required") return raw;
+  if (isObject(raw) && raw.type === "function" && isObject(raw.function)) {
+    return { name: nonEmptyString(raw.function.name, "tool_choice.function.name") };
+  }
+  throw httpError(400, "Field 'tool_choice' must be auto, none, required or a named function.");
+}
+
+function parseResponseFormat(raw: unknown): ResponseFormat | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (isObject(raw) && raw.type === "text") return undefined;
+  if (isObject(raw) && raw.type === "json_object") return { type: "json_object" };
+  if (isObject(raw) && raw.type === "json_schema" && isObject(raw.json_schema)) {
+    return { type: "json_schema", json_schema: raw.json_schema };
+  }
+  throw httpError(400, "Field 'response_format' must be text, json_object or json_schema.");
+}
+
+export function parseOpenAiChatBody(
+  body: JsonObject,
+): ParsedCompletionBody & { includeUsageInStream: boolean } {
+  if ((body.functions ?? body.function_call ?? null) !== null) {
+    throw httpError(400, "'functions' and 'function_call' are not supported. Use 'tools'.");
+  }
+  const tools = parseOpenAiTools(body.tools);
+  const parallelToolCalls = body.parallel_tool_calls ?? undefined;
+  if (parallelToolCalls !== undefined && typeof parallelToolCalls !== "boolean") {
+    throw httpError(400, "Field 'parallel_tool_calls' must be a boolean.");
+  }
+  return {
+    stream: parseStream(body.stream),
+    includeUsageInStream:
+      isObject(body.stream_options) && body.stream_options.include_usage === true,
+    messages: requireMessages(body.messages).map(parseOpenAiMessage),
+    requestedModel: parseRequestedModel(body.model),
+    temperature: parseTemperature(body.temperature, 2),
+    maxTokens:
+      parsePositiveInt(body.max_completion_tokens, "max_completion_tokens") ??
+      parsePositiveInt(body.max_tokens, "max_tokens"),
+    responseFormat: parseResponseFormat(body.response_format),
+    ...(tools
+      ? {
+          tools,
+          toolChoice: parseOpenAiToolChoice(body.tool_choice),
+          parallelToolCalls,
+        }
+      : {}),
+  };
+}
+
+/** The `message` object of a non-streaming answer. */
+export function formatOpenAiMessage(response: CompletionResponse): JsonObject {
+  if (!response.toolCalls?.length) return { role: "assistant", content: response.content };
+  return {
+    role: "assistant",
+    content: response.content || null,
+    tool_calls: response.toolCalls.map((call) => ({
+      id: call.id,
+      type: "function",
+      function: { name: call.name, arguments: call.arguments },
+    })),
+  };
+}
+
+/** One entry of `delta.tool_calls`. The id, type and name come with the first piece only. */
+export function formatOpenAiToolCallDelta(delta: ToolCallDelta): JsonObject {
+  return {
+    index: delta.index,
+    ...(delta.id === undefined ? {} : { id: delta.id, type: "function" }),
+    function: {
+      ...(delta.name === undefined ? {} : { name: delta.name }),
+      arguments: delta.arguments ?? "",
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Anthropic Messages
+// ---------------------------------------------------------------------------
+
+function anthropicBlocks(raw: unknown): JsonObject[] {
+  if (typeof raw === "string") return [{ type: "text", text: raw }];
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw httpError(
+      400,
+      "Anthropic message content must be a string or a non-empty array of content blocks.",
+    );
+  }
+  return raw.map((block) => {
+    if (!isObject(block)) {
+      throw httpError(400, "Each Anthropic content block must be an object with a 'type' field.");
+    }
+    return block;
+  });
+}
+
+function anthropicBlockText(block: JsonObject): string {
+  if (typeof block.text !== "string") {
+    throw httpError(400, "Anthropic 'text' content block must include string 'text'.");
+  }
+  return block.text;
+}
+
+function unsupportedBlock(type: unknown): Error {
+  return httpError(
+    400,
+    `Unsupported Anthropic content block type '${String(type)}' in v${HEADRACE_VERSION} (supported: text, tool_use, tool_result).`,
+  );
+}
+
+function anthropicToolResult(block: JsonObject): CompletionMessage {
+  let text = "";
+  if (block.content !== undefined && block.content !== null) {
+    if (typeof block.content === "string") text = block.content;
+    else if (Array.isArray(block.content) && block.content.length > 0) {
+      text = anthropicBlocks(block.content)
+        .map((inner) => {
+          if (inner.type !== "text") throw unsupportedBlock(`tool_result/${String(inner.type)}`);
+          return anthropicBlockText(inner);
+        })
+        .join("\n");
+    }
+  }
+  return {
+    role: "tool",
+    toolCallId: nonEmptyString(block.tool_use_id, "tool_use_id"),
+    // The OpenAI format has no error flag, so say it where the model will read it.
+    content: block.is_error === true ? `Error: ${text}` : text,
+  };
+}
+
+function parseAnthropicMessage(raw: unknown): CompletionMessage[] {
+  if (!isObject(raw)) throw httpError(400, "Each Anthropic message must be an object.");
+  const { role } = raw;
+  if (role !== "user" && role !== "assistant") {
+    throw httpError(400, "Anthropic message role must be 'user' or 'assistant'.");
+  }
+  const text: string[] = [];
+  const toolCalls: ToolCall[] = [];
+  const toolResults: CompletionMessage[] = [];
+  for (const block of anthropicBlocks(raw.content)) {
+    if (block.type === "text") {
+      text.push(anthropicBlockText(block));
+    } else if (block.type === "tool_use" && role === "assistant") {
+      toolCalls.push({
+        id: nonEmptyString(block.id, "tool_use.id"),
+        name: nonEmptyString(block.name, "tool_use.name"),
+        arguments: JSON.stringify(block.input ?? {}),
+      });
+    } else if (block.type === "tool_result" && role === "user") {
+      toolResults.push(anthropicToolResult(block));
+    } else if (
+      role === "assistant" &&
+      (block.type === "thinking" || block.type === "redacted_thinking")
+    ) {
+      // Signed for the model that wrote it. No other account can use it, and it is not the answer.
+    } else {
+      throw unsupportedBlock(block.type);
+    }
+  }
+  if (role === "assistant") {
+    return [{ role, content: text.join("\n"), ...(toolCalls.length > 0 ? { toolCalls } : {}) }];
+  }
+  // Results answer the assistant turn before them, so they go ahead of any new text.
+  return text.length > 0 ? [...toolResults, { role, content: text.join("\n") }] : toolResults;
+}
+
+function parseAnthropicTools(raw: unknown): ToolDefinition[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw)) throw httpError(400, "Field 'tools' must be an array.");
+  const tools = raw.map((tool): ToolDefinition => {
+    if (!isObject(tool)) throw httpError(400, "Each tool must be an object.");
+    if (tool.type !== undefined && tool.type !== "custom") {
+      throw httpError(
+        400,
+        `Tool type '${String(tool.type)}' runs on Anthropic's servers and cannot be routed. Remove it or use a custom tool.`,
+      );
+    }
+    if (!isObject(tool.input_schema)) {
+      throw httpError(400, "Field 'tools[].input_schema' must be a JSON Schema object.");
+    }
+    return {
+      name: nonEmptyString(tool.name, "tools[].name"),
+      ...(typeof tool.description === "string" ? { description: tool.description } : {}),
+      parameters: tool.input_schema,
+    };
+  });
+  return tools.length > 0 ? tools : undefined;
+}
+
+function parseAnthropicToolChoice(raw: unknown): ToolChoice | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (isObject(raw)) {
+    if (raw.type === "auto" || raw.type === "none") return raw.type;
+    if (raw.type === "any") return "required";
+    if (raw.type === "tool") return { name: nonEmptyString(raw.name, "tool_choice.name") };
+  }
+  throw httpError(400, "Field 'tool_choice' must have type auto, any, tool or none.");
+}
+
+export function parseAnthropicMessagesBody(body: JsonObject): ParsedCompletionBody {
+  const messages: CompletionMessage[] = [];
+  if (body.system !== undefined) {
+    const system = anthropicBlocks(body.system)
+      .map((block) => {
+        if (block.type !== "text") throw unsupportedBlock(block.type);
+        return anthropicBlockText(block);
+      })
+      .join("\n");
+    if (system.trim()) messages.push({ role: "system", content: system });
+  }
+  messages.push(...requireMessages(body.messages).flatMap(parseAnthropicMessage));
+
+  const tools = parseAnthropicTools(body.tools);
+  const serial = isObject(body.tool_choice) && body.tool_choice.disable_parallel_tool_use === true;
+  return {
+    stream: parseStream(body.stream),
+    messages,
+    requestedModel: parseRequestedModel(body.model),
+    temperature: parseTemperature(body.temperature, 1),
+    maxTokens: parsePositiveInt(body.max_tokens, "max_tokens"),
+    ...(tools
+      ? {
+          tools,
+          toolChoice: parseAnthropicToolChoice(body.tool_choice),
+          ...(serial ? { parallelToolCalls: false } : {}),
+        }
+      : {}),
+  };
+}
+
+function toolInput(args: string): JsonObject {
+  if (!args.trim()) return {};
+  try {
+    const parsed: unknown = JSON.parse(args);
+    if (isObject(parsed)) return parsed;
+  } catch {
+    // Fall through: the client's own validation should see what the model wrote.
+  }
+  return { raw_arguments: args };
+}
+
+/** The `content` array of a non-streaming answer. */
+export function formatAnthropicContent(response: CompletionResponse): JsonObject[] {
+  return [
+    ...(response.content ? [{ type: "text", text: response.content }] : []),
+    ...(response.toolCalls ?? []).map((call) => ({
+      type: "tool_use",
+      id: call.id,
+      name: call.name,
+      input: toolInput(call.arguments),
+    })),
+  ];
+}
+
+export function anthropicStopReason(response: CompletionResponse): string {
+  if (response.finishReason === "length") return "max_tokens";
+  return response.finishReason === "tool_calls" ? "tool_use" : "end_turn";
+}
+
+/**
+ * Writes Anthropic content blocks, of which only one may be open at a time. The first tool call
+ * streams as it arrives. Anything that arrives while it is open (a second call, or late text)
+ * waits until the end, because the OpenAI format allows pieces of parallel calls to interleave.
+ */
+export class AnthropicBlockWriter {
+  private nextIndex = 0;
+  private open: { kind: "text" } | { kind: "tool"; toolIndex: number } | null = null;
+  private readonly waiting = new Map<number, Required<Omit<ToolCallDelta, "index">>>();
+  private lateText = "";
+
+  constructor(private readonly write: (event: string, data: JsonObject) => void) {}
+
+  text(delta: string): void {
+    if (this.open?.kind === "tool") {
+      this.lateText += delta;
+      this.write("ping", { type: "ping" });
+      return;
+    }
+    if (!this.open) this.start({ kind: "text" }, { type: "text", text: "" });
+    this.delta({ type: "text_delta", text: delta });
+  }
+
+  toolCall(delta: ToolCallDelta): void {
+    if (this.open?.kind === "tool" && this.open.toolIndex !== delta.index) {
+      const held = this.waiting.get(delta.index) ?? { id: "", name: "", arguments: "" };
+      held.id ||= delta.id ?? "";
+      held.name ||= delta.name ?? "";
+      held.arguments += delta.arguments ?? "";
+      this.waiting.set(delta.index, held);
+      // Keeps the connection visibly alive while nothing else can be sent.
+      this.write("ping", { type: "ping" });
+      return;
+    }
+    if (this.open?.kind !== "tool") {
+      this.stop();
+      this.startTool(delta.index, delta.id ?? "", delta.name ?? "");
+    }
+    if (delta.arguments) {
+      this.delta({ type: "input_json_delta", partial_json: delta.arguments });
+    }
+  }
+
+  /** Closes the open block and writes everything that waited. */
+  finish(): void {
+    this.stop();
+    if (this.lateText) {
+      const text = this.lateText;
+      this.lateText = "";
+      this.text(text);
+      this.stop();
+    }
+    for (const [toolIndex, call] of [...this.waiting].sort(([a], [b]) => a - b)) {
+      this.startTool(toolIndex, call.id, call.name);
+      if (call.arguments) {
+        this.delta({ type: "input_json_delta", partial_json: call.arguments });
+      }
+      this.stop();
+    }
+    this.waiting.clear();
+    if (this.nextIndex === 0) {
+      this.start({ kind: "text" }, { type: "text", text: "" });
+      this.stop();
+    }
+  }
+
+  private startTool(toolIndex: number, id: string, name: string): void {
+    this.start({ kind: "tool", toolIndex }, { type: "tool_use", id, name, input: {} });
+  }
+
+  private start(open: NonNullable<AnthropicBlockWriter["open"]>, block: JsonObject): void {
+    this.open = open;
+    this.write("content_block_start", {
+      type: "content_block_start",
+      index: this.nextIndex,
+      content_block: block,
+    });
+  }
+
+  private delta(delta: JsonObject): void {
+    this.write("content_block_delta", {
+      type: "content_block_delta",
+      index: this.nextIndex,
+      delta,
+    });
+  }
+
+  private stop(): void {
+    if (!this.open) return;
+    this.write("content_block_stop", { type: "content_block_stop", index: this.nextIndex });
+    this.open = null;
+    this.nextIndex += 1;
+  }
+}

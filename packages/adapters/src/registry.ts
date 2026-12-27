@@ -38,6 +38,12 @@ export class AdapterRegistry {
     throw new Error(`No provider adapter available for account '${account.id}'.`);
   }
 
+  /** False as well for an account that no adapter handles. */
+  supportsClientTools(account: AccountRecord): boolean {
+    const adapter = this.adapters.find((a) => a.supports(account));
+    return adapter?.supportsClientTools?.(account) === true;
+  }
+
   async complete(
     account: AccountRecord,
     request: CompletionRequest,
@@ -63,6 +69,9 @@ export class AdapterRegistry {
       if (result.response.content) {
         callbacks.onDelta(result.response.content);
       }
+      result.response.toolCalls?.forEach((call, index) => {
+        callbacks.onToolCallDelta?.({ index, ...call });
+      });
     }
     return result;
   }
