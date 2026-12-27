@@ -44,7 +44,7 @@ Headrace combines five layers into one clean, local-first, open-source platform:
 1. **Zero-Spillover, Trajectory-Aware Quota Router**: Models every account's multi-horizon clocks (5-hour burst, 7-day weekly, 30-day billing/credits) **plus observed burn velocity** (`QuotaTrajectoryTracker`). Proactively drains accounts forecasted to waste unused quota at reset (`will_spillover`) while conserving accounts racing toward early lockouts (`will_exhaust_early`), combined with user-overridable `$HEADRACE_HOME/models.json` benchmark priors and recency/workspace-weighted empirical outcomes.
 2. **Auto-Composer (Benchmark-Driven Multi-Agent DAGs)**: Inspects *which* subscriptions you actually have connected, maps sub-tasks to live capability benchmarks (recalibrated by your own repo's verified pass/fail + latency outcomes), splits goals into typed DAGs, and **automatically enforces cross-family adversarial review** (e.g., Codex implements -> Claude audits).
 3. **Hybrid RRF Hive Memory & Non-Disruptive Cross-Agent Coordination**: Repo-scoped shared working memory with generation-cached **Hybrid Reciprocal Rank Fusion** (code-aware BM25 + per-word character n-gram fuzzy search + optional dense embeddings + 1-hop knowledge graph links + MMR diversity), normative contradiction detection, `git diff` auto-staleness, sandbox quarantine, **cooperative TTL scope intent leases** (`exclusive_write` / `shared_read`), strictly bounded delta-only signals, zero-token **`GET /v1/hive/events` SSE**, token-budgeted DAG context compilation (strictly stripping author rationale and peer chatter on adversarial reviews), 2K-token **Failover Handoff Capsules**, and spillover-powered memory consolidation.
-4. **Persistent Single-Writer Auth Broker & 7-State Health FSM**: Isolates every account in its own `0700` vault home, persists runtime FSM states, cooldowns, half-open circuit breakers, outages, and trajectories across restarts (`$HEADRACE_HOME/state/auth-state.json`), serializes proactive pre-expiry (`>= 70%` TTL) OAuth refreshes under cross-process locks, runs zero-burn background telemetry probes, and generates portable **Handoff Checkpoints** for mid-task failover.
+4. **Persistent Single-Writer Auth Broker & 7-State Health FSM**: Isolates every account in its own `0700` vault home, persists runtime FSM states, cooldowns, half-open circuit breakers, outages, and trajectories across restarts (`$HEADRACE_HOME/state/auth-state.json`), leaves OAuth refreshes to each official CLI, runs zero-burn background telemetry probes, and generates portable **Handoff Checkpoints** for mid-task failover.
 5. **Workload-Matched Execution Sandboxes (Tiers 0–5) & Human-Grade QA**: Matches each sub-task to the right isolation tier — from `<50ms` Tier 0 worktree runs (scrubbed env + private `$HOME` on the host; trusted commands only, not an OS sandbox in v0.7) to Tier 1 rootless OCI containers (with opt-in zero-credential Unix-socket broker mounting via `runContainerWithBroker`), Tier 2 MicroVMs (gVisor/Tart/Firecracker), Playwright Browser QA with Ed25519-signed SHA-256 **QA Evidence Packs**, Mobile Maestro iOS/Android runs, and FFmpeg creative sensory checks.
 
 ---
@@ -55,7 +55,7 @@ Headrace combines five layers into one clean, local-first, open-source platform:
 flowchart TB
     CLI["CLI / Control Plane UI / OpenAI-Compatible Gateway (:7842)"]
     Core["Headrace Control Plane\nReset-Urgency Router · Auto-Composer · Workflow Packs · Audit Ledger"]
-    Auth["Split-Plane Auth Broker\nSingle-Writer Refresh Lock · 7-State FSM · Zero-Burn Telemetry · Isolated Vault"]
+    Auth["Split-Plane Auth Broker\nIsolated Logins · 7-State FSM · Zero-Burn Telemetry · Isolated Vault"]
     Providers["Connected Reservoir Pool\nCodex / ChatGPT · Claude Code · Gemini · OpenAI-Compat APIs · Local Ollama/MLX"]
     Sandboxes["Workload-Matched Execution Plane (Zero Credentials Inside)\nT0 Worktree · T1 Container · T2 MicroVM · T3 Browser QA · T4 iOS/Android · T5 Creative GPU"]
 
@@ -84,13 +84,13 @@ npm run headrace -- pool status
 The first table shows the remaining quota and reset time for each account.
 
 ```text
-HEADRACE RESERVOIR POOL (5 accounts: 4 healthy, 1 throttled, 0 auth_expired)
+HEADRACE RESERVOIR POOL (5 accounts: 4 healthy, 0 throttled, 0 auth_expired)
 ────────────────────────────────────────────────────────────────────────────────────────────────
 ACCOUNT            PROVIDER    WEEKLY          RESETS    URGENCY    BURST    STATE
 codex-pro-2        openai      100% ██████     2d 18h    2.55x!!    100%     healthy
 claude-max-1       anthropic    38% ██░░░░     5d 12h    0.48x      72%      healthy
 gemini-pro-1       google       92% ██████     2d 3h     3.00x!!    95%      healthy
-codex-pro-1        openai       84% █████░     6d 15h    0.88x      0%       throttled_burst
+codex-pro-1        openai       84% █████░     6d 15h    0.88x      90%      circuit_open
 enterprise-zdr-1   openai      api_payg        —         0.00x      100%     healthy
 ```
 
@@ -134,9 +134,11 @@ npm run headrace -- serve --port 7842
 - Query, coordinate, or stream live zero-token updates via **`/v1/hive/blackboard`**, **`/v1/hive/memory/query`**, **`/v1/hive/leases/*`**, **`/v1/hive/signals`**, **`/v1/hive/events` (SSE)**, **`/api/auth/health`**, **`/api/routing/trajectories`**, **`/api/routing/reservations`**, **`/api/host/headroom`**, and **`/api/savings/{audit,series,export}`**.
 - Or run the self-contained local walkthrough (`bash examples/hive-demo.sh`) inside an ephemeral `$HEADRACE_HOME`.
 
-The gateway starts with the accounts you saved. With none saved it answers `503` and says so. Pass `--demo` to get synthetic answers instead. With `--require-auth`, the dashboard asks for the token, which is in the file that the command prints.
+The gateway starts with the accounts you saved and picks up any you add later. With none saved it answers `503` and says so. Pass `--demo` to get synthetic answers instead. With `--require-auth`, the dashboard asks for the token, which is in the file that the command prints.
 
-If an account drops out of rotation, fix it and run `headrace auth login <id>` for a CLI account or `headrace auth reset <id>` for an API key. A running gateway picks up either one, unless the key comes from an environment variable. Then restart it.
+If an account drops out of rotation, fix it and run `headrace auth login <id>` for a CLI account or `headrace auth reset <id>` for an API key. A running gateway picks up either one, unless the key comes from an environment variable. Then restart it. A restart is also needed after you change an account that is already loaded.
+
+When one subscription reaches its limit, Headrace stops using your other subscriptions at that provider until the limit resets. Work moves to another provider, an API key or a local model. If you have none of those, requests fail until then. This gives you less total capacity from two plans at one provider, and keeps Headrace from working around a provider's limit. `HEADRACE_RESPECT_PLAN_LIMITS=false` turns it off. [Check the provider's terms](SECURITY.md#responsible-usage--provider-terms) first.
 
 ### 6. Run Tier 0–5 Verification, Hive Blackboard, Handoff Capsules, Resumable DAGs & Session Radar
 
@@ -171,7 +173,7 @@ npm run headrace -- radar
 |---|---|---|
 | **Trajectory, Reservation & Benchmark Quota Router** | Multi-horizon urgency math + **`QuotaTrajectoryTracker` burn-velocity forecasting**, **synchronous in-flight `QuotaReservationBook`** across gateway, MCP, Hive consolidation, parallel DAGs, and UDS broker proxy (`GET /api/routing/reservations`), `$HEADRACE_HOME/models.json` custom catalog/priors, recency & workspace-weighted empirical Bayesian calibration, **Spillover-Rescue Savings Ledger** + **independent `auditSpilloverLedger()` verifier**, **multi-bucket `buildSpilloverTimeSeries()` analytics**, and **formula-safe RFC-4180 CSV/NDJSON billing exports** (`headrace savings --audit/--series/--export`, `/api/savings/{audit,series,export}`) | Parquet exports & multi-host aggregated budget federation |
 | **Hybrid RRF Hive Memory & Zero-Waste Coordination** | Generation-cached **Hybrid RRF RAG** (BM25 + char n-gram fuzzy + optional dense vectors + 1-hop graph links + MMR diversity), contradiction detection, `file:line` git staleness, sandbox quarantine, **cooperative scope intent leases**, bounded **delta-only signal bus**, zero-token **`GET /v1/hive/events` SSE**, **ContextCompiler** peer-delta piggybacking with strict adversarial review stripping, Handoff Capsules, and reservation-aware spillover consolidation | Cross-machine encrypted CRDT memory sync |
-| **Persistent Auth Reliability, Encrypted Secrets & Live CLI Adapters** | Persistent **`$HEADRACE_HOME/state/auth-state.json`** FSM/circuit/outage/trajectory recovery, proactive `>= 70%` TTL refresh + background zero-burn probe self-healing, **AES-256-GCM + HKDF-SHA256 encrypted vault secrets** (`apiKeySecretRef`, `headrace auth set-secret|list-secrets|delete-secret`), **per-install `0600` gateway auth tokens** (`headrace auth init-token`, `headrace serve --require-auth`), isolated-vault Codex/Claude/Gemini/OpenAI adapters | OS Keychain / SecretService master-key wrapping |
+| **Persistent Auth Reliability, Encrypted Secrets & Live CLI Adapters** | Persistent **`$HEADRACE_HOME/state/auth-state.json`** FSM/circuit/outage/trajectory recovery, background zero-burn probes, a serialized refresh hook for embedders (`refreshAccountFn`), **AES-256-GCM + HKDF-SHA256 encrypted vault secrets** (`apiKeySecretRef`, `headrace auth set-secret|list-secrets|delete-secret`), **per-install `0600` gateway auth tokens** (`headrace auth init-token`, `headrace serve --require-auth`), isolated-vault Codex/Claude/Gemini/OpenAI adapters | OS Keychain / SecretService master-key wrapping |
 | **Auto-Composer & Parallel Resumable DAG Runner** | Pool inventory, 6 Workflow Packs, topological DAG planning (with rolled-over window simulated drain), cross-family adversarial review, **parallel multi-stage wave execution (`maxParallelStages` / `--parallel <n>`)** with shared `QuotaReservationBook`, `ContextCompiler` + coordination-aware `executeComposedPlan`, crash-safe resumable runs (`headrace compose --run`, `headrace runs list/show/approve/resume [--force]`) | Remote multi-node worker fan-out |
 | **Sandboxes, Signed Evidence, Headroom Gate & Blind-Control QA** | `@headrace/sandboxes`: **Ed25519 cryptographically signed QA Evidence Packs** (`headrace evidence keygen|verify --require-signed`), **machine-wide `withHostHeadroomGate()` RAM/swap/disk admission gate & heavy-job serialization lock** (`headrace doctor --json`, `GET /api/host/headroom`, MCP `headrace_host_headroom`), **deterministic `buildBlindEvalPacket()` / `gradeBlindEval()` blind-control QA harness** (`headrace eval blind`), scoped `0600` Unix-socket Auth Broker Proxy with shared quota reservations, opt-in Tier 1 UDS broker mounting, Tiers 0–5 drivers | Warm pre-booted Firecracker snapshot pool daemon & live WebRTC browser takeover console |
 | **Gateway, MCP, Radar & CLI** | Hardened loopback OpenAI + Anthropic **SSE streaming** failover gateway (with `--require-auth`), **17-tool MCP JSON-RPC endpoint (`POST /mcp`)**, Hive REST + **SSE (`/v1/hive/events`)**, Session Radar, dark-mode Reservoir Dashboard with burn trajectories, live reservations, host headroom, ledger integrity, CSV export, daily trends, contradictions & live leases, full `headrace` CLI | Tailscale home-lab worker mesh & remote evidence verification |
@@ -185,7 +187,7 @@ Headrace's architecture is fully specified in `docs/`:
 - [**Architecture Overview**](docs/ARCHITECTURE.md) — Control plane, split-plane Auth Broker, Hive Memory plane, zero-credential sandbox boundaries, and state layout.
 - [**Hive Blackboard, Context Compiler & Memory Consolidation**](docs/HIVE_MEMORY.md) — Repo-scoped shared working memory, `file:line` git-diff auto-staleness, sandbox quarantine, Okapi BM25 ranking, cross-family adversarial isolation, Failover Handoff Capsules, and spillover-draining memory consolidation.
 - [**Routing Math & Zero-Spillover Optimization**](docs/ROUTING_MATH.md) — Multi-horizon drain urgency math, composite scoring, prompt-cache stickiness, and empirical recalibration.
-- [**Auth Reliability & Uptime Engineering**](docs/AUTH_RELIABILITY.md) — Single-writer refresh locks, 7-state FSM, typed error taxonomy, provider-wide incident dampening, and mid-task Handoff Checkpoints.
+- [**Auth Reliability & Uptime Engineering**](docs/AUTH_RELIABILITY.md) — Isolated logins, 7-state FSM, typed error taxonomy, provider-wide incident dampening, and mid-task Handoff Checkpoints.
 - [**Execution Sandboxes, VMs & Human-Grade QA**](docs/EXECUTION_SANDBOXES.md) — Deep guide to Tiers 0–5 (Worktree, Container, MicroVM, Headed Browser VM, Warm iOS/Android Device Pools, Creative GPU Workers) and QA Evidence Packs.
 - [**Auto-Composer & Benchmark Orchestration**](docs/AUTO_COMPOSER.md) — Connected-plan discovery, capability matrices, cross-family adversarial review, and dynamic mid-DAG replanning.
 - [**Workflow Packs & Application Layers**](docs/WORKFLOW_PACKS.md) — Blueprints for Backend CI/CD, Web Human-Grade QA, Mobile App QA, Automated Content/Creative Pipelines, Quant Research Labs, and Ops Preflight.
@@ -194,7 +196,7 @@ Headrace's architecture is fully specified in `docs/`:
 
 ## Security & Responsible Use
 
-Headrace is local-first software for managing accounts and API budgets you legitimately own or are authorized to operate. It uses official CLI/OAuth/API interfaces, enforces per-account concurrency and pacing guards, can stop at a provider's plan limit instead of switching to a second subscription there (`HEADRACE_RESPECT_PLAN_LIMITS=true`), isolates credentials in `0700`/`0600` vault storage outside sandboxes, and blocks regulated/zero-retention workloads from consumer training plans. See [SECURITY.md](SECURITY.md).
+Headrace is local-first software for managing accounts and API budgets you legitimately own or are authorized to operate. It uses official CLI/OAuth/API interfaces, enforces per-account concurrency and pacing guards, stops at a provider's plan limit instead of switching to a second subscription there, isolates credentials in `0700`/`0600` vault storage outside sandboxes, and blocks regulated/zero-retention workloads from consumer training plans. See [SECURITY.md](SECURITY.md).
 
 ## License
 

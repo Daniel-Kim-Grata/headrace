@@ -45,6 +45,40 @@ describe("first run and recovery", () => {
     expect(gw.accounts).toHaveLength(5);
   });
 
+  it("serves an account added while it runs", async () => {
+    gw = await startGateway({ port: 0, headraceHome: home });
+    expect((await ask(gw.url)).status).toBe(503);
+
+    const [first, second] = createDemoPool();
+    if (!first || !second) throw new Error("missing demo accounts");
+    const store = new HeadraceStore(home);
+    store.savePool([{ ...first, minPacingMs: 0 }]);
+    const res = await ask(gw.url);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-headrace-account")).toBe(first.id);
+
+    // Loaded accounts keep their live state, and a broken file changes nothing.
+    store.savePool([{ ...first, label: "renamed" }, second]);
+    await fetch(`${gw.url}/api/pool/status`);
+    expect(gw.accounts.map((a) => a.label)).toEqual([first.label, second.label]);
+    fs.writeFileSync(store.poolPath, "[{");
+    await fetch(`${gw.url}/api/pool/status`);
+    expect(gw.accounts).toHaveLength(2);
+  });
+
+  it("answers a malformed path with a client error", async () => {
+    gw = await startGateway({ port: 0, headraceHome: home });
+    const status = await new Promise<number | undefined>((resolve, reject) => {
+      http
+        .get({ host: "127.0.0.1", port: new URL(gw?.url ?? "").port, path: "//" }, (res) => {
+          res.resume();
+          resolve(res.statusCode);
+        })
+        .on("error", reject);
+    });
+    expect(status).toBe(404);
+  });
+
   it("loads the dashboard page without a token but guards everything else", async () => {
     gw = await startGateway({ port: 0, headraceHome: home, authToken: "secret-token" });
     const page = await fetch(`${gw.url}/`);

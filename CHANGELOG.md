@@ -8,13 +8,16 @@ All notable changes to Headrace are documented in this file.
 - `headrace pool demo` now requires `--force` to replace a saved pool or reset existing account state. Scripts that reuse a demo directory can pass `--force` or use a fresh `--home`.
 - **Changed:** `headrace serve` with no saved accounts now returns `503` instead of synthetic answers. Pass `--demo` for the old behavior.
 - **Changed:** New Codex accounts run one request at a time, because parallel runs share one login file.
-- `HEADRACE_RESPECT_PLAN_LIMITS=true` stops routing to a second subscription at a provider while the first is at its limit. Off by default.
-- `headrace auth reset <id>` returns an API account to rotation. A running gateway now picks up `auth reset` and `auth login` without a restart.
+- **Changed:** When one subscription reaches its limit, Headrace no longer moves to another subscription at the same provider. Work goes to another provider, an API key or a local model until the limit resets. Set `HEADRACE_RESPECT_PLAN_LIMITS=false` for the old behavior.
+- `headrace auth reset <id>` returns an API account to rotation. A running gateway now picks up `auth reset`, `auth login` and `pool add` without a restart.
 - The dashboard works with `--require-auth`. It asks for the token instead of failing to load.
 - Guess the task class from whole words in the last user message. "axios" no longer routes as iOS work, or "framework" as video work.
 - Recognize Claude and Codex limit, sign-in and prompt-too-long messages. An oversized prompt no longer trips the circuit breaker on every account, and "try again in 3 days" sets a three-day cooldown.
 - A prompt blocked by a content filter (`403`) or a missing API key variable no longer signs the account out.
-- `pool add` refuses an id that differs from a saved one only by case, and `auth login` no longer re-enables a disabled account.
+- `pool add` refuses an id that differs from a saved one only by case, and `auth login` no longer re-enables a disabled account. `auth set-secret` refuses such a name too.
+- API keys that a provider or CLI prints in an error are removed before the message is saved or shown.
+- The background quota check skips a Codex account while it is answering a request.
+- Docs: Headrace leaves OAuth refreshes to each official CLI. The earlier text said the gateway did them itself.
 
 ## [0.7.0] - 2026-12-20
 

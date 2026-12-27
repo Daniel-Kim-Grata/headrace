@@ -5,6 +5,7 @@ import {
   type RouterOptions,
   UNAVAILABLE_HEALTH_STATES,
   effectiveHealthState,
+  findPlanLimitedProviders,
   routeTask,
 } from "./router.js";
 import { buildSandboxLaunchSpec } from "./sandbox.js";
@@ -47,11 +48,14 @@ export function inventoryPoolCapabilities(
   let dispatchableAccounts = 0;
   let hasVision = false;
   let hasVideoAudio = false;
+  const planLimited = findPlanLimitedProviders(pool, nowMs, options.respectPlanLimits);
 
   for (const account of pool) {
     providers.add(account.provider);
     const state = effectiveHealthState(account, nowMs);
-    const unavailable = UNAVAILABLE_HEALTH_STATES.has(state);
+    const unavailable =
+      UNAVAILABLE_HEALTH_STATES.has(state) ||
+      (account.billingKind === "subscription" && planLimited.has(account.provider));
 
     if (!unavailable) {
       dispatchableAccounts += 1;

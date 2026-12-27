@@ -78,7 +78,7 @@ export interface RouterOptions {
   /**
    * When one subscription hits its limit, stop using every other subscription at that provider
    * until the limit resets, instead of continuing on a second plan. Work can still move to another
-   * provider, an API key or a local model. Defaults to `HEADRACE_RESPECT_PLAN_LIMITS=true`.
+   * provider, an API key or a local model. On unless `HEADRACE_RESPECT_PLAN_LIMITS=false`.
    */
   respectPlanLimits?: boolean;
   /** Minimum headroom fraction before session stickiness yields. */
@@ -390,19 +390,23 @@ export function effectiveHealthState(account: AccountRecord, nowMs: number): Acc
   return account.health;
 }
 
+/** On unless `HEADRACE_RESPECT_PLAN_LIMITS` is an explicit no. A typo keeps the limit in place. */
 export function respectPlanLimitsByDefault(): boolean {
-  return process.env.HEADRACE_RESPECT_PLAN_LIMITS?.trim().toLowerCase() === "true";
+  const setting = process.env.HEADRACE_RESPECT_PLAN_LIMITS?.trim().toLowerCase() ?? "";
+  return !["false", "0", "off", "no"].includes(setting);
 }
 
 /**
  * Providers where a subscription is at its limit right now, by reported cooldown or by a quota
- * window that has run out, mapped to that account.
+ * window that has run out, mapped to that account. Empty when plan limits are not respected.
  */
 export function findPlanLimitedProviders(
   pool: readonly AccountRecord[],
   nowMs: number,
+  respectPlanLimits = respectPlanLimitsByDefault(),
 ): Map<ProviderKind, AccountRecord> {
   const limited = new Map<ProviderKind, AccountRecord>();
+  if (!respectPlanLimits) return limited;
   for (const account of pool) {
     if (account.billingKind !== "subscription" || limited.has(account.provider)) continue;
     const health = effectiveHealthState(account, nowMs);
@@ -429,7 +433,6 @@ export function isAccountUnavailable(
   if (UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, nowMs))) return true;
   return (
     account.billingKind === "subscription" &&
-    respectPlanLimitsByDefault() &&
     findPlanLimitedProviders(pool, nowMs).has(account.provider)
   );
 }
@@ -484,10 +487,7 @@ export function routeTask(
 
   const disqualified: DisqualifiedCandidate[] = [];
   const candidates: CandidateEvaluation[] = [];
-  const planLimited =
-    (options.respectPlanLimits ?? respectPlanLimitsByDefault())
-      ? findPlanLimitedProviders(pool, nowMs)
-      : null;
+  const planLimited = findPlanLimitedProviders(pool, nowMs, options.respectPlanLimits);
 
   for (const account of pool) {
     if (excludedAccounts.has(account.id)) {
@@ -514,8 +514,9 @@ export function routeTask(
     }
 
     const limitedBy =
-      account.billingKind === "subscription" ? planLimited?.get(account.provider) : undefined;
-    if (limitedBy) {
+      account.billingKind === "subscription" ? planLimited.get(account.provider) : undefined;
+    // The account that ran out is reported as `burst_exhausted` below, not as its own sibling.
+    if (limitedBy && limitedBy !== account) {
       disqualified.push({
         accountId: account.id,
         accountLabel: account.label,
@@ -805,6 +806,7 @@ export function summarizePoolSpillover(
   let authExpiredAccounts = 0;
   const urgentDrainAccounts: PoolSpilloverSummary["urgentDrainAccounts"] = [];
   const weeklyRemainings: number[] = [];
+  const planLimited = findPlanLimitedProviders(pool, nowMs);
 
   for (const account of pool) {
     const state = effectiveHealthState(account, nowMs);
@@ -829,6 +831,7 @@ export function summarizePoolSpillover(
       }
       if (
         (state === "healthy" || state === "degraded") &&
+        !(account.billingKind === "subscription" && planLimited.has(account.provider)) &&
         (primaryLong.riskLevel === "critical" || primaryLong.riskLevel === "high")
       ) {
         urgentDrainAccounts.push({

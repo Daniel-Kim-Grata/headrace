@@ -1556,7 +1556,9 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       if (asJson) {
         io.stdout(JSON.stringify({ reset: targetId }, null, 2));
       } else {
-        io.stdout(`Account '${targetId}' is back in rotation. A running gateway picks this up, but restart it if you changed an environment variable.`);
+        io.stdout(
+          `Account '${targetId}' is back in rotation. A running gateway picks this up, but restart it if you changed an environment variable.`,
+        );
       }
       return 0;
     }
@@ -3492,7 +3494,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       });
       if (gw.accounts.length === 0) {
         io.stderr(
-          "Warning: no accounts are connected, so completions return 503. Add one with 'headrace pool add' and restart, or use '--demo' for synthetic answers.",
+          "Warning: no accounts are connected, so completions return 503. Add one with 'headrace pool add', or use '--demo' for synthetic answers.",
         );
       } else if (gw.accounts.every((a) => a.quota.source === "mock" && !a.baseUrl)) {
         io.stderr("Warning: every account is synthetic, so completions return demo text.");

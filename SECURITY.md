@@ -39,7 +39,7 @@
 
 Headrace is built for **legitimate personal and authorized team capacity management**:
 - Only connect accounts and API keys you own or are explicitly authorized to operate.
-- Check each provider's terms before you connect more than one subscription there. OpenAI's [Terms of Use](https://openai.com/policies/row-terms-of-use/) forbid circumventing rate limits, and Anthropic says its plan limits [assume ordinary, individual usage](https://code.claude.com/docs/en/legal-and-compliance) and asks developers to use API keys. `HEADRACE_RESPECT_PLAN_LIMITS=true` stops Headrace from moving to a second subscription at a provider while the first is at its limit. It is off by default.
+- Check each provider's terms before you connect more than one subscription there. OpenAI's [Terms of Use](https://openai.com/policies/row-terms-of-use/) forbid circumventing rate limits, and Anthropic says its plan limits [assume ordinary, individual usage](https://code.claude.com/docs/en/legal-and-compliance) and asks developers to use API keys. Headrace therefore does not move to a second subscription at a provider while the first is at its limit. `HEADRACE_RESPECT_PLAN_LIMITS=false` turns that off, and whether a provider allows it is for you to check.
 - Never use Headrace to route other people's requests through your own subscription login.
 - Headrace uses official CLIs, official OAuth flows, and official provider APIs. It does **not** include CAPTCHA bypasses, anti-bot evasion, session scraping, or multi-tenant credential reselling.
 

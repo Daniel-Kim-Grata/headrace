@@ -42,6 +42,16 @@ afterEach(() => {
 });
 
 describe("v0.7.0 Vault Envelope Crypto, Per-Install Token, Spillover Analytics & CSV Export", () => {
+  it("refuses a secret name that differs from a saved one only by case", async () => {
+    const headraceHome = makeTempHome("hr-v07-case-");
+    await saveVaultSecret("Work-Key", "first", { headraceHome });
+    await expect(saveVaultSecret("work-key", "second", { headraceHome })).rejects.toThrow(
+      /'Work-Key' already exists/,
+    );
+    await saveVaultSecret("Work-Key", "rotated", { headraceHome });
+    expect(loadVaultSecret("Work-Key", { headraceHome })).toBe("rotated");
+  });
+
   it("seals and opens AES-256-GCM vault envelopes and fails closed on wrong key, wrong AAD, or tampering", () => {
     const keyA = randomBytes(32);
     const keyB = randomBytes(32);

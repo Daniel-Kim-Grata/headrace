@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { redactPotentialSecrets } from "./hiveMemory.js";
 import type { HeadraceStore } from "./store.js";
 import { type QuotaTrajectoryTracker, mergeTrajectoryHistories } from "./trajectory.js";
 import type {
@@ -769,7 +770,13 @@ export class AuthBroker {
     this.markAccountMutated(account.id, nowMs);
   }
 
-  recordError(account: AccountRecord, signal: AuthErrorSignal, nowMs = Date.now()): FailoverAction {
+  recordError(
+    account: AccountRecord,
+    rawSignal: AuthErrorSignal,
+    nowMs = Date.now(),
+  ): FailoverAction {
+    // The message is saved to disk and shown in the dashboard, and a CLI can print anything.
+    const signal = { ...rawSignal, message: redactPotentialSecrets(rawSignal.message ?? "") };
     if (signal.aborted) {
       return {
         errorClass: "network_transient",
