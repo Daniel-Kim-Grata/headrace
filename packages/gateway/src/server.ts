@@ -662,17 +662,41 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
 
   // A repaired account (`auth login`, `auth reset`) returns to rotation without a restart. The file
   // is read only after it changed.
+  const fileStamp = (file: string): string => {
+    const stat = fs.statSync(file, { throwIfNoEntry: false });
+    return stat ? `${stat.ino}:${stat.mtimeMs}:${stat.size}` : "";
+  };
   let lastAuthStateStamp = "";
   const adoptExternalResets = (): void => {
     if (!persistAuthState) return;
     try {
-      const stat = fs.statSync(store.authStatePath, { throwIfNoEntry: false });
-      const stamp = stat ? `${stat.ino}:${stat.mtimeMs}:${stat.size}` : "";
+      const stamp = fileStamp(store.authStatePath);
       if (!stamp || stamp === lastAuthStateStamp) return;
       lastAuthStateStamp = stamp;
       authBroker.adoptExternalResets(store, accounts, trajectoryTracker, nowFn());
     } catch {
       // An unreadable state file must not stop requests on the remaining accounts.
+    }
+  };
+
+  // `pool add` joins a running gateway the same way. Accounts that are already loaded keep their
+  // live state, so a changed definition still needs a restart.
+  const followsSavedPool = options.accounts === undefined && accounts === loaded;
+  let lastPoolStamp = "";
+  const adoptAddedAccounts = (): void => {
+    if (!followsSavedPool) return;
+    try {
+      const stamp = fileStamp(store.poolPath);
+      if (!stamp || stamp === lastPoolStamp) return;
+      lastPoolStamp = stamp;
+      const known = new Set(accounts.map((a) => a.id));
+      const added = store.loadPool().filter((a) => !known.has(a.id));
+      if (added.length === 0) return;
+      accounts.push(...added);
+      trajectoryTracker.recordPool(added, nowFn());
+      if (persistAuthState) authBroker.loadFromStore(store, added, trajectoryTracker, nowFn());
+    } catch {
+      // A half-written or invalid pool file leaves the accounts already in use alone.
     }
   };
 
@@ -695,6 +719,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     if (probePoolInFlight) return probePoolInFlight;
     probePoolInFlight = (async () => {
       const tickMs = nowFn();
+      adoptAddedAccounts();
       adoptExternalResets();
       const transitions = authBroker.reconcileClock(accounts, tickMs);
       let probed = 0;
@@ -738,6 +763,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
 
         if (account.billingKind === "api_payg" || account.billingKind === "local_free") continue;
         if (account.health === "auth_refreshing" || isDisabledHealth(account.health)) continue;
+        // A Codex run may be refreshing the login file that a probe would also read and write.
+        if (account.adapterKind === "codex_cli" && account.activeTasks > 0) continue;
         try {
           const quotaRes = await adapters.probeQuota(account, 8_000);
           if (quotaRes.ok) {
@@ -1192,12 +1219,11 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     const totalModels = accounts.reduce((acc, a) => acc + Math.max(1, a.models.length), 0);
     const maxAttempts = Math.max(1, Math.min(totalModels, 10));
     let lastErrorMessage = "No eligible account available in pool.";
-    adoptExternalResets();
 
     if (accounts.length === 0) {
       res.removeListener("close", onClientClose);
       const message =
-        "No accounts are connected. Add one with 'headrace pool add' and restart the gateway, or try 'headrace serve --demo' for synthetic answers.";
+        "No accounts are connected. Add one with 'headrace pool add', or try 'headrace serve --demo' for synthetic answers.";
       sendJson(res, 503, {
         type: "error",
         error: { message, type: protocol === "anthropic" ? "api_error" : "no_accounts" },
@@ -1672,11 +1698,18 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     let isAnthropicPath = false;
     let isOpenAiPath = false;
     try {
-      const url = new URL(req.url ?? "/", `http://${formatHostForUrl(host)}:${actualPort}`);
+      const target = req.url ?? "/";
+      const base = `http://${formatHostForUrl(host)}:${actualPort}`;
+      // "//x" is a path here, not another host.
+      const href = target.startsWith("/") ? `${base}${target}` : target;
+      if (!URL.canParse(href, base)) throw httpError(400, "Invalid request URL.");
+      const url = new URL(href, base);
       isAnthropicPath = url.pathname === "/v1/messages" || url.pathname.startsWith("/v1/messages/");
       isOpenAiPath = url.pathname.startsWith("/v1/") && !isAnthropicPath;
 
       assertLoopbackAndOriginSafety(req, host, actualPort, authToken);
+      adoptAddedAccounts();
+      adoptExternalResets();
 
       const method = (req.method ?? "GET").toUpperCase();
       const nowMs = nowFn();

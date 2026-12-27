@@ -16,6 +16,8 @@ Pooling multiple authenticated subscriptions (Claude Pro/Max, ChatGPT Plus/Pro/C
 
 ## 2. Architecture: Single-Writer Auth Broker + Isolated Vault
 
+Each official CLI refreshes its own login inside its isolated home, so the shipped gateway never handles an OAuth refresh token. The diagram shows `AuthBroker.refreshAccount`, which serializes refreshes for programs that embed the gateway and pass `refreshAccountFn`. Codex accounts added with `pool add` run one request at a time, because parallel runs share one login file.
+
 ```mermaid
 sequenceDiagram
     participant W1 as Worker 1 (Sandbox)
@@ -42,7 +44,7 @@ sequenceDiagram
 ### Hard Security Rules
 - Every subscription account lives in its own isolated home directory (`~/.headrace/vault/accounts/<id>/`, permissions `0700`; files `0600`).
 - Headrace **never modifies** `~/.claude`, `~/.codex`, or `~/.gemini` owned by the user's manual interactive CLI sessions.
-- Raw OAuth tokens and API keys are encrypted at rest (OS Keychain / SecretService envelope key when available) and **never injected** into Tier 1–5 execution sandboxes.
+- API keys saved with `headrace auth set-secret` are encrypted at rest (AES-256-GCM). CLI logins stay in the format their CLI writes, inside the `0700` home. Neither is **ever injected** into Tier 1–5 execution sandboxes.
 
 ---
 
@@ -110,5 +112,5 @@ When an active coding or QA task must fail over from Account A to Account B mid-
 
 - **Official Login Flows Only**: OAuth device/browser flows via official CLIs (`codex login`, `claude auth login`, `gcloud auth`) or official API keys. No CAPTCHA solving, anti-bot bypassing, or cookie scraping.
 - **Pacing Guards**: Configurable per-account minimum request spacing and concurrency caps (default: 1 active turn for Codex accounts, 2 for others) keep a burst of parallel agents from flooding one account.
-- **Plan Limits**: By default, a request that hits one account's limit moves to the next eligible account, which can be another subscription at the same provider. Set `HEADRACE_RESPECT_PLAN_LIMITS=true` to stop that: while one subscription is at its limit, every other subscription at that provider is skipped with the reason `plan_limit_reached`. Work can still go to another provider, an API key or a local model. The setting applies to the gateway, MCP, DAG runs, the sandbox broker and memory consolidation. See [Provider terms](../SECURITY.md#responsible-usage--provider-terms) before you leave it off.
+- **Plan Limits**: While one subscription is at its limit, every other subscription at that provider is skipped with the reason `plan_limit_reached`. Work can still go to another provider, an API key or a local model. The cost is capacity: quota left on a second plan at that provider sits idle until the first one resets, and with no alternative connected the request fails. Set `HEADRACE_RESPECT_PLAN_LIMITS=false` to use the second plan anyway. The setting applies to the gateway, MCP, DAG runs, the sandbox broker and memory consolidation. See [Provider terms](../SECURITY.md#responsible-usage--provider-terms) before you turn it off.
 - **Data Governance Tags**: Accounts carry explicit `zeroDataRetention` and `allowedTrustTiers` metadata (`public`, `private`, `regulated`). Regulated repositories refuse to dispatch onto consumer plans that allow model training.

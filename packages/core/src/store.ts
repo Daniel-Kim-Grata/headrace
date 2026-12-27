@@ -726,7 +726,7 @@ export class HeadraceStore {
 
 /**
  * Generates a realistic 5-account multi-subscription reservoir pool illustrating
- * spillover urgency, conservation, burst-window recovery, and PAYG API fallback.
+ * spillover urgency, conservation, an outage cooldown, and PAYG API fallback.
  */
 export function createDemoPool(nowMs = Date.now()): AccountRecord[] {
   const iso = (offsetMs: number) => new Date(nowMs + offsetMs).toISOString();
@@ -836,7 +836,7 @@ export function createDemoPool(nowMs = Date.now()): AccountRecord[] {
     },
     {
       id: "codex-pro-1",
-      label: "Codex Pro #1 (Burst Cooldown)",
+      label: "Codex Pro #1 (Outage Cooldown)",
       provider: "openai",
       planName: "chatgpt-pro",
       billingKind: "subscription",
@@ -847,19 +847,20 @@ export function createDemoPool(nowMs = Date.now()): AccountRecord[] {
       minPacingMs: 1200,
       zeroDataRetention: false,
       allowedTrustTiers: ["public", "private"],
-      health: "throttled_burst",
+      // An outage, not a limit: a spent plan would also take codex-pro-2 out of rotation.
+      health: "circuit_open",
       reliabilityScore: 0.95,
       cooldownUntil: iso(0.6 * HOUR_MS),
-      lastHealthMessage: "5h rolling window exhausted; auto-recovers in 36m.",
+      lastHealthMessage: "Provider timed out repeatedly; retries in 36m.",
       quota: {
         capturedAt: iso(0),
         source: "mock",
         windows: [
           {
             kind: "burst_5h",
-            remainingFraction: 0.0,
+            remainingFraction: 0.9,
             windowDurationMs: 5 * HOUR_MS,
-            resetsAt: iso(0.6 * HOUR_MS),
+            resetsAt: iso(3.8 * HOUR_MS),
           },
           {
             kind: "weekly",

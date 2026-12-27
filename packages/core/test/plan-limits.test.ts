@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   AuthBroker,
   HeadraceStore,
@@ -10,55 +10,91 @@ import {
   isAccountUnavailable,
   parseLimitRetryAfterMs,
   routeTask,
+  summarizePoolSpillover,
 } from "../src/index.js";
 
 const NOW = Date.parse("2026-12-27T00:00:00.000Z");
+const HOUR_MS = 3_600_000;
 const REQUEST = { promptSummary: "x", taskClass: "backend_implementation" } as const;
 
+/** The demo pool with one of its two ChatGPT plans at its limit for the next hour. */
+function limitedPool() {
+  const pool = createDemoPool(NOW);
+  const limited = pool.find((a) => a.id === "codex-pro-1");
+  const sibling = pool.find((a) => a.id === "codex-pro-2");
+  if (!limited || !sibling) throw new Error("missing demo account");
+  limited.health = "throttled_burst";
+  limited.cooldownUntil = new Date(NOW + HOUR_MS).toISOString();
+  return { pool, limited, sibling };
+}
+
 describe("plan limits", () => {
-  afterEach(() => {
-    Reflect.deleteProperty(process.env, "HEADRACE_RESPECT_PLAN_LIMITS");
+  beforeEach(() => {
+    vi.stubEnv("HEADRACE_RESPECT_PLAN_LIMITS", undefined);
   });
 
-  it("switches to a second subscription at the same provider unless told not to", () => {
-    expect(routeTask(createDemoPool(NOW), REQUEST, { nowMs: NOW }).selected?.accountId).toBe(
-      "codex-pro-2",
-    );
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
 
-    // Work that was already assigned is stopped as well.
-    const assigned = createDemoPool(NOW).find((a) => a.id === "codex-pro-2");
-    if (!assigned) throw new Error("missing demo account");
-    expect(isAccountUnavailable(assigned, createDemoPool(NOW), NOW)).toBe(false);
-    process.env.HEADRACE_RESPECT_PLAN_LIMITS = "true";
-    expect(isAccountUnavailable(assigned, createDemoPool(NOW), NOW)).toBe(true);
-    Reflect.deleteProperty(process.env, "HEADRACE_RESPECT_PLAN_LIMITS");
-
-    const strict = routeTask(createDemoPool(NOW), REQUEST, { nowMs: NOW, respectPlanLimits: true });
-    expect(strict.selected?.accountId).not.toBe("codex-pro-2");
-    expect(strict.disqualified).toContainEqual(
+  it("stops at a provider's plan limit instead of moving to a second subscription", () => {
+    const { pool, sibling } = limitedPool();
+    const decision = routeTask(pool, REQUEST, { nowMs: NOW });
+    expect(decision.selected?.accountId).toBe("gemini-pro-1");
+    expect(decision.disqualified).toContainEqual(
       expect.objectContaining({ accountId: "codex-pro-2", reasonCode: "plan_limit_reached" }),
     );
     // An API key at the same provider is billed per use, so it stays available.
-    expect(strict.rankedCandidates.map((c) => c.accountId)).toContain("enterprise-zdr-1");
+    expect(decision.rankedCandidates.map((c) => c.accountId)).toContain("enterprise-zdr-1");
+    // Work that was already assigned stops as well, and nothing advises draining the plan.
+    expect(isAccountUnavailable(sibling, pool, NOW)).toBe(true);
+    expect(
+      summarizePoolSpillover(pool, NOW).urgentDrainAccounts.map((a) => a.accountId),
+    ).not.toContain("codex-pro-2");
   });
 
-  it("lifts the block when the limit resets, and honors the environment setting", () => {
-    process.env.HEADRACE_RESPECT_PLAN_LIMITS = "true";
-    const pool = createDemoPool(NOW);
-    expect(routeTask(pool, REQUEST, { nowMs: NOW }).selected?.accountId).not.toBe("codex-pro-2");
-    expect(routeTask(pool, REQUEST, { nowMs: NOW + 3_600_000 }).selected?.accountId).toBe(
+  it("lifts the block when the limit resets", () => {
+    const { pool } = limitedPool();
+    expect(routeTask(pool, REQUEST, { nowMs: NOW + HOUR_MS }).selected?.accountId).toBe(
       "codex-pro-2",
     );
   });
 
+  it("leaves both plans in rotation while neither is at its limit", () => {
+    expect(routeTask(createDemoPool(NOW), REQUEST, { nowMs: NOW }).selected?.accountId).toBe(
+      "codex-pro-2",
+    );
+  });
+
+  it.each(["false", " FALSE ", "0", "off", "no"])("can be turned off with %j", (setting) => {
+    vi.stubEnv("HEADRACE_RESPECT_PLAN_LIMITS", setting);
+    const { pool, sibling } = limitedPool();
+    expect(routeTask(pool, REQUEST, { nowMs: NOW }).selected?.accountId).toBe("codex-pro-2");
+    expect(isAccountUnavailable(sibling, pool, NOW)).toBe(false);
+    // The option wins over the environment.
+    expect(
+      routeTask(pool, REQUEST, { nowMs: NOW, respectPlanLimits: true }).selected?.accountId,
+    ).toBe("gemini-pro-1");
+  });
+
+  it.each(["", "true", "flase"])("stays on with %j", (setting) => {
+    vi.stubEnv("HEADRACE_RESPECT_PLAN_LIMITS", setting);
+    const { pool } = limitedPool();
+    expect(routeTask(pool, REQUEST, { nowMs: NOW }).selected?.accountId).toBe("gemini-pro-1");
+  });
+
   it("counts a spent quota window as a limit before the provider reports one", () => {
-    const pool = createDemoPool(NOW).filter((a) => a.provider === "openai");
-    const limited = pool.find((a) => a.id === "codex-pro-1");
-    if (!limited) throw new Error("missing demo account");
+    const { pool, limited } = limitedPool();
     limited.health = "healthy";
     limited.cooldownUntil = undefined;
-    const decision = routeTask(pool, REQUEST, { nowMs: NOW, respectPlanLimits: true });
+    for (const w of limited.quota.windows) if (w.kind === "burst_5h") w.remainingFraction = 0;
+    const openai = pool.filter((a) => a.provider === "openai");
+    const decision = routeTask(openai, REQUEST, { nowMs: NOW });
     expect(decision.selected?.billingKind).toBe("api_payg");
+    expect(decision.disqualified.map((d) => [d.accountId, d.reasonCode])).toEqual([
+      ["codex-pro-2", "plan_limit_reached"],
+      ["codex-pro-1", "burst_exhausted"],
+    ]);
   });
 });
 
