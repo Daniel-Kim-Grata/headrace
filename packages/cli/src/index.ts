@@ -37,7 +37,6 @@ import {
   type TaskClass,
   type TaskWeight,
   type TrustTier,
-  UNAVAILABLE_HEALTH_STATES,
   WORKFLOW_PACKS,
   type WorkflowPackId,
   assertNotSymlink,
@@ -53,9 +52,9 @@ import {
   consolidateHiveMemory,
   createDemoPool,
   deleteVaultSecret,
-  effectiveHealthState,
   ensureGatewayTokenFile,
   formatSpilloverLedgerCsvRow,
+  isAccountUnavailable,
   listVaultSecrets,
   listWorkflowPacks,
   mergeQuotaSnapshot,
@@ -117,6 +116,7 @@ const BOOLEAN_FLAGS = new Set([
   "audit",
   "require-signed",
   "require-auth",
+  "demo",
 ]);
 /**
  * Reads a gateway token from a file (first line, trimmed). Refuses symlinks, non-regular
@@ -478,6 +478,9 @@ Usage:
   headrace auth login <accountId> [--dry-run] [--home <dir>] [--json]
       Launch official CLI OAuth sign-in inside an isolated 0700 vault home for <accountId>.
 
+  headrace auth reset <accountId> [--home <dir>] [--json]
+      Put an account back in rotation after you fix its API key or configuration.
+
   headrace auth status [accountId] [--home <dir>] [--json]
       Run zero-burn auth/quota status checks across CLI accounts.
 
@@ -541,7 +544,7 @@ Usage:
   headrace savings [--audit] [--series hour|day|week] [--export csv|ndjson] [--out <file>] [--home <dir>] [--json]
       Inspect, audit, trend-bucket, or export the Spillover-Rescue Savings Ledger.
 
-  headrace serve [--port 7842] [--host 127.0.0.1] [--probe-interval 300] [--require-auth | --auth-token-file <path> | --auth-token <token>] [--home <dir>]
+  headrace serve [--port 7842] [--host 127.0.0.1] [--probe-interval 300] [--require-auth | --auth-token-file <path> | --auth-token <token>] [--demo] [--home <dir>]
       Start the local OpenAI + Anthropic SSE gateway, 17-tool MCP endpoint (/mcp), Hive API (/v1/hive/*), & Reservoir Dashboard.
 `);
 }
@@ -807,7 +810,8 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         apiKeyEnvVar: rawApiKeyEnv,
         ...(apiKeySecretRef ? { apiKeySecretRef } : {}),
         models,
-        maxConcurrency: 2,
+        // Codex refreshes one auth.json per login; OpenAI advises against sharing it across jobs.
+        maxConcurrency: adapterRes.value === "codex_cli" ? 1 : 2,
         activeTasks: 0,
         minPacingMs: isCli ? 1200 : 0,
         zeroDataRetention: zdr,
@@ -823,17 +827,28 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
 
       store.initDirs();
       let totalAccounts = 0;
+      let caseClash: string | undefined;
       await withVaultLock(
         store.locksDir,
         "pool-state",
         async () => {
-          const pool = store.loadPool().filter((a) => a.id !== id);
+          const saved = store.loadPool();
+          // On a case-insensitive disk "Work" and "work" would share one login directory.
+          caseClash = saved.find((a) => a.id !== id && a.id.toLowerCase() === id.toLowerCase())?.id;
+          if (caseClash) return;
+          const pool = saved.filter((a) => a.id !== id);
           pool.push(record);
           totalAccounts = pool.length;
           store.savePool(pool);
         },
         { timeoutMs: 5_000 },
       );
+      if (caseClash) {
+        io.stderr(
+          `Account '${caseClash}' already exists. Choose an id that differs by more than case.`,
+        );
+        return 1;
+      }
       await new AuthBroker({ lockDir: store.locksDir }).resetAccountsInStore(
         store,
         [record.id],
@@ -1387,7 +1402,8 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           return 1;
         }
         const loginDoneMs = Date.now();
-        account.health = "healthy";
+        // Signing in again does not re-enable an account its owner switched off.
+        if (account.health !== "disabled") account.health = "healthy";
         account.cooldownUntil = undefined;
         account.lastRefreshedAt = new Date(loginDoneMs).toISOString();
         account.lastHealthMessage = "Re-authenticated via interactive vault login.";
@@ -1408,7 +1424,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
               const diskPool = loadedPool.length > 0 ? loadedPool : pool;
               const target = diskPool.find((a) => a.id === account.id);
               if (target) {
-                target.health = "healthy";
+                if (target.health !== "disabled") target.health = "healthy";
                 target.cooldownUntil = undefined;
                 target.lastRefreshedAt = account.lastRefreshedAt;
                 target.lastHealthMessage = account.lastHealthMessage;
@@ -1494,6 +1510,53 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       }
       for (const r of results) {
         io.stdout(`${r.ok ? "✓" : "·"} ${r.accountId.padEnd(20)} (${r.adapter}) — ${r.detail}`);
+      }
+      return 0;
+    }
+
+    if (sub === "reset") {
+      const targetId = positionals[2] ?? "";
+      if (!targetId || positionals.length > 3 || afterDoubleDash.length > 0) {
+        io.stderr("Usage: headrace auth reset <accountId> [--home <dir>] [--json]");
+        return 1;
+      }
+      let disabled = false;
+      let found = false;
+      store.initDirs();
+      await withVaultLock(
+        store.locksDir,
+        "pool-state",
+        async () => {
+          const saved = store.loadPool();
+          const target = saved.find((a) => a.id === targetId);
+          if (!target) return;
+          found = true;
+          disabled = target.health === "disabled";
+          if (disabled) return;
+          target.health = "healthy";
+          target.cooldownUntil = undefined;
+          target.lastHealthMessage = undefined;
+          store.savePool(saved);
+        },
+        { timeoutMs: 5_000 },
+      );
+      if (!found) {
+        io.stderr(`Account '${targetId}' not found in pool.`);
+        return 1;
+      }
+      if (disabled) {
+        io.stderr(`Account '${targetId}' is disabled in pool.json, so it was left as it is.`);
+        return 1;
+      }
+      await new AuthBroker({ lockDir: store.locksDir }).resetAccountsInStore(
+        store,
+        [targetId],
+        Date.now(),
+      );
+      if (asJson) {
+        io.stdout(JSON.stringify({ reset: targetId }, null, 2));
+      } else {
+        io.stdout(`Account '${targetId}' is back in rotation. A running gateway picks this up, but restart it if you changed an environment variable.`);
       }
       return 0;
     }
@@ -1650,7 +1713,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
     }
 
     io.stderr(
-      `Unknown auth subcommand '${sub}'. Use login, status, health, init-token, set-secret, list-secrets, or delete-secret.`,
+      `Unknown auth subcommand '${sub}'. Use login, reset, status, health, init-token, set-secret, list-secrets, or delete-secret.`,
     );
     return 1;
   }
@@ -2292,7 +2355,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
               account.activeTasks += 1;
               try {
                 await pacer.waitForSlot(account, signal);
-                if (UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, Date.now()))) {
+                if (isAccountUnavailable(account, pool, Date.now())) {
                   return { ok: false, error: `Account '${accountId}' became unavailable.` };
                 }
                 const res = await adapters.complete(account, { model: modelId, messages }, signal);
@@ -3424,8 +3487,16 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         port,
         authToken,
         headraceHome: homeOverride,
+        demoPool: flags.demo === true,
         probeIntervalMs: probeIntervalSec > 0 ? probeIntervalSec * 1000 : 0,
       });
+      if (gw.accounts.length === 0) {
+        io.stderr(
+          "Warning: no accounts are connected, so completions return 503. Add one with 'headrace pool add' and restart, or use '--demo' for synthetic answers.",
+        );
+      } else if (gw.accounts.every((a) => a.quota.source === "mock" && !a.baseUrl)) {
+        io.stderr("Warning: every account is synthetic, so completions return demo text.");
+      }
       io.stdout(`Headrace gateway v${HEADRACE_VERSION} listening on ${gw.url}`);
       io.stdout(`  Dashboard:         ${gw.url}/`);
       io.stdout(`  OpenAI Gateway:    ${gw.url}/v1/chat/completions (SSE enabled)`);

@@ -75,6 +75,12 @@ export interface RouterOptions {
   providerHealthMultipliers?: Partial<Record<ProviderKind, number>>;
   /** Optional in-flight pre-dispatch quota reservations deducted from effective remaining headroom. */
   quotaReservations?: QuotaReservationBook;
+  /**
+   * When one subscription hits its limit, stop using every other subscription at that provider
+   * until the limit resets, instead of continuing on a second plan. Work can still move to another
+   * provider, an API key or a local model. Defaults to `HEADRACE_RESPECT_PLAN_LIMITS=true`.
+   */
+  respectPlanLimits?: boolean;
   /** Minimum headroom fraction before session stickiness yields. */
   stickyBurstFloor?: number;
 }
@@ -384,6 +390,50 @@ export function effectiveHealthState(account: AccountRecord, nowMs: number): Acc
   return account.health;
 }
 
+export function respectPlanLimitsByDefault(): boolean {
+  return process.env.HEADRACE_RESPECT_PLAN_LIMITS?.trim().toLowerCase() === "true";
+}
+
+/**
+ * Providers where a subscription is at its limit right now, by reported cooldown or by a quota
+ * window that has run out, mapped to that account.
+ */
+export function findPlanLimitedProviders(
+  pool: readonly AccountRecord[],
+  nowMs: number,
+): Map<ProviderKind, AccountRecord> {
+  const limited = new Map<ProviderKind, AccountRecord>();
+  for (const account of pool) {
+    if (account.billingKind !== "subscription" || limited.has(account.provider)) continue;
+    const health = effectiveHealthState(account, nowMs);
+    if (health === "disabled") continue;
+    const windowSpent = account.quota.windows.some(
+      (w) => Date.parse(w.resetsAt) > nowMs && w.remainingFraction <= BURST_HARD_FLOOR,
+    );
+    if (health === "throttled_burst" || health === "throttled_weekly" || windowSpent) {
+      limited.set(account.provider, account);
+    }
+  }
+  return limited;
+}
+
+/**
+ * True when an account that was already chosen must not be used after all: its own health changed,
+ * or another subscription at its provider reached the plan limit in the meantime.
+ */
+export function isAccountUnavailable(
+  account: AccountRecord,
+  pool: readonly AccountRecord[],
+  nowMs: number,
+): boolean {
+  if (UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, nowMs))) return true;
+  return (
+    account.billingKind === "subscription" &&
+    respectPlanLimitsByDefault() &&
+    findPlanLimitedProviders(pool, nowMs).has(account.provider)
+  );
+}
+
 function computeMarginalCostPenalty(account: AccountRecord, model: ModelSpec): number {
   if (account.billingKind === "subscription" || account.billingKind === "local_free") {
     return 0;
@@ -434,6 +484,10 @@ export function routeTask(
 
   const disqualified: DisqualifiedCandidate[] = [];
   const candidates: CandidateEvaluation[] = [];
+  const planLimited =
+    (options.respectPlanLimits ?? respectPlanLimitsByDefault())
+      ? findPlanLimitedProviders(pool, nowMs)
+      : null;
 
   for (const account of pool) {
     if (excludedAccounts.has(account.id)) {
@@ -455,6 +509,18 @@ export function routeTask(
         detail: account.cooldownUntil
           ? `Account is ${healthState} until ${account.cooldownUntil}.`
           : `Account is ${healthState}.`,
+      });
+      continue;
+    }
+
+    const limitedBy =
+      account.billingKind === "subscription" ? planLimited?.get(account.provider) : undefined;
+    if (limitedBy) {
+      disqualified.push({
+        accountId: account.id,
+        accountLabel: account.label,
+        reasonCode: "plan_limit_reached",
+        detail: `${limitedBy.label} reached its ${account.provider} plan limit, so no other ${account.provider} subscription is used until it resets.`,
       });
       continue;
     }

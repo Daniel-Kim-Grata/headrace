@@ -80,7 +80,7 @@ stateDiagram-v2
 | `auth_expired` | HTTP `401`, `invalid_grant`, SSO re-auth | Attempt **one** serialized refresh; if failed -> `auth_expired` + alert operator | Fail over immediately to healthy account | **No** |
 | `provider_outage` | HTTP `502`/`503`/`529`, upstream timeout | Exponential backoff with jitter; increment **provider-wide** incident damper | Route to *other* provider family first before retrying same provider | **No** |
 | `model_unsupported` | Plan does not expose requested model | Mark `(account, model)` unsupported in catalog cache | Re-route to capable account (or fallback model if `prefer` mode) | **No** |
-| `invalid_request` | HTTP `400`, context length exceeded, schema error | **No penalty** on account health | Trigger context compaction or fail fast (do NOT loop across accounts!) | **Yes** |
+| `invalid_request` | HTTP `400`, context length exceeded, schema error, prompt refused by a content filter | **No penalty** on account health | Trigger context compaction or fail fast (do NOT loop across accounts!) | **Yes** |
 
 ---
 
@@ -109,5 +109,6 @@ When an active coding or QA task must fail over from Account A to Account B mid-
 ## 7. Responsible Compliance & Privacy Boundaries
 
 - **Official Login Flows Only**: OAuth device/browser flows via official CLIs (`codex login`, `claude auth login`, `gcloud auth`) or official API keys. No CAPTCHA solving, anti-bot bypassing, or cookie scraping.
-- **Pacing Guards**: Configurable per-account minimum request spacing and concurrency caps (default: 1–2 active agent turns per subscription account) keep usage indistinguishable from disciplined human-driven workflows.
+- **Pacing Guards**: Configurable per-account minimum request spacing and concurrency caps (default: 1 active turn for Codex accounts, 2 for others) keep a burst of parallel agents from flooding one account.
+- **Plan Limits**: By default, a request that hits one account's limit moves to the next eligible account, which can be another subscription at the same provider. Set `HEADRACE_RESPECT_PLAN_LIMITS=true` to stop that: while one subscription is at its limit, every other subscription at that provider is skipped with the reason `plan_limit_reached`. Work can still go to another provider, an API key or a local model. The setting applies to the gateway, MCP, DAG runs, the sandbox broker and memory consolidation. See [Provider terms](../SECURITY.md#responsible-usage--provider-terms) before you leave it off.
 - **Data Governance Tags**: Accounts carry explicit `zeroDataRetention` and `allowedTrustTiers` metadata (`public`, `private`, `regulated`). Regulated repositories refuse to dispatch onto consumer plans that allow model training.

@@ -53,9 +53,53 @@ function looksLikeWeeklyOrBillingLimit(
     text.includes("weekly") ||
     text.includes("monthly") ||
     text.includes("spend limit") ||
+    text.includes("shared budget") ||
     text.includes("insufficient_quota") ||
     text.includes("credit balance")
   );
+}
+
+/** The prompt itself is too large: no other account will accept it either. */
+function looksLikeContextOverflow(text: string): boolean {
+  return (
+    text.includes("context_length_exceeded") ||
+    text.includes("maximum context length") ||
+    text.includes("prompt is too long") ||
+    text.includes("input is too long") ||
+    text.includes("context limit reached") ||
+    text.includes("ran out of room in the model's context window")
+  );
+}
+
+/** The provider refused this prompt's content, which says nothing about the account's login. */
+function looksLikeContentRefusal(text: string): boolean {
+  // "Your account has been flagged" is about the account after all.
+  if (/\b(?:account|organi[sz]ation|api key)\b/.test(text)) return false;
+  return /\b(?:moderation|guardrails?|flagged|content[ _]policy|content[ _]filter)\b/.test(text);
+}
+
+/**
+ * Reads the wait out of CLI limit messages, which carry no HTTP headers: a trailing
+ * `|<unix seconds>` or "try again in 3 days 4 hours". Clock-only forms ("resets 3:45pm") name no
+ * date or reliable zone, so they are left to the default cooldown.
+ */
+export function parseLimitRetryAfterMs(message: string, nowMs: number): number | undefined {
+  const epoch = /\|(\d{10})\b/.exec(message);
+  if (epoch?.[1]) {
+    const delta = Number(epoch[1]) * 1000 - nowMs;
+    return delta > 0 ? delta : undefined;
+  }
+  const relative =
+    /\btry again in ((?:\d+\s*(?:days?|hours?|hrs?|minutes?|mins?)[\s,]*(?:and\s+)?)+)/i.exec(
+      message,
+    );
+  if (!relative?.[1]) return undefined;
+  let total = 0;
+  for (const [, amount, unit] of relative[1].matchAll(/(\d+)\s*(d|h|m)/gi)) {
+    const unitMs = { d: 86_400_000, h: 3_600_000, m: 60_000 }[(unit ?? "m").toLowerCase()] ?? 0;
+    total += Number(amount) * unitMs;
+  }
+  return total > 0 ? total : undefined;
 }
 
 /**
@@ -93,6 +137,8 @@ export function classifyProviderError(signal: AuthErrorSignal): ErrorClass {
   if (status === 403) {
     if (looksLikeModelUnsupported(text)) return "model_unsupported";
     if (looksLikeWeeklyOrBillingLimit(text, signal.windowKind)) return "rate_limit_weekly";
+    // One blocked prompt must not sign an API account out until someone resets it by hand.
+    if (looksLikeContentRefusal(text)) return "invalid_request";
     return "auth_expired";
   }
 
@@ -119,16 +165,28 @@ export function classifyProviderError(signal: AuthErrorSignal): ErrorClass {
     text.includes("login required") ||
     text.includes("signed out") ||
     text.includes("please run /login") ||
+    text.includes("login expired") ||
+    text.includes("invalid api key") ||
+    text.includes("invalid authentication credentials") ||
+    text.includes("oauth token revoked") ||
     text.includes("run `codex login`") ||
     text.includes("please set an auth method")
   ) {
     return "auth_expired";
   }
 
+  // Checked before limits: "context limit reached" is about the prompt, not the plan.
+  if (looksLikeContextOverflow(text)) {
+    return "invalid_request";
+  }
+
   if (
     text.includes("rate_limit") ||
     text.includes("rate limit") ||
     text.includes("usage limit") ||
+    text.includes("spend limit") ||
+    /\bhit your (?:[\w'-]+ ){0,4}(?:limit|budget)\b/.test(text) ||
+    text.includes("credit balance") ||
     text.includes("quota exceeded") ||
     text.includes("insufficient_quota") ||
     text.includes("too many requests")
@@ -142,11 +200,7 @@ export function classifyProviderError(signal: AuthErrorSignal): ErrorClass {
     return "model_unsupported";
   }
 
-  if (
-    text.includes("context_length_exceeded") ||
-    text.includes("invalid_request") ||
-    text.includes("maximum context length")
-  ) {
+  if (text.includes("invalid_request")) {
     return "invalid_request";
   }
 
@@ -820,7 +874,7 @@ export class AuthBroker {
         nowMs,
         fallbackMs,
         signal.resetsAt,
-        signal.retryAfterMs,
+        signal.retryAfterMs ?? parseLimitRetryAfterMs(signal.message, nowMs),
       );
       const computedMs = Date.parse(computedCooldownIso);
       const prevCooldown = existingCooldownMs(account);
@@ -863,7 +917,9 @@ export class AuthBroker {
         nextAccountState: account.health,
         action: "refresh_then_failover",
         consumesTaskAttempt: false,
-        operatorAlert: `Re-authenticate ${account.label} (${account.id}) via 'headrace auth login ${account.id}'.`,
+        operatorAlert: account.baseUrl
+          ? `Replace the API key for ${account.label} (${account.id}), then run 'headrace auth reset ${account.id}'.`
+          : `Re-authenticate ${account.label} (${account.id}) via 'headrace auth login ${account.id}'.`,
         summary: `${account.label} returned auth error; run single-flight refresh or fail over and alert operator.`,
       };
     }
@@ -1278,6 +1334,43 @@ export class AuthBroker {
     }
     const saved = store.loadAuthState();
     return this.hydrateStateWithPrior(accounts, saved, trajectoryTracker, nowMs, priorStateIds);
+  }
+
+  /**
+   * Picks up `auth login`, `auth reset` and `pool add` done by another process, so a running
+   * gateway puts a repaired account back into rotation without a restart. Only accounts whose
+   * reset watermark moved on disk are touched. Returns their ids.
+   */
+  adoptExternalResets(
+    store: HeadraceStore,
+    accounts: AccountRecord[],
+    trajectoryTracker?: QuotaTrajectoryTracker,
+    nowMs = Date.now(),
+  ): string[] {
+    const saved = store.loadAuthState();
+    const resets = saved?.resetAtMs;
+    if (!saved || !resets) return [];
+    const changed = accounts.filter((a) => {
+      const resetAt = Object.hasOwn(resets, a.id) ? (resets[a.id] ?? 0) : 0;
+      if (resetAt <= (this.observedResetAtMs.get(a.id) ?? 0) || a.health === "disabled") {
+        return false;
+      }
+      // A limit or failure seen after the reset still stands.
+      if ((this.accountStateUpdatedAtMs.get(a.id) ?? 0) <= resetAt) return true;
+      this.observedResetAtMs.set(a.id, resetAt);
+      return false;
+    });
+    if (changed.length === 0) return [];
+    const ids = new Set(changed.map((a) => a.id));
+    for (const id of ids) this.hydratedAtMs.set(id, nowMs);
+    this.hydrateStateWithPrior(
+      changed,
+      { ...saved, providerOutages: {}, trajectories: undefined },
+      trajectoryTracker,
+      nowMs,
+      ids,
+    );
+    return [...ids];
   }
 
   /**

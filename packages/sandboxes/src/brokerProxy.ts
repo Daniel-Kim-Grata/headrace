@@ -30,13 +30,12 @@ import {
   TRUST_TIER_RANK,
   type TaskClass,
   type TrustTier,
-  UNAVAILABLE_HEALTH_STATES,
   acquireVaultLock,
   assertSafeRecordId,
   assertSafeWorkspaceId,
   buildSpilloverLedgerEntry,
   computeHiveContentHash,
-  effectiveHealthState,
+  isAccountUnavailable,
   isIsolatedFromAdversarialReview,
   mergeQuotaSnapshot,
   redactPotentialSecrets,
@@ -638,7 +637,7 @@ export async function startSandboxBrokerProxy(
               lastError = err instanceof Error ? err.message : String(err);
               skipped = true;
             }
-            if (!skipped && UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, nowFn()))) {
+            if (!skipped && isAccountUnavailable(account, options.accounts, nowFn())) {
               attemptedAccounts.push(account.id);
               skipped = true;
             }

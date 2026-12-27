@@ -305,6 +305,7 @@ export interface DisqualifiedCandidate {
     | "context_too_small"
     | "trust_tier_denied"
     | "zero_retention_required"
+    | "plan_limit_reached"
     | "burst_exhausted";
   detail: string;
 }

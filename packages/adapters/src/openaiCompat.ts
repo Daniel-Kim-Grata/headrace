@@ -226,6 +226,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
             accountId: account.id,
             provider: account.provider,
             httpStatus: 401,
+            localCode: "account_misconfigured",
             message: `Missing environment variable '${account.apiKeyEnvVar ?? "API_KEY"}'.`,
           },
         },
