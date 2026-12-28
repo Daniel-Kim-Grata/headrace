@@ -36,6 +36,7 @@ import {
   type HiveVerificationStatus,
   type HiveWorkspaceSummary,
   type HostCapabilities,
+  type ModelCapability,
   type ModelFamily,
   QuotaReservationBook,
   type QuotaSnapshot,
@@ -86,6 +87,7 @@ import {
   formatAnthropicContent,
   formatOpenAiMessage,
   formatOpenAiToolCallDelta,
+  hasImages,
   parseAnthropicMessagesBody,
   parseOpenAiChatBody,
 } from "./completionProtocols.js";
@@ -218,6 +220,15 @@ function isUsableAccount(account: AccountRecord | null): boolean {
     Array.isArray(account.allowedTrustTiers) &&
     Array.isArray(account.quota?.windows) &&
     account.quota.windows.every((w) => typeof w === "object" && w !== null)
+  );
+}
+
+/** Tells "this model takes no images" from a problem with this one image, which no model would take. */
+function saysModelIsBlind(message: string): boolean {
+  return (
+    /image input|image_url|\bvision\b|multi-?modal|at most 0 image|(?:support|accept)\w*[^.]{0,40}\bimages?\b|\bimages?\b[^.]{0,40}support/i.test(
+      message,
+    ) && !/\bformats?\b|decod|corrupt|too large|safety|policy/i.test(message)
   );
 }
 
@@ -1192,7 +1203,14 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
   }): Promise<void> {
     const { req, res, protocol, body, includeUsageInStream = false } = params;
     const { messages, requestedModel, stream } = body;
-    const needsClientTools = Boolean(body.tools || body.responseFormat);
+    const needsVision = hasImages(messages);
+    // Tools, response formats and images all need an account that exchanges more than text.
+    const needsClientTools = Boolean(body.tools || body.responseFormat || needsVision);
+    const requiredCapabilities: ModelCapability[] = [
+      ...(body.tools ? (["tool_use"] as const) : []),
+      ...(body.responseFormat ? (["structured_output"] as const) : []),
+      ...(needsVision ? (["vision"] as const) : []),
+    ];
 
     const taskClass = parseStrictHeaderEnum(
       req.headers["x-headrace-task-class"],
@@ -1244,6 +1262,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     const totalModels = accounts.reduce((acc, a) => acc + Math.max(1, a.models.length), 0);
     const maxAttempts = Math.max(1, Math.min(totalModels, 10));
     let lastErrorMessage = "No eligible account available in pool.";
+    /** Models that refused this request's image, by account. Nothing outlasts the request. */
+    const blindModels = new Map<string, string[]>();
+    let imageRefusal: string | undefined;
 
     if (accounts.length === 0) {
       res.removeListener("close", onClientClose);
@@ -1261,10 +1282,34 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       // Answering in plain text would look like success to an agent that waits for a tool call.
       throw httpError(
         400,
-        "This request uses tools or a response format, and no connected account can carry them. " +
+        "This request uses tools, images or a response format, and no connected account can carry them. " +
           "Codex, Claude and Gemini logins only exchange text here. " +
           "Add an API key or a local server with 'headrace pool add --adapter openai_compat'.",
       );
+    }
+
+    if (needsVision) {
+      const { models: catalog } = store.loadCustomModels();
+      const seesImages = accounts.some(
+        (a) =>
+          adapters.supportsClientTools(a) &&
+          a.models.some((m) => {
+            const { capabilities } = lookupModelSpec(m, catalog);
+            return (
+              requiredCapabilities.every((c) => capabilities.includes(c)) &&
+              !(requireModel && requestedModel && m !== requestedModel)
+            );
+          }),
+      );
+      if (!seesImages) {
+        res.removeListener("close", onClientClose);
+        throw httpError(
+          400,
+          "This request has an image, and no connected API key or local server has a model that is " +
+            "known to read images and fits the rest of the request. Add one that does. If yours " +
+            "does, give it the 'vision' capability in models.json (see the README).",
+        );
+      }
     }
 
     try {
@@ -1277,7 +1322,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
 
         const customModels = store.loadCustomModels();
         const decision = routeTask(
-          accounts,
+          accounts.map((a) => {
+            const blind = blindModels.get(a.id);
+            return blind
+              ? { ...a, unsupportedModels: [...(a.unsupportedModels ?? []), ...blind] }
+              : a;
+          }),
           {
             promptSummary: messages[messages.length - 1]?.content.slice(0, 120) ?? "",
             taskClass,
@@ -1291,10 +1341,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             stickyAccountId: sessionId ? stickySessions.get(sessionId) : undefined,
             excludeAccountIds: attemptedAccounts,
             requireClientTools: needsClientTools,
-            requiredCapabilities: [
-              ...(body.tools ? (["tool_use"] as const) : []),
-              ...(body.responseFormat ? (["structured_output"] as const) : []),
-            ],
+            requiredCapabilities,
           },
           {
             nowMs: tickNow,
@@ -1689,6 +1736,17 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           return;
         }
 
+        if (
+          needsVision &&
+          failover.errorClass === "invalid_request" &&
+          saysModelIsBlind(result.error.message)
+        ) {
+          // Whether a model reads images can be a guess from its name, so try the next one.
+          imageRefusal = result.error.message;
+          blindModels.set(account.id, [...(blindModels.get(account.id) ?? []), selected.modelId]);
+          continue;
+        }
+
         if (failover.action === "compact_or_fail_fast") {
           sendJson(res, 400, {
             type: "error",
@@ -1707,6 +1765,14 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       }
     } finally {
       res.removeListener("close", onClientClose);
+    }
+
+    if (imageRefusal !== undefined && attemptedAccounts.length === 0) {
+      sendJson(res, 400, {
+        type: "error",
+        error: { message: imageRefusal, type: "invalid_request_error" },
+      });
+      return;
     }
 
     sendJson(res, 503, {

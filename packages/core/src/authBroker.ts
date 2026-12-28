@@ -225,6 +225,12 @@ export function classifyProviderError(signal: AuthErrorSignal): ErrorClass {
     return "auth_expired";
   }
 
+  // llama.cpp answers 500 and OpenRouter 404 when a model cannot read an image. Its text answers
+  // are fine, so the account and the model stay in rotation.
+  if ((status === 404 || status === 500) && text.includes("image input")) {
+    return "invalid_request";
+  }
+
   if (status === 404 && (looksLikeModelUnsupported(text) || text.includes("model"))) {
     return "model_unsupported";
   }

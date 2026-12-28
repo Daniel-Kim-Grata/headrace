@@ -158,7 +158,7 @@ export interface RoutingRequest {
   stickyAccountId?: string;
   /** Exclude specific model families (e.g., enforce cross-family adversarial review). */
   excludeFamilies?: ModelFamily[];
-  /** The client sends its own tools or a response format, and expects tool calls back. */
+  /** The client sends tools, images or a response format, which a text-only login cannot carry. */
   requireClientTools?: boolean;
   /** Exclude specific account IDs (e.g., already attempted during failover). */
   excludeAccountIds?: string[];

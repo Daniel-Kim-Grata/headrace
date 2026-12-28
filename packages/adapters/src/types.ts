@@ -30,9 +30,20 @@ export type ResponseFormat =
   | { type: "json_object" }
   | { type: "json_schema"; json_schema: Record<string, unknown> };
 
+export interface ImagePart {
+  type: "image";
+  /** An `https:` address, or the image itself as a `data:image/...;base64,` one. */
+  url: string;
+  detail?: string;
+}
+
+export type ContentPart = { type: "text"; text: string } | ImagePart;
+
 export interface CompletionMessage {
   role: "system" | "user" | "assistant" | "tool";
   content: string;
+  /** A `user` message with images: everything the model gets, in order. `content` has no images. */
+  parts?: ContentPart[];
   /** Tools an `assistant` message asked for. */
   toolCalls?: ToolCall[];
   /** The call that a `tool` message answers. */
@@ -41,6 +52,7 @@ export interface CompletionMessage {
 
 export interface CompletionRequest {
   model: string;
+  /** Send `parts` only to an adapter whose `supportsClientTools` accepts the account. */
   messages: CompletionMessage[];
   temperature?: number;
   maxTokens?: number;
@@ -86,7 +98,7 @@ export interface ProviderAdapter {
   readonly name: string;
   supports(account: AccountRecord): boolean;
   /**
-   * Whether tool definitions and response formats reach the model and tool calls come back.
+   * Whether tool definitions, response formats and images reach the model and tool calls come back.
    * Left out by adapters that only exchange text, such as the command line ones.
    */
   supportsClientTools?(account: AccountRecord): boolean;

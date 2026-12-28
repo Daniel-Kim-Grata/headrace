@@ -3,6 +3,7 @@ import { type AccountRecord, loadVaultSecret, redactPotentialSecrets } from "@he
 import { parseHttpRateLimitHeaders } from "./parsers.js";
 import type {
   AdapterExecutionResult,
+  CompletionMessage,
   CompletionRequest,
   CompletionStreamCallbacks,
   ProviderAdapter,
@@ -114,6 +115,17 @@ function extractUpstreamErrorDetails(
   }
 }
 
+function buildMessageContent(message: CompletionMessage): unknown {
+  if (message.parts) {
+    return message.parts.map((part) =>
+      part.type === "text"
+        ? part
+        : { type: "image_url", image_url: { url: part.url, detail: part.detail } },
+    );
+  }
+  return message.toolCalls?.length ? message.content || null : message.content;
+}
+
 /** Builds the upstream `POST /chat/completions` body. Undefined fields are left out of the JSON. */
 function buildChatBody(request: CompletionRequest, upstreamHost: string): Record<string, unknown> {
   const { toolChoice } = request;
@@ -121,7 +133,7 @@ function buildChatBody(request: CompletionRequest, upstreamHost: string): Record
     model: request.model,
     messages: request.messages.map((m) => ({
       role: m.role,
-      content: m.toolCalls?.length ? m.content || null : m.content,
+      content: buildMessageContent(m),
       tool_calls: m.toolCalls?.map((call) => ({
         id: call.id,
         type: "function",

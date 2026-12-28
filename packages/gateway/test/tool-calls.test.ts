@@ -345,10 +345,5 @@ describe("tool calls through the gateway", () => {
     });
     expect(res.status).toBe(200);
     expect(requests[0]).toMatchObject({ max_tokens: 9, messages: [{ role: "system" }, {}] });
-
-    const image = await post("/v1/chat/completions", {
-      messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "x" } }] }],
-    });
-    expect(image.status).toBe(400);
   });
 });

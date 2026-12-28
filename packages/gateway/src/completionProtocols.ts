@@ -1,6 +1,8 @@
 import type {
   CompletionMessage,
   CompletionResponse,
+  ContentPart,
+  ImagePart,
   ResponseFormat,
   ToolCall,
   ToolCallDelta,
@@ -71,28 +73,94 @@ function requireMessages(raw: unknown): unknown[] {
 }
 
 // ---------------------------------------------------------------------------
+// Images
+// ---------------------------------------------------------------------------
+
+function imagePart(url: unknown, detail?: unknown): ImagePart {
+  // The account's server loads an address, so plain http and local files stay out.
+  if (typeof url !== "string" || !/^(?:https:\/\/|data:image\/[\w.+-]+;base64,)./i.test(url)) {
+    throw httpError(400, "An image must be an https address or a base64 'data:image/...' address.");
+  }
+  return { type: "image", url, ...(typeof detail === "string" ? { detail } : {}) };
+}
+
+function isImage(part: ContentPart): part is ImagePart {
+  return part.type === "image";
+}
+
+/** Keeps `parts` only where there is an image. Plain text stays a string, which every server takes. */
+function messageContent(parts: ContentPart[]): Pick<CompletionMessage, "content" | "parts"> {
+  const content = parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
+  return parts.some(isImage) ? { content, parts } : { content };
+}
+
+/**
+ * The OpenAI format has no images in tool results. Moves them to the user message after the
+ * results, because nothing may come between the results of one turn.
+ */
+function moveToolImages(messages: CompletionMessage[]): CompletionMessage[] {
+  const out: CompletionMessage[] = [];
+  let moved: ContentPart[] = [];
+  const placeMoved = () => {
+    if (moved.length > 0) out.push({ role: "user", content: "", parts: moved });
+    moved = [];
+  };
+  for (const message of messages) {
+    if (message.role === "tool") {
+      const { parts, ...result } = message;
+      const images = parts?.filter(isImage) ?? [];
+      if (images.length > 0) {
+        const label = `Image from tool result${message.toolCallId ? ` ${message.toolCallId}` : ""}:`;
+        moved.push({ type: "text", text: label }, ...images);
+        const note = `[Images in the next user message: ${images.length}]`;
+        result.content = result.content ? `${result.content}\n${note}` : note;
+      }
+      out.push(result);
+    } else if (message.role === "user" && moved.length > 0) {
+      const text = message.content ? [{ type: "text" as const, text: message.content }] : [];
+      out.push({ ...message, parts: [...moved, ...(message.parts ?? text)] });
+      moved = [];
+    } else {
+      placeMoved();
+      out.push(message);
+    }
+  }
+  placeMoved();
+  return out;
+}
+
+export function hasImages(messages: readonly CompletionMessage[]): boolean {
+  return messages.some((message) => message.parts?.some(isImage));
+}
+
+// ---------------------------------------------------------------------------
 // OpenAI Chat Completions
 // ---------------------------------------------------------------------------
 
-function openAiText(raw: unknown): string | null {
+function parseOpenAiContent(raw: unknown, role: unknown): ContentPart[] | null {
   if (raw === undefined || raw === null) return null;
-  if (typeof raw === "string") return raw;
+  if (typeof raw === "string") return [{ type: "text", text: raw }];
   if (!Array.isArray(raw)) {
     throw httpError(400, "Message content must be a string or an array of content parts.");
   }
-  return raw
-    .map((part) => {
-      if (isObject(part) && part.type === "text" && typeof part.text === "string") return part.text;
-      if (isObject(part) && part.type === "refusal" && typeof part.refusal === "string") {
-        return part.refusal;
-      }
-      const type = isObject(part) ? String(part.type) : typeof part;
-      throw httpError(
-        400,
-        `Unsupported content part '${type}' in v${HEADRACE_VERSION} (supported: text).`,
-      );
-    })
-    .join("\n");
+  const takesImages = role === "user" || role === "tool";
+  return raw.map((part): ContentPart => {
+    if (isObject(part) && part.type === "text" && typeof part.text === "string") {
+      return { type: "text", text: part.text };
+    }
+    if (isObject(part) && part.type === "refusal" && typeof part.refusal === "string") {
+      return { type: "text", text: part.refusal };
+    }
+    if (isObject(part) && part.type === "image_url" && takesImages) {
+      const image = isObject(part.image_url) ? part.image_url : { url: part.image_url };
+      return imagePart(image.url, image.detail);
+    }
+    const type = isObject(part) ? String(part.type) : typeof part;
+    throw httpError(
+      400,
+      `Unsupported content part '${type}' in v${HEADRACE_VERSION} (supported: text${takesImages ? ", image_url" : ""}).`,
+    );
+  });
 }
 
 function parseOpenAiToolCalls(raw: unknown): ToolCall[] | undefined {
@@ -116,25 +184,30 @@ function parseOpenAiToolCalls(raw: unknown): ToolCall[] | undefined {
 
 function parseOpenAiMessage(raw: unknown): CompletionMessage {
   if (!isObject(raw)) throw httpError(400, "Each message must be an object.");
-  const content = openAiText(raw.content);
+  const parts = parseOpenAiContent(raw.content, raw.role);
+  const content = parts && messageContent(parts);
   switch (raw.role) {
     // "developer" is the current name for the same instructions.
     case "system":
     case "developer":
     case "user":
       if (content === null) throw httpError(400, `A '${raw.role}' message needs content.`);
-      return { role: raw.role === "user" ? "user" : "system", content };
+      return { role: raw.role === "user" ? "user" : "system", ...content };
     case "assistant": {
       const toolCalls = parseOpenAiToolCalls(raw.tool_calls);
       if (content === null && !toolCalls) {
         throw httpError(400, "An 'assistant' message needs content or 'tool_calls'.");
       }
-      return { role: "assistant", content: content ?? "", ...(toolCalls ? { toolCalls } : {}) };
+      return {
+        role: "assistant",
+        content: content?.content ?? "",
+        ...(toolCalls ? { toolCalls } : {}),
+      };
     }
     case "tool":
       return {
         role: "tool",
-        content: content ?? "",
+        ...(content ?? { content: "" }),
         ...(raw.tool_call_id === undefined
           ? {}
           : { toolCallId: nonEmptyString(raw.tool_call_id, "tool_call_id") }),
@@ -202,7 +275,7 @@ export function parseOpenAiChatBody(
     stream: parseStream(body.stream),
     includeUsageInStream:
       isObject(body.stream_options) && body.stream_options.include_usage === true,
-    messages: requireMessages(body.messages).map(parseOpenAiMessage),
+    messages: moveToolImages(requireMessages(body.messages).map(parseOpenAiMessage)),
     requestedModel: parseRequestedModel(body.model),
     temperature: parseTemperature(body.temperature, 2),
     maxTokens:
@@ -275,28 +348,35 @@ function anthropicBlockText(block: JsonObject): string {
 function unsupportedBlock(type: unknown): Error {
   return httpError(
     400,
-    `Unsupported Anthropic content block type '${String(type)}' in v${HEADRACE_VERSION} (supported: text, tool_use, tool_result).`,
+    `Unsupported Anthropic content block type '${String(type)}' in v${HEADRACE_VERSION} (supported: text, image, tool_use, tool_result).`,
   );
 }
 
-function anthropicToolResult(block: JsonObject): CompletionMessage {
-  let text = "";
-  if (block.content !== undefined && block.content !== null) {
-    if (typeof block.content === "string") text = block.content;
-    else if (Array.isArray(block.content) && block.content.length > 0) {
-      text = anthropicBlocks(block.content)
-        .map((inner) => {
-          if (inner.type !== "text") throw unsupportedBlock(`tool_result/${String(inner.type)}`);
-          return anthropicBlockText(inner);
-        })
-        .join("\n");
-    }
+function anthropicImage(block: JsonObject): ImagePart {
+  const source = isObject(block.source) ? block.source : {};
+  if (source.type === "url") return imagePart(source.url);
+  if (source.type === "base64") {
+    return imagePart(`data:${String(source.media_type)};base64,${String(source.data ?? "")}`);
   }
+  throw httpError(400, "An 'image' content block must have a source of type base64 or url.");
+}
+
+function anthropicToolResult(block: JsonObject): CompletionMessage {
+  const raw = block.content;
+  const hasContent = typeof raw === "string" || (Array.isArray(raw) && raw.length > 0);
+  const result = messageContent(
+    (hasContent ? anthropicBlocks(raw) : []).map((inner): ContentPart => {
+      if (inner.type === "text") return { type: "text", text: anthropicBlockText(inner) };
+      if (inner.type === "image") return anthropicImage(inner);
+      throw unsupportedBlock(`tool_result/${String(inner.type)}`);
+    }),
+  );
   return {
+    ...result,
     role: "tool",
     toolCallId: nonEmptyString(block.tool_use_id, "tool_use_id"),
     // The OpenAI format has no error flag, so say it where the model will read it.
-    content: block.is_error === true ? `Error: ${text}` : text,
+    content: block.is_error === true ? `Error: ${result.content}` : result.content,
   };
 }
 
@@ -306,12 +386,14 @@ function parseAnthropicMessage(raw: unknown): CompletionMessage[] {
   if (role !== "user" && role !== "assistant") {
     throw httpError(400, "Anthropic message role must be 'user' or 'assistant'.");
   }
-  const text: string[] = [];
+  const parts: ContentPart[] = [];
   const toolCalls: ToolCall[] = [];
   const toolResults: CompletionMessage[] = [];
   for (const block of anthropicBlocks(raw.content)) {
     if (block.type === "text") {
-      text.push(anthropicBlockText(block));
+      parts.push({ type: "text", text: anthropicBlockText(block) });
+    } else if (block.type === "image" && role === "user") {
+      parts.push(anthropicImage(block));
     } else if (block.type === "tool_use" && role === "assistant") {
       toolCalls.push({
         id: nonEmptyString(block.id, "tool_use.id"),
@@ -330,10 +412,10 @@ function parseAnthropicMessage(raw: unknown): CompletionMessage[] {
     }
   }
   if (role === "assistant") {
-    return [{ role, content: text.join("\n"), ...(toolCalls.length > 0 ? { toolCalls } : {}) }];
+    return [{ role, ...messageContent(parts), ...(toolCalls.length > 0 ? { toolCalls } : {}) }];
   }
   // Results answer the assistant turn before them, so they go ahead of any new text.
-  return text.length > 0 ? [...toolResults, { role, content: text.join("\n") }] : toolResults;
+  return parts.length > 0 ? [...toolResults, { role, ...messageContent(parts) }] : toolResults;
 }
 
 function parseAnthropicTools(raw: unknown): ToolDefinition[] | undefined {
@@ -380,7 +462,7 @@ export function parseAnthropicMessagesBody(body: JsonObject): ParsedCompletionBo
       .join("\n");
     if (system.trim()) messages.push({ role: "system", content: system });
   }
-  messages.push(...requireMessages(body.messages).flatMap(parseAnthropicMessage));
+  messages.push(...moveToolImages(requireMessages(body.messages).flatMap(parseAnthropicMessage)));
 
   const tools = parseAnthropicTools(body.tools);
   const serial = isObject(body.tool_choice) && body.tool_choice.disable_parallel_tool_use === true;
