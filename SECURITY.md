@@ -15,6 +15,7 @@
 - **The Tier 2 `tart` driver is unverified.** Its flags and `tart run <vm> -- <cmd>` form were not tested against a real `tart` install and the VM is not cloned first, so state may persist between runs. Prefer `gvisor` for Tier 2.
 - **Tier 5 FFmpeg allows local playlists.** `-protocol_whitelist file` blocks network URLs, but an HLS/concat input can still read other local media files the user can read.
 - **Loopback gateway and `/mcp` are unauthenticated by default.** Any local process or local OS user can call `127.0.0.1:7842` and spend pooled quota. Pass `--require-auth`, `--auth-token-file`, or set `HEADRACE_GATEWAY_TOKEN` on shared machines.
+- **With a token set, the dashboard page itself still loads without one.** It contains no account data. It asks for the token, keeps it in that browser tab's session storage and sends it with every request, all of which the gateway checks.
 - **Tier 0, Tier 3, Tier 4, and Tier 5 local drivers run on the host user account** with scrubbed environments and private temp `$HOME` (not an OS VM/container boundary unless wrapped inside Tier 1/2). Run untrusted code in Tier 1 or Tier 2.
 - **Tier 1 mount denylist is not exhaustive.** It blocks the credential stores listed above, but not every tool's config (for example `~/.config`, `~/.docker`, `~/.kube`, `~/.netrc`, `~/.npmrc`). Mount only the project directory you intend to test.
 - **Codex still exposes a few non-file tools** to gateway completions: its code-mode `exec` orchestrator with `apply_patch` (writes are blocked by the read-only sandbox), MCP resource tools (no MCP servers are configured in isolated vault homes), and collaboration/sub-agent tools. Whether sub-agents inherit the disabled-feature overrides has not been independently verified.
@@ -38,6 +39,8 @@
 
 Headrace is built for **legitimate personal and authorized team capacity management**:
 - Only connect accounts and API keys you own or are explicitly authorized to operate.
+- Check each provider's terms before you connect more than one subscription there. OpenAI's [Terms of Use](https://openai.com/policies/row-terms-of-use/) forbid circumventing rate limits, and Anthropic says its plan limits [assume ordinary, individual usage](https://code.claude.com/docs/en/legal-and-compliance) and asks developers to use API keys. Headrace therefore does not move to a second subscription at a provider while the first is at its limit. `HEADRACE_RESPECT_PLAN_LIMITS=false` turns that off, and whether a provider allows it is for you to check.
+- Never use Headrace to route other people's requests through your own subscription login.
 - Headrace uses official CLIs, official OAuth flows, and official provider APIs. It does **not** include CAPTCHA bypasses, anti-bot evasion, session scraping, or multi-tenant credential reselling.
 
 ## Reporting a Vulnerability

@@ -94,7 +94,9 @@ function choose(accounts, batch, attempted, cursor) {
         (id) => attempted.includes(id) || (batch.only && id !== batch.only),
       ),
     },
-    { nowMs },
+    // The replay compares how two accounts at one provider are spent, so it turns off the default
+    // stop at that provider's plan limit.
+    { nowMs, respectPlanLimits: false },
   );
 
   if (!decision.selected) return null;

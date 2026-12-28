@@ -75,6 +75,12 @@ export interface RouterOptions {
   providerHealthMultipliers?: Partial<Record<ProviderKind, number>>;
   /** Optional in-flight pre-dispatch quota reservations deducted from effective remaining headroom. */
   quotaReservations?: QuotaReservationBook;
+  /**
+   * When one subscription hits its limit, stop using every other subscription at that provider
+   * until the limit resets, instead of continuing on a second plan. Work can still move to another
+   * provider, an API key or a local model. On unless `HEADRACE_RESPECT_PLAN_LIMITS=false`.
+   */
+  respectPlanLimits?: boolean;
   /** Minimum headroom fraction before session stickiness yields. */
   stickyBurstFloor?: number;
 }
@@ -384,6 +390,76 @@ export function effectiveHealthState(account: AccountRecord, nowMs: number): Acc
   return account.health;
 }
 
+/** On unless `HEADRACE_RESPECT_PLAN_LIMITS` is an explicit no. A typo keeps the limit in place. */
+export function respectPlanLimitsByDefault(): boolean {
+  const setting = process.env.HEADRACE_RESPECT_PLAN_LIMITS?.trim().toLowerCase() ?? "";
+  return !["false", "0", "off", "no"].includes(setting);
+}
+
+/**
+ * Providers where a subscription is at its limit right now, by reported cooldown or by a quota
+ * window that has run out, mapped to that account. Empty when plan limits are not respected.
+ */
+export function findPlanLimitedProviders(
+  pool: readonly AccountRecord[],
+  nowMs: number,
+  respectPlanLimits = respectPlanLimitsByDefault(),
+): Map<ProviderKind, AccountRecord> {
+  const limited = new Map<ProviderKind, AccountRecord>();
+  if (!respectPlanLimits) return limited;
+  for (const account of pool) {
+    if (account.billingKind !== "subscription" || limited.has(account.provider)) continue;
+    // "custom" is not one provider: two such accounts can belong to unrelated services.
+    if (account.provider === "custom") continue;
+    const health = effectiveHealthState(account, nowMs);
+    if (health === "disabled") continue;
+    const windowSpent = account.quota.windows.some(
+      (w) => Date.parse(w.resetsAt) > nowMs && w.remainingFraction <= BURST_HARD_FLOOR,
+    );
+    if (health === "throttled_burst" || health === "throttled_weekly" || windowSpent) {
+      limited.set(account.provider, account);
+    }
+  }
+  return limited;
+}
+
+/** When the last plan limit at a provider ends, if known. */
+function planLimitEndsAt(
+  pool: readonly AccountRecord[],
+  provider: ProviderKind,
+  nowMs: number,
+): string | undefined {
+  const ends = pool
+    .filter((a) => a.provider === provider && a.billingKind === "subscription")
+    .filter((a) => a.health !== "disabled")
+    .flatMap((a) => [
+      ...a.quota.windows
+        .filter((w) => w.remainingFraction <= BURST_HARD_FLOOR)
+        .map((w) => Date.parse(w.resetsAt)),
+      a.health === "throttled_burst" || a.health === "throttled_weekly"
+        ? Date.parse(a.cooldownUntil ?? "")
+        : 0,
+    ])
+    .filter((ms) => ms > nowMs);
+  return ends.length > 0 ? new Date(Math.max(...ends)).toISOString() : undefined;
+}
+
+/**
+ * True when an account that was already chosen must not be used after all: its own health changed,
+ * or another subscription at its provider reached the plan limit in the meantime.
+ */
+export function isAccountUnavailable(
+  account: AccountRecord,
+  pool: readonly AccountRecord[],
+  nowMs: number,
+): boolean {
+  if (UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, nowMs))) return true;
+  return (
+    account.billingKind === "subscription" &&
+    findPlanLimitedProviders(pool, nowMs).has(account.provider)
+  );
+}
+
 function computeMarginalCostPenalty(account: AccountRecord, model: ModelSpec): number {
   if (account.billingKind === "subscription" || account.billingKind === "local_free") {
     return 0;
@@ -434,6 +510,7 @@ export function routeTask(
 
   const disqualified: DisqualifiedCandidate[] = [];
   const candidates: CandidateEvaluation[] = [];
+  const planLimited = findPlanLimitedProviders(pool, nowMs, options.respectPlanLimits);
 
   for (const account of pool) {
     if (excludedAccounts.has(account.id)) {
@@ -455,6 +532,19 @@ export function routeTask(
         detail: account.cooldownUntil
           ? `Account is ${healthState} until ${account.cooldownUntil}.`
           : `Account is ${healthState}.`,
+      });
+      continue;
+    }
+
+    const limitedBy =
+      account.billingKind === "subscription" ? planLimited.get(account.provider) : undefined;
+    // The account that ran out is reported as `burst_exhausted` below, not as its own sibling.
+    if (limitedBy && limitedBy !== account) {
+      disqualified.push({
+        accountId: account.id,
+        accountLabel: account.label,
+        reasonCode: "plan_limit_reached",
+        detail: `${limitedBy.label} reached its ${account.provider} plan limit, so no other ${account.provider} subscription is used until it resets.`,
       });
       continue;
     }
@@ -704,7 +794,12 @@ export function routeTask(
 
   let explanation: string;
   if (!selected) {
-    explanation = `No eligible account found for ${request.taskClass} (${disqualified.length} disqualified).`;
+    // Names the provider, not the account: this text also reaches notes that sandboxes can read.
+    const limits = [...planLimited.keys()].map((provider) => {
+      const until = planLimitEndsAt(pool, provider, nowMs);
+      return ` The ${provider} subscriptions are at a plan limit${until ? ` until ${until}` : ""}.`;
+    });
+    explanation = `No eligible account found for ${request.taskClass} (${disqualified.length} disqualified).${limits.join("")}`;
   } else {
     const runnerUp = ordered[1];
     const runnerNote = runnerUp
@@ -739,6 +834,7 @@ export function summarizePoolSpillover(
   let authExpiredAccounts = 0;
   const urgentDrainAccounts: PoolSpilloverSummary["urgentDrainAccounts"] = [];
   const weeklyRemainings: number[] = [];
+  const planLimited = findPlanLimitedProviders(pool, nowMs);
 
   for (const account of pool) {
     const state = effectiveHealthState(account, nowMs);
@@ -763,6 +859,7 @@ export function summarizePoolSpillover(
       }
       if (
         (state === "healthy" || state === "degraded") &&
+        !(account.billingKind === "subscription" && planLimited.has(account.provider)) &&
         (primaryLong.riskLevel === "critical" || primaryLong.riskLevel === "high")
       ) {
         urgentDrainAccounts.push({

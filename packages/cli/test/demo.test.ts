@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { HeadraceStore } from "@headrace/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { runCli } from "../src/index.js";
+import { parseArgs, runCli } from "../src/index.js";
 
 describe("Headrace demos", () => {
   let root: string;
@@ -63,6 +63,12 @@ describe("Headrace demos", () => {
       expect((await run("demo", ...args)).code).toBe(1);
     }
     expect(fs.existsSync(home)).toBe(false);
+  });
+
+  it("accepts serve --demo, which every hint about an empty pool points to", () => {
+    const parsed = parseArgs(["serve", "--demo", "--port", "0"]);
+    expect(parsed.error).toBeUndefined();
+    expect(parsed.flags).toEqual({ demo: true, port: "0" });
   });
 
   it("requires explicit replacement before writing over a configured pool", async () => {

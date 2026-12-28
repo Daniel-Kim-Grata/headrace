@@ -26,6 +26,7 @@ import {
   computeAccountSpilloverUrgency,
   computeBurstHeadroomScore,
   effectiveHealthState,
+  findPlanLimitedProviders,
 } from "./router.js";
 import { type HeadraceStore, ensurePrivateDir } from "./store.js";
 import type { AccountRecord, ModelFamily, TrustTier } from "./types.js";
@@ -118,10 +119,12 @@ function rankExpiringSpilloverAccounts(
   quotaReservations?: QuotaReservationBook,
 ): RankedSpilloverCandidate[] {
   const candidates: RankedSpilloverCandidate[] = [];
+  const planLimited = findPlanLimitedProviders(accounts, nowMs);
 
   for (const account of accounts) {
     const health = effectiveHealthState(account, nowMs);
     if (UNAVAILABLE_HEALTH_STATES.has(health)) continue;
+    if (account.billingKind === "subscription" && planLimited.has(account.provider)) continue;
     if (account.activeTasks >= account.maxConcurrency) continue;
     if (!allowPayg && account.billingKind === "api_payg") continue;
     if (requireZdr && !account.zeroDataRetention) continue;

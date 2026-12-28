@@ -68,7 +68,7 @@ $$S(a, m \mid T) = w_{\text{eval}} \cdot Q_{\text{eval}}(m, T) + w_{\text{spill}
 ### Hard Eligibility Gates (Pre-Scoring)
 
 A candidate `(a, m)` is disqualified (with an explicit recorded reason) if any gate fails:
-1. **Account Health Gate**: Account state is `disabled`, `auth_expired`, `circuit_open`, `throttled_burst`, or `throttled_weekly`.
+1. **Account Health Gate**: Account state is `disabled`, `auth_expired`, `circuit_open`, `throttled_burst`, or `throttled_weekly`. A subscription also fails when another subscription at its provider is at its limit (`plan_limit_reached`), unless `HEADRACE_RESPECT_PLAN_LIMITS=false`.
 2. **Concurrency Gate**: `activeTasks >= maxConcurrency`.
 3. **Model Catalog Gate**: Account's live catalog does not support `m` (or `m` is marked unsupported after a rejection).
 4. **Capability Gate**: `m` lacks a required capability for $T$ (`vision`, `audio`, `tool_use`, `structured_output`, `extended_thinking`, or minimum `contextWindow`).

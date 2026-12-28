@@ -1,4 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
+import fs from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
@@ -49,7 +50,6 @@ import {
   type TaskClass,
   type TaskWeight,
   type TrustTier,
-  UNAVAILABLE_HEALTH_STATES,
   VaultLockTimeoutError,
   WORKFLOW_PACKS,
   type WorkflowPackId,
@@ -64,8 +64,8 @@ import {
   computeAccountSpilloverUrgency,
   consolidateHiveMemory,
   createDemoPool,
-  effectiveHealthState,
   formatSpilloverLedgerCsvRow,
+  isAccountUnavailable,
   isTrustTierAllowed,
   listWorkflowPacks,
   lookupModelSpec,
@@ -162,6 +162,8 @@ export interface GatewayOptions {
   port?: number;
   headraceHome?: string;
   accounts?: AccountRecord[];
+  /** Serve synthetic demo accounts when no pool is saved. Defaults to false. */
+  demoPool?: boolean;
   adapters?: AdapterRegistry;
   authBroker?: AuthBroker;
   pacer?: RequestPacer;
@@ -202,6 +204,28 @@ function httpError(statusCode: number, message: string): Error & { statusCode: n
 function formatHostForUrl(host: string): string {
   return host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
 }
+
+/** Whether an entry of a hand-edited pool file has the fields that routing cannot do without. */
+function isUsableAccount(account: AccountRecord | null): boolean {
+  return (
+    typeof account?.id === "string" &&
+    typeof account.provider === "string" &&
+    typeof account.billingKind === "string" &&
+    Array.isArray(account.models) &&
+    account.models.every((m) => typeof m === "string") &&
+    Array.isArray(account.allowedTrustTiers) &&
+    Array.isArray(account.quota?.windows) &&
+    account.quota.windows.every((w) => typeof w === "object" && w !== null)
+  );
+}
+
+/** Without these counters every limit check passes, so an entry that lacks them runs one task at a time. */
+const MISSING_ACCOUNT_FIELDS = {
+  activeTasks: 0,
+  maxConcurrency: 1,
+  reliabilityScore: 1,
+  health: "healthy",
+} as const;
 
 function isLoopbackHost(host: string): boolean {
   const normalized = host.replace(/^\[|\]$/g, "").toLowerCase();
@@ -249,7 +273,10 @@ function assertLoopbackAndOriginSafety(
   authToken?: string,
 ): void {
   if (authToken) {
-    if (!verifyRequestAuthToken(req, authToken)) {
+    // The dashboard page holds no data and asks for the token itself, because a browser cannot
+    // attach one to a page load. Every request it then makes is checked here.
+    const isDashboardPage = req.method === "GET" && (req.url ?? "").split("?")[0] === "/";
+    if (!isDashboardPage && !verifyRequestAuthToken(req, authToken)) {
       throw httpError(401, "Missing or invalid gateway authentication token.");
     }
   }
@@ -502,30 +529,26 @@ function mapAnthropicErrorType(statusCode: number): string {
   return "invalid_request_error";
 }
 
-function inferTaskClassFromMessages(messages: CompletionMessage[]): TaskClass {
-  const joined = messages
-    .map((m) => m.content)
-    .join(" ")
-    .toLowerCase();
-  if (joined.includes("review") && (joined.includes("diff") || joined.includes("security"))) {
+const TASK_CLASS_WORDS: ReadonlyArray<[TaskClass, RegExp]> = [
+  ["browser_e2e_qa", /\b(?:playwright|cypress|browsers?|e2e|end-to-end)\b/],
+  ["mobile_qa", /\b(?:ios|android|simulator|xcode)\b/],
+  ["multimodal_creative_review", /\b(?:videos?|audio|footage|storyboards?|keyframes?)\b/],
+  ["frontend_ui_design", /\b(?:css|react|front-?end)\b/],
+  ["architecture_planning", /\b(?:architect(?:s|ure|ural)?|rfcs?|design docs?)\b/],
+];
+
+/**
+ * Guesses the task class from what the user last asked. Matches whole words, so "axios" is not
+ * "ios" and "framework" is not video work, and ignores the system prompt, where coding agents
+ * mention every kind of task on every request.
+ */
+export function inferTaskClassFromMessages(messages: readonly CompletionMessage[]): TaskClass {
+  const lastUser = messages.findLast((m) => m.role === "user" && m.content.trim() !== "");
+  const text = (lastUser?.content ?? "").toLowerCase();
+  if (/\breview\b/.test(text) && /\b(?:diff|security)\b/.test(text)) {
     return "adversarial_code_review";
   }
-  if (joined.includes("playwright") || joined.includes("browser") || joined.includes("e2e")) {
-    return "browser_e2e_qa";
-  }
-  if (joined.includes("ios") || joined.includes("android") || joined.includes("simulator")) {
-    return "mobile_qa";
-  }
-  if (joined.includes("video") || joined.includes("audio") || joined.includes("frame")) {
-    return "multimodal_creative_review";
-  }
-  if (joined.includes("css") || joined.includes("react") || joined.includes("frontend")) {
-    return "frontend_ui_design";
-  }
-  if (joined.includes("architect") || joined.includes("rfc") || joined.includes("design doc")) {
-    return "architecture_planning";
-  }
-  return "backend_implementation";
+  return TASK_CLASS_WORDS.find(([, words]) => words.test(text))?.[0] ?? "backend_implementation";
 }
 
 function sanitizeHeaderValue(value: string): string {
@@ -704,8 +727,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     options.adapters ?? new AdapterRegistry(undefined, { headraceHome: options.headraceHome });
   const pacer = options.pacer ?? new RequestPacer();
 
+  // An empty pool stays empty: answering real clients with synthetic demo text looks like success.
   const loaded = options.accounts ?? store.loadPool();
-  const accounts: AccountRecord[] = loaded.length > 0 ? loaded : createDemoPool(nowFn());
+  const accounts: AccountRecord[] =
+    loaded.length === 0 && options.demoPool === true ? createDemoPool(nowFn()) : loaded;
   const persistAuthState =
     options.persistAuthState ?? Boolean(options.headraceHome || !options.accounts);
   const stickySessions = new Map<string, string>();
@@ -763,6 +788,49 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     authPersistTimer.unref();
   };
 
+  // A repaired account (`auth login`, `auth reset`) returns to rotation without a restart. The file
+  // is read only after it changed.
+  const fileStamp = (file: string): string => {
+    const stat = fs.statSync(file, { throwIfNoEntry: false });
+    return stat ? `${stat.ino}:${stat.mtimeMs}:${stat.size}` : "";
+  };
+  let lastAuthStateStamp = "";
+  const adoptExternalResets = (): void => {
+    if (!persistAuthState) return;
+    try {
+      const stamp = fileStamp(store.authStatePath);
+      if (!stamp || stamp === lastAuthStateStamp) return;
+      lastAuthStateStamp = stamp;
+      authBroker.adoptExternalResets(store, accounts, trajectoryTracker, nowFn());
+    } catch {
+      // An unreadable state file must not stop requests on the remaining accounts.
+    }
+  };
+
+  // `pool add` joins a running gateway the same way. Accounts that are already loaded keep their
+  // live state, so a changed definition still needs a restart.
+  const followsSavedPool = options.accounts === undefined && accounts === loaded;
+  let lastPoolStamp = "";
+  const adoptAddedAccounts = (): void => {
+    if (!followsSavedPool) return;
+    try {
+      const stamp = fileStamp(store.poolPath);
+      if (!stamp || stamp === lastPoolStamp) return;
+      lastPoolStamp = stamp;
+      const known = new Set(accounts.map((a) => a.id));
+      const added = store
+        .loadPool()
+        .filter((a) => isUsableAccount(a) && !known.has(a.id))
+        .map((a) => Object.assign({ ...MISSING_ACCOUNT_FIELDS }, a));
+      if (added.length === 0) return;
+      accounts.push(...added);
+      trajectoryTracker.recordPool(added, nowFn());
+      if (persistAuthState) authBroker.loadFromStore(store, added, trajectoryTracker, nowFn());
+    } catch {
+      // A half-written pool file leaves the accounts already in use alone.
+    }
+  };
+
   // Single-flight zero-burn quota + proactive auth refresh supervisor.
   let probePoolInFlight: Promise<{
     probed: number;
@@ -782,6 +850,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     if (probePoolInFlight) return probePoolInFlight;
     probePoolInFlight = (async () => {
       const tickMs = nowFn();
+      adoptAddedAccounts();
+      adoptExternalResets();
       const transitions = authBroker.reconcileClock(accounts, tickMs);
       let probed = 0;
       let refreshed = 0;
@@ -824,6 +894,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
 
         if (account.billingKind === "api_payg" || account.billingKind === "local_free") continue;
         if (account.health === "auth_refreshing" || isDisabledHealth(account.health)) continue;
+        // A Codex run may be refreshing the login file that a probe would also read and write.
+        if (account.adapterKind === "codex_cli" && account.activeTasks > 0) continue;
         try {
           const quotaRes = await adapters.probeQuota(account, 8_000);
           if (quotaRes.ok) {
@@ -1125,7 +1197,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         : null;
     try {
       await pacer.waitForSlot(account, signal);
-      if (UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, nowFn()))) {
+      if (isAccountUnavailable(account, accounts, nowFn())) {
         return { ok: false, error: `Account '${accountId}' became unavailable.` };
       }
       const res = await adapters.complete(account, { model: modelId, messages }, signal);
@@ -1291,6 +1363,17 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     const maxAttempts = Math.max(1, Math.min(totalModels, 10));
     let lastErrorMessage = "No eligible account available in pool.";
 
+    if (accounts.length === 0) {
+      res.removeListener("close", onClientClose);
+      const message =
+        "No accounts are connected. Add one with 'headrace pool add', or try 'headrace serve --demo' for synthetic answers.";
+      sendJson(res, 503, {
+        type: "error",
+        error: { message, type: protocol === "anthropic" ? "api_error" : "no_accounts" },
+      });
+      return;
+    }
+
     try {
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
         if (abortController.signal.aborted) {
@@ -1427,7 +1510,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           if (pacingFailure !== null) {
             skippedAfterWake = true;
             lastErrorMessage = `Pacing slot unavailable for account '${account.id}': ${pacingFailure}`;
-          } else if (UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, wakeNow))) {
+          } else if (isAccountUnavailable(account, accounts, wakeNow)) {
             skippedAfterWake = true;
             attemptedAccounts.push(account.id);
           } else {
@@ -1761,11 +1844,18 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     let isAnthropicPath = false;
     let isOpenAiPath = false;
     try {
-      const url = new URL(req.url ?? "/", `http://${formatHostForUrl(host)}:${actualPort}`);
+      const target = req.url ?? "/";
+      const base = `http://${formatHostForUrl(host)}:${actualPort}`;
+      // "//x" is a path here, not another host.
+      const href = target.startsWith("/") ? `${base}${target}` : target;
+      if (!URL.canParse(href, base)) throw httpError(400, "Invalid request URL.");
+      const url = new URL(href, base);
       isAnthropicPath = url.pathname === "/v1/messages" || url.pathname.startsWith("/v1/messages/");
       isOpenAiPath = url.pathname.startsWith("/v1/") && !isAnthropicPath;
 
       assertLoopbackAndOriginSafety(req, host, actualPort, authToken);
+      adoptAddedAccounts();
+      adoptExternalResets();
 
       const method = (req.method ?? "GET").toUpperCase();
       const nowMs = nowFn();

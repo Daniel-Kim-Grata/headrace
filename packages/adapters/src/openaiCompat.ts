@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { type AccountRecord, loadVaultSecret } from "@headrace/core";
+import { type AccountRecord, loadVaultSecret, redactPotentialSecrets } from "@headrace/core";
 import { parseHttpRateLimitHeaders } from "./parsers.js";
 import type {
   AdapterExecutionResult,
@@ -226,6 +226,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
             accountId: account.id,
             provider: account.provider,
             httpStatus: 401,
+            localCode: "account_misconfigured",
             message: `Missing environment variable '${account.apiKeyEnvVar ?? "API_KEY"}'.`,
           },
         },
@@ -241,8 +242,14 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
   }
 
   private scrubSecret(message: string, apiKey?: string): string {
-    if (!apiKey) return message;
-    return message.split(apiKey).join("[REDACTED]");
+    // Before any shortening, since half a key no longer looks like one.
+    if (!apiKey) return redactPotentialSecrets(message);
+    const withoutOwnKey = (text: string) => text.split(apiKey).join("[REDACTED]");
+    // The account's own key goes first, because a pattern can match only the front of it. A short
+    // one ("test") goes last, because it can be part of another key.
+    return apiKey.length >= 16
+      ? redactPotentialSecrets(withoutOwnKey(message))
+      : withoutOwnKey(redactPotentialSecrets(message));
   }
 
   supports(account: AccountRecord): boolean {

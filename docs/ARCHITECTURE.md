@@ -75,7 +75,7 @@ flowchart TB
 | `@headrace/core` | Types, `HEADRACE_VERSION`, Reset-Urgency Router, Spillover Savings Ledger, Auth Reliability FSM, Vault Locks, Request Pacer, Session Radar, Auto-Composer DAG Engine, Sandbox Tier Planner, Workflow Packs, `HeadraceStore`, `HiveMemoryStore`, `ContextCompiler`, `HandoffCapsule`, `consolidateHiveMemory` | Zero (Node 22 stdlib only) |
 | `@headrace/adapters` | Isolated-vault `CodexCliAdapter`, `ClaudeCliAdapter`, `GeminiCliAdapter`, `OpenAICompatibleAdapter` (with SSE streaming), `MockProviderAdapter`, vault login plans, and quota parsers | `@headrace/core` |
 | `@headrace/sandboxes` | Tier 0–5 sandbox execution drivers, `startSandboxBrokerProxy()` (`0600` Unix socket with `/v1/chat/completions` + trust-clamped `/v1/hive/query` + quarantined `/v1/hive/post`), SHA-256 QA Evidence Packs, and persistent resumable `executeComposedPlan()` DAG runner | `@headrace/core`, `@headrace/adapters` |
-| `@headrace/gateway` | Loopback-hardened OpenAI + Anthropic SSE streaming proxy, 10-tool MCP JSON-RPC endpoint (`POST /mcp`), Hive REST API (`/v1/hive/*`), Control Plane REST API (`/api/*`), and interactive dark-mode Reservoir & Hive Dashboard (`/`) | `@headrace/core`, `@headrace/adapters` |
+| `@headrace/gateway` | Loopback-hardened OpenAI + Anthropic SSE streaming proxy, 17-tool MCP JSON-RPC endpoint (`POST /mcp`), Hive REST API (`/v1/hive/*`), Control Plane REST API (`/api/*`), and interactive dark-mode Reservoir & Hive Dashboard (`/`) | `@headrace/core`, `@headrace/adapters` |
 | `@headrace/cli` | `headrace` CLI (`pool`, `auth`, `route`, `compose`, `runs`, `hive`, `verify`, `savings`, `radar`, `workflows`, `doctor`, `serve`, `version`) | `@headrace/core`, `@headrace/adapters`, `@headrace/sandboxes`, `@headrace/gateway` |
 
 ---

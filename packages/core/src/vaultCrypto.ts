@@ -440,6 +440,15 @@ export async function saveVaultSecret(
     paths.locksDir,
     buildSecretLockKey(safeName),
     async () => {
+      // On a case-insensitive disk "Work" and "work" would be one file, bound to one of the names.
+      // A secret that already has this exact name can still be replaced.
+      const saved = listVaultSecrets(options.headraceHome).map((s) => s.name);
+      const clash = saved.find((n) => n.toLowerCase() === safeName.toLowerCase());
+      if (clash && !saved.includes(safeName)) {
+        throw new Error(
+          `Vault secret '${clash}' already exists. Choose a name that differs by more than case.`,
+        );
+      }
       const envelope = sealVaultEnvelope(secretValue, masterKey, `secret:${safeName}`);
       const updatedAt = new Date().toISOString();
       const record = {

@@ -33,6 +33,24 @@ describe("AuthBroker reliability & 7-state FSM", () => {
     expect(account.health).toBe("healthy");
   });
 
+  it("keeps keys printed by a provider or CLI out of the saved health message", () => {
+    const acc = createDemoPool(NOW)[0];
+    if (!acc) throw new Error("Missing demo account");
+    const key = `sk-proj-${"a1".repeat(12)}`;
+    const action = new AuthBroker().recordError(
+      acc,
+      {
+        accountId: acc.id,
+        provider: acc.provider,
+        httpStatus: 401,
+        message: `Incorrect API key provided: ${key}`,
+      },
+      NOW,
+    );
+    expect(action.errorClass).toBe("auth_expired");
+    expect(acc.lastHealthMessage).toBe("Auth expired: Incorrect API key provided: [REDACTED]");
+  });
+
   it("classifies errors accurately and avoids spending task attempts on quota/auth failovers", () => {
     const broker = new AuthBroker();
     const pool = createDemoPool(NOW);

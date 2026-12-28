@@ -1,5 +1,5 @@
-import { createDemoPool } from "@headrace/core";
-import { describe, expect, it } from "vitest";
+import { type AccountRecord, createDemoPool, redactPotentialSecrets } from "@headrace/core";
+import { describe, expect, it, vi } from "vitest";
 import {
   AdapterRegistry,
   OpenAICompatibleAdapter,
@@ -147,6 +147,88 @@ describe("Provider adapters & zero-burn quota parsers", () => {
     );
     expect(validateUpstreamBaseUrl("http://127.0.0.1:11434/v1").hostname).toBe("127.0.0.1");
     expect(validateUpstreamBaseUrl("https://openrouter.ai/api/v1").protocol).toBe("https:");
+  });
+
+  it("removes keys that a provider or CLI prints in an error", async () => {
+    const key = `sk-or-v1-${"a1b2".repeat(12)}`;
+    const account = createDemoPool(NOW)[0];
+    if (!account) throw new Error("Missing demo account");
+    const failure = async () => ({
+      ok: false as const,
+      error: {
+        accountId: account.id,
+        provider: account.provider,
+        httpStatus: 400,
+        message: `backend rejected key ${key}`,
+      },
+    });
+    const registry = new AdapterRegistry([
+      {
+        name: "leaky",
+        supports: () => true,
+        complete: failure,
+        completeStream: failure,
+        probeQuota: async () => ({ ok: false, error: `bad key ${key}` }),
+      },
+    ]);
+    const request = { model: "m", messages: [{ role: "user" as const, content: "hi" }] };
+    const results = JSON.stringify([
+      await registry.complete(account, request),
+      await registry.completeStream(account, request, { onDelta: () => {} }),
+      await registry.probeQuota(account),
+    ]);
+    expect(results).not.toContain(key);
+    expect(results.match(/\[REDACTED\]/g)).toHaveLength(3);
+  });
+
+  it("removes a key before it shortens a long error", async () => {
+    const key = `sk-or-v1-${"a1b2".repeat(12)}`;
+    const account = createDemoPool(NOW)[4];
+    if (!account) throw new Error("Missing demo account");
+    const res = await new OpenAICompatibleAdapter({
+      fetchImpl: async () => new Response(`${"x".repeat(388)} ${key}`, { status: 500 }),
+    }).complete(
+      { ...account, billingKind: "local_free", baseUrl: "http://127.0.0.1:1/v1" },
+      { model: "m", messages: [{ role: "user", content: "hi" }] },
+    );
+    expect(res.ok).toBe(false);
+    expect(JSON.stringify(res)).not.toContain("sk-or");
+  });
+
+  it("recognizes a key after an escaped newline or a color code", () => {
+    const key = `sk-proj-${"a1b2".repeat(6)}`;
+    expect(redactPotentialSecrets(JSON.stringify({ detail: `Incorrect key:\n${key}` }))).toBe(
+      '{"detail":"Incorrect key:\\n[REDACTED]"}',
+    );
+    expect(redactPotentialSecrets(`\x1b[31m${key}`)).toBe("\x1b[31m[REDACTED]");
+    expect(redactPotentialSecrets(`Bearer gsk_${"a1b2".repeat(8)}-tail`)).toBe("[REDACTED]");
+    for (const text of ["a risk-assessment-of-the-whole-plan", "[msk-cluster-prod-us-east-1](url)"])
+      expect(redactPotentialSecrets(text)).toBe(text);
+  });
+
+  it.each([
+    "a1b2c3d4-e5f6-7890-abcd-ef0123456789:9f8e7d6c5b4a39281706",
+    "sk-1234567890abcdefghij.9f8e7d6c5b4a39281706",
+  ])("removes the whole key when only part of it has a known format: %s", async (key) => {
+    const account = createDemoPool(NOW)[4];
+    if (!account) throw new Error("Missing demo account");
+    vi.stubEnv("HEADRACE_TEST_KEY", key);
+    const adapter = new OpenAICompatibleAdapter({
+      fetchImpl: async () => new Response(`Invalid header Bearer ${key}`, { status: 401 }),
+    });
+    const target: AccountRecord = {
+      ...account,
+      apiKeyEnvVar: "HEADRACE_TEST_KEY",
+      baseUrl: "http://127.0.0.1:1/v1",
+    };
+    const request = { model: "m", messages: [{ role: "user" as const, content: "hi" }] };
+    const results = JSON.stringify([
+      await adapter.complete(target, request),
+      await adapter.completeStream(target, request, { onDelta: () => {} }),
+    ]);
+    vi.unstubAllEnvs();
+    expect(results.match(/Invalid header/g)).toHaveLength(2);
+    expect(results).not.toContain("9f8e7d6c");
   });
 
   it("never falls through to MockProviderAdapter when an HTTP account is missing its API key", async () => {

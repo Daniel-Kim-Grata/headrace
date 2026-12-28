@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { redactPotentialSecrets } from "./hiveMemory.js";
 import type { HeadraceStore } from "./store.js";
 import { type QuotaTrajectoryTracker, mergeTrajectoryHistories } from "./trajectory.js";
 import type {
@@ -28,6 +29,10 @@ const MIN_COOLDOWN_MS = 1_000;
 const MAX_COOLDOWN_MS = 30 * 24 * 60 * 60 * 1000;
 const DEFAULT_BURST_COOLDOWN_MS = 15 * 60 * 1000;
 const DEFAULT_WEEKLY_COOLDOWN_MS = 60 * 60 * 1000;
+const MAX_SESSION_WAIT_MS = 6 * 60 * 60 * 1000;
+const MAX_DATED_WAIT_MS = 40 * 24 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const JUST_PASSED_MS = 5 * 60 * 1000;
 const CIRCUIT_OPEN_COOLDOWN_MS = 5 * 60 * 1000;
 const CIRCUIT_FAILURE_THRESHOLD = 4;
 const PROVIDER_OUTAGE_WINDOW_MS = 60_000;
@@ -53,9 +58,131 @@ function looksLikeWeeklyOrBillingLimit(
     text.includes("weekly") ||
     text.includes("monthly") ||
     text.includes("spend limit") ||
+    text.includes("shared budget") ||
     text.includes("insufficient_quota") ||
-    text.includes("credit balance")
+    text.includes("credit balance") ||
+    /\bout of (?:usage credits|extra usage)\b/.test(text)
   );
+}
+
+/** The prompt itself is too large: no other account will accept it either. */
+function looksLikeContextOverflow(text: string): boolean {
+  return (
+    text.includes("context_length_exceeded") ||
+    text.includes("maximum context length") ||
+    text.includes("prompt is too long") ||
+    text.includes("input is too long") ||
+    text.includes("context limit reached") ||
+    text.includes("ran out of room in the model's context window")
+  );
+}
+
+/** The provider refused this prompt's content, which says nothing about the account's login. */
+function looksLikeContentRefusal(text: string): boolean {
+  // "Your account has been flagged" is about the account after all.
+  if (/\b(?:account|organi[sz]ation|api key)\b/.test(text)) return false;
+  return /\b(?:moderation|guardrails?|flagged|content[ _]policy|content[ _]filter)\b/.test(text);
+}
+
+/**
+ * Reads the wait out of CLI limit messages, which carry no HTTP headers: a trailing
+ * `|<unix seconds>`, "try again in 3 days 4 hours", or "resets Jan 3, 9am (Europe/Paris)".
+ */
+export function parseLimitRetryAfterMs(message: string, nowMs: number): number | undefined {
+  const epoch = /\|(\d{10})\b/.exec(message);
+  if (epoch?.[1]) {
+    const delta = Number(epoch[1]) * 1000 - nowMs;
+    return delta > 0 ? delta : undefined;
+  }
+  const relative =
+    /\btry again in ((?:\d+\s*(?:days?|hours?|hrs?|minutes?|mins?)[\s,]*(?:and\s+)?)+)/i.exec(
+      message,
+    );
+  if (!relative?.[1]) return parseResetClockMs(message, nowMs);
+  let total = 0;
+  for (const [, amount, unit] of relative[1].matchAll(/(\d+)\s*(d|h|m)/gi)) {
+    const unitMs = { d: 86_400_000, h: 3_600_000, m: 60_000 }[(unit ?? "m").toLowerCase()] ?? 0;
+    total += Number(amount) * unitMs;
+  }
+  return total > 0 ? total : undefined;
+}
+
+const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+
+/** Epoch ms of a wall-clock time in a time zone. Out-of-range days and hours roll over. */
+function zonedTimeMs(
+  zone: string,
+  [year, month, day, hour, minute]: [number, number, number, number, number],
+): number {
+  const wallAsUtc = Date.UTC(year, month, day, hour, minute);
+  let ms = wallAsUtc;
+  // The second pass corrects a first guess that fell on the other side of a clock change.
+  for (let i = 0; i < 2; i += 1) ms = wallAsUtc - (wallClockAsUtcMs(zone, ms) - ms);
+  return ms;
+}
+
+function wallClockAsUtcMs(zone: string, ms: number): number {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: zone,
+    hourCycle: "h23",
+    year: "numeric",
+    month: "numeric",
+    day: "numeric",
+    hour: "numeric",
+    minute: "numeric",
+  }).formatToParts(ms);
+  const get = (type: string) => Number(parts.find((p) => p.type === type)?.value);
+  return Date.UTC(get("year"), get("month") - 1, get("day"), get("hour"), get("minute"));
+}
+
+/**
+ * Reads "resets 3:45pm", "resets Jan 3, 9am" or "try again at Jan 3rd, 2027 9:00 AM". Without a
+ * zone in brackets the time is this machine's, where the CLI runs. Undefined when the result is
+ * not plausible.
+ */
+function parseResetClockMs(message: string, nowMs: number): number | undefined {
+  // "Try again later. Your limit resets Jan 3" names its time in the second part.
+  const text = message.replace(/\btry again later\b/gi, "");
+  const match =
+    /\b(resets|try again) (?:at |on )?(?:([a-z]{3})[a-z]* (\d{1,2})(?:st|nd|rd|th)?\b(?:,? (\d{4})\b)?(?:,? at|,)? ?)?(?:(\d{1,2})(?::(\d{2}))? ?([ap])m\b)?(?: ?\(([\w/+-]+)\))?/i.exec(
+      text,
+    );
+  if (!match) return undefined;
+  const [, verb, monthName, dayText, yearText, hourText, minuteText, half, zoneText] = match;
+  if (!monthName && !hourText) return undefined;
+  try {
+    const zone = zoneText ?? new Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const now = new Date(wallClockAsUtcMs(zone, nowMs));
+    const thisYear = now.getUTCFullYear();
+    const hour = hourText ? (Number(hourText) % 12) + (half?.toLowerCase() === "p" ? 12 : 0) : 24;
+    const waitUntil = (year: number, month: number, day: number) =>
+      zonedTimeMs(zone, [year, month, day, hour, Number(minuteText ?? 0)]) - nowMs;
+
+    if (monthName) {
+      const month = MONTHS.indexOf(monthName.toLowerCase());
+      if (month < 0) return undefined;
+      const year = yearText ? Number(yearText) : thisYear;
+      let wait = waitUntil(year, month, Number(dayText));
+      if (wait <= 0 && !yearText) wait = waitUntil(year + 1, month, Number(dayText));
+      // A date far ahead is one that has just passed.
+      return wait > 0 && wait <= MAX_DATED_WAIT_MS ? wait : undefined;
+    }
+
+    const today = waitUntil(thisYear, now.getUTCMonth(), now.getUTCDate());
+    // Codex prints a bare time only for today.
+    if (verb?.toLowerCase() === "try again") return today > 0 ? today : undefined;
+    const wait = today > 0 ? today : waitUntil(thisYear, now.getUTCMonth(), now.getUTCDate() + 1);
+    // The clock shows whole minutes, so a reset that is due now can look a day away.
+    const longest = isLongLimit(message) ? DAY_MS - JUST_PASSED_MS : MAX_SESSION_WAIT_MS;
+    return wait <= longest ? wait : undefined;
+  } catch {
+    return undefined; // Not a time zone.
+  }
+}
+
+/** A session limit lasts five hours. A longer wait for one means a wrong zone or a stale time. */
+function isLongLimit(message: string): boolean {
+  return /\b(?:day|daily|week|weekly|month|monthly)\b/i.test(message);
 }
 
 /**
@@ -93,6 +220,8 @@ export function classifyProviderError(signal: AuthErrorSignal): ErrorClass {
   if (status === 403) {
     if (looksLikeModelUnsupported(text)) return "model_unsupported";
     if (looksLikeWeeklyOrBillingLimit(text, signal.windowKind)) return "rate_limit_weekly";
+    // One blocked prompt must not sign an API account out until someone resets it by hand.
+    if (looksLikeContentRefusal(text)) return "invalid_request";
     return "auth_expired";
   }
 
@@ -119,16 +248,35 @@ export function classifyProviderError(signal: AuthErrorSignal): ErrorClass {
     text.includes("login required") ||
     text.includes("signed out") ||
     text.includes("please run /login") ||
+    text.includes("login expired") ||
+    text.includes("invalid api key") ||
+    text.includes("invalid authentication credentials") ||
+    text.includes("oauth token revoked") ||
     text.includes("run `codex login`") ||
     text.includes("please set an auth method")
   ) {
     return "auth_expired";
   }
 
+  // Checked before limits: "context limit reached" is about the prompt, not the plan.
+  if (looksLikeContextOverflow(text)) {
+    return "invalid_request";
+  }
+
+  // Claude Code says this when the service is busy. It is not about the account's plan.
+  if (text.includes("not your usage limit")) {
+    return "provider_outage";
+  }
+
   if (
     text.includes("rate_limit") ||
     text.includes("rate limit") ||
     text.includes("usage limit") ||
+    text.includes("spend limit") ||
+    /\bhit your (?:[\w'-]+ ){0,4}(?:limit|budget)\b/.test(text) ||
+    /\b(?:\d+-hour|session|daily|weekly|monthly|opus|sonnet) limit reached\b/.test(text) ||
+    /\bout of (?:usage credits|extra usage)\b/.test(text) ||
+    text.includes("credit balance") ||
     text.includes("quota exceeded") ||
     text.includes("insufficient_quota") ||
     text.includes("too many requests")
@@ -142,11 +290,7 @@ export function classifyProviderError(signal: AuthErrorSignal): ErrorClass {
     return "model_unsupported";
   }
 
-  if (
-    text.includes("context_length_exceeded") ||
-    text.includes("invalid_request") ||
-    text.includes("maximum context length")
-  ) {
+  if (text.includes("invalid_request")) {
     return "invalid_request";
   }
 
@@ -715,7 +859,13 @@ export class AuthBroker {
     this.markAccountMutated(account.id, nowMs);
   }
 
-  recordError(account: AccountRecord, signal: AuthErrorSignal, nowMs = Date.now()): FailoverAction {
+  recordError(
+    account: AccountRecord,
+    rawSignal: AuthErrorSignal,
+    nowMs = Date.now(),
+  ): FailoverAction {
+    // The message is saved to disk and shown in the dashboard, and a CLI can print anything.
+    const signal = { ...rawSignal, message: redactPotentialSecrets(rawSignal.message ?? "") };
     if (signal.aborted) {
       return {
         errorClass: "network_transient",
@@ -820,7 +970,7 @@ export class AuthBroker {
         nowMs,
         fallbackMs,
         signal.resetsAt,
-        signal.retryAfterMs,
+        signal.retryAfterMs ?? parseLimitRetryAfterMs(signal.message, nowMs),
       );
       const computedMs = Date.parse(computedCooldownIso);
       const prevCooldown = existingCooldownMs(account);
@@ -863,7 +1013,9 @@ export class AuthBroker {
         nextAccountState: account.health,
         action: "refresh_then_failover",
         consumesTaskAttempt: false,
-        operatorAlert: `Re-authenticate ${account.label} (${account.id}) via 'headrace auth login ${account.id}'.`,
+        operatorAlert: account.baseUrl
+          ? `Replace the API key for ${account.label} (${account.id}), then run 'headrace auth reset ${account.id}'.`
+          : `Re-authenticate ${account.label} (${account.id}) via 'headrace auth login ${account.id}'.`,
         summary: `${account.label} returned auth error; run single-flight refresh or fail over and alert operator.`,
       };
     }
@@ -1278,6 +1430,43 @@ export class AuthBroker {
     }
     const saved = store.loadAuthState();
     return this.hydrateStateWithPrior(accounts, saved, trajectoryTracker, nowMs, priorStateIds);
+  }
+
+  /**
+   * Picks up `auth login`, `auth reset` and `pool add` done by another process, so a running
+   * gateway puts a repaired account back into rotation without a restart. Only accounts whose
+   * reset watermark moved on disk are touched. Returns their ids.
+   */
+  adoptExternalResets(
+    store: HeadraceStore,
+    accounts: AccountRecord[],
+    trajectoryTracker?: QuotaTrajectoryTracker,
+    nowMs = Date.now(),
+  ): string[] {
+    const saved = store.loadAuthState();
+    const resets = saved?.resetAtMs;
+    if (!saved || !resets) return [];
+    const changed = accounts.filter((a) => {
+      const resetAt = Object.hasOwn(resets, a.id) ? (resets[a.id] ?? 0) : 0;
+      if (resetAt <= (this.observedResetAtMs.get(a.id) ?? 0) || a.health === "disabled") {
+        return false;
+      }
+      // A limit or failure seen after the reset still stands.
+      if ((this.accountStateUpdatedAtMs.get(a.id) ?? 0) <= resetAt) return true;
+      this.observedResetAtMs.set(a.id, resetAt);
+      return false;
+    });
+    if (changed.length === 0) return [];
+    const ids = new Set(changed.map((a) => a.id));
+    for (const id of ids) this.hydratedAtMs.set(id, nowMs);
+    this.hydrateStateWithPrior(
+      changed,
+      { ...saved, providerOutages: {}, trajectories: undefined },
+      trajectoryTracker,
+      nowMs,
+      ids,
+    );
+    return [...ids];
   }
 
   /**

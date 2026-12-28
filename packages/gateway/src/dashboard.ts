@@ -246,6 +246,13 @@ export function renderDashboardHtml(): string {
 
   <main>
     <div class="banner" id="auth-banner"></div>
+    <div class="banner" id="token-form">
+      <label for="token-input">This gateway needs its token. Paste the contents of its token file.</label>
+      <div class="controls" style="margin:10px 0 0;">
+        <input id="token-input" type="password" autocomplete="off" spellcheck="false" />
+        <button id="token-save-btn">Unlock</button>
+      </div>
+    </div>
 
     <section class="card">
       <div class="dag-head" style="margin-bottom:12px;">
@@ -402,9 +409,34 @@ export function renderDashboardHtml(): string {
       return "Request failed (HTTP " + status + ")";
     }
 
+    // Kept for this tab only, and sent only to this gateway's own origin.
+    const TOKEN_KEY = "headrace-gateway-token";
+    let gatewayToken = "";
+    try {
+      gatewayToken = sessionStorage.getItem(TOKEN_KEY) || "";
+    } catch {}
+
+    function authedFetch(path, init) {
+      const headers = new Headers((init && init.headers) || {});
+      if (gatewayToken) headers.set("authorization", "Bearer " + gatewayToken);
+      return fetch(path, Object.assign({}, init, { headers }));
+    }
+
+    function setGatewayToken(token) {
+      gatewayToken = token;
+      try {
+        if (token) sessionStorage.setItem(TOKEN_KEY, token);
+        else sessionStorage.removeItem(TOKEN_KEY);
+      } catch {}
+    }
+
+    function showTokenForm(visible) {
+      document.getElementById("token-form").style.display = visible ? "block" : "none";
+    }
+
     async function fetchJsonSafe(url, init) {
       try {
-        const res = await fetch(url, init);
+        const res = await authedFetch(url, init);
         const data = await res.json().catch(() => null);
         if (!res.ok) {
           return { ok: false, status: res.status, data, error: extractApiError(data, res.status) };
@@ -435,7 +467,13 @@ export function renderDashboardHtml(): string {
       if (poolRes.status === 401) {
         const exportLink = document.getElementById("export-csv-link");
         if (exportLink) exportLink.style.display = "none";
-        showAuthBanner("Gateway authentication is enabled. Send requests with Authorization: Bearer <token> or use 'headrace' CLI.");
+        if (gatewayToken) {
+          setGatewayToken("");
+          showAuthBanner("That token was not accepted.");
+        } else {
+          hideAuthBanner();
+        }
+        showTokenForm(true);
         return false;
       }
       if (!poolRes.ok) {
@@ -445,7 +483,11 @@ export function renderDashboardHtml(): string {
       const exportLink = document.getElementById("export-csv-link");
       if (exportLink) exportLink.style.display = "";
       hideAuthBanner();
+      showTokenForm(false);
       const data = poolRes.data;
+      if (data.accounts.length === 0) {
+        showAuthBanner("No accounts are connected. Add one with 'headrace pool add'. Then reload this page.");
+      }
       const savings = savingsRes.ok ? savingsRes.data : null;
       const reservations = reservationsRes.ok ? reservationsRes.data : null;
       const ledgerAudit = auditRes.ok ? auditRes.data : null;
@@ -1007,7 +1049,7 @@ export function renderDashboardHtml(): string {
     async function downloadSavingsCsv(ev) {
       ev.preventDefault();
       try {
-        const res = await fetch("/api/savings/export?format=csv", {
+        const res = await authedFetch("/api/savings/export?format=csv", {
           headers: { accept: "text/csv, application/json" },
         });
         if (!res.ok) {
@@ -1043,13 +1085,33 @@ export function renderDashboardHtml(): string {
     document.getElementById("hive-post-btn").addEventListener("click", () => { void postHiveRecord(); });
     document.getElementById("hive-consolidate-btn").addEventListener("click", () => { void runHiveConsolidate(); });
     document.getElementById("hive-handoff-btn").addEventListener("click", () => { void runHiveHandoff(); });
-    loadPool()
-      .then((ok) => {
-        if (ok) return Promise.all([runRoute(), runCompose(), runHiveQuery()]);
-      })
-      .catch((err) => {
-        showAuthBanner("Dashboard initialization failed: " + (err && err.message ? err.message : String(err)));
-      });
+    function loadDashboard() {
+      return loadPool()
+        .then((ok) => {
+          if (ok) return Promise.all([runRoute(), runCompose(), runHiveQuery()]);
+        })
+        .catch((err) => {
+          showAuthBanner("Dashboard initialization failed: " + (err && err.message ? err.message : String(err)));
+        });
+    }
+
+    function submitToken() {
+      const input = document.getElementById("token-input");
+      const token = input.value.trim();
+      input.value = "";
+      if (!/^[\\x21-\\x7e]+$/.test(token)) {
+        showAuthBanner("Paste the token as one line, without spaces.");
+        return;
+      }
+      setGatewayToken(token);
+      void loadDashboard();
+    }
+
+    document.getElementById("token-save-btn").addEventListener("click", submitToken);
+    document.getElementById("token-input").addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") submitToken();
+    });
+    void loadDashboard();
   </script>
 </body>
 </html>`;

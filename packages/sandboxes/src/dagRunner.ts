@@ -23,7 +23,6 @@ import {
   QuotaReservationBook,
   QuotaTrajectoryTracker,
   RequestPacer,
-  UNAVAILABLE_HEALTH_STATES,
   VaultLockTimeoutError,
   assertSafeWorkspaceId,
   buildHandoffCapsule,
@@ -32,7 +31,7 @@ import {
   computeBurstHeadroomScore,
   computeTopologicalDepths,
   consolidateHiveMemory,
-  effectiveHealthState,
+  isAccountUnavailable,
   isIsolatedFromAdversarialReview,
   lookupModelSpec,
   mergeQuotaSnapshot,
@@ -513,7 +512,7 @@ export async function executeComposedPlan(
           account.unsupportedModels?.includes(selected.modelId) === true ||
           policyViolated ||
           quotaExhausted ||
-          UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, tickNow)) ||
+          isAccountUnavailable(account, options.accounts, tickNow) ||
           account.activeTasks >= account.maxConcurrency;
 
         if (needsFreshPlan) {
@@ -759,7 +758,7 @@ export async function executeComposedPlan(
 
           if (!abortedDuringPacing && !cancelledByWaveAbort && !pacingFailed && !waveAborted) {
             const wakeNow = nowFn();
-            if (UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, wakeNow))) {
+            if (isAccountUnavailable(account, options.accounts, wakeNow)) {
               skippedAfterWake = true;
               excludedAccountIds.push(account.id);
               lastError = `Account '${account.id}' became unavailable while waiting for pacing slot.`;
@@ -1228,7 +1227,7 @@ export async function executeComposedPlan(
                 ? quotaReservations.reserveForTaskWeight(acc.id, "light", 300_000, startMs)
                 : null;
             await pacer.waitForSlot(acc, sig);
-            if (UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(acc, nowFn()))) {
+            if (isAccountUnavailable(acc, options.accounts, nowFn())) {
               return { ok: false, error: `Account '${accountId}' became unavailable.` };
             }
             const res = await options.adapters.complete(acc, { model: modelId, messages }, sig);
