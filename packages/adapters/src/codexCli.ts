@@ -1,6 +1,11 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { type AccountRecord, HEADRACE_VERSION, type QuotaSnapshot } from "@headrace/core";
+import {
+  type AccountRecord,
+  HEADRACE_VERSION,
+  type QuotaSnapshot,
+  redactPotentialSecrets,
+} from "@headrace/core";
 import {
   assertSafeModelId,
   buildScrubbedCliEnv,
@@ -101,7 +106,7 @@ export function parseCodexExecOutput(stdout: string): {
           ? event.message
           : event.error && typeof (event.error as { message?: unknown }).message === "string"
             ? (event.error as { message: string }).message
-            : JSON.stringify(event).slice(0, 300);
+            : redactPotentialSecrets(JSON.stringify(event)).slice(0, 300);
       errorText = msg;
     }
 
@@ -296,7 +301,7 @@ export class CodexCliAdapter implements ProviderAdapter {
             accountId: account.id,
             provider: account.provider,
             modelId: safeModel,
-            message: errMsg.slice(0, 400),
+            message: redactPotentialSecrets(errMsg).slice(0, 400),
           },
         };
       }

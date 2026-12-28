@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { type AccountRecord, loadVaultSecret } from "@headrace/core";
+import { type AccountRecord, loadVaultSecret, redactPotentialSecrets } from "@headrace/core";
 import { parseHttpRateLimitHeaders } from "./parsers.js";
 import type {
   AdapterExecutionResult,
@@ -364,8 +364,9 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
   }
 
   private scrubSecret(message: string, apiKey?: string): string {
-    if (!apiKey) return message;
-    return message.split(apiKey).join("[REDACTED]");
+    // Before any shortening, since half a key no longer looks like one.
+    const text = redactPotentialSecrets(message);
+    return apiKey ? text.split(apiKey).join("[REDACTED]") : text;
   }
 
   supports(account: AccountRecord): boolean {

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { AccountRecord } from "@headrace/core";
+import { type AccountRecord, redactPotentialSecrets } from "@headrace/core";
 import {
   assertSafeModelId,
   buildScrubbedCliEnv,
@@ -553,7 +553,7 @@ export class GeminiCliAdapter implements ProviderAdapter {
               accountId: account.id,
               provider: account.provider,
               modelId: safeModel,
-              message: stderrErr.slice(0, 400),
+              message: redactPotentialSecrets(stderrErr).slice(0, 400),
             },
           };
         }
@@ -586,7 +586,7 @@ export class GeminiCliAdapter implements ProviderAdapter {
             accountId: account.id,
             provider: account.provider,
             modelId: safeModel,
-            message: errMsg.slice(0, 400),
+            message: redactPotentialSecrets(errMsg).slice(0, 400),
           },
         };
       }
@@ -600,7 +600,7 @@ export class GeminiCliAdapter implements ProviderAdapter {
             accountId: account.id,
             provider: account.provider,
             modelId: safeModel,
-            message: parsed.errorText.slice(0, 400),
+            message: redactPotentialSecrets(parsed.errorText).slice(0, 400),
           },
         };
       }
@@ -613,7 +613,7 @@ export class GeminiCliAdapter implements ProviderAdapter {
               accountId: account.id,
               provider: account.provider,
               modelId: safeModel,
-              message: stderrErr.slice(0, 400),
+              message: redactPotentialSecrets(stderrErr).slice(0, 400),
             },
           };
         }
@@ -645,7 +645,7 @@ export class GeminiCliAdapter implements ProviderAdapter {
               accountId: account.id,
               provider: account.provider,
               modelId: safeModel,
-              message: stderrErr.slice(0, 400),
+              message: redactPotentialSecrets(stderrErr).slice(0, 400),
             },
           };
         }

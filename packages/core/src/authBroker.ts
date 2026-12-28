@@ -30,6 +30,9 @@ const MAX_COOLDOWN_MS = 30 * 24 * 60 * 60 * 1000;
 const DEFAULT_BURST_COOLDOWN_MS = 15 * 60 * 1000;
 const DEFAULT_WEEKLY_COOLDOWN_MS = 60 * 60 * 1000;
 const MAX_SESSION_WAIT_MS = 6 * 60 * 60 * 1000;
+const MAX_DATED_WAIT_MS = 40 * 24 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const JUST_PASSED_MS = 5 * 60 * 1000;
 const CIRCUIT_OPEN_COOLDOWN_MS = 5 * 60 * 1000;
 const CIRCUIT_FAILURE_THRESHOLD = 4;
 const PROVIDER_OUTAGE_WINDOW_MS = 60_000;
@@ -58,7 +61,7 @@ function looksLikeWeeklyOrBillingLimit(
     text.includes("shared budget") ||
     text.includes("insufficient_quota") ||
     text.includes("credit balance") ||
-    text.includes("out of usage credits")
+    /\bout of (?:usage credits|extra usage)\b/.test(text)
   );
 }
 
@@ -133,39 +136,51 @@ function wallClockAsUtcMs(zone: string, ms: number): number {
 }
 
 /**
- * Reads "resets 3:45pm", "resets Jan 3, 9am" or "resets Jan 3". Without a zone in brackets the
- * time is this machine's, where the CLI runs. Undefined when the result is not plausible.
+ * Reads "resets 3:45pm", "resets Jan 3, 9am" or "try again at Jan 3rd, 2027 9:00 AM". Without a
+ * zone in brackets the time is this machine's, where the CLI runs. Undefined when the result is
+ * not plausible.
  */
 function parseResetClockMs(message: string, nowMs: number): number | undefined {
   const match =
-    /\bresets (?:at |on )?(?:([a-z]{3})[a-z]* (\d{1,2})\b(?:,? at|,)? ?)?(?:(\d{1,2})(?::(\d{2}))? ?([ap])m\b)?(?: ?\(([\w/+-]+)\))?/i.exec(
+    /\b(resets|try again) (?:at |on )?(?:([a-z]{3})[a-z]* (\d{1,2})(?:st|nd|rd|th)?\b(?:,? (\d{4})\b)?(?:,? at|,)? ?)?(?:(\d{1,2})(?::(\d{2}))? ?([ap])m\b)?(?: ?\(([\w/+-]+)\))?/i.exec(
       message,
     );
   if (!match) return undefined;
-  const [, monthName, dayText, hourText, minuteText, half, zoneText] = match;
+  const [, verb, monthName, dayText, yearText, hourText, minuteText, half, zoneText] = match;
   if (!monthName && !hourText) return undefined;
   try {
     const zone = zoneText ?? new Intl.DateTimeFormat().resolvedOptions().timeZone;
     const now = new Date(wallClockAsUtcMs(zone, nowMs));
+    const thisYear = now.getUTCFullYear();
     const hour = hourText ? (Number(hourText) % 12) + (half?.toLowerCase() === "p" ? 12 : 0) : 24;
-    const at = (year: number, month: number, day: number) =>
+    const waitUntil = (year: number, month: number, day: number) =>
       zonedTimeMs(zone, [year, month, day, hour, Number(minuteText ?? 0)]) - nowMs;
 
     if (monthName) {
       const month = MONTHS.indexOf(monthName.toLowerCase());
       if (month < 0) return undefined;
-      const thisYear = at(now.getUTCFullYear(), month, Number(dayText));
-      const wait = thisYear > 0 ? thisYear : at(now.getUTCFullYear() + 1, month, Number(dayText));
-      return wait <= MAX_COOLDOWN_MS ? wait : undefined;
+      const year = yearText ? Number(yearText) : thisYear;
+      let wait = waitUntil(year, month, Number(dayText));
+      if (wait <= 0 && !yearText) wait = waitUntil(year + 1, month, Number(dayText));
+      // A date far ahead is one that has just passed.
+      return wait > 0 && wait <= MAX_DATED_WAIT_MS ? wait : undefined;
     }
-    const today = at(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
-    const wait =
-      today > 0 ? today : at(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
-    // A session lasts five hours. A longer wait means the zone is wrong or the time has passed.
-    return /week|month/i.test(message) || wait <= MAX_SESSION_WAIT_MS ? wait : undefined;
+
+    const today = waitUntil(thisYear, now.getUTCMonth(), now.getUTCDate());
+    // Codex prints a bare time only for today.
+    if (verb?.toLowerCase() === "try again") return today > 0 ? today : undefined;
+    const wait = today > 0 ? today : waitUntil(thisYear, now.getUTCMonth(), now.getUTCDate() + 1);
+    // The clock shows whole minutes, so a reset that is due now can look a day away.
+    const longest = isLongLimit(message) ? DAY_MS - JUST_PASSED_MS : MAX_SESSION_WAIT_MS;
+    return wait <= longest ? wait : undefined;
   } catch {
     return undefined; // Not a time zone.
   }
+}
+
+/** A session limit lasts five hours. A longer wait for one means a wrong zone or a stale time. */
+function isLongLimit(message: string): boolean {
+  return /\b(?:day|daily|week|weekly|month|monthly)\b/i.test(message);
 }
 
 /**
@@ -257,8 +272,8 @@ export function classifyProviderError(signal: AuthErrorSignal): ErrorClass {
     text.includes("usage limit") ||
     text.includes("spend limit") ||
     /\bhit your (?:[\w'-]+ ){0,4}(?:limit|budget)\b/.test(text) ||
-    /\b(?:\d+-hour|session|daily|weekly|monthly) limit reached\b/.test(text) ||
-    text.includes("out of usage credits") ||
+    /\b(?:\d+-hour|session|daily|weekly|monthly|opus|sonnet) limit reached\b/.test(text) ||
+    /\bout of (?:usage credits|extra usage)\b/.test(text) ||
     text.includes("credit balance") ||
     text.includes("quota exceeded") ||
     text.includes("insufficient_quota") ||

@@ -182,6 +182,8 @@ export function buildScrubbedCliEnv(extra: Record<string, string>): NodeJS.Proce
     HOME: process.env.HOME ?? os.homedir(),
   };
   if (process.env.USER) env.USER = process.env.USER;
+  // CLIs print reset times in this zone, and Headrace reads them in its own.
+  if (process.env.TZ) env.TZ = process.env.TZ;
   if (process.env.SHELL) env.SHELL = process.env.SHELL;
   for (const [k, v] of Object.entries(extra)) {
     env[k] = v;
