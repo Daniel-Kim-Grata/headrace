@@ -2,6 +2,12 @@
 
 All notable changes to Headrace are documented in this file.
 
+## Unreleased
+
+- Images work through the gateway. `/v1/chat/completions` and `/v1/messages` pass images in messages and tool results to API-key and local accounts, on a model that can read them. Before, one screenshot made every later request in that conversation fail with `400`.
+- Open models with a name such as `qwen2.5vl` or `llava` count as able to read images. Set the `vision` capability in `models.json` for others.
+- A server that refuses an image no longer counts as an outage or takes the model out of rotation.
+
 ## [0.8.0] - 2026-12-28
 
 - Coding agents can use their tools through the gateway. `/v1/chat/completions` and `/v1/messages` now carry tool definitions, tool calls and tool results, streaming included, to API-key and local accounts. Before, tools were dropped without an error.

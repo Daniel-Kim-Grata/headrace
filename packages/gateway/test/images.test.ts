@@ -1,0 +1,216 @@
+import fs from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { type AccountRecord, createDemoPool } from "@headrace/core";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { type RunningGateway, startGateway } from "../src/index.js";
+
+type Json = Record<string, unknown>;
+
+const PNG = "data:image/png;base64,iVBORw0KGgo=";
+const PNG_PART = { type: "image_url", image_url: { url: PNG } };
+const PNG_BLOCK = {
+  type: "image",
+  source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgo=" },
+};
+
+describe("images through the gateway", () => {
+  let home: string;
+  let upstream: http.Server;
+  let gw: RunningGateway | undefined;
+  let requests: { model: string; messages: Json[] }[];
+  let refusal: { status: number; message: string } | undefined;
+
+  beforeEach(async () => {
+    requests = [];
+    refusal = undefined;
+    home = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-images-"));
+    upstream = http.createServer(async (req, res) => {
+      let body = "";
+      for await (const part of req) body += part;
+      requests.push(JSON.parse(body));
+      res.writeHead(refusal?.status ?? 200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify(
+          refusal
+            ? { error: { message: refusal.message } }
+            : { choices: [{ message: { content: "ok" }, finish_reason: "stop" }] },
+        ),
+      );
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  });
+
+  afterEach(async () => {
+    await gw?.close();
+    gw = undefined;
+    upstream.closeAllConnections();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  function account(id: string, models: string[], extra: Partial<AccountRecord> = {}) {
+    const base = createDemoPool().find((a) => a.id === "enterprise-zdr-1");
+    if (!base) throw new Error("missing demo account");
+    return {
+      ...base,
+      id,
+      label: id,
+      billingKind: "local_free" as const,
+      models,
+      minPacingMs: 0,
+      baseUrl: `http://127.0.0.1:${(upstream.address() as AddressInfo).port}/v1`,
+      ...extra,
+    };
+  }
+
+  async function ask(accounts: AccountRecord[], route: string, messages: Json[]) {
+    gw ??= await startGateway({ port: 0, headraceHome: home, accounts });
+    const res = await fetch(`${gw.url}${route}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ max_tokens: 64, messages }),
+    });
+    const body = (await res.json()) as { error?: { message: string } };
+    return { status: res.status, account: res.headers.get("x-headrace-account"), body };
+  }
+
+  it("sends an image to a model that can read it, in its place in the message", async () => {
+    const pool = [account("text", ["qwen3-coder-local"]), account("sees", ["qwen2.5vl:7b"])];
+    const detailed = {
+      type: "image_url",
+      image_url: { url: "https://x.test/a.png", detail: "low" },
+    };
+    const content = [
+      { type: "text", text: "Before" },
+      PNG_PART,
+      detailed,
+      { type: "text", text: "After" },
+    ];
+    const res = await ask(pool, "/v1/chat/completions", [{ role: "user", content }]);
+    expect(res).toMatchObject({ status: 200, account: "sees" });
+    expect(requests[0]?.messages).toEqual([{ role: "user", content }]);
+  });
+
+  it("moves images out of Anthropic tool results, after all results of the turn", async () => {
+    const res = await ask([account("sees", ["gpt-5.4"])], "/v1/messages", [
+      {
+        role: "assistant",
+        content: [
+          { type: "tool_use", id: "t1", name: "read", input: {} },
+          { type: "tool_use", id: "t2", name: "read", input: {} },
+        ],
+      },
+      {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: "t1", content: [PNG_BLOCK] },
+          { type: "tool_result", tool_use_id: "t2", content: "text" },
+          { type: "text", text: "What is it?" },
+        ],
+      },
+      { role: "assistant", content: "A cat." },
+      { role: "user", content: [PNG_BLOCK] },
+    ]);
+    expect(res.status).toBe(200);
+    expect(requests[0]?.messages.slice(1)).toEqual([
+      {
+        role: "tool",
+        tool_call_id: "t1",
+        content: "[The image is in the next user message.]",
+      },
+      { role: "tool", tool_call_id: "t2", content: "text" },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Image from tool result t1:" },
+          PNG_PART,
+          { type: "text", text: "What is it?" },
+        ],
+      },
+      { role: "assistant", content: "A cat." },
+      { role: "user", content: [PNG_PART] },
+    ]);
+  });
+
+  it("adds a user message when nothing follows an OpenAI tool result with an image", async () => {
+    const call = { id: "c1", type: "function", function: { name: "shot", arguments: "{}" } };
+    await ask([account("sees", ["gpt-5.4"])], "/v1/chat/completions", [
+      { role: "assistant", content: null, tool_calls: [call] },
+      { role: "tool", tool_call_id: "c1", content: [{ type: "text", text: "Done" }, PNG_PART] },
+    ]);
+    expect(requests[0]?.messages.slice(1)).toEqual([
+      {
+        role: "tool",
+        tool_call_id: "c1",
+        content: "Done\n[The image is in the next user message.]",
+      },
+      { role: "user", content: [{ type: "text", text: "Image from tool result c1:" }, PNG_PART] },
+    ]);
+  });
+
+  it("explains why no account can take the image, and obeys models.json", async () => {
+    const pool = [
+      account("text", ["my-model"]),
+      account("login", ["gpt-5.4"], { adapterKind: "codex_cli" }),
+    ];
+    const messages = [{ role: "user", content: [PNG_PART] }];
+    const refused = await ask(pool, "/v1/chat/completions", messages);
+    expect(refused.status).toBe(400);
+    expect(refused.body.error?.message).toContain("models.json");
+    expect(requests).toHaveLength(0);
+
+    const spec = {
+      id: "my-model",
+      displayName: "My model",
+      provider: "local",
+      family: "open_weights",
+      contextWindow: 128000,
+      capabilities: ["tool_use", "structured_output", "vision"],
+      paygBlendedCostPer1M: 0,
+    };
+    fs.writeFileSync(
+      path.join(home, "models.json"),
+      JSON.stringify({ models: { "my-model": spec } }),
+    );
+    expect(await ask(pool, "/v1/chat/completions", messages)).toMatchObject({
+      status: 200,
+      account: "text",
+    });
+  });
+
+  it.each([
+    [500, "image input is not supported - hint: if this is unexpected, provide the mmproj"],
+    [404, "No endpoints found that support image input for this model"],
+  ])("keeps the account in rotation when it answers an image with %i", async (status, message) => {
+    const pool = [account("sees", ["llava:7b"])];
+    refusal = { status, message };
+    const res = await ask(pool, "/v1/chat/completions", [{ role: "user", content: [PNG_PART] }]);
+    expect(res).toMatchObject({ status: 400, body: { error: { message } } });
+    refusal = undefined;
+    const text = await ask(pool, "/v1/chat/completions", [{ role: "user", content: "hi" }]);
+    expect(text.status).toBe(200);
+  });
+
+  it.each([
+    [
+      "/v1/chat/completions",
+      "user",
+      { type: "image_url", image_url: { url: "file:///etc/hosts" } },
+    ],
+    [
+      "/v1/chat/completions",
+      "user",
+      { type: "image_url", image_url: { url: "http://10.0.0.1/a" } },
+    ],
+    ["/v1/chat/completions", "system", PNG_PART],
+    ["/v1/messages", "user", { type: "image", source: { type: "file", file_id: "f1" } }],
+    ["/v1/messages", "assistant", PNG_BLOCK],
+  ])("refuses what it cannot pass on: %s %s %j", async (route, role, part) => {
+    const res = await ask([account("sees", ["gpt-5.4"])], route, [{ role, content: [part] }]);
+    expect(res.status).toBe(400);
+    expect(requests).toHaveLength(0);
+  });
+});

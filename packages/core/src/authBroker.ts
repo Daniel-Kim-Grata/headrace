@@ -47,6 +47,11 @@ function looksLikeModelUnsupported(text: string): boolean {
   );
 }
 
+/** llama.cpp answers 500 and OpenRouter 404 when the model cannot read an image. */
+function looksLikeImageRefusal(text: string): boolean {
+  return text.includes("image input is not supported") || text.includes("support image input");
+}
+
 function looksLikeWeeklyOrBillingLimit(
   text: string,
   windowKind: AuthErrorSignal["windowKind"],
@@ -223,6 +228,11 @@ export function classifyProviderError(signal: AuthErrorSignal): ErrorClass {
     // One blocked prompt must not sign an API account out until someone resets it by hand.
     if (looksLikeContentRefusal(text)) return "invalid_request";
     return "auth_expired";
+  }
+
+  // The account and its text answers are fine, so neither goes out of rotation.
+  if ((status === 404 || status === 500) && looksLikeImageRefusal(text)) {
+    return "invalid_request";
   }
 
   if (status === 404 && (looksLikeModelUnsupported(text) || text.includes("model"))) {

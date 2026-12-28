@@ -134,7 +134,27 @@ npm run headrace -- serve --port 7842
 - Query, coordinate, or stream live zero-token updates via **`/v1/hive/blackboard`**, **`/v1/hive/memory/query`**, **`/v1/hive/leases/*`**, **`/v1/hive/signals`**, **`/v1/hive/events` (SSE)**, **`/api/auth/health`**, **`/api/routing/trajectories`**, **`/api/routing/reservations`**, **`/api/host/headroom`**, and **`/api/savings/{audit,series,export}`**.
 - Or run the self-contained local walkthrough (`bash examples/hive-demo.sh`) inside an ephemeral `$HEADRACE_HOME`.
 
-**Tools work through accounts that use an API key or a local server** (`--adapter openai_compat`), so a coding agent can run on the gateway. Codex, Claude and Gemini logins only exchange text here, so requests with `tools` or `response_format` skip them. If no connected account can carry the tools, the gateway answers `400` and says why. Images are not supported yet. To run Claude Code through it:
+**Tools work through accounts that use an API key or a local server** (`--adapter openai_compat`), so a coding agent can run on the gateway. Codex, Claude and Gemini logins only exchange text here, so requests with `tools` or `response_format` skip them. If no connected account can carry the tools, the gateway answers `400` and says why.
+
+**Images** in a message or a tool result go to the same accounts, on a model that can read them. That covers current GPT, Claude and Gemini models, and open models with a name such as `qwen2.5vl` or `llava`. If no connected model fits, the gateway answers `400`. For a model it doesn't recognize, add an entry to `$HEADRACE_HOME/models.json` (by default `~/.headrace/models.json`):
+
+```json
+{
+  "models": {
+    "my-model": {
+      "id": "my-model",
+      "displayName": "My model",
+      "provider": "local",
+      "family": "open_weights",
+      "contextWindow": 128000,
+      "capabilities": ["tool_use", "structured_output", "vision"],
+      "paygBlendedCostPer1M": 0
+    }
+  }
+}
+```
+
+To run Claude Code through the gateway:
 
 ```bash
 ANTHROPIC_BASE_URL=http://127.0.0.1:7842 ANTHROPIC_API_KEY=<gateway token, or any text without one> claude
@@ -182,7 +202,7 @@ npm run headrace -- radar
 | **Persistent Auth Reliability, Encrypted Secrets & Live CLI Adapters** | Persistent **`$HEADRACE_HOME/state/auth-state.json`** FSM/circuit/outage/trajectory recovery, background zero-burn probes, a serialized refresh hook for embedders (`refreshAccountFn`), **AES-256-GCM + HKDF-SHA256 encrypted vault secrets** (`apiKeySecretRef`, `headrace auth set-secret|list-secrets|delete-secret`), **per-install `0600` gateway auth tokens** (`headrace auth init-token`, `headrace serve --require-auth`), isolated-vault Codex/Claude/Gemini/OpenAI adapters | OS Keychain / SecretService master-key wrapping |
 | **Auto-Composer & Parallel Resumable DAG Runner** | Pool inventory, 6 Workflow Packs, topological DAG planning (with rolled-over window simulated drain), cross-family adversarial review, **parallel multi-stage wave execution (`maxParallelStages` / `--parallel <n>`)** with shared `QuotaReservationBook`, `ContextCompiler` + coordination-aware `executeComposedPlan`, crash-safe resumable runs (`headrace compose --run`, `headrace runs list/show/approve/resume [--force]`) | Remote multi-node worker fan-out |
 | **Sandboxes, Signed Evidence, Headroom Gate & Blind-Control QA** | `@headrace/sandboxes`: **Ed25519 cryptographically signed QA Evidence Packs** (`headrace evidence keygen|verify --require-signed`), **machine-wide `withHostHeadroomGate()` RAM/swap/disk admission gate & heavy-job serialization lock** (`headrace doctor --json`, `GET /api/host/headroom`, MCP `headrace_host_headroom`), **deterministic `buildBlindEvalPacket()` / `gradeBlindEval()` blind-control QA harness** (`headrace eval blind`), scoped `0600` Unix-socket Auth Broker Proxy with shared quota reservations, opt-in Tier 1 UDS broker mounting, Tiers 0–5 drivers | Warm pre-booted Firecracker snapshot pool daemon & live WebRTC browser takeover console |
-| **Gateway, MCP, Radar & CLI** | Hardened loopback OpenAI + Anthropic **SSE streaming** failover gateway (with `--require-auth`) that carries **tool calls** to API-key and local accounts, **17-tool MCP JSON-RPC endpoint (`POST /mcp`)**, Hive REST + **SSE (`/v1/hive/events`)**, Session Radar, dark-mode Reservoir Dashboard with burn trajectories, live reservations, host headroom, ledger integrity, CSV export, daily trends, contradictions & live leases, full `headrace` CLI | Tailscale home-lab worker mesh & remote evidence verification |
+| **Gateway, MCP, Radar & CLI** | Hardened loopback OpenAI + Anthropic **SSE streaming** failover gateway (with `--require-auth`) that carries **tool calls and images** to API-key and local accounts, **17-tool MCP JSON-RPC endpoint (`POST /mcp`)**, Hive REST + **SSE (`/v1/hive/events`)**, Session Radar, dark-mode Reservoir Dashboard with burn trajectories, live reservations, host headroom, ledger integrity, CSV export, daily trends, contradictions & live leases, full `headrace` CLI | Tailscale home-lab worker mesh & remote evidence verification |
 
 ---
 

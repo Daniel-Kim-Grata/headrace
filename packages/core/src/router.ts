@@ -530,7 +530,8 @@ export function routeTask(
         accountId: account.id,
         accountLabel: account.label,
         reasonCode: "client_tools_unsupported",
-        detail: "Account only exchanges text, so it cannot pass tool calls back to the client.",
+        detail:
+          "Account only exchanges text, so it cannot carry tools, images or a response format.",
       });
       continue;
     }

@@ -36,6 +36,7 @@ import {
   type HiveVerificationStatus,
   type HiveWorkspaceSummary,
   type HostCapabilities,
+  type ModelCapability,
   type ModelFamily,
   QuotaReservationBook,
   type QuotaSnapshot,
@@ -86,6 +87,7 @@ import {
   formatAnthropicContent,
   formatOpenAiMessage,
   formatOpenAiToolCallDelta,
+  hasImages,
   parseAnthropicMessagesBody,
   parseOpenAiChatBody,
 } from "./completionProtocols.js";
@@ -1192,7 +1194,14 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
   }): Promise<void> {
     const { req, res, protocol, body, includeUsageInStream = false } = params;
     const { messages, requestedModel, stream } = body;
-    const needsClientTools = Boolean(body.tools || body.responseFormat);
+    const needsVision = hasImages(messages);
+    // Tools, response formats and images all need an account that exchanges more than text.
+    const needsClientTools = Boolean(body.tools || body.responseFormat || needsVision);
+    const requiredCapabilities: ModelCapability[] = [
+      ...(body.tools ? (["tool_use"] as const) : []),
+      ...(body.responseFormat ? (["structured_output"] as const) : []),
+      ...(needsVision ? (["vision"] as const) : []),
+    ];
 
     const taskClass = parseStrictHeaderEnum(
       req.headers["x-headrace-task-class"],
@@ -1261,10 +1270,28 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       // Answering in plain text would look like success to an agent that waits for a tool call.
       throw httpError(
         400,
-        "This request uses tools or a response format, and no connected account can carry them. " +
+        "This request uses tools, images or a response format, and no connected account can carry them. " +
           "Codex, Claude and Gemini logins only exchange text here. " +
           "Add an API key or a local server with 'headrace pool add --adapter openai_compat'.",
       );
+    }
+
+    if (needsVision) {
+      const { models: catalog } = store.loadCustomModels();
+      const seesImages = accounts.some(
+        (a) =>
+          adapters.supportsClientTools(a) &&
+          a.models.some((m) => lookupModelSpec(m, catalog).capabilities.includes("vision")),
+      );
+      if (!seesImages) {
+        res.removeListener("close", onClientClose);
+        throw httpError(
+          400,
+          "This request has an image, and no connected API key or local server has a model that is " +
+            "known to read images. Add one that does. If yours does, give it the 'vision' " +
+            "capability in models.json (see the README).",
+        );
+      }
     }
 
     try {
@@ -1291,10 +1318,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             stickyAccountId: sessionId ? stickySessions.get(sessionId) : undefined,
             excludeAccountIds: attemptedAccounts,
             requireClientTools: needsClientTools,
-            requiredCapabilities: [
-              ...(body.tools ? (["tool_use"] as const) : []),
-              ...(body.responseFormat ? (["structured_output"] as const) : []),
-            ],
+            requiredCapabilities,
           },
           {
             nowMs: tickNow,

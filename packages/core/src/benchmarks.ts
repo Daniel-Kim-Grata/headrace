@@ -275,6 +275,10 @@ function normalizeModelKey(modelId: string): string {
   return slashIdx >= 0 ? modelId.slice(slashIdx + 1) : modelId;
 }
 
+/** Open models that read images and say so in their name, such as qwen2.5vl:7b or llava. */
+const VISION_MODEL_NAME = /vision|llava|pixtral|moondream|minicpm-v|internvl|(?:\d|\b|_)vl(?:\b|_)/;
+const TEXT_ONLY_OPENAI_NAME = /gpt-oss|gpt-3\.5|\bo[13]-mini/;
+
 export function lookupModelSpec(
   modelId: string,
   customCatalog?: Record<string, ModelSpec>,
@@ -319,7 +323,9 @@ export function lookupModelSpec(
       provider: "openai",
       family: "openai",
       contextWindow: 200_000,
-      capabilities: ["tool_use", "vision", "structured_output"],
+      capabilities: TEXT_ONLY_OPENAI_NAME.test(lower)
+        ? ["tool_use", "structured_output"]
+        : ["tool_use", "vision", "structured_output"],
       paygBlendedCostPer1M: 6,
       latencyTier: 2,
     };
@@ -330,7 +336,9 @@ export function lookupModelSpec(
     provider: "custom",
     family: "open_weights",
     contextWindow: 128_000,
-    capabilities: ["tool_use", "structured_output"],
+    capabilities: VISION_MODEL_NAME.test(lower)
+      ? ["tool_use", "vision", "structured_output"]
+      : ["tool_use", "structured_output"],
     paygBlendedCostPer1M: 1,
     latencyTier: 2,
   };
