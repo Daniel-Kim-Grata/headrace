@@ -32,12 +32,12 @@ describe("images through the gateway", () => {
       for await (const part of req) body += part;
       const request = JSON.parse(body);
       requests.push(request);
-      const refuses = refusal && (!refusal.model || refusal.model === request.model);
-      res.writeHead(refuses ? refusal.status : 200, { "content-type": "application/json" });
+      const active = !refusal?.model || refusal.model === request.model ? refusal : undefined;
+      res.writeHead(active?.status ?? 200, { "content-type": "application/json" });
       res.end(
         JSON.stringify(
-          refuses
-            ? { error: { message: refusal.message } }
+          active
+            ? { error: { message: active.message } }
             : { choices: [{ message: { content: "ok" }, finish_reason: "stop" }] },
         ),
       );
@@ -194,6 +194,49 @@ describe("images through the gateway", () => {
     refusal = undefined;
     const text = await ask(pool, "/v1/chat/completions", [{ role: "user", content: "hi" }]);
     expect(text.status).toBe(200);
+  });
+
+  it.each([
+    ["on the same account", [["qwen2.5vl:7b", "llava:13b"]]],
+    ["on another account", [["qwen2.5vl:7b"], ["llava:13b"]]],
+  ])("tries another model %s when one refuses the image", async (_where, models) => {
+    const pool = models.map((list, i) => account(`a${i}`, list));
+    const messages = [{ role: "user", content: [PNG_PART] }];
+    const statuses: number[] = [];
+    for (const model of ["qwen2.5vl:7b", "llava:13b"]) {
+      refusal = { status: 400, message: "At most 0 image(s) may be provided", model };
+      statuses.push((await ask(pool, "/v1/chat/completions", messages)).status);
+    }
+    expect(statuses).toEqual([200, 200]);
+    // Whichever model goes first, at least one of the two requests met a refusal.
+    expect(requests.length).toBeGreaterThan(2);
+    expect(gw?.accounts.flatMap((a) => a.unsupportedModels ?? [])).toEqual([]);
+  });
+
+  it("does not send an image that no model would take to every account", async () => {
+    refusal = { status: 400, message: "You uploaded an unsupported image. Check its format." };
+    const pool = [account("a", ["qwen2.5vl:7b"]), account("b", ["llava:7b"])];
+    const res = await ask(pool, "/v1/chat/completions", [{ role: "user", content: [PNG_PART] }]);
+    expect(res.status).toBe(400);
+    expect(requests).toHaveLength(1);
+  });
+
+  it("says so at once when the required model cannot read images", async () => {
+    gw = await startGateway({
+      port: 0,
+      headraceHome: home,
+      accounts: [account("text", ["my-model"]), account("sees", ["llava:7b"])],
+    });
+    const res = await fetch(`${gw.url}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-headrace-require-model": "true" },
+      body: JSON.stringify({
+        model: "my-model",
+        messages: [{ role: "user", content: [PNG_PART] }],
+      }),
+    });
+    expect(res.status).toBe(400);
+    expect(requests).toHaveLength(0);
   });
 
   it.each([
