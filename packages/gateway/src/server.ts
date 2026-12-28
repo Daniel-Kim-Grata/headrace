@@ -219,6 +219,14 @@ function isUsableAccount(account: AccountRecord | null): boolean {
   );
 }
 
+/** Without these counters every limit check passes, so an entry that lacks them runs one task at a time. */
+const MISSING_ACCOUNT_FIELDS = {
+  activeTasks: 0,
+  maxConcurrency: 1,
+  reliabilityScore: 1,
+  health: "healthy",
+} as const;
+
 function isLoopbackHost(host: string): boolean {
   const normalized = host.replace(/^\[|\]$/g, "").toLowerCase();
   return LOOPBACK_BIND_HOSTS.has(normalized);
@@ -810,7 +818,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       if (!stamp || stamp === lastPoolStamp) return;
       lastPoolStamp = stamp;
       const known = new Set(accounts.map((a) => a.id));
-      const added = store.loadPool().filter((a) => isUsableAccount(a) && !known.has(a.id));
+      const added = store
+        .loadPool()
+        .filter((a) => isUsableAccount(a) && !known.has(a.id))
+        .map((a) => Object.assign({ ...MISSING_ACCOUNT_FIELDS }, a));
       if (added.length === 0) return;
       accounts.push(...added);
       trajectoryTracker.recordPool(added, nowFn());

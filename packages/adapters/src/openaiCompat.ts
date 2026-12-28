@@ -243,8 +243,13 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
 
   private scrubSecret(message: string, apiKey?: string): string {
     // Before any shortening, since half a key no longer looks like one.
-    const text = redactPotentialSecrets(message);
-    return apiKey ? text.split(apiKey).join("[REDACTED]") : text;
+    if (!apiKey) return redactPotentialSecrets(message);
+    const withoutOwnKey = (text: string) => text.split(apiKey).join("[REDACTED]");
+    // The account's own key goes first, because a pattern can match only the front of it. A short
+    // one ("test") goes last, because it can be part of another key.
+    return apiKey.length >= 16
+      ? redactPotentialSecrets(withoutOwnKey(message))
+      : withoutOwnKey(redactPotentialSecrets(message));
   }
 
   supports(account: AccountRecord): boolean {
