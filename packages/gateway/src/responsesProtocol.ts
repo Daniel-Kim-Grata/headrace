@@ -393,7 +393,7 @@ function customInput(args: string, toolName: string): string {
   }
   if (typeof parsed === "string") return parsed;
   if (!isObject(parsed)) return args;
-  const input = parsed.input ?? parsed.patch ?? parsed[toolName];
+  const input = parsed.input ?? parsed.patch ?? parsed.code ?? parsed[toolName];
   return typeof input === "string" ? input : args;
 }
 

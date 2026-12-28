@@ -139,8 +139,13 @@ export function hasImages(messages: readonly CompletionMessage[]): boolean {
 
 /** Whether the user's newest message has an image of their own, so the answer is likely about it. */
 export function asksAboutImage(messages: readonly CompletionMessage[]): boolean {
-  const newest = messages.findLast((message) => message.role === "user");
-  return newest?.parts?.some((part) => isImage(part) && !part.fromTool) === true;
+  const isTheirs = (part: ContentPart) => isImage(part) && !part.fromTool;
+  // One with images but no text or image of the user's own was added by `moveToolImages`.
+  const newest = messages.findLast(
+    ({ role, content, parts }) =>
+      role === "user" && (content !== "" || !parts?.some(isImage) || parts.some(isTheirs)),
+  );
+  return newest?.parts?.some(isTheirs) === true;
 }
 
 /** For models that only read text. One old screenshot should not end the whole conversation. */

@@ -1280,13 +1280,17 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     };
     res.once("close", onClientClose);
 
+    /** Models that refused this request's image, by account. Nothing outlasts the request. */
+    const blindModels = new Map<string, string[]>();
     /** Whether a connected account has a model that can do all the request needs, busy or not. */
     const hasCapableModel = (): boolean => {
       const { models: catalog } = store.loadCustomModels();
       return accounts.some(
         (a) =>
+          a.health !== "disabled" &&
           adapters.supportsClientTools(a) &&
           a.models.some((m) => {
+            if (blindModels.get(a.id)?.includes(m)) return false;
             const { capabilities } = lookupModelSpec(m, catalog);
             return (
               requiredCapabilities.every((c) => capabilities.includes(c)) &&
@@ -1298,11 +1302,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
 
     const attemptedAccounts: string[] = [];
     const totalModels = accounts.reduce((acc, a) => acc + Math.max(1, a.models.length), 0);
-    // Two more when there are images, to leave them out once every model has refused them.
-    const maxAttempts = Math.max(1, Math.min(totalModels, 10)) + (needsVision ? 2 : 0);
+    let maxAttempts = Math.max(1, Math.min(totalModels, 10));
     let lastErrorMessage = "No eligible account available in pool.";
-    /** Models that refused this request's image, by account. Nothing outlasts the request. */
-    const blindModels = new Map<string, string[]>();
     let imageRefusal: string | undefined;
 
     if (accounts.length === 0) {
@@ -1389,9 +1390,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         );
 
         if (!decision.selected) {
-          if (needsVision && imageRefusal !== undefined && !asksAboutImage(messages)) {
+          if (needsVision && !hasCapableModel() && !asksAboutImage(messages)) {
             dropImages();
             blindModels.clear();
+            maxAttempts += 1;
             continue;
           }
           lastErrorMessage = decision.explanation;
@@ -1811,6 +1813,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         ) {
           // Whether a model reads images can be a guess from its name, so try the next one.
           imageRefusal = result.error.message;
+          maxAttempts += 1;
           blindModels.set(account.id, [...(blindModels.get(account.id) ?? []), selected.modelId]);
           continue;
         }
@@ -1839,7 +1842,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       res.removeListener("close", onClientClose);
     }
 
-    if (imageRefusal !== undefined && attemptedAccounts.length === 0) {
+    if (imageRefusal !== undefined && needsVision && !hasCapableModel()) {
       sendJson(res, 400, {
         type: "error",
         error: { message: imageRefusal, type: "invalid_request_error" },

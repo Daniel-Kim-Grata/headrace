@@ -3,8 +3,10 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import type { CompletionMessage } from "@headrace/adapters";
 import { type AccountRecord, createDemoPool } from "@headrace/core";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { asksAboutImage, moveToolImages } from "../src/completionProtocols.js";
 import { type RunningGateway, startGateway } from "../src/index.js";
 
 type Json = Record<string, unknown>;
@@ -16,11 +18,23 @@ const PNG_BLOCK = {
   source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgo=" },
 };
 
+const IMAGE = { type: "image" as const, url: PNG };
+const TOOL_SHOT = [
+  { role: "user", content: "Look" },
+  {
+    role: "assistant",
+    content: null,
+    tool_calls: [{ id: "c1", type: "function", function: { name: "shot", arguments: "{}" } }],
+  },
+  { role: "tool", tool_call_id: "c1", content: [PNG_PART] },
+];
+
 describe("images through the gateway", () => {
   let home: string;
   let upstream: http.Server;
   let gw: RunningGateway | undefined;
   let refusesImages: boolean;
+  let failTextOnce: boolean;
   let requests: { model: string; messages: Json[] }[];
   let refusal: { status: number; message: string; model?: string } | undefined;
 
@@ -28,14 +42,18 @@ describe("images through the gateway", () => {
     requests = [];
     refusal = undefined;
     refusesImages = false;
+    failTextOnce = false;
     home = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-images-"));
     upstream = http.createServer(async (req, res) => {
       let body = "";
       for await (const part of req) body += part;
       const request = JSON.parse(body);
       requests.push(request);
-      const active =
-        refusesImages && body.includes("image_url")
+      const failsNow = failTextOnce && !body.includes("image_url");
+      if (failsNow) failTextOnce = false;
+      const active = failsNow
+        ? { status: 500, message: "down" }
+        : refusesImages && body.includes("image_url")
           ? { status: 400, message: "This model does not support image input" }
           : !refusal?.model || refusal.model === request.model
             ? refusal
@@ -233,6 +251,36 @@ describe("images through the gateway", () => {
     refusesImages = true;
     expect((await ask(pool, "/v1/chat/completions", messages)).status).toBe(200);
     expect(requests.map((r) => JSON.stringify(r).includes("base64"))).toEqual([true, false]);
+  });
+
+  it("keeps an image from a tool while a model that may read it is only busy", async () => {
+    refusal = { status: 400, message: "This model does not support image input", model: "gpt-5.4" };
+    const busy = account("b", ["llava:7b"], { activeTasks: 1, maxConcurrency: 1 });
+    const res = await ask([account("a", ["gpt-5.4"]), busy], "/v1/chat/completions", TOOL_SHOT);
+    expect(res.status).toBe(503);
+    expect(requests).toHaveLength(1);
+  });
+
+  it("still tries the next account after leaving out an image that two refused", async () => {
+    refusesImages = true;
+    const pool = [account("a", ["gpt-5.4"]), account("b", ["llava:7b"])];
+    gw = await startGateway({ port: 0, headraceHome: home, accounts: pool });
+    failTextOnce = true;
+    expect((await ask(pool, "/v1/chat/completions", TOOL_SHOT)).status).toBe(200);
+    expect(requests).toHaveLength(4);
+  });
+
+  it("tells a tool's images from the user's own", () => {
+    const theirs = { role: "user" as const, content: "", parts: [IMAGE] };
+    const shot = { role: "tool" as const, content: "", toolCallId: "c", parts: [IMAGE] };
+    const call = { role: "assistant" as const, content: "" };
+    const text = { role: "user" as const, content: "Go on" };
+    const asks = (...messages: CompletionMessage[]) => asksAboutImage(moveToolImages(messages));
+    expect(asks(theirs, call, shot)).toBe(true);
+    expect(asks(call, shot, theirs)).toBe(true);
+    expect(asks(theirs, call, shot, text)).toBe(false);
+    expect(asks(theirs, text)).toBe(false);
+    expect(asks(text, call, shot)).toBe(false);
   });
 
   it("does not send an image that no model would take to every account", async () => {
