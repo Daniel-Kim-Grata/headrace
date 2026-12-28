@@ -1,6 +1,6 @@
 {
   "name": "@headrace/gateway",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Local-first OpenAI + Anthropic SSE streaming gateway, 17-tool MCP JSON-RPC endpoint, Hive REST + SSE coordination API, persistent auth supervisor, spillover analytics/CSV export, and interactive Reservoir & Hive Dashboard for Headrace.",
   "license": "Apache-2.0",
   "author": "Daniel Kim",
@@ -26,9 +26,9 @@
     }
   },
   "dependencies": {
-    "@headrace/core": "0.7.0",
-    "@headrace/adapters": "0.7.0",
-    "@headrace/sandboxes": "0.7.0"
+    "@headrace/core": "0.8.0",
+    "@headrace/adapters": "0.8.0",
+    "@headrace/sandboxes": "0.8.0"
   },
   "files": ["dist", "LICENSE", "NOTICE"]
 }
