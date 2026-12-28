@@ -243,6 +243,15 @@ describe("tool calls through the gateway", () => {
       ],
     ],
     [
+      "a name on every piece and an empty last one",
+      [
+        { index: 0, function: { name: "read", arguments: '{"p":' } },
+        { index: 0, function: { name: "read", arguments: "1}" } },
+        { index: 0, function: { name: "read", arguments: "" } },
+        { index: 0, function: { name: "list", arguments: '{"q":2}' } },
+      ],
+    ],
+    [
       "the next index already in use",
       [
         { index: 0, function: { name: "read", arguments: '{"p":' } },

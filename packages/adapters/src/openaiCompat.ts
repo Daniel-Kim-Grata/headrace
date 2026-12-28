@@ -148,6 +148,11 @@ interface UpstreamToolCall {
   function?: { name?: unknown; arguments?: unknown };
 }
 
+function hasArguments(entry: UpstreamToolCall): boolean {
+  const args = entry.function?.arguments;
+  return typeof args === "string" ? args.trim() !== "" : Boolean(args);
+}
+
 function isJsonObject(text: string): boolean {
   try {
     const value: unknown = JSON.parse(text);
@@ -217,7 +222,11 @@ class ToolCallCollector {
     let index = known ?? latest ?? (this.calls.has(upstream) ? next : upstream);
     const current = this.calls.get(index);
     if (known === undefined && named && current?.name) {
-      const isNewCall = id ? current.id !== "" : isJsonObject(current.arguments);
+      // Without an id, a repeated name can also be the next piece of the same call.
+      const isNewCall = id
+        ? current.id !== ""
+        : entry.function?.name !== current.name ||
+          (hasArguments(entry) && isJsonObject(current.arguments));
       if (isNewCall) index = next;
     }
     this.latestByUpstreamIndex.set(upstream, index);
