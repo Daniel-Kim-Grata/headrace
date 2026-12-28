@@ -223,6 +223,15 @@ function isUsableAccount(account: AccountRecord | null): boolean {
   );
 }
 
+/** Tells "this model takes no images" from a problem with this one image, which no model would take. */
+function saysModelIsBlind(message: string): boolean {
+  return (
+    /image input|image_url|\bvision\b|multi-?modal|at most 0 image|support\w*[^.]{0,40}\bimages?\b|\bimages?\b[^.]{0,40}support/i.test(
+      message,
+    ) && !/format|decod|corrupt|too large|safety|policy/i.test(message)
+  );
+}
+
 /** Without these counters every limit check passes, so an entry that lacks them runs one task at a time. */
 const MISSING_ACCOUNT_FIELDS = {
   activeTasks: 0,
@@ -1730,7 +1739,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         if (
           needsVision &&
           failover.errorClass === "invalid_request" &&
-          /image|vision|multi-?modal/i.test(result.error.message)
+          saysModelIsBlind(result.error.message)
         ) {
           // Whether a model reads images can be a guess from its name, so try the next one.
           imageRefusal = result.error.message;
