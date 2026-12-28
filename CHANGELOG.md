@@ -19,7 +19,7 @@ All notable changes to Headrace are documented in this file.
 - Recognize Claude and Codex limit, sign-in and prompt-too-long messages. An oversized prompt no longer trips the circuit breaker on every account, and "try again in 3 days" sets a three-day cooldown.
 - A prompt blocked by a content filter (`403`) or a missing API key variable no longer signs the account out.
 - `pool add` refuses an id that differs from a saved one only by case, and `auth login` no longer re-enables a disabled account. `auth set-secret` refuses such a name too.
-- API keys that a provider or CLI prints in an error are removed before the message is saved or shown.
+- An account's own API key, and other text in a common key format, is removed from a provider or CLI error before the message is saved or shown.
 - The background quota check skips a Codex account while it is answering a request.
 - Docs: Headrace leaves OAuth refreshes to each official CLI. The earlier text said the gateway did them itself.
 

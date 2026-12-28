@@ -141,9 +141,11 @@ function wallClockAsUtcMs(zone: string, ms: number): number {
  * not plausible.
  */
 function parseResetClockMs(message: string, nowMs: number): number | undefined {
+  // "Try again later. Your limit resets Jan 3" names its time in the second part.
+  const text = message.replace(/\btry again later\b/gi, "");
   const match =
     /\b(resets|try again) (?:at |on )?(?:([a-z]{3})[a-z]* (\d{1,2})(?:st|nd|rd|th)?\b(?:,? (\d{4})\b)?(?:,? at|,)? ?)?(?:(\d{1,2})(?::(\d{2}))? ?([ap])m\b)?(?: ?\(([\w/+-]+)\))?/i.exec(
-      message,
+      text,
     );
   if (!match) return undefined;
   const [, verb, monthName, dayText, yearText, hourText, minuteText, half, zoneText] = match;
