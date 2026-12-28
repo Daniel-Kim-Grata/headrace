@@ -2,7 +2,7 @@
 
 All notable changes to Headrace are documented in this file.
 
-## Unreleased
+## [0.8.0] - 2026-12-28
 
 - Coding agents can use their tools through the gateway. `/v1/chat/completions` and `/v1/messages` now carry tool definitions, tool calls and tool results, streaming included, to API-key and local accounts. Before, tools were dropped without an error.
 - **Changed:** A request with `tools` or `response_format` now returns `400` when only Codex, Claude or Gemini logins are connected, instead of a plain text answer.
@@ -20,6 +20,9 @@ All notable changes to Headrace are documented in this file.
 - A prompt blocked by a content filter (`403`) or a missing API key variable no longer signs the account out.
 - `pool add` refuses an id that differs from a saved one only by case, and `auth login` no longer re-enables a disabled account. `auth set-secret` refuses such a name too.
 - An account's own API key, and other text in a common key format, is removed from a provider or CLI error before the message is saved or shown.
+- Reset times in CLI limit messages ("resets Jan 3, 9am") set the length of the pause. A busy-service notice no longer counts as a plan limit.
+- When no account is left because of a plan limit, the error names the provider and the reset time.
+- Compare routing with round-robin on synthetic workloads with `node examples/routing-benchmark.mjs`, including a case where round-robin serves more tasks.
 - The background quota check skips a Codex account while it is answering a request.
 - Docs: Headrace leaves OAuth refreshes to each official CLI. The earlier text said the gateway did them itself.
 
