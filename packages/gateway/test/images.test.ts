@@ -21,7 +21,7 @@ describe("images through the gateway", () => {
   let upstream: http.Server;
   let gw: RunningGateway | undefined;
   let requests: { model: string; messages: Json[] }[];
-  let refusal: { status: number; message: string } | undefined;
+  let refusal: { status: number; message: string; model?: string } | undefined;
 
   beforeEach(async () => {
     requests = [];
@@ -30,11 +30,13 @@ describe("images through the gateway", () => {
     upstream = http.createServer(async (req, res) => {
       let body = "";
       for await (const part of req) body += part;
-      requests.push(JSON.parse(body));
-      res.writeHead(refusal?.status ?? 200, { "content-type": "application/json" });
+      const request = JSON.parse(body);
+      requests.push(request);
+      const refuses = refusal && (!refusal.model || refusal.model === request.model);
+      res.writeHead(refuses ? refusal.status : 200, { "content-type": "application/json" });
       res.end(
         JSON.stringify(
-          refusal
+          refuses
             ? { error: { message: refusal.message } }
             : { choices: [{ message: { content: "ok" }, finish_reason: "stop" }] },
         ),
@@ -119,7 +121,7 @@ describe("images through the gateway", () => {
       {
         role: "tool",
         tool_call_id: "t1",
-        content: "[The image is in the next user message.]",
+        content: "[Images in the next user message: 1]",
       },
       { role: "tool", tool_call_id: "t2", content: "text" },
       {
@@ -145,7 +147,7 @@ describe("images through the gateway", () => {
       {
         role: "tool",
         tool_call_id: "c1",
-        content: "Done\n[The image is in the next user message.]",
+        content: "Done\n[Images in the next user message: 1]",
       },
       { role: "user", content: [{ type: "text", text: "Image from tool result c1:" }, PNG_PART] },
     ]);

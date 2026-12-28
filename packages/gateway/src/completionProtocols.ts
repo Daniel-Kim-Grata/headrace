@@ -112,9 +112,8 @@ function moveToolImages(messages: CompletionMessage[]): CompletionMessage[] {
       if (images.length > 0) {
         const label = `Image from tool result${message.toolCallId ? ` ${message.toolCallId}` : ""}:`;
         moved.push({ type: "text", text: label }, ...images);
-        result.content = [result.content, "[The image is in the next user message.]"]
-          .filter(Boolean)
-          .join("\n");
+        const note = `[Images in the next user message: ${images.length}]`;
+        result.content = result.content ? `${result.content}\n${note}` : note;
       }
       out.push(result);
     } else if (message.role === "user" && moved.length > 0) {
@@ -364,9 +363,9 @@ function anthropicImage(block: JsonObject): ImagePart {
 
 function anthropicToolResult(block: JsonObject): CompletionMessage {
   const raw = block.content;
-  const isEmpty = raw === undefined || raw === null || (Array.isArray(raw) && raw.length === 0);
+  const hasContent = typeof raw === "string" || (Array.isArray(raw) && raw.length > 0);
   const result = messageContent(
-    (isEmpty ? [] : anthropicBlocks(raw)).map((inner): ContentPart => {
+    (hasContent ? anthropicBlocks(raw) : []).map((inner): ContentPart => {
       if (inner.type === "text") return { type: "text", text: anthropicBlockText(inner) };
       if (inner.type === "image") return anthropicImage(inner);
       throw unsupportedBlock(`tool_result/${String(inner.type)}`);

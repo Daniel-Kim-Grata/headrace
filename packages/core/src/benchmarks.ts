@@ -276,8 +276,9 @@ function normalizeModelKey(modelId: string): string {
 }
 
 /** Open models that read images and say so in their name, such as qwen2.5vl:7b or llava. */
-const VISION_MODEL_NAME = /vision|llava|pixtral|moondream|minicpm-v|internvl|(?:\d|\b|_)vl(?:\b|_)/;
-const TEXT_ONLY_OPENAI_NAME = /gpt-oss|gpt-3\.5|\bo[13]-mini/;
+const VISION_MODEL_NAME =
+  /vision|llava|pixtral|moondream|minicpm-v|internvl|gemma-?3(?!n)|llama-?4|(?:\d|\b|_)vl(?:\b|_)/;
+const TEXT_ONLY_OPENAI_NAME = /gpt-oss|gpt-3\.5|gpt-4(?:$|-\d)|\bo[13]-mini|\bo1-preview/;
 
 export function lookupModelSpec(
   modelId: string,
