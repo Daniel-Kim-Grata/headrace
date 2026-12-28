@@ -25,27 +25,27 @@ export interface ParsedCompletionBody {
   responseFormat?: ResponseFormat;
 }
 
-type JsonObject = Record<string, unknown>;
+export type JsonObject = Record<string, unknown>;
 
-function isObject(value: unknown): value is JsonObject {
+export function isObject(value: unknown): value is JsonObject {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function nonEmptyString(value: unknown, field: string): string {
+export function nonEmptyString(value: unknown, field: string): string {
   if (typeof value !== "string" || !value) {
     throw httpError(400, `Field '${field}' must be a non-empty string.`);
   }
   return value;
 }
 
-function parseStream(raw: unknown): boolean {
+export function parseStream(raw: unknown): boolean {
   if (raw !== undefined && raw !== null && typeof raw !== "boolean") {
     throw httpError(400, "Field 'stream' must be a boolean.");
   }
   return raw === true;
 }
 
-function parseTemperature(raw: unknown, max: number): number | undefined {
+export function parseTemperature(raw: unknown, max: number): number | undefined {
   if (raw === undefined || raw === null) return undefined;
   if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0 || raw > max) {
     throw httpError(400, `Field 'temperature' must be a finite number in [0, ${max}].`);
@@ -53,7 +53,7 @@ function parseTemperature(raw: unknown, max: number): number | undefined {
   return raw;
 }
 
-function parsePositiveInt(raw: unknown, field: string): number | undefined {
+export function parsePositiveInt(raw: unknown, field: string): number | undefined {
   if (raw === undefined || raw === null) return undefined;
   if (typeof raw !== "number" || !Number.isInteger(raw) || raw <= 0) {
     throw httpError(400, `Field '${field}' must be a positive integer.`);
@@ -61,7 +61,7 @@ function parsePositiveInt(raw: unknown, field: string): number | undefined {
   return raw;
 }
 
-function parseRequestedModel(raw: unknown): string | undefined {
+export function parseRequestedModel(raw: unknown): string | undefined {
   return typeof raw === "string" && raw !== "auto" ? raw : undefined;
 }
 
@@ -76,7 +76,7 @@ function requireMessages(raw: unknown): unknown[] {
 // Images
 // ---------------------------------------------------------------------------
 
-function imagePart(url: unknown, detail?: unknown): ImagePart {
+export function imagePart(url: unknown, detail?: unknown): ImagePart {
   // The account's server loads an address, so plain http and local files stay out.
   if (typeof url !== "string" || !/^(?:https:\/\/|data:image\/[\w.+-]+;base64,)./i.test(url)) {
     throw httpError(400, "An image must be an https address or a base64 'data:image/...' address.");
@@ -89,7 +89,7 @@ function isImage(part: ContentPart): part is ImagePart {
 }
 
 /** Keeps `parts` only where there is an image. Plain text stays a string, which every server takes. */
-function messageContent(parts: ContentPart[]): Pick<CompletionMessage, "content" | "parts"> {
+export function messageContent(parts: ContentPart[]): Pick<CompletionMessage, "content" | "parts"> {
   const content = parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
   return parts.some(isImage) ? { content, parts } : { content };
 }
@@ -98,7 +98,7 @@ function messageContent(parts: ContentPart[]): Pick<CompletionMessage, "content"
  * The OpenAI format has no images in tool results. Moves them to the user message after the
  * results, because nothing may come between the results of one turn.
  */
-function moveToolImages(messages: CompletionMessage[]): CompletionMessage[] {
+export function moveToolImages(messages: CompletionMessage[]): CompletionMessage[] {
   const out: CompletionMessage[] = [];
   let moved: ContentPart[] = [];
   const placeMoved = () => {

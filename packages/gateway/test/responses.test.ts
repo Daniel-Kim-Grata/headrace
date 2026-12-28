@@ -1,0 +1,338 @@
+import fs from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { createDemoPool } from "@headrace/core";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { type RunningGateway, startGateway } from "../src/index.js";
+
+type Json = Record<string, unknown>;
+
+const PNG = "data:image/png;base64,iVBORw0KGgo=";
+const user = (text: string) => ({
+  type: "message",
+  role: "user",
+  content: [{ type: "input_text", text }],
+});
+
+/** The kinds of tools a Codex request declares. */
+const TOOLS = [
+  {
+    type: "function",
+    name: "shell",
+    description: "Run",
+    strict: false,
+    parameters: { type: "object" },
+  },
+  {
+    type: "custom",
+    name: "apply_patch",
+    description: "Edit files",
+    format: { type: "grammar", syntax: "lark", definition: "start: patch" },
+  },
+  {
+    type: "namespace",
+    name: "mcp__docs__",
+    description: "Docs",
+    tools: [{ type: "function", name: "find", description: "Find", strict: false, parameters: {} }],
+  },
+  { type: "tool_search", execution: "client", description: "Find tools", parameters: {} },
+  { type: "web_search", external_web_access: false },
+];
+
+function call(index: number, name?: string, args = "", id?: string) {
+  return { index, ...(id ? { id, type: "function" } : {}), function: { name, arguments: args } };
+}
+
+function chunk(delta: Json, finish: string | null = null): Json {
+  return { id: "chatcmpl_1", model: "m", choices: [{ delta, finish_reason: finish }] };
+}
+
+describe("OpenAI Responses API", () => {
+  let home: string;
+  let upstream: http.Server;
+  let gw: RunningGateway;
+  let requests: { messages: Json[]; tools?: { function: Json }[]; [key: string]: unknown }[];
+  let answer: { status?: number; json?: Json; chunks?: Json[]; cut?: boolean };
+
+  beforeEach(async () => {
+    requests = [];
+    answer = { json: { choices: [{ message: { content: "ok" }, finish_reason: "stop" }] } };
+    home = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-responses-"));
+    upstream = http.createServer(async (req, res) => {
+      let body = "";
+      for await (const part of req) body += part;
+      requests.push(JSON.parse(body));
+      const { status = 200, json, chunks, cut } = answer;
+      res.writeHead(status, {
+        "content-type": chunks ? "text/event-stream" : "application/json",
+      });
+      if (!chunks) return res.end(JSON.stringify(json));
+      for (const c of chunks) res.write(`data: ${JSON.stringify(c)}\n\n`);
+      if (cut) setTimeout(() => res.destroy(), 50);
+      else res.end("data: [DONE]\n\n");
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+    const base = createDemoPool().find((a) => a.id === "enterprise-zdr-1");
+    if (!base) throw new Error("missing demo account");
+    const baseUrl = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}/v1`;
+    gw = await startGateway({
+      port: 0,
+      headraceHome: home,
+      accounts: ["api-1", "api-2"].map((id) => ({
+        ...base,
+        id,
+        label: id,
+        billingKind: "local_free" as const,
+        models: ["gpt-5.4"],
+        minPacingMs: 0,
+        baseUrl,
+      })),
+    });
+  });
+
+  afterEach(async () => {
+    await gw.close();
+    upstream.closeAllConnections();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  const post = (body: Json) =>
+    fetch(`${gw.url}/v1/responses`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "gpt-5.4", store: false, ...body }),
+    });
+
+  async function stream(body: Json): Promise<Json[]> {
+    const res = await post({ stream: true, ...body });
+    expect(res.headers.get("content-type")).toContain("text/event-stream");
+    const events = (await res.text())
+      .split("\n\n")
+      .filter(Boolean)
+      .map((block) => {
+        const [event, data] = block.split("\n");
+        const parsed = JSON.parse(data?.slice(6) ?? "") as Json;
+        expect(event).toBe(`event: ${parsed.type}`);
+        return parsed;
+      });
+    expect(events.map((e) => e.sequence_number)).toEqual(events.map((_, i) => i));
+    return events;
+  }
+
+  it("answers a plain request", async () => {
+    const res = await post({ instructions: "Be brief.", input: "hi", max_output_tokens: 9 });
+    expect(await res.json()).toMatchObject({
+      object: "response",
+      status: "completed",
+      output: [
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] },
+      ],
+    });
+    expect(requests[0]).toMatchObject({
+      max_tokens: 9,
+      messages: [
+        { role: "system", content: "Be brief." },
+        { role: "user", content: "hi" },
+      ],
+    });
+  });
+
+  it("streams text as Responses events", async () => {
+    answer = { chunks: [chunk({ content: "Hel" }), chunk({ content: "lo" }), chunk({}, "stop")] };
+    const events = await stream({ input: [user("hi")] });
+    expect(events.map((e) => e.type)).toEqual([
+      "response.created",
+      "response.in_progress",
+      "response.output_item.added",
+      "response.content_part.added",
+      "response.output_text.delta",
+      "response.output_text.delta",
+      "response.output_text.done",
+      "response.content_part.done",
+      "response.output_item.done",
+      "response.completed",
+    ]);
+    const response = events.at(-1)?.response as Json;
+    expect(response.output).toEqual([events.at(-2)?.item]);
+    expect(response.output).toMatchObject([{ status: "completed", content: [{ text: "Hello" }] }]);
+    expect(response.usage).toMatchObject({
+      input_tokens: expect.any(Number),
+      input_tokens_details: { cached_tokens: 0 },
+      output_tokens_details: { reasoning_tokens: 0 },
+    });
+    expect((events[0]?.response as Json).id).toBe(response.id);
+  });
+
+  it("turns every kind of client tool into a function and its call back again", async () => {
+    answer = {
+      chunks: [
+        chunk({ content: "Working." }),
+        chunk({ tool_calls: [call(0, "shell", "", "c1")] }),
+        chunk({ tool_calls: [call(1, "apply_patch", '{"input":"*** Begin', "c2")] }),
+        chunk({ tool_calls: [call(0, undefined, '{"cmd":"ls"}')] }),
+        chunk({ tool_calls: [call(1, undefined, ' Patch\\n"}')] }),
+        chunk({ tool_calls: [call(2, "mcp__docs__find", "", "c3")] }),
+        chunk({ tool_calls: [call(3, "tool_search", '{"query":"q"}', "c4")] }),
+        chunk({}, "tool_calls"),
+      ],
+    };
+    const events = await stream({ input: [user("go")], tools: TOOLS, parallel_tool_calls: true });
+    expect(requests[0]?.tools?.map((t) => t.function.name)).toEqual([
+      "shell",
+      "apply_patch",
+      "mcp__docs__find",
+      "tool_search",
+    ]);
+    expect(requests[0]?.tools?.[1]?.function).toMatchObject({
+      description: expect.stringContaining("start: patch"),
+      parameters: { required: ["input"] },
+    });
+
+    const done = events.filter((e) => e.type === "response.output_item.done").map((e) => e.item);
+    expect(done).toMatchObject([
+      { type: "message", content: [{ text: "Working." }] },
+      { type: "function_call", call_id: "c1", name: "shell", arguments: '{"cmd":"ls"}' },
+      {
+        type: "custom_tool_call",
+        call_id: "c2",
+        name: "apply_patch",
+        input: "*** Begin Patch\n",
+      },
+      {
+        type: "function_call",
+        call_id: "c3",
+        name: "find",
+        namespace: "mcp__docs__",
+        arguments: "{}",
+      },
+      { type: "tool_search_call", call_id: "c4", execution: "client", arguments: { query: "q" } },
+    ]);
+    expect((events.at(-1)?.response as Json).output).toEqual(done);
+    const added = events.filter((e) => e.type === "response.output_item.added");
+    expect(added.map((e) => (e.item as Json).id)).toEqual(done.map((item) => (item as Json).id));
+  });
+
+  it("rebuilds the conversation from the items a client sends back", async () => {
+    const image = [
+      { type: "input_text", text: "Shot" },
+      { type: "input_image", image_url: PNG },
+    ];
+    await post({
+      tools: TOOLS,
+      input: [
+        { type: "message", role: "system", content: [{ type: "input_text", text: "Base" }] },
+        { type: "message", role: "developer", content: [{ type: "input_text", text: "Rules" }] },
+        user("go"),
+        { type: "reasoning", summary: [], encrypted_content: "x" },
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "On it" }] },
+        { type: "function_call", call_id: "c1", name: "shell", arguments: "{}" },
+        { type: "custom_tool_call", call_id: "c2", name: "apply_patch", input: 'say "hi"' },
+        { type: "function_call_output", call_id: "c1", output: image },
+        { type: "message", role: "developer", content: [{ type: "input_text", text: "Note" }] },
+        { type: "custom_tool_call_output", call_id: "c2", output: "Done" },
+        {
+          type: "function_call",
+          call_id: "c3",
+          name: "find",
+          namespace: "mcp__docs__",
+          arguments: "{}",
+        },
+        { type: "function_call_output", call_id: "c3", output: "none" },
+        { type: "tool_search_call", call_id: "c4", execution: "client", arguments: { query: "q" } },
+        {
+          type: "tool_search_output",
+          call_id: "c4",
+          status: "completed",
+          execution: "client",
+          tools: [{ type: "function", name: "late", description: "", parameters: {} }],
+        },
+      ],
+    });
+    const names = (m: Json) => (m.tool_calls as { function: Json }[]).map((c) => c.function.name);
+    const messages = requests[0]?.messages ?? [];
+    expect(messages.map((m) => [m.role, m.tool_call_id ?? m.content])).toEqual([
+      ["system", "Base\n\nRules"],
+      ["user", "go"],
+      ["assistant", "On it"],
+      ["tool", "c1"],
+      ["tool", "c2"],
+      ["user", expect.arrayContaining([{ type: "image_url", image_url: { url: PNG } }])],
+      ["system", "Note"],
+      ["assistant", null],
+      ["tool", "c3"],
+      ["assistant", null],
+      ["tool", "c4"],
+    ]);
+    expect(names(messages[2] as Json)).toEqual(["shell", "apply_patch"]);
+    expect(JSON.stringify(messages[2])).toContain(
+      JSON.stringify(JSON.stringify({ input: 'say "hi"' })),
+    );
+    expect(names(messages[7] as Json)).toEqual(["mcp__docs__find"]);
+    expect(requests[0]?.tools?.at(-1)?.function.name).toBe("late");
+  });
+
+  it("gives long and unusual tool names a valid name that stays the same", async () => {
+    const tool = { type: "function", name: `find.${"x".repeat(80)}`, parameters: {} };
+    const tools = [{ type: "namespace", name: "docs", tools: [tool] }];
+    await post({ input: "a", tools });
+    const name = String(requests[0]?.tools?.[0]?.function.name);
+    expect(name).toMatch(/^[\w-]{1,64}$/);
+    answer = { json: { choices: [{ message: { tool_calls: [call(0, name, "{}", "c1")] } }] } };
+    const res = (await (await post({ input: "b", tools })).json()) as { output: Json[] };
+    expect(res.output).toMatchObject([
+      { type: "function_call", name: tool.name, namespace: "docs", call_id: "c1" },
+    ]);
+  });
+
+  it("reports an answer that was cut short, and a stream that broke", async () => {
+    answer = { chunks: [chunk({ content: "Hel" }), chunk({}, "length")] };
+    const short = await stream({ input: "hi" });
+    expect(short.at(-1)).toMatchObject({
+      type: "response.incomplete",
+      response: { status: "incomplete", incomplete_details: { reason: "max_output_tokens" } },
+    });
+
+    answer = { chunks: [chunk({ content: "Hel" })], cut: true };
+    const broken = await stream({ input: "hi" });
+    expect(broken.at(-1)).toMatchObject({
+      type: "response.failed",
+      response: { status: "failed", error: { code: "server_error" } },
+    });
+  });
+
+  it("marks a prompt that is too long with the code Codex looks for", async () => {
+    answer = { status: 400, json: { error: { message: "maximum context length is 8192" } } };
+    const res = await post({ input: "hi", stream: true });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: { code: "context_length_exceeded" } });
+  });
+
+  it("keeps one conversation on one account", async () => {
+    const accounts = new Set<string | null>();
+    for (let i = 0; i < 4; i += 1) {
+      const res = await post({ input: "hi", prompt_cache_key: "thread-1" });
+      accounts.add(res.headers.get("x-headrace-account"));
+    }
+    expect(accounts.size).toBe(1);
+  });
+
+  it.each([
+    ["a stored response", { input: "hi", previous_response_id: "resp_1" }],
+    ["an empty input", { input: [] }],
+    ["a hosted tool that acts", { input: "hi", tools: [{ type: "code_interpreter" }] }],
+    ["a compacted history", { input: [{ type: "compaction", encrypted_content: "x" }] }],
+    [
+      "an output without its call",
+      { input: [{ type: "function_call_output", call_id: "c", output: "" }] },
+    ],
+    ["a file", { input: [{ role: "user", content: [{ type: "input_file", file_id: "f" }] }] }],
+  ])("refuses %s", async (_name, body) => {
+    const res = await post(body);
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: { message: string } }).error.message).toBeTruthy();
+    expect(requests).toHaveLength(0);
+  });
+});

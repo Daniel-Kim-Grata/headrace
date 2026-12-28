@@ -66,7 +66,7 @@ function looksLikeWeeklyOrBillingLimit(
 }
 
 /** The prompt itself is too large: no other account will accept it either. */
-function looksLikeContextOverflow(text: string): boolean {
+export function looksLikeContextOverflow(text: string): boolean {
   return (
     text.includes("context_length_exceeded") ||
     text.includes("maximum context length") ||

@@ -69,6 +69,7 @@ import {
   isAccountUnavailable,
   isTrustTierAllowed,
   listWorkflowPacks,
+  looksLikeContextOverflow,
   lookupModelSpec,
   mergeQuotaSnapshot,
   probeHostCapabilities,
@@ -99,6 +100,12 @@ import {
   handleMcpJsonRpcRequest,
   projectSafeComposedPlan,
 } from "./mcp.js";
+import {
+  ResponsesStreamWriter,
+  type ToolNames,
+  formatResponse,
+  parseResponsesBody,
+} from "./responsesProtocol.js";
 
 const SAFE_RUN_ID_REGEX = /^[a-zA-Z0-9._-]{1,96}$/;
 
@@ -1197,11 +1204,16 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
   async function executeRoutedCompletion(params: {
     req: IncomingMessage;
     res: ServerResponse;
-    protocol: "openai" | "anthropic";
+    protocol: "openai" | "anthropic" | "responses";
     body: ParsedCompletionBody;
     includeUsageInStream?: boolean;
+    /** For `responses`. */
+    toolNames?: ToolNames;
+    /** Used when the client sends no x-headrace-session-id. */
+    cacheKey?: string;
   }): Promise<void> {
     const { req, res, protocol, body, includeUsageInStream = false } = params;
+    const toolNames: ToolNames = params.toolNames ?? new Map();
     const { messages, requestedModel, stream } = body;
     const needsVision = hasImages(messages);
     // Tools, response formats and images all need an account that exchanges more than text.
@@ -1245,10 +1257,11 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       "x-headrace-require-model",
     );
 
-    const sessionId =
-      typeof req.headers["x-headrace-session-id"] === "string"
-        ? req.headers["x-headrace-session-id"].slice(0, MAX_SESSION_ID_LENGTH)
-        : undefined;
+    const sessionHeader = req.headers["x-headrace-session-id"];
+    const sessionId = (typeof sessionHeader === "string" ? sessionHeader : params.cacheKey)?.slice(
+      0,
+      MAX_SESSION_ID_LENGTH,
+    );
 
     const abortController = new AbortController();
     const onClientClose = () => {
@@ -1385,9 +1398,11 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           "x-headrace-reason": sanitizeHeaderValue(decision.explanation),
         };
 
-        const anthropicBlocks = new AnthropicBlockWriter((event, data) => {
+        const writeNamedEvent = (event: string, data: Record<string, unknown>) => {
           res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-        });
+        };
+        const anthropicBlocks = new AnthropicBlockWriter(writeNamedEvent);
+        const responsesStream = new ResponsesStreamWriter(writeNamedEvent, toolNames);
         const writeOpenAiDelta = (delta: Record<string, unknown>) => {
           res.write(
             `data: ${JSON.stringify({
@@ -1412,7 +1427,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             "x-content-type-options": "nosniff",
             ...attemptHeadraceHeaders,
           });
-          if (protocol === "anthropic") {
+          if (protocol === "responses") {
+            responsesStream.start(meta, streamCreatedSec);
+          } else if (protocol === "anthropic") {
             const msgId = meta.id.replace(/^chatcmpl_/, "msg_");
             res.write(
               `event: message_start\ndata: ${JSON.stringify({
@@ -1488,13 +1505,15 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
                     onDelta: (delta) => {
                       if (res.writableEnded || abortController.signal.aborted) return;
                       commitSseHeaders({ id: streamMetaId, model: streamMetaModel });
-                      if (protocol === "anthropic") anthropicBlocks.text(delta);
+                      if (protocol === "responses") responsesStream.textDelta(delta);
+                      else if (protocol === "anthropic") anthropicBlocks.text(delta);
                       else writeOpenAiDelta({ content: delta });
                     },
                     onToolCallDelta: (delta) => {
                       if (res.writableEnded || abortController.signal.aborted) return;
                       commitSseHeaders({ id: streamMetaId, model: streamMetaModel });
-                      if (protocol === "anthropic") anthropicBlocks.toolCall(delta);
+                      if (protocol === "responses") responsesStream.toolCallDelta(delta);
+                      else if (protocol === "anthropic") anthropicBlocks.toolCall(delta);
                       else writeOpenAiDelta({ tool_calls: [formatOpenAiToolCallDelta(delta)] });
                     },
                   },
@@ -1572,7 +1591,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           if (stream) {
             commitSseHeaders({ id: result.response.id, model: result.response.model });
             if (!res.writableEnded) {
-              if (protocol === "anthropic") {
+              if (protocol === "responses") {
+                responsesStream.finish(result.response);
+              } else if (protocol === "anthropic") {
                 anthropicBlocks.finish();
                 res.write(
                   `event: message_delta\ndata: ${JSON.stringify({
@@ -1624,6 +1645,17 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           }
 
           const headraceHeaders = attemptHeadraceHeaders;
+
+          if (protocol === "responses") {
+            const createdSec = Math.floor(completedNow / 1000);
+            sendJson(
+              res,
+              200,
+              formatResponse(result.response, toolNames, createdSec),
+              headraceHeaders,
+            );
+            return;
+          }
 
           if (protocol === "anthropic") {
             sendJson(
@@ -1725,12 +1757,14 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         // Once SSE headers/deltas are committed to the client, never failover or rewrite headers.
         if (sseCommitted) {
           if (!res.writableEnded) {
-            res.write(
-              `event: error\ndata: ${JSON.stringify({
+            if (protocol === "responses") {
+              responsesStream.fail(failover.summary);
+            } else {
+              writeNamedEvent("error", {
                 type: "error",
                 error: { type: "stream_interrupted", message: failover.summary },
-              })}\n\n`,
-            );
+              });
+            }
             res.end();
           }
           return;
@@ -1753,6 +1787,11 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             error: {
               message: result.error.message,
               type: "invalid_request_error",
+              // Codex shortens the conversation and tries again when it sees this code.
+              ...(protocol === "responses" &&
+              looksLikeContextOverflow(`${result.error.code} ${result.error.message}`.toLowerCase())
+                ? { code: "context_length_exceeded" }
+                : {}),
               headrace_action: failover.action,
             },
           });
@@ -3378,6 +3417,21 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           await readJsonBody(req, MAX_COMPLETION_BODY_BYTES),
         );
         await executeRoutedCompletion({ req, res, protocol: "openai", body, includeUsageInStream });
+        return;
+      }
+
+      if (method === "POST" && url.pathname === "/v1/responses") {
+        const { toolNames, cacheKey, ...body } = parseResponsesBody(
+          await readJsonBody(req, MAX_COMPLETION_BODY_BYTES),
+        );
+        await executeRoutedCompletion({
+          req,
+          res,
+          protocol: "responses",
+          body,
+          toolNames,
+          cacheKey,
+        });
         return;
       }
 
