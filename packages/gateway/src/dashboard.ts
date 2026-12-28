@@ -486,7 +486,7 @@ export function renderDashboardHtml(): string {
       showTokenForm(false);
       const data = poolRes.data;
       if (data.accounts.length === 0) {
-        showAuthBanner("No accounts are connected. Add one with 'headrace pool add', then restart the gateway.");
+        showAuthBanner("No accounts are connected. Add one with 'headrace pool add'. Then reload this page.");
       }
       const savings = savingsRes.ok ? savingsRes.data : null;
       const reservations = reservationsRes.ok ? reservationsRes.data : null;

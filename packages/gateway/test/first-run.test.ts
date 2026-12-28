@@ -64,6 +64,11 @@ describe("first run and recovery", () => {
     fs.writeFileSync(store.poolPath, "[{");
     await fetch(`${gw.url}/api/pool/status`);
     expect(gw.accounts).toHaveLength(2);
+
+    // An entry without the fields that routing needs is left out instead of failing every request.
+    fs.writeFileSync(store.poolPath, JSON.stringify([null, { id: "typo", provider: "openai" }]));
+    expect((await ask(gw.url)).status).toBe(200);
+    expect(gw.accounts).toHaveLength(2);
   });
 
   it("answers a malformed path with a client error", async () => {

@@ -29,6 +29,7 @@ const MIN_COOLDOWN_MS = 1_000;
 const MAX_COOLDOWN_MS = 30 * 24 * 60 * 60 * 1000;
 const DEFAULT_BURST_COOLDOWN_MS = 15 * 60 * 1000;
 const DEFAULT_WEEKLY_COOLDOWN_MS = 60 * 60 * 1000;
+const MAX_SESSION_WAIT_MS = 6 * 60 * 60 * 1000;
 const CIRCUIT_OPEN_COOLDOWN_MS = 5 * 60 * 1000;
 const CIRCUIT_FAILURE_THRESHOLD = 4;
 const PROVIDER_OUTAGE_WINDOW_MS = 60_000;
@@ -56,7 +57,8 @@ function looksLikeWeeklyOrBillingLimit(
     text.includes("spend limit") ||
     text.includes("shared budget") ||
     text.includes("insufficient_quota") ||
-    text.includes("credit balance")
+    text.includes("credit balance") ||
+    text.includes("out of usage credits")
   );
 }
 
@@ -81,8 +83,7 @@ function looksLikeContentRefusal(text: string): boolean {
 
 /**
  * Reads the wait out of CLI limit messages, which carry no HTTP headers: a trailing
- * `|<unix seconds>` or "try again in 3 days 4 hours". Clock-only forms ("resets 3:45pm") name no
- * date or reliable zone, so they are left to the default cooldown.
+ * `|<unix seconds>`, "try again in 3 days 4 hours", or "resets Jan 3, 9am (Europe/Paris)".
  */
 export function parseLimitRetryAfterMs(message: string, nowMs: number): number | undefined {
   const epoch = /\|(\d{10})\b/.exec(message);
@@ -94,13 +95,77 @@ export function parseLimitRetryAfterMs(message: string, nowMs: number): number |
     /\btry again in ((?:\d+\s*(?:days?|hours?|hrs?|minutes?|mins?)[\s,]*(?:and\s+)?)+)/i.exec(
       message,
     );
-  if (!relative?.[1]) return undefined;
+  if (!relative?.[1]) return parseResetClockMs(message, nowMs);
   let total = 0;
   for (const [, amount, unit] of relative[1].matchAll(/(\d+)\s*(d|h|m)/gi)) {
     const unitMs = { d: 86_400_000, h: 3_600_000, m: 60_000 }[(unit ?? "m").toLowerCase()] ?? 0;
     total += Number(amount) * unitMs;
   }
   return total > 0 ? total : undefined;
+}
+
+const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+
+/** Epoch ms of a wall-clock time in a time zone. Out-of-range days and hours roll over. */
+function zonedTimeMs(
+  zone: string,
+  [year, month, day, hour, minute]: [number, number, number, number, number],
+): number {
+  const wallAsUtc = Date.UTC(year, month, day, hour, minute);
+  let ms = wallAsUtc;
+  // The second pass corrects a first guess that fell on the other side of a clock change.
+  for (let i = 0; i < 2; i += 1) ms = wallAsUtc - (wallClockAsUtcMs(zone, ms) - ms);
+  return ms;
+}
+
+function wallClockAsUtcMs(zone: string, ms: number): number {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: zone,
+    hourCycle: "h23",
+    year: "numeric",
+    month: "numeric",
+    day: "numeric",
+    hour: "numeric",
+    minute: "numeric",
+  }).formatToParts(ms);
+  const get = (type: string) => Number(parts.find((p) => p.type === type)?.value);
+  return Date.UTC(get("year"), get("month") - 1, get("day"), get("hour"), get("minute"));
+}
+
+/**
+ * Reads "resets 3:45pm", "resets Jan 3, 9am" or "resets Jan 3". Without a zone in brackets the
+ * time is this machine's, where the CLI runs. Undefined when the result is not plausible.
+ */
+function parseResetClockMs(message: string, nowMs: number): number | undefined {
+  const match =
+    /\bresets (?:at |on )?(?:([a-z]{3})[a-z]* (\d{1,2})\b(?:,? at|,)? ?)?(?:(\d{1,2})(?::(\d{2}))? ?([ap])m\b)?(?: ?\(([\w/+-]+)\))?/i.exec(
+      message,
+    );
+  if (!match) return undefined;
+  const [, monthName, dayText, hourText, minuteText, half, zoneText] = match;
+  if (!monthName && !hourText) return undefined;
+  try {
+    const zone = zoneText ?? new Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const now = new Date(wallClockAsUtcMs(zone, nowMs));
+    const hour = hourText ? (Number(hourText) % 12) + (half?.toLowerCase() === "p" ? 12 : 0) : 24;
+    const at = (year: number, month: number, day: number) =>
+      zonedTimeMs(zone, [year, month, day, hour, Number(minuteText ?? 0)]) - nowMs;
+
+    if (monthName) {
+      const month = MONTHS.indexOf(monthName.toLowerCase());
+      if (month < 0) return undefined;
+      const thisYear = at(now.getUTCFullYear(), month, Number(dayText));
+      const wait = thisYear > 0 ? thisYear : at(now.getUTCFullYear() + 1, month, Number(dayText));
+      return wait <= MAX_COOLDOWN_MS ? wait : undefined;
+    }
+    const today = at(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+    const wait =
+      today > 0 ? today : at(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
+    // A session lasts five hours. A longer wait means the zone is wrong or the time has passed.
+    return /week|month/i.test(message) || wait <= MAX_SESSION_WAIT_MS ? wait : undefined;
+  } catch {
+    return undefined; // Not a time zone.
+  }
 }
 
 /**
@@ -181,12 +246,19 @@ export function classifyProviderError(signal: AuthErrorSignal): ErrorClass {
     return "invalid_request";
   }
 
+  // Claude Code says this when the service is busy. It is not about the account's plan.
+  if (text.includes("not your usage limit")) {
+    return "provider_outage";
+  }
+
   if (
     text.includes("rate_limit") ||
     text.includes("rate limit") ||
     text.includes("usage limit") ||
     text.includes("spend limit") ||
     /\bhit your (?:[\w'-]+ ){0,4}(?:limit|budget)\b/.test(text) ||
+    /\b(?:\d+-hour|session|daily|weekly|monthly) limit reached\b/.test(text) ||
+    text.includes("out of usage credits") ||
     text.includes("credit balance") ||
     text.includes("quota exceeded") ||
     text.includes("insufficient_quota") ||

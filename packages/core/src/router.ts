@@ -409,6 +409,8 @@ export function findPlanLimitedProviders(
   if (!respectPlanLimits) return limited;
   for (const account of pool) {
     if (account.billingKind !== "subscription" || limited.has(account.provider)) continue;
+    // "custom" is not one provider: two such accounts can belong to unrelated services.
+    if (account.provider === "custom") continue;
     const health = effectiveHealthState(account, nowMs);
     if (health === "disabled") continue;
     const windowSpent = account.quota.windows.some(
@@ -419,6 +421,18 @@ export function findPlanLimitedProviders(
     }
   }
   return limited;
+}
+
+/** When the limit that {@link findPlanLimitedProviders} saw on this account ends, if known. */
+function planLimitEndsAt(account: AccountRecord, nowMs: number): string | undefined {
+  const ends = account.quota.windows
+    .filter((w) => w.remainingFraction <= BURST_HARD_FLOOR)
+    .map((w) => Date.parse(w.resetsAt));
+  if (account.health === "throttled_burst" || account.health === "throttled_weekly") {
+    ends.push(Date.parse(account.cooldownUntil ?? ""));
+  }
+  const future = ends.filter((ms) => ms > nowMs);
+  return future.length > 0 ? new Date(Math.max(...future)).toISOString() : undefined;
 }
 
 /**
@@ -771,7 +785,11 @@ export function routeTask(
 
   let explanation: string;
   if (!selected) {
-    explanation = `No eligible account found for ${request.taskClass} (${disqualified.length} disqualified).`;
+    const limits = [...planLimited.values()].map((a) => {
+      const until = planLimitEndsAt(a, nowMs);
+      return ` ${a.label} is at its plan limit${until ? ` until ${until}` : ""}.`;
+    });
+    explanation = `No eligible account found for ${request.taskClass} (${disqualified.length} disqualified).${limits.join("")}`;
   } else {
     const runnerUp = ordered[1];
     const runnerNote = runnerUp

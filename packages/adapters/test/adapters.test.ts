@@ -149,6 +149,38 @@ describe("Provider adapters & zero-burn quota parsers", () => {
     expect(validateUpstreamBaseUrl("https://openrouter.ai/api/v1").protocol).toBe("https:");
   });
 
+  it("removes keys that a provider or CLI prints in an error", async () => {
+    const key = `sk-or-v1-${"a1b2".repeat(12)}`;
+    const account = createDemoPool(NOW)[0];
+    if (!account) throw new Error("Missing demo account");
+    const failure = async () => ({
+      ok: false as const,
+      error: {
+        accountId: account.id,
+        provider: account.provider,
+        httpStatus: 400,
+        message: `backend rejected key ${key}`,
+      },
+    });
+    const registry = new AdapterRegistry([
+      {
+        name: "leaky",
+        supports: () => true,
+        complete: failure,
+        completeStream: failure,
+        probeQuota: async () => ({ ok: false, error: `bad key ${key}` }),
+      },
+    ]);
+    const request = { model: "m", messages: [{ role: "user" as const, content: "hi" }] };
+    const results = JSON.stringify([
+      await registry.complete(account, request),
+      await registry.completeStream(account, request, { onDelta: () => {} }),
+      await registry.probeQuota(account),
+    ]);
+    expect(results).not.toContain(key);
+    expect(results.match(/\[REDACTED\]/g)).toHaveLength(3);
+  });
+
   it("never falls through to MockProviderAdapter when an HTTP account is missing its API key", async () => {
     const baseAcc = createDemoPool(NOW)[4];
     if (!baseAcc) throw new Error("Missing demo account");
