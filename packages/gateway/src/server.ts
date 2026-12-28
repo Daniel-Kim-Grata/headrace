@@ -13,6 +13,7 @@ import {
   type AccountHealthState,
   type AccountRecord,
   AuthBroker,
+  type AuthErrorSignal,
   type ConsolidationCompleter,
   HEADRACE_VERSION,
   HIVE_LEASE_MODES,
@@ -73,6 +74,7 @@ import {
   lookupModelSpec,
   mergeQuotaSnapshot,
   probeHostCapabilities,
+  redactPotentialSecrets,
   routeTask,
   sanitizeRelatedFiles,
   scanStalledSessions,
@@ -239,6 +241,10 @@ function saysModelIsBlind(message: string): boolean {
       message,
     ) && !/\bformats?\b|decod|corrupt|too large|safety|policy/i.test(message)
   );
+}
+
+function isContextOverflow(error: AuthErrorSignal): boolean {
+  return looksLikeContextOverflow(`${error.code ?? ""} ${error.message}`.toLowerCase());
 }
 
 /** Without these counters every limit check passes, so an entry that lacks them runs one task at a time. */
@@ -1292,7 +1298,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
 
     const attemptedAccounts: string[] = [];
     const totalModels = accounts.reduce((acc, a) => acc + Math.max(1, a.models.length), 0);
-    const maxAttempts = Math.max(1, Math.min(totalModels, 10));
+    // Two more when there are images, to leave them out once every model has refused them.
+    const maxAttempts = Math.max(1, Math.min(totalModels, 10)) + (needsVision ? 2 : 0);
     let lastErrorMessage = "No eligible account available in pool.";
     /** Models that refused this request's image, by account. Nothing outlasts the request. */
     const blindModels = new Map<string, string[]>();
@@ -1309,12 +1316,13 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       return;
     }
 
-    if (needsVision && !asksAboutImage(messages) && !hasCapableModel()) {
+    const dropImages = (): void => {
       messages = withoutImages(messages);
       needsVision = false;
       needsClientTools = Boolean(body.tools || body.responseFormat);
       requiredCapabilities = requiredCapabilities.filter((c) => c !== "vision");
-    }
+    };
+    if (needsVision && !asksAboutImage(messages) && !hasCapableModel()) dropImages();
 
     if (needsClientTools && !accounts.some((a) => adapters.supportsClientTools(a))) {
       res.removeListener("close", onClientClose);
@@ -1381,6 +1389,11 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         );
 
         if (!decision.selected) {
+          if (needsVision && imageRefusal !== undefined && !asksAboutImage(messages)) {
+            dropImages();
+            blindModels.clear();
+            continue;
+          }
           lastErrorMessage = decision.explanation;
           break;
         }
@@ -1772,7 +1785,14 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           if (!res.writableEnded) {
             if (protocol === "responses") {
               const isFinal = failover.action === "compact_or_fail_fast";
-              responsesStream.fail(isFinal ? result.error.message : failover.summary, isFinal);
+              responsesStream.fail(
+                isFinal ? result.error.message : failover.summary,
+                isContextOverflow(result.error)
+                  ? "context_length_exceeded"
+                  : isFinal
+                    ? "invalid_prompt"
+                    : "server_error",
+              );
             } else {
               writeNamedEvent("error", {
                 type: "error",
@@ -1801,9 +1821,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             error: {
               message: result.error.message,
               type: "invalid_request_error",
-              // Codex shortens the conversation and tries again when it sees this code.
-              ...(protocol === "responses" &&
-              looksLikeContextOverflow(`${result.error.code} ${result.error.message}`.toLowerCase())
+              // Codex goes by this code to shorten the conversation.
+              ...(protocol === "responses" && isContextOverflow(result.error)
                 ? { code: "context_length_exceeded" }
                 : {}),
               headrace_action: failover.action,
@@ -1829,9 +1848,11 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     }
 
     // Without this a client only learns that nothing was left, not why.
-    const problems = accounts.filter((a) => a.lastHealthMessage && a.health !== "healthy");
+    const problems = accounts.filter(
+      (a) => a.lastHealthMessage && a.health !== "healthy" && a.health !== "disabled",
+    );
     for (const a of problems.slice(0, 3)) {
-      lastErrorMessage += ` ${a.label}: ${a.lastHealthMessage}`;
+      lastErrorMessage += ` ${a.label}: ${redactPotentialSecrets(a.lastHealthMessage ?? "")}`;
     }
     sendJson(res, 503, {
       type: "error",

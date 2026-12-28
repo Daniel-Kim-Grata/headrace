@@ -53,6 +53,7 @@ const DROPPED_ITEMS = new Set([
 ]);
 /** Tools that run on OpenAI's servers. Without them the model answers from what it has. */
 const HOSTED_TOOLS = new Set(["web_search", "web_search_preview", "image_generation"]);
+const ENCRYPTED_NOTE = "[This part is encrypted for OpenAI.]";
 const MAX_TOOL_NAME_LENGTH = 64;
 
 function unsupported(what: string): Error {
@@ -148,6 +149,7 @@ function parseParts(raw: unknown, where: string): ContentPart[] {
         return imagePart(part.image_url, part.detail === "original" ? "high" : part.detail);
       }
     }
+    if (type === "encrypted_content") return { type: "text", text: ENCRYPTED_NOTE };
     throw unsupported(`Content part '${String(type)}' in ${where}`);
   });
 }
@@ -221,11 +223,7 @@ function addToolResult(messages: CompletionMessage[], result: CompletionMessage)
 function agentMessageText(item: JsonObject): string {
   const parts = Array.isArray(item.content) ? item.content : [];
   const text = parts
-    .map((part) =>
-      isObject(part) && typeof part.text === "string"
-        ? part.text
-        : "[A part of this message is encrypted for OpenAI.]",
-    )
+    .map((part) => (isObject(part) && typeof part.text === "string" ? part.text : ENCRYPTED_NOTE))
     .join("\n");
   return `Message from ${String(item.author)} to ${String(item.recipient)}:\n${text}`;
 }
@@ -384,21 +382,19 @@ function textPart(text: string): JsonObject {
 
 /**
  * The text a custom tool gets, taken out of the function arguments the model wrote. Some models
- * write bare text, or name the one property after the tool.
+ * write bare text, or name the property after the tool.
  */
-function customInput(args: string): string {
+function customInput(args: string, toolName: string): string {
   let parsed: unknown;
   try {
     parsed = JSON.parse(args);
   } catch {
     return args;
   }
-  const values = isObject(parsed) ? Object.values(parsed) : [parsed];
-  const input = isObject(parsed) && "input" in parsed ? parsed.input : values[0];
-  return typeof input === "string" &&
-    (values.length === 1 || (isObject(parsed) && "input" in parsed))
-    ? input
-    : args;
+  if (typeof parsed === "string") return parsed;
+  if (!isObject(parsed)) return args;
+  const input = parsed.input ?? parsed.patch ?? parsed[toolName];
+  return typeof input === "string" ? input : args;
 }
 
 function callItem(id: string, call: ToolCall, names: ToolNames, status: ItemStatus): JsonObject {
@@ -409,7 +405,7 @@ function callItem(id: string, call: ToolCall, names: ToolNames, status: ItemStat
     ...(ref.namespace ? { namespace: ref.namespace } : {}),
   };
   if (ref.kind === "custom") {
-    const input = status === "in_progress" ? "" : customInput(call.arguments);
+    const input = status === "in_progress" ? "" : customInput(call.arguments, ref.name);
     return { type: "custom_tool_call", id, status, ...target, input };
   }
   if (ref.kind === "tool_search") {
@@ -583,9 +579,9 @@ export class ResponsesStreamWriter {
     });
   }
 
-  /** A client tries again after a failure unless it is final. */
-  fail(message: string, isFinal: boolean): void {
-    const error = { code: isFinal ? "invalid_prompt" : "server_error", message };
+  /** A client tries again after a `server_error`, and not after the others. */
+  fail(message: string, code: "server_error" | "invalid_prompt" | "context_length_exceeded"): void {
+    const error = { code, message };
     this.send("response.failed", {
       response: responseObject(this.base, "failed", this.output, { error }),
     });

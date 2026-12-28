@@ -326,7 +326,7 @@ describe("OpenAI Responses API", () => {
     ['{"patch":"p"}', "p"],
     ['"p"', "p"],
     ["*** Begin", "*** Begin"],
-    ['{"a":"1","b":"2"}', '{"a":"1","b":"2"}'],
+    ['{"name":"p"}', '{"name":"p"}'],
   ])("reads the text for a custom tool from %s", async (args, input) => {
     const message = { tool_calls: [call(0, "apply_patch", args, "c1")] };
     answer = { json: { choices: [{ message }] } };
@@ -351,7 +351,7 @@ describe("OpenAI Responses API", () => {
 
     const own = { role: "user", content: [{ type: "input_image", image_url: PNG }] };
     expect((await post({ input: [own] })).status).toBe(400);
-    const later = [own, { role: "assistant", content: "I can't." }, user("Then go on")];
+    const later = [own, user("Then go on")];
     expect((await post({ input: later })).status).toBe(200);
   });
 

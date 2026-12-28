@@ -20,19 +20,26 @@ describe("images through the gateway", () => {
   let home: string;
   let upstream: http.Server;
   let gw: RunningGateway | undefined;
+  let refusesImages: boolean;
   let requests: { model: string; messages: Json[] }[];
   let refusal: { status: number; message: string; model?: string } | undefined;
 
   beforeEach(async () => {
     requests = [];
     refusal = undefined;
+    refusesImages = false;
     home = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-images-"));
     upstream = http.createServer(async (req, res) => {
       let body = "";
       for await (const part of req) body += part;
       const request = JSON.parse(body);
       requests.push(request);
-      const active = !refusal?.model || refusal.model === request.model ? refusal : undefined;
+      const active =
+        refusesImages && body.includes("image_url")
+          ? { status: 400, message: "This model does not support image input" }
+          : !refusal?.model || refusal.model === request.model
+            ? refusal
+            : undefined;
       res.writeHead(active?.status ?? 200, { "content-type": "application/json" });
       res.end(
         JSON.stringify(
@@ -217,6 +224,15 @@ describe("images through the gateway", () => {
     // Whichever model goes first, at least one of the two requests met a refusal.
     expect(requests.length).toBeGreaterThan(2);
     expect(gw?.accounts.flatMap((a) => a.unsupportedModels ?? [])).toEqual([]);
+  });
+
+  it("goes on without an old image that the model turns out not to read", async () => {
+    const pool = [account("a", ["gpt-5.4"])];
+    const old = { role: "user", content: [PNG_PART] };
+    const messages = [old, { role: "user", content: "Never mind, go on" }];
+    refusesImages = true;
+    expect((await ask(pool, "/v1/chat/completions", messages)).status).toBe(200);
+    expect(requests.map((r) => JSON.stringify(r).includes("base64"))).toEqual([true, false]);
   });
 
   it("does not send an image that no model would take to every account", async () => {

@@ -126,7 +126,7 @@ function buildMessageContent(message: CompletionMessage): unknown {
   return message.toolCalls?.length ? message.content || null : message.content;
 }
 
-function joinUserMessages(a: CompletionMessage, b: CompletionMessage): CompletionMessage {
+function joinMessages(a: CompletionMessage, b: CompletionMessage): CompletionMessage {
   const joined = { ...a, content: [a.content, b.content].filter(Boolean).join("\n\n") };
   if (!a.parts && !b.parts) return joined;
   const parts = [a, b].flatMap(
@@ -135,15 +135,16 @@ function joinUserMessages(a: CompletionMessage, b: CompletionMessage): Completio
   return { ...joined, parts };
 }
 
-/** Leaves one system message at the start, and no two user messages in a row. */
+/** Leaves one system message at the start, and no two user messages or plain answers in a row. */
 function toStrictOrder(messages: CompletionMessage[]): CompletionMessage[] {
   const out: CompletionMessage[] = [];
   for (const [index, original] of messages.entries()) {
     const message =
       original.role === "system" && index > 0 ? { ...original, role: "user" as const } : original;
     const last = out.at(-1);
-    if (message.role === "user" && last?.role === "user") {
-      out[out.length - 1] = joinUserMessages(last, message);
+    const isPlainAnswer = last?.role === "assistant" && !last.toolCalls;
+    if (last && last.role === message.role && (message.role === "user" || isPlainAnswer)) {
+      out[out.length - 1] = { ...message, ...joinMessages(last, message) };
     } else {
       out.push(message);
     }

@@ -137,12 +137,10 @@ export function hasImages(messages: readonly CompletionMessage[]): boolean {
   return messages.some((message) => message.parts?.some(isImage));
 }
 
-/** Whether the user sent an image since the last answer, so the answer is likely about it. */
+/** Whether the user's newest message has an image of their own, so the answer is likely about it. */
 export function asksAboutImage(messages: readonly CompletionMessage[]): boolean {
-  const lastAnswer = messages.findLastIndex((message) => message.role === "assistant");
-  return messages
-    .slice(lastAnswer + 1)
-    .some((message) => message.parts?.some((part) => isImage(part) && !part.fromTool));
+  const newest = messages.findLast((message) => message.role === "user");
+  return newest?.parts?.some((part) => isImage(part) && !part.fromTool) === true;
 }
 
 /** For models that only read text. One old screenshot should not end the whole conversation. */
