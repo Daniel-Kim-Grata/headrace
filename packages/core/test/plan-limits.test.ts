@@ -106,12 +106,14 @@ describe("plan limits and unrelated accounts", () => {
     expect(isAccountUnavailable(sibling, pool, NOW)).toBe(false);
   });
 
-  it("names the plan limit and its end when nothing else is left", () => {
+  it("names the provider and the last reset when nothing else is left", () => {
     const { limited, sibling } = limitedPool();
+    sibling.health = "throttled_burst";
+    sibling.cooldownUntil = new Date(NOW + 5 * HOUR_MS).toISOString();
     const decision = routeTask([limited, sibling], REQUEST, { nowMs: NOW });
     expect(decision.selected).toBeNull();
     expect(decision.explanation).toContain(
-      `${limited.label} is at its plan limit until 2026-12-27T01:00:00.000Z.`,
+      "The openai subscriptions are at a plan limit until 2026-12-27T05:00:00.000Z.",
     );
   });
 });
@@ -163,6 +165,8 @@ describe("messages from the Claude and Codex command lines", () => {
     ["5-hour limit reached ∙ resets 3pm", "rate_limit_burst"],
     ["Weekly limit reached ∙ resets Oct 6", "rate_limit_weekly"],
     ["You're out of usage credits", "rate_limit_weekly"],
+    ["You're out of extra usage · resets 3pm", "rate_limit_weekly"],
+    ["Opus limit reached ∙ resets 3pm", "rate_limit_burst"],
     ["Server is temporarily limiting requests (not your usage limit)", "provider_outage"],
     ["Prompt is too long", "invalid_request"],
     ["Context limit reached · /clear to continue", "invalid_request"],
@@ -184,6 +188,11 @@ describe("messages from the Claude and Codex command lines", () => {
     expect(parseLimitRetryAfterMs(`usage limit reached|${NOW / 1000 + 60}`, NOW)).toBe(60_000);
     expect(parseLimitRetryAfterMs("resets soon", NOW)).toBeUndefined();
     expect(parseLimitRetryAfterMs("resets 3pm (Not/AZone)", NOW)).toBeUndefined();
+    // The minute on the clock has just passed, so the reset is due now, not tomorrow.
+    expect(parseLimitRetryAfterMs("weekly limit · resets 11:59pm (UTC)", NOW + 20_000)).toBe(
+      undefined,
+    );
+    expect(parseLimitRetryAfterMs("weekly limit · resets Dec 26 (UTC)", NOW + 1)).toBeUndefined();
     // Eleven hours away: a session limit never lasts that long, so the time must be stale.
     expect(parseLimitRetryAfterMs("session limit · resets 11am (UTC)", NOW)).toBeUndefined();
   });
@@ -197,6 +206,10 @@ describe("messages from the Claude and Codex command lines", () => {
     ["weekly limit · resets Jan 3, 9am (UTC)", 7 * 24 + 9],
     ["weekly limit · resets Jan 3 at 9am (America/Los_Angeles)", 7 * 24 + 17],
     ["weekly limit · resets Dec 28 (UTC)", 48],
+    ["daily limit reached · resets 11am (UTC)", 11],
+    ["monthly spend limit · resets Feb 1 (UTC)", 37 * 24],
+    ["usage limit. Try again at 1:30 PM (UTC)", 13.5],
+    ["usage limit. Try again at Jan 3rd, 2027 9:00 AM (UTC)", 7 * 24 + 9],
   ])("reads the reset time in %j", (message, hours) => {
     expect(parseLimitRetryAfterMs(message, NOW)).toBe(hours * HOUR_MS);
   });

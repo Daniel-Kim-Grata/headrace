@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { AccountRecord, QuotaSnapshot } from "@headrace/core";
+import { type AccountRecord, type QuotaSnapshot, redactPotentialSecrets } from "@headrace/core";
 import {
   assertSafeModelId,
   buildScrubbedCliEnv,
@@ -226,7 +226,7 @@ export class ClaudeCliAdapter implements ProviderAdapter {
             accountId: account.id,
             provider: account.provider,
             modelId: safeModel,
-            message: errMsg.slice(0, 400),
+            message: redactPotentialSecrets(errMsg).slice(0, 400),
           },
         };
       }
@@ -329,7 +329,7 @@ export class ClaudeCliAdapter implements ProviderAdapter {
       }
 
       if (proc.exitCode !== 0) {
-        const stderrMsg = proc.stderr.trim().slice(0, 400);
+        const stderrMsg = redactPotentialSecrets(proc.stderr.trim()).slice(0, 400);
         return {
           ok: false,
           error: stderrMsg || `Claude auth status exited with code ${proc.exitCode}`,

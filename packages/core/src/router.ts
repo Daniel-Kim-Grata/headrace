@@ -423,16 +423,25 @@ export function findPlanLimitedProviders(
   return limited;
 }
 
-/** When the limit that {@link findPlanLimitedProviders} saw on this account ends, if known. */
-function planLimitEndsAt(account: AccountRecord, nowMs: number): string | undefined {
-  const ends = account.quota.windows
-    .filter((w) => w.remainingFraction <= BURST_HARD_FLOOR)
-    .map((w) => Date.parse(w.resetsAt));
-  if (account.health === "throttled_burst" || account.health === "throttled_weekly") {
-    ends.push(Date.parse(account.cooldownUntil ?? ""));
-  }
-  const future = ends.filter((ms) => ms > nowMs);
-  return future.length > 0 ? new Date(Math.max(...future)).toISOString() : undefined;
+/** When the last plan limit at a provider ends, if known. */
+function planLimitEndsAt(
+  pool: readonly AccountRecord[],
+  provider: ProviderKind,
+  nowMs: number,
+): string | undefined {
+  const ends = pool
+    .filter((a) => a.provider === provider && a.billingKind === "subscription")
+    .filter((a) => a.health !== "disabled")
+    .flatMap((a) => [
+      ...a.quota.windows
+        .filter((w) => w.remainingFraction <= BURST_HARD_FLOOR)
+        .map((w) => Date.parse(w.resetsAt)),
+      a.health === "throttled_burst" || a.health === "throttled_weekly"
+        ? Date.parse(a.cooldownUntil ?? "")
+        : 0,
+    ])
+    .filter((ms) => ms > nowMs);
+  return ends.length > 0 ? new Date(Math.max(...ends)).toISOString() : undefined;
 }
 
 /**
@@ -785,9 +794,10 @@ export function routeTask(
 
   let explanation: string;
   if (!selected) {
-    const limits = [...planLimited.values()].map((a) => {
-      const until = planLimitEndsAt(a, nowMs);
-      return ` ${a.label} is at its plan limit${until ? ` until ${until}` : ""}.`;
+    // Names the provider, not the account: this text also reaches notes that sandboxes can read.
+    const limits = [...planLimited.keys()].map((provider) => {
+      const until = planLimitEndsAt(pool, provider, nowMs);
+      return ` The ${provider} subscriptions are at a plan limit${until ? ` until ${until}` : ""}.`;
     });
     explanation = `No eligible account found for ${request.taskClass} (${disqualified.length} disqualified).${limits.join("")}`;
   } else {

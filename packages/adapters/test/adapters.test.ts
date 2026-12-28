@@ -181,6 +181,20 @@ describe("Provider adapters & zero-burn quota parsers", () => {
     expect(results.match(/\[REDACTED\]/g)).toHaveLength(3);
   });
 
+  it("removes a key before it shortens a long error", async () => {
+    const key = `sk-or-v1-${"a1b2".repeat(12)}`;
+    const account = createDemoPool(NOW)[4];
+    if (!account) throw new Error("Missing demo account");
+    const res = await new OpenAICompatibleAdapter({
+      fetchImpl: async () => new Response(`${"x".repeat(388)} ${key}`, { status: 500 }),
+    }).complete(
+      { ...account, billingKind: "local_free", baseUrl: "http://127.0.0.1:1/v1" },
+      { model: "m", messages: [{ role: "user", content: "hi" }] },
+    );
+    expect(res.ok).toBe(false);
+    expect(JSON.stringify(res)).not.toContain("sk-or");
+  });
+
   it("never falls through to MockProviderAdapter when an HTTP account is missing its API key", async () => {
     const baseAcc = createDemoPool(NOW)[4];
     if (!baseAcc) throw new Error("Missing demo account");

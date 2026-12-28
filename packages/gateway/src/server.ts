@@ -205,20 +205,17 @@ function formatHostForUrl(host: string): string {
   return host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
 }
 
-/** Whether an entry of a hand-edited pool file has the fields that routing reads. */
+/** Whether an entry of a hand-edited pool file has the fields that routing cannot do without. */
 function isUsableAccount(account: AccountRecord | null): boolean {
   return (
     typeof account?.id === "string" &&
-    typeof account.label === "string" &&
     typeof account.provider === "string" &&
     typeof account.billingKind === "string" &&
-    typeof account.health === "string" &&
-    typeof account.maxConcurrency === "number" &&
-    typeof account.activeTasks === "number" &&
-    typeof account.reliabilityScore === "number" &&
     Array.isArray(account.models) &&
+    account.models.every((m) => typeof m === "string") &&
     Array.isArray(account.allowedTrustTiers) &&
-    Array.isArray(account.quota?.windows)
+    Array.isArray(account.quota?.windows) &&
+    account.quota.windows.every((w) => typeof w === "object" && w !== null)
   );
 }
 
