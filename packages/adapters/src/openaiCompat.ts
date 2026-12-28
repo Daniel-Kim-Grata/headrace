@@ -148,12 +148,22 @@ interface UpstreamToolCall {
   function?: { name?: unknown; arguments?: unknown };
 }
 
+function isJsonObject(text: string): boolean {
+  try {
+    const value: unknown = JSON.parse(text);
+    return typeof value === "object" && value !== null;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Collects tool calls from an upstream answer, whole or in pieces. Servers differ in what they
  * leave out, so a missing index or id is filled in, and nothing is passed on before the name.
  */
 class ToolCallCollector {
   private readonly calls = new Map<number, ToolCall & { announced: boolean }>();
+  private readonly latestByUpstreamIndex = new Map<number, number>();
 
   constructor(private readonly onDelta?: (delta: ToolCallDelta) => void) {}
 
@@ -191,22 +201,27 @@ class ToolCallCollector {
   }
 
   private resolveIndex(entry: UpstreamToolCall): number {
-    const last = Math.max(-1, ...this.calls.keys());
+    const next = Math.max(-1, ...this.calls.keys()) + 1;
     const id = typeof entry.id === "string" ? entry.id : "";
-    if (id) {
-      const known = [...this.calls].find(([, call]) => call.id === id);
-      if (known) return known[0];
+    const named = Boolean(entry.function?.name);
+    const known = id ? [...this.calls].find(([, call]) => call.id === id)?.[0] : undefined;
+    const upstream = entry.index;
+    if (typeof upstream !== "number" || !Number.isInteger(upstream) || upstream < 0) {
+      // Without an index, a name starts a new call and anything else continues the last.
+      return known ?? (named ? next : Math.max(next - 1, 0));
     }
-    if (typeof entry.index === "number" && Number.isInteger(entry.index) && entry.index >= 0) {
-      // Some servers number every parallel call 0, so a second id with a name is a second call.
-      // Others make up a new id for every piece of one call, and those pieces have no name.
-      const named = id !== "" && Boolean(entry.function?.name);
-      const taken = named && Boolean(this.calls.get(entry.index)?.id);
-      return taken ? last + 1 : entry.index;
+
+    // Some servers number every parallel call 0, so an upstream index means its latest call here.
+    // Others make up a new id for every piece of one call, and those pieces have no name.
+    const latest = this.latestByUpstreamIndex.get(upstream);
+    let index = known ?? latest ?? (this.calls.has(upstream) ? next : upstream);
+    const current = this.calls.get(index);
+    if (known === undefined && named && current?.name) {
+      const isNewCall = id ? current.id !== "" : isJsonObject(current.arguments);
+      if (isNewCall) index = next;
     }
-    // Without an index, a name starts a new call and anything else continues the last.
-    const startsCall = Boolean(entry.function?.name);
-    return startsCall ? last + 1 : Math.max(last, 0);
+    this.latestByUpstreamIndex.set(upstream, index);
+    return index;
   }
 }
 

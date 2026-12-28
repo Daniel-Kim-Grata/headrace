@@ -224,6 +224,55 @@ describe("tool calls through the gateway", () => {
     expect(events.at(-1)?.choices[0]?.finish_reason).toBe("tool_calls");
   });
 
+  it.each([
+    [
+      "no ids",
+      [
+        { index: 0, function: { name: "read", arguments: '{"p":1}' } },
+        { index: 0, function: { name: "list", arguments: '{"q":2}' } },
+      ],
+    ],
+    [
+      "arguments that follow in their own pieces",
+      [
+        toolCall(0, "", "c1"),
+        toolCall(0, '{"p":1}'),
+        { index: 0, id: "c2", function: { name: "list", arguments: "" } },
+        toolCall(0, '{"q":'),
+        toolCall(0, "2}"),
+      ],
+    ],
+    [
+      "the next index already in use",
+      [
+        { index: 0, function: { name: "read", arguments: '{"p":' } },
+        toolCall(0, "1}"),
+        { index: 0, function: { name: "list", arguments: '{"q":2}' } },
+        { index: 1, function: { name: "last", arguments: "{}" } },
+      ],
+    ],
+  ])("keeps calls numbered 0 apart with %s", async (name, pieces) => {
+    answer = () => ({
+      chunks: [...pieces.map((p) => chunk({ tool_calls: [p] })), chunk({}, "tool_calls")],
+    });
+    const res = await post("/v1/messages", {
+      max_tokens: 64,
+      stream: true,
+      tools: ANTHROPIC_TOOLS,
+      messages: HELLO,
+    });
+    const calls: string[] = [];
+    for (const event of readEvents(await res.text())) {
+      if (event.type === "content_block_start") {
+        calls.push(`${(event.content_block as { name: string }).name} `);
+      } else if (event.type === "content_block_delta") {
+        calls[calls.length - 1] += (event.delta as { partial_json: string }).partial_json;
+      }
+    }
+    expect(calls.slice(0, 2)).toEqual(['read {"p":1}', 'list {"q":2}']);
+    expect(calls.slice(2)).toEqual(name.startsWith("the next") ? ["last {}"] : []);
+  });
+
   it("joins one call from servers that send a new id with every piece", async () => {
     const piece = (id: string, args: string) => ({ index: 0, id, function: { arguments: args } });
     answer = () => ({
