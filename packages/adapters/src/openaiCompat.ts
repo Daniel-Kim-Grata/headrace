@@ -159,8 +159,8 @@ class ToolCallCollector {
 
   add(raw: unknown): void {
     if (!Array.isArray(raw)) return;
-    raw.forEach((entry: UpstreamToolCall | null) => {
-      if (!entry || typeof entry !== "object") return;
+    for (const entry of raw as Array<UpstreamToolCall | null>) {
+      if (!entry || typeof entry !== "object") continue;
       const index = this.resolveIndex(entry);
       const call = this.calls.get(index) ?? { id: "", name: "", arguments: "", announced: false };
       this.calls.set(index, call);
@@ -170,15 +170,15 @@ class ToolCallCollector {
       const args = entry.function?.arguments;
       const piece = typeof args === "string" ? args : args ? JSON.stringify(args) : "";
       call.arguments += piece;
-      if (!call.name) return;
+      if (!call.name) continue;
       if (call.announced) {
         if (piece) this.onDelta?.({ index, arguments: piece });
-        return;
+        continue;
       }
       call.announced = true;
       call.id ||= `call_${randomUUID().replaceAll("-", "").slice(0, 24)}`;
       this.onDelta?.({ index, id: call.id, name: call.name, arguments: call.arguments });
-    });
+    }
   }
 
   /** Every named call in order, or undefined when there were none. */
