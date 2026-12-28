@@ -23,6 +23,7 @@ export interface ParsedCompletionBody {
   toolChoice?: ToolChoice;
   parallelToolCalls?: boolean;
   responseFormat?: ResponseFormat;
+  looseOrder?: boolean;
 }
 
 export type JsonObject = Record<string, unknown>;
@@ -111,7 +112,10 @@ export function moveToolImages(messages: CompletionMessage[]): CompletionMessage
       const images = parts?.filter(isImage) ?? [];
       if (images.length > 0) {
         const label = `Image from tool result${message.toolCallId ? ` ${message.toolCallId}` : ""}:`;
-        moved.push({ type: "text", text: label }, ...images);
+        moved.push(
+          { type: "text", text: label },
+          ...images.map((image) => ({ ...image, fromTool: true })),
+        );
         const note = `[Images in the next user message: ${images.length}]`;
         result.content = result.content ? `${result.content}\n${note}` : note;
       }
@@ -131,6 +135,32 @@ export function moveToolImages(messages: CompletionMessage[]): CompletionMessage
 
 export function hasImages(messages: readonly CompletionMessage[]): boolean {
   return messages.some((message) => message.parts?.some(isImage));
+}
+
+/** Whether the user sent an image since the last answer, so the answer is likely about it. */
+export function asksAboutImage(messages: readonly CompletionMessage[]): boolean {
+  const lastAnswer = messages.findLastIndex((message) => message.role === "assistant");
+  return messages
+    .slice(lastAnswer + 1)
+    .some((message) => message.parts?.some((part) => isImage(part) && !part.fromTool));
+}
+
+/** For models that only read text. One old screenshot should not end the whole conversation. */
+export function withoutImages(messages: readonly CompletionMessage[]): CompletionMessage[] {
+  return messages.map(({ parts, ...message }) =>
+    parts
+      ? {
+          ...message,
+          content: parts
+            .map((part) =>
+              part.type === "text"
+                ? part.text
+                : "[An image was here. No connected model can read images.]",
+            )
+            .join("\n"),
+        }
+      : message,
+  );
 }
 
 // ---------------------------------------------------------------------------

@@ -195,6 +195,37 @@ describe("Provider adapters & zero-burn quota parsers", () => {
     expect(JSON.stringify(res)).not.toContain("sk-or");
   });
 
+  it.each([
+    ["https://api.openai.com/v1", ["system", "user", "system", "user"]],
+    ["http://127.0.0.1:1/v1", ["system", "user"]],
+  ])(
+    "reshapes a loosely ordered conversation only for other servers: %s",
+    async (baseUrl, roles) => {
+      const account = createDemoPool(NOW)[4];
+      if (!account) throw new Error("Missing demo account");
+      vi.stubEnv("HEADRACE_TEST_KEY", "sk-test-0123456789abcdef");
+      let sent: { messages: { role: string }[] } | undefined;
+      await new OpenAICompatibleAdapter({
+        fetchImpl: async (_url, init) => {
+          sent = JSON.parse(String(init?.body));
+          return new Response("{}", { status: 500 });
+        },
+      }).complete(
+        { ...account, apiKeyEnvVar: "HEADRACE_TEST_KEY", baseUrl },
+        {
+          model: "m",
+          looseOrder: true,
+          messages: (["system", "user", "system", "user"] as const).map((role, i) => ({
+            role,
+            content: `${i}`,
+          })),
+        },
+      );
+      vi.unstubAllEnvs();
+      expect(sent?.messages.map((m) => m.role)).toEqual(roles);
+    },
+  );
+
   it("recognizes a key after an escaped newline or a color code", () => {
     const key = `sk-proj-${"a1b2".repeat(6)}`;
     expect(redactPotentialSecrets(JSON.stringify({ detail: `Incorrect key:\n${key}` }))).toBe(

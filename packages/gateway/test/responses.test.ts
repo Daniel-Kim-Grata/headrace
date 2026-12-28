@@ -259,8 +259,14 @@ describe("OpenAI Responses API", () => {
       ["assistant", "On it"],
       ["tool", "c1"],
       ["tool", "c2"],
-      ["user", expect.arrayContaining([{ type: "image_url", image_url: { url: PNG } }])],
-      ["system", "Note"],
+      [
+        "user",
+        [
+          { type: "text", text: "Image from tool result c1:" },
+          { type: "image_url", image_url: { url: PNG } },
+          { type: "text", text: "Note" },
+        ],
+      ],
       ["assistant", null],
       ["tool", "c3"],
       ["assistant", null],
@@ -270,8 +276,89 @@ describe("OpenAI Responses API", () => {
     expect(JSON.stringify(messages[2])).toContain(
       JSON.stringify(JSON.stringify({ input: 'say "hi"' })),
     );
-    expect(names(messages[7] as Json)).toEqual(["mcp__docs__find"]);
+    expect(names(messages[6] as Json)).toEqual(["mcp__docs__find"]);
     expect(requests[0]?.tools?.at(-1)?.function.name).toBe("late");
+  });
+
+  it("keeps a conversation usable after broken, empty or unreadable items", async () => {
+    const calls = ["{'cmd': 1}", '{"cmd":', ""].map((args, i) => [
+      { type: "function_call", call_id: `c${i}`, name: "shell", arguments: args },
+      { type: "function_call_output", call_id: `c${i}`, output: "bad arguments" },
+    ]);
+    const local = { type: "exec", command: ["ls"] };
+    const res = await post({
+      input: [
+        { type: "compaction", encrypted_content: "x" },
+        user("go"),
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "" }] },
+        ...calls.flat(),
+        { type: "local_shell_call", call_id: "s1", status: "completed", action: local },
+        { type: "function_call_output", call_id: "s1", output: "a.txt" },
+        {
+          type: "agent_message",
+          author: "/root/a",
+          recipient: "/root",
+          content: [
+            { type: "input_text", text: "Found it" },
+            { type: "encrypted_content", encrypted_content: "x" },
+          ],
+        },
+        { type: "function_call_output", output: "A note without a call" },
+      ],
+    });
+    expect(res.status).toBe(200);
+    const messages = requests[0]?.messages ?? [];
+    expect(messages.map((m) => m.role).join(" ")).toBe(
+      "user assistant tool assistant tool assistant tool assistant tool user",
+    );
+    expect(messages[0]?.content).toMatch(/summarized[\s\S]*go$/);
+    expect(messages.at(-1)?.content).toMatch(
+      /\/root\/a to \/root:\nFound it\n[\s\S]*without a call$/,
+    );
+    const sent = messages
+      .flatMap((m) => (m.tool_calls as { function: { arguments: string } }[]) ?? [])
+      .map((c) => JSON.parse(c.function.arguments));
+    expect(sent).toEqual([{ input: "{'cmd': 1}" }, { input: '{"cmd":' }, {}, local]);
+  });
+
+  it.each([
+    ['{"input":"p"}', "p"],
+    ['{"patch":"p"}', "p"],
+    ['"p"', "p"],
+    ["*** Begin", "*** Begin"],
+    ['{"a":"1","b":"2"}', '{"a":"1","b":"2"}'],
+  ])("reads the text for a custom tool from %s", async (args, input) => {
+    const message = { tool_calls: [call(0, "apply_patch", args, "c1")] };
+    answer = { json: { choices: [{ message }] } };
+    const res = (await (await post({ input: "go", tools: TOOLS })).json()) as { output: Json[] };
+    expect(res.output).toMatchObject([{ type: "custom_tool_call", input }]);
+  });
+
+  it("goes on without images that tools made when no model can read them", async () => {
+    for (const account of gw.accounts) account.models = ["qwen3-coder-local"];
+    const shot = [
+      user("look"),
+      { type: "function_call", call_id: "c1", name: "view", arguments: "{}" },
+      {
+        type: "function_call_output",
+        call_id: "c1",
+        output: [{ type: "input_image", image_url: PNG, detail: "original" }],
+      },
+    ];
+    expect((await post({ input: shot })).status).toBe(200);
+    expect(JSON.stringify(requests[0]?.messages)).toContain("No connected model can read images");
+    expect(JSON.stringify(requests[0]?.messages)).not.toContain("base64");
+
+    const own = { role: "user", content: [{ type: "input_image", image_url: PNG }] };
+    expect((await post({ input: [own] })).status).toBe(400);
+    const later = [own, { role: "assistant", content: "I can't." }, user("Then go on")];
+    expect((await post({ input: later })).status).toBe(200);
+  });
+
+  it("still names the cause when a client tries again", async () => {
+    answer = { status: 401, json: { error: { message: "bad key" } } };
+    const texts = [await post({ input: "hi" }), await post({ input: "hi" })].map((r) => r.text());
+    for (const text of await Promise.all(texts)) expect(text).toContain("bad key");
   });
 
   it("gives long and unusual tool names a valid name that stays the same", async () => {
@@ -323,7 +410,6 @@ describe("OpenAI Responses API", () => {
     ["a stored response", { input: "hi", previous_response_id: "resp_1" }],
     ["an empty input", { input: [] }],
     ["a hosted tool that acts", { input: "hi", tools: [{ type: "code_interpreter" }] }],
-    ["a compacted history", { input: [{ type: "compaction", encrypted_content: "x" }] }],
     [
       "an output without its call",
       { input: [{ type: "function_call_output", call_id: "c", output: "" }] },

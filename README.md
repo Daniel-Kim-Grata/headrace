@@ -136,7 +136,7 @@ npm run headrace -- serve --port 7842
 
 **Tools work through accounts that use an API key or a local server** (`--adapter openai_compat`), so a coding agent can run on the gateway. Codex, Claude and Gemini logins only exchange text here, so requests with `tools` or `response_format` skip them. If no connected account can carry the tools, the gateway answers `400` and says why.
 
-**Images** in a message or a tool result go to the same accounts, on a model that can read them. That covers current GPT, Claude and Gemini models, and open models with a name such as `qwen2.5vl` or `llava`. If a model refuses the image, the gateway tries the next one. If none fits, it answers `400`. PDFs are not supported. For a model it doesn't recognize, add an entry to `$HEADRACE_HOME/models.json` (by default `~/.headrace/models.json`):
+**Images** in a message or a tool result go to the same accounts, on a model that can read them. That covers current GPT, Claude and Gemini models, and open models with a name such as `qwen2.5vl` or `llava`. If a model refuses the image, the gateway tries the next one. If none fits, it answers `400` when you have just sent the image, and replaces older images and those from tools with a note. PDFs are not supported. For a model it doesn't recognize, add an entry to `$HEADRACE_HOME/models.json` (by default `~/.headrace/models.json`):
 
 ```json
 {
@@ -160,7 +160,7 @@ To run Claude Code through the gateway:
 ANTHROPIC_BASE_URL=http://127.0.0.1:7842 ANTHROPIC_API_KEY=<gateway token, or any text without one> claude
 ```
 
-To run Codex through it, add this to `~/.codex/config.toml`:
+To run Codex through it, you need an account with an API key or a local server. Put this in `~/.codex/config.toml`, with the first three lines above any `[section]`:
 
 ```toml
 model = "gpt-5.4" # a model of one of your connected accounts
@@ -174,7 +174,7 @@ wire_api = "responses"
 # env_key = "HEADRACE_GATEWAY_TOKEN" # with --require-auth
 ```
 
-Tools that run on OpenAI's servers, such as web search, are left out, because other accounts do not have them. Headrace stores no responses, so a request with `previous_response_id` gets `400`.
+OpenAI's own web search and image generation are left out, because other accounts do not have them. The reasoning effort setting has no effect. Headrace stores no responses, so a request with `previous_response_id` gets `400`. If you resume a session that OpenAI has already compacted, the model does not see the compacted part.
 
 The gateway starts with the accounts you saved and picks up any you add later. With none saved it answers `503` and says so. Pass `--demo` to get synthetic answers instead. With `--require-auth`, the dashboard asks for the token, which is in the file that the command prints.
 

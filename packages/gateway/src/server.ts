@@ -85,12 +85,14 @@ import {
   AnthropicBlockWriter,
   type ParsedCompletionBody,
   anthropicStopReason,
+  asksAboutImage,
   formatAnthropicContent,
   formatOpenAiMessage,
   formatOpenAiToolCallDelta,
   hasImages,
   parseAnthropicMessagesBody,
   parseOpenAiChatBody,
+  withoutImages,
 } from "./completionProtocols.js";
 import { renderDashboardHtml } from "./dashboard.js";
 import { httpError } from "./httpError.js";
@@ -1214,11 +1216,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
   }): Promise<void> {
     const { req, res, protocol, body, includeUsageInStream = false } = params;
     const toolNames: ToolNames = params.toolNames ?? new Map();
-    const { messages, requestedModel, stream } = body;
-    const needsVision = hasImages(messages);
+    const { requestedModel, stream } = body;
+    let { messages } = body;
+    let needsVision = hasImages(messages);
     // Tools, response formats and images all need an account that exchanges more than text.
-    const needsClientTools = Boolean(body.tools || body.responseFormat || needsVision);
-    const requiredCapabilities: ModelCapability[] = [
+    let needsClientTools = Boolean(body.tools || body.responseFormat || needsVision);
+    let requiredCapabilities: ModelCapability[] = [
       ...(body.tools ? (["tool_use"] as const) : []),
       ...(body.responseFormat ? (["structured_output"] as const) : []),
       ...(needsVision ? (["vision"] as const) : []),
@@ -1271,6 +1274,22 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     };
     res.once("close", onClientClose);
 
+    /** Whether a connected account has a model that can do all the request needs, busy or not. */
+    const hasCapableModel = (): boolean => {
+      const { models: catalog } = store.loadCustomModels();
+      return accounts.some(
+        (a) =>
+          adapters.supportsClientTools(a) &&
+          a.models.some((m) => {
+            const { capabilities } = lookupModelSpec(m, catalog);
+            return (
+              requiredCapabilities.every((c) => capabilities.includes(c)) &&
+              !(requireModel && requestedModel && m !== requestedModel)
+            );
+          }),
+      );
+    };
+
     const attemptedAccounts: string[] = [];
     const totalModels = accounts.reduce((acc, a) => acc + Math.max(1, a.models.length), 0);
     const maxAttempts = Math.max(1, Math.min(totalModels, 10));
@@ -1290,6 +1309,13 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       return;
     }
 
+    if (needsVision && !asksAboutImage(messages) && !hasCapableModel()) {
+      messages = withoutImages(messages);
+      needsVision = false;
+      needsClientTools = Boolean(body.tools || body.responseFormat);
+      requiredCapabilities = requiredCapabilities.filter((c) => c !== "vision");
+    }
+
     if (needsClientTools && !accounts.some((a) => adapters.supportsClientTools(a))) {
       res.removeListener("close", onClientClose);
       // Answering in plain text would look like success to an agent that waits for a tool call.
@@ -1301,28 +1327,14 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       );
     }
 
-    if (needsVision) {
-      const { models: catalog } = store.loadCustomModels();
-      const seesImages = accounts.some(
-        (a) =>
-          adapters.supportsClientTools(a) &&
-          a.models.some((m) => {
-            const { capabilities } = lookupModelSpec(m, catalog);
-            return (
-              requiredCapabilities.every((c) => capabilities.includes(c)) &&
-              !(requireModel && requestedModel && m !== requestedModel)
-            );
-          }),
+    if (needsVision && !hasCapableModel()) {
+      res.removeListener("close", onClientClose);
+      throw httpError(
+        400,
+        "This request has an image, and no connected API key or local server has a model that is " +
+          "known to read images and fits the rest of the request. Add one that does. If yours " +
+          "does, give it the 'vision' capability in models.json (see the README).",
       );
-      if (!seesImages) {
-        res.removeListener("close", onClientClose);
-        throw httpError(
-          400,
-          "This request has an image, and no connected API key or local server has a model that is " +
-            "known to read images and fits the rest of the request. Add one that does. If yours " +
-            "does, give it the 'vision' capability in models.json (see the README).",
-        );
-      }
     }
 
     try {
@@ -1489,6 +1501,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
               const reqPayload = {
                 model: selected.modelId,
                 messages,
+                looseOrder: body.looseOrder,
                 temperature: body.temperature,
                 maxTokens: body.maxTokens,
                 tools: body.tools,
@@ -1758,7 +1771,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         if (sseCommitted) {
           if (!res.writableEnded) {
             if (protocol === "responses") {
-              responsesStream.fail(failover.summary);
+              const isFinal = failover.action === "compact_or_fail_fast";
+              responsesStream.fail(isFinal ? result.error.message : failover.summary, isFinal);
             } else {
               writeNamedEvent("error", {
                 type: "error",
@@ -1814,6 +1828,11 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       return;
     }
 
+    // Without this a client only learns that nothing was left, not why.
+    const problems = accounts.filter((a) => a.lastHealthMessage && a.health !== "healthy");
+    for (const a of problems.slice(0, 3)) {
+      lastErrorMessage += ` ${a.label}: ${a.lastHealthMessage}`;
+    }
     sendJson(res, 503, {
       type: "error",
       error: {

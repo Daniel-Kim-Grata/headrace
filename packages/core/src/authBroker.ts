@@ -72,6 +72,8 @@ export function looksLikeContextOverflow(text: string): boolean {
     text.includes("maximum context length") ||
     text.includes("prompt is too long") ||
     text.includes("input is too long") ||
+    text.includes("exceeds the available context size") ||
+    text.includes("exceeds the maximum number of tokens") ||
     text.includes("context limit reached") ||
     text.includes("ran out of room in the model's context window")
   );

@@ -144,7 +144,8 @@ function parseParts(raw: unknown, where: string): ContentPart[] {
       } else if (type === "refusal" && typeof part.refusal === "string") {
         return { type: "text", text: part.refusal };
       } else if (type === "input_image" && typeof part.image_url === "string") {
-        return imagePart(part.image_url, part.detail);
+        // Chat Completions has no "original".
+        return imagePart(part.image_url, part.detail === "original" ? "high" : part.detail);
       }
     }
     throw unsupported(`Content part '${String(type)}' in ${where}`);
@@ -166,8 +167,20 @@ function parseMessage(item: JsonObject): CompletionMessage {
   }
 }
 
+function parseObject(text: string): JsonObject | undefined {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return isObject(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function parseCall(item: JsonObject): ToolCall {
   const id = nonEmptyString(item.call_id, "input[].call_id");
+  if (item.type === "local_shell_call") {
+    return { id, name: "local_shell", arguments: JSON.stringify(item.action ?? {}) };
+  }
   if (item.type === "tool_search_call") {
     return { id, name: "tool_search", arguments: JSON.stringify(item.arguments ?? {}) };
   }
@@ -181,7 +194,11 @@ function parseCall(item: JsonObject): ToolCall {
   if (typeof item.arguments !== "string") {
     throw httpError(400, "Field 'input[].arguments' must be a string.");
   }
-  return { id, name, arguments: item.arguments };
+  // Many servers parse old arguments. Broken ones would fail every later turn of the conversation.
+  const args = parseObject(item.arguments)
+    ? item.arguments
+    : JSON.stringify(item.arguments.trim() ? { input: item.arguments } : {});
+  return { id, name, arguments: args };
 }
 
 /**
@@ -200,19 +217,48 @@ function addToolResult(messages: CompletionMessage[], result: CompletionMessage)
   messages.splice(index, 0, result);
 }
 
+/** Mail between Codex agents. */
+function agentMessageText(item: JsonObject): string {
+  const parts = Array.isArray(item.content) ? item.content : [];
+  const text = parts
+    .map((part) =>
+      isObject(part) && typeof part.text === "string"
+        ? part.text
+        : "[A part of this message is encrypted for OpenAI.]",
+    )
+    .join("\n");
+  return `Message from ${String(item.author)} to ${String(item.recipient)}:\n${text}`;
+}
+
 function addItem(messages: CompletionMessage[], tools: ToolList, item: unknown): void {
   if (!isObject(item)) throw httpError(400, "Each entry in 'input' must be an object.");
   const type = item.type ?? "message";
   switch (type) {
-    case "message":
-      messages.push(parseMessage(item));
+    case "message": {
+      const message = parseMessage(item);
+      // An answer that was only reasoning leaves an empty message behind, which some servers refuse.
+      if (message.role !== "assistant" || message.content) messages.push(message);
+      return;
+    }
+    case "agent_message":
+      messages.push({ role: "user", content: agentMessageText(item) });
+      return;
+    case "compaction":
+    case "compaction_summary":
+    case "context_compaction":
+      messages.push({
+        role: "user",
+        content:
+          "[The conversation before this point was summarized in a form only OpenAI can read.]",
+      });
       return;
     case "additional_tools":
       if (Array.isArray(item.tools)) for (const tool of item.tools) tools.add(tool);
       return;
     case "function_call":
     case "custom_tool_call":
-    case "tool_search_call": {
+    case "tool_search_call":
+    case "local_shell_call": {
       const call = parseCall(item);
       const last = messages.at(-1);
       if (last?.role === "assistant") last.toolCalls = [...(last.toolCalls ?? []), call];
@@ -220,13 +266,16 @@ function addItem(messages: CompletionMessage[], tools: ToolList, item: unknown):
       return;
     }
     case "function_call_output":
-    case "custom_tool_call_output":
-      addToolResult(messages, {
-        role: "tool",
-        ...messageContent(parseParts(item.output, "a tool output")),
-        toolCallId: nonEmptyString(item.call_id, "input[].call_id"),
-      });
+    case "custom_tool_call_output": {
+      const content = messageContent(parseParts(item.output, "a tool output"));
+      // Codex also hands over notes this way, with no call to answer.
+      if (item.call_id === undefined) messages.push({ role: "user", ...content });
+      else {
+        const toolCallId = nonEmptyString(item.call_id, "input[].call_id");
+        addToolResult(messages, { role: "tool", ...content, toolCallId });
+      }
       return;
+    }
     case "tool_search_output": {
       const found = Array.isArray(item.tools) ? item.tools : [];
       for (const tool of found) tools.add(tool);
@@ -298,6 +347,7 @@ export function parseResponsesBody(body: JsonObject): ParsedResponsesBody {
   const tools = toolList.toArray();
   return {
     stream: parseStream(body.stream),
+    looseOrder: true,
     messages: joinLeadingSystemMessages(moveToolImages(messages)),
     requestedModel: parseRequestedModel(body.model),
     temperature: parseTemperature(body.temperature, 2),
@@ -332,15 +382,23 @@ function textPart(text: string): JsonObject {
   return { type: "output_text", text, annotations: [] };
 }
 
-/** The text a custom tool gets, taken out of the function arguments the model wrote. */
+/**
+ * The text a custom tool gets, taken out of the function arguments the model wrote. Some models
+ * write bare text, or name the one property after the tool.
+ */
 function customInput(args: string): string {
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(args);
-    if (isObject(parsed) && typeof parsed.input === "string") return parsed.input;
+    parsed = JSON.parse(args);
   } catch {
-    // Some models write the bare text.
+    return args;
   }
-  return args;
+  const values = isObject(parsed) ? Object.values(parsed) : [parsed];
+  const input = isObject(parsed) && "input" in parsed ? parsed.input : values[0];
+  return typeof input === "string" &&
+    (values.length === 1 || (isObject(parsed) && "input" in parsed))
+    ? input
+    : args;
 }
 
 function callItem(id: string, call: ToolCall, names: ToolNames, status: ItemStatus): JsonObject {
@@ -355,27 +413,34 @@ function callItem(id: string, call: ToolCall, names: ToolNames, status: ItemStat
     return { type: "custom_tool_call", id, status, ...target, input };
   }
   if (ref.kind === "tool_search") {
-    let args: unknown = {};
-    try {
-      args = JSON.parse(call.arguments);
-    } catch {
-      // Empty while it streams. The client checks the final value.
-    }
     return {
       type: "tool_search_call",
       id,
       status,
       call_id: call.id,
       execution: "client",
-      arguments: args,
+      arguments: parseObject(call.arguments) ?? {},
     };
   }
   const args = status === "in_progress" ? "" : call.arguments.trim() || "{}";
-  return { type: "function_call", id, status, ...target, arguments: args };
+  return {
+    type: "function_call",
+    id,
+    status,
+    ...target,
+    arguments: args,
+    // Tells Codex that nothing in the arguments is encrypted. It passes them on to sub-agents.
+    encrypted_function_args: [],
+  };
 }
 
-function itemId(prefix: "msg" | "fc"): string {
+function itemId(prefix: string): string {
   return `${prefix}_${randomUUID().replaceAll("-", "")}`;
+}
+
+function callItemId(call: ToolCall, names: ToolNames): string {
+  const kind = names.get(call.name)?.kind;
+  return itemId(kind === "custom" ? "ctc" : kind === "tool_search" ? "tsc" : "fc");
 }
 
 function responseObject(
@@ -394,6 +459,13 @@ function responseObject(
     error: null,
     incomplete_details: status === "incomplete" ? { reason: "max_output_tokens" } : null,
     store: false,
+    instructions: null,
+    metadata: {},
+    tools: [],
+    tool_choice: "auto",
+    parallel_tool_calls: true,
+    temperature: null,
+    top_p: null,
     usage: null,
     ...extra,
   };
@@ -425,7 +497,7 @@ export function formatResponse(
     ...(response.content || calls.length === 0
       ? [messageItem(itemId("msg"), response.content, status)]
       : []),
-    ...calls.map((call) => callItem(itemId("fc"), call, names, status)),
+    ...calls.map((call) => callItem(callItemId(call, names), call, names, status)),
   ];
   const base = { id: responseId(response.id), model: response.model, createdSec };
   return responseObject(base, status, output, { usage: usage(response) });
@@ -467,7 +539,7 @@ export class ResponsesStreamWriter {
     let entry = this.calls.get(delta.index);
     if (!entry) {
       const call = { id: delta.id ?? "", name: delta.name ?? "", arguments: "" };
-      entry = { id: itemId("fc"), index: this.output.length, call };
+      entry = { id: callItemId(call, this.names), index: this.output.length, call };
       this.calls.set(delta.index, entry);
       this.addItem(callItem(entry.id, call, this.names, "in_progress"));
     }
@@ -497,7 +569,11 @@ export class ResponsesStreamWriter {
           arguments: item.arguments,
         });
       } else if (item.type === "custom_tool_call") {
-        this.send("response.custom_tool_call_input.delta", { ...position, delta: item.input });
+        this.send("response.custom_tool_call_input.delta", {
+          ...position,
+          call_id: call.id,
+          delta: item.input,
+        });
         this.send("response.custom_tool_call_input.done", { ...position, input: item.input });
       }
       this.closeItem(index, item);
@@ -507,8 +583,9 @@ export class ResponsesStreamWriter {
     });
   }
 
-  fail(message: string): void {
-    const error = { code: "server_error", message };
+  /** A client tries again after a failure unless it is final. */
+  fail(message: string, isFinal: boolean): void {
+    const error = { code: isFinal ? "invalid_prompt" : "server_error", message };
     this.send("response.failed", {
       response: responseObject(this.base, "failed", this.output, { error }),
     });

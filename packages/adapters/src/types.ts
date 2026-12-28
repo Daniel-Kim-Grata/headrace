@@ -35,6 +35,8 @@ export interface ImagePart {
   /** An `https:` address, or the image itself as a `data:image/...;base64,` one. */
   url: string;
   detail?: string;
+  /** Came out of a tool, so the user did not send it with the message it is in. */
+  fromTool?: boolean;
 }
 
 export type ContentPart = { type: "text"; text: string } | ImagePart;
@@ -54,6 +56,11 @@ export interface CompletionRequest {
   model: string;
   /** Send `parts` only to an adapter whose `supportsClientTools` accepts the account. */
   messages: CompletionMessage[];
+  /**
+   * The messages may have system messages in the middle or user messages in a row, which the chat
+   * templates of many open models refuse. An adapter reshapes them for servers other than OpenAI's.
+   */
+  looseOrder?: boolean;
   temperature?: number;
   maxTokens?: number;
   /** Send these only to an adapter whose `supportsClientTools` accepts the account. */
