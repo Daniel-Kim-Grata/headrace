@@ -12,6 +12,7 @@ describe("which models can read images", () => {
     ["gpt-4.1", true],
     ["gpt-4", false],
     ["gpt-4-0613", false],
+    ["gpt-4-32k", false],
     ["gemma3:1b", false],
     ["llama-405b", false],
     ["claude-next", true],

@@ -226,9 +226,9 @@ function isUsableAccount(account: AccountRecord | null): boolean {
 /** Tells "this model takes no images" from a problem with this one image, which no model would take. */
 function saysModelIsBlind(message: string): boolean {
   return (
-    /image input|image_url|\bvision\b|multi-?modal|at most 0 image|support\w*[^.]{0,40}\bimages?\b|\bimages?\b[^.]{0,40}support/i.test(
+    /image input|image_url|\bvision\b|multi-?modal|at most 0 image|(?:support|accept)\w*[^.]{0,40}\bimages?\b|\bimages?\b[^.]{0,40}support/i.test(
       message,
-    ) && !/format|decod|corrupt|too large|safety|policy/i.test(message)
+    ) && !/\bformats?\b|decod|corrupt|too large|safety|policy/i.test(message)
   );
 }
 

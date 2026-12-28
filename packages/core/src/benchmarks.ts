@@ -279,7 +279,7 @@ function normalizeModelKey(modelId: string): string {
 const VISION_MODEL_NAME =
   /vision|llava|pixtral|moondream|minicpm-v|internvl|gemma-?3(?!n|[:-](?:1b|270m))|llama-?4(?!\d)|(?:\d|\b|_)vl(?:\b|_)/;
 const TEXT_ONLY_OPENAI_NAME =
-  /gpt-oss|gpt-3\.5|gpt-4(?:$|-\d{4}(?!.*vision))|\bo[13]-mini|\bo1-preview/;
+  /gpt-oss|gpt-3\.5|gpt-4(?:$|-32k|-\d{4}(?!.*vision))|\bo[13]-mini|\bo1-preview/;
 
 export function lookupModelSpec(
   modelId: string,

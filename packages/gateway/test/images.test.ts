@@ -203,8 +203,14 @@ describe("images through the gateway", () => {
     const pool = models.map((list, i) => account(`a${i}`, list));
     const messages = [{ role: "user", content: [PNG_PART] }];
     const statuses: number[] = [];
-    for (const model of ["qwen2.5vl:7b", "llava:13b"]) {
-      refusal = { status: 400, message: "At most 0 image(s) may be provided", model };
+    for (const [model, message] of [
+      [
+        "qwen2.5vl:7b",
+        "This model does not support image input. For more information, see the docs.",
+      ],
+      ["llava:13b", "The model does not accept images"],
+    ] as const) {
+      refusal = { status: 400, message, model };
       statuses.push((await ask(pool, "/v1/chat/completions", messages)).status);
     }
     expect(statuses).toEqual([200, 200]);
