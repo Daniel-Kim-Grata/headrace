@@ -81,6 +81,8 @@ export interface RouterOptions {
    * provider, an API key or a local model. On unless `HEADRACE_RESPECT_PLAN_LIMITS=false`.
    */
   respectPlanLimits?: boolean;
+  /** Which accounts can carry a request with `requireClientTools`. All of them when left out. */
+  supportsClientTools?: (account: AccountRecord) => boolean;
   /** Minimum headroom fraction before session stickiness yields. */
   stickyBurstFloor?: number;
 }
@@ -519,6 +521,16 @@ export function routeTask(
         accountLabel: account.label,
         reasonCode: "account_excluded",
         detail: "Excluded by caller (already attempted or explicitly skipped).",
+      });
+      continue;
+    }
+
+    if (request.requireClientTools && options.supportsClientTools?.(account) === false) {
+      disqualified.push({
+        accountId: account.id,
+        accountLabel: account.label,
+        reasonCode: "client_tools_unsupported",
+        detail: "Account only exchanges text, so it cannot pass tool calls back to the client.",
       });
       continue;
     }

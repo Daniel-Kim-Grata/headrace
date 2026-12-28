@@ -6,6 +6,8 @@ import type {
   CompletionRequest,
   CompletionStreamCallbacks,
   ProviderAdapter,
+  ToolCall,
+  ToolCallDelta,
 } from "./types.js";
 
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024; // 8 MiB
@@ -110,6 +112,135 @@ function extractUpstreamErrorDetails(
   } catch {
     return { message: scrub(rawBody).slice(0, 400) };
   }
+}
+
+/** Builds the upstream `POST /chat/completions` body. Undefined fields are left out of the JSON. */
+function buildChatBody(request: CompletionRequest, upstreamHost: string): Record<string, unknown> {
+  const { toolChoice } = request;
+  return {
+    model: request.model,
+    messages: request.messages.map((m) => ({
+      role: m.role,
+      content: m.toolCalls?.length ? m.content || null : m.content,
+      tool_calls: m.toolCalls?.map((call) => ({
+        id: call.id,
+        type: "function",
+        function: { name: call.name, arguments: call.arguments },
+      })),
+      tool_call_id: m.toolCallId,
+    })),
+    temperature: request.temperature,
+    // OpenAI's reasoning models reject `max_tokens`; most compatible servers know only that name.
+    [upstreamHost === "api.openai.com" ? "max_completion_tokens" : "max_tokens"]: request.maxTokens,
+    tools: request.tools?.map((tool) => ({ type: "function", function: tool })),
+    tool_choice:
+      typeof toolChoice === "object"
+        ? { type: "function", function: { name: toolChoice.name } }
+        : toolChoice,
+    parallel_tool_calls: request.parallelToolCalls,
+    response_format: request.responseFormat,
+  };
+}
+
+interface UpstreamToolCall {
+  index?: unknown;
+  id?: unknown;
+  function?: { name?: unknown; arguments?: unknown };
+}
+
+function hasArguments(entry: UpstreamToolCall): boolean {
+  const args = entry.function?.arguments;
+  return typeof args === "string" ? args.trim() !== "" : Boolean(args);
+}
+
+function isJsonObject(text: string): boolean {
+  try {
+    const value: unknown = JSON.parse(text);
+    return typeof value === "object" && value !== null;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Collects tool calls from an upstream answer, whole or in pieces. Servers differ in what they
+ * leave out, so a missing index or id is filled in, and nothing is passed on before the name.
+ */
+class ToolCallCollector {
+  private readonly calls = new Map<number, ToolCall & { announced: boolean }>();
+  private readonly latestByUpstreamIndex = new Map<number, number>();
+
+  constructor(private readonly onDelta?: (delta: ToolCallDelta) => void) {}
+
+  add(raw: unknown): void {
+    if (!Array.isArray(raw)) return;
+    for (const entry of raw as Array<UpstreamToolCall | null>) {
+      if (!entry || typeof entry !== "object") continue;
+      const index = this.resolveIndex(entry);
+      const call = this.calls.get(index) ?? { id: "", name: "", arguments: "", announced: false };
+      this.calls.set(index, call);
+      if (typeof entry.id === "string" && entry.id) call.id ||= entry.id;
+      if (typeof entry.function?.name === "string") call.name ||= entry.function.name;
+      // Some local servers send the arguments as an object.
+      const args = entry.function?.arguments;
+      const piece = typeof args === "string" ? args : args ? JSON.stringify(args) : "";
+      call.arguments += piece;
+      if (!call.name) continue;
+      if (call.announced) {
+        if (piece) this.onDelta?.({ index, arguments: piece });
+        continue;
+      }
+      call.announced = true;
+      call.id ||= `call_${randomUUID().replaceAll("-", "").slice(0, 24)}`;
+      this.onDelta?.({ index, id: call.id, name: call.name, arguments: call.arguments });
+    }
+  }
+
+  /** Every named call in order, or undefined when there were none. */
+  result(): ToolCall[] | undefined {
+    const calls = [...this.calls]
+      .sort(([a], [b]) => a - b)
+      .filter(([, call]) => call.announced)
+      .map(([, { id, name, arguments: args }]) => ({ id, name, arguments: args }));
+    return calls.length > 0 ? calls : undefined;
+  }
+
+  private resolveIndex(entry: UpstreamToolCall): number {
+    const next = Math.max(-1, ...this.calls.keys()) + 1;
+    const id = typeof entry.id === "string" ? entry.id : "";
+    const named = Boolean(entry.function?.name);
+    const known = id ? [...this.calls].find(([, call]) => call.id === id)?.[0] : undefined;
+    const upstream = entry.index;
+    if (typeof upstream !== "number" || !Number.isInteger(upstream) || upstream < 0) {
+      // Without an index, a name starts a new call and anything else continues the last.
+      return known ?? (named ? next : Math.max(next - 1, 0));
+    }
+
+    // Some servers number every parallel call 0, so an upstream index means its latest call here.
+    // Others make up a new id for every piece of one call, and those pieces have no name.
+    const latest = this.latestByUpstreamIndex.get(upstream);
+    let index = known ?? latest ?? (this.calls.has(upstream) ? next : upstream);
+    const current = this.calls.get(index);
+    if (known === undefined && named && current?.name) {
+      // Without an id, a repeated name can also be the next piece of the same call.
+      const isNewCall = id
+        ? current.id !== ""
+        : entry.function?.name !== current.name ||
+          (hasArguments(entry) && isJsonObject(current.arguments));
+      if (isNewCall) index = next;
+    }
+    this.latestByUpstreamIndex.set(upstream, index);
+    return index;
+  }
+}
+
+function resolveFinishReason(
+  raw: unknown,
+  toolCalls: ToolCall[] | undefined,
+): "stop" | "length" | "tool_calls" {
+  if (raw === "length") return "length";
+  // Some servers finish a tool call with "stop", and a client would then never run the tool.
+  return toolCalls ? "tool_calls" : "stop";
 }
 
 /**
@@ -260,6 +391,10 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
     return Boolean(account.baseUrl);
   }
 
+  supportsClientTools(): boolean {
+    return true;
+  }
+
   async complete(
     account: AccountRecord,
     request: CompletionRequest,
@@ -335,12 +470,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
         method: "POST",
         headers,
         redirect: "error",
-        body: JSON.stringify({
-          model: request.model,
-          messages: request.messages,
-          temperature: request.temperature,
-          max_tokens: request.maxTokens,
-        }),
+        body: JSON.stringify(buildChatBody(request, parsedBase.hostname)),
         signal: controller.signal,
       });
 
@@ -369,7 +499,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
         id?: string;
         model?: string;
         choices?: Array<{
-          message?: { content?: string };
+          message?: { content?: string | null; tool_calls?: unknown };
           finish_reason?: string;
         }>;
         usage?: {
@@ -380,6 +510,9 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       };
 
       const content = data.choices?.[0]?.message?.content ?? "";
+      const collector = new ToolCallCollector();
+      collector.add(data.choices?.[0]?.message?.tool_calls);
+      const toolCalls = collector.result();
       const promptTokens = data.usage?.prompt_tokens ?? 0;
       const completionTokens = data.usage?.completion_tokens ?? 0;
 
@@ -389,7 +522,8 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
           id: data.id ?? `chatcmpl_${randomUUID().slice(0, 12)}`,
           model: data.model ?? request.model,
           content,
-          finishReason: data.choices?.[0]?.finish_reason === "length" ? "length" : "stop",
+          finishReason: resolveFinishReason(data.choices?.[0]?.finish_reason, toolCalls),
+          ...(toolCalls ? { toolCalls } : {}),
           usage: {
             promptTokens,
             completionTokens,
@@ -524,10 +658,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
         headers,
         redirect: "error",
         body: JSON.stringify({
-          model: request.model,
-          messages: request.messages,
-          temperature: request.temperature,
-          max_tokens: request.maxTokens,
+          ...buildChatBody(request, parsedBase.hostname),
           stream: true,
           stream_options: { include_usage: true },
         }),
@@ -554,13 +685,17 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
         };
       }
 
+      const toolCollector = new ToolCallCollector(callbacks.onToolCallDelta);
       const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
       if (contentType.includes("application/json") || !res.body) {
         const rawJson = await readBoundedText(res, MAX_RESPONSE_BYTES);
         const data = JSON.parse(rawJson) as {
           id?: string;
           model?: string;
-          choices?: Array<{ message?: { content?: string }; finish_reason?: string }>;
+          choices?: Array<{
+            message?: { content?: string | null; tool_calls?: unknown };
+            finish_reason?: string;
+          }>;
           usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
         };
         const id = data.id ?? `chatcmpl_${randomUUID().slice(0, 12)}`;
@@ -568,6 +703,8 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
         const content = data.choices?.[0]?.message?.content ?? "";
         callbacks.onStart?.({ id, model });
         if (content) callbacks.onDelta(content);
+        toolCollector.add(data.choices?.[0]?.message?.tool_calls);
+        const toolCalls = toolCollector.result();
         const promptTokens = data.usage?.prompt_tokens ?? 0;
         const completionTokens = data.usage?.completion_tokens ?? 0;
         return {
@@ -576,7 +713,8 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
             id,
             model,
             content,
-            finishReason: data.choices?.[0]?.finish_reason === "length" ? "length" : "stop",
+            finishReason: resolveFinishReason(data.choices?.[0]?.finish_reason, toolCalls),
+            ...(toolCalls ? { toolCalls } : {}),
             usage: {
               promptTokens,
               completionTokens,
@@ -604,7 +742,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       let sawValidChunk = false;
       let currentEvent = "";
       let streamError: { httpStatus?: number; code?: string; message: string } | null = null;
-      let finishReason: "stop" | "length" | "tool_calls" = "stop";
+      let rawFinishReason: string | undefined;
       let promptTokens = 0;
       let completionTokens = 0;
       let totalTokens = 0;
@@ -666,7 +804,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
           type?: unknown;
           message?: unknown;
           choices?: Array<{
-            delta?: { content?: unknown };
+            delta?: { content?: unknown; tool_calls?: unknown };
             finish_reason?: unknown;
           }>;
           usage?: {
@@ -722,13 +860,13 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
           contentParts.push(choice.delta.content);
           callbacks.onDelta(choice.delta.content);
         }
+        if (Array.isArray(choice?.delta?.tool_calls) && choice.delta.tool_calls.length > 0) {
+          ensureStarted();
+          toolCollector.add(choice.delta.tool_calls);
+        }
         if (typeof choice?.finish_reason === "string" && choice.finish_reason) {
           sawFinishReason = true;
-        }
-        if (choice?.finish_reason === "length") {
-          finishReason = "length";
-        } else if (choice?.finish_reason === "tool_calls") {
-          finishReason = "tool_calls";
+          rawFinishReason = choice.finish_reason;
         }
         if (parsed.usage) {
           sawValidChunk = true;
@@ -823,6 +961,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       }
 
       const content = contentParts.join("");
+      const toolCalls = toolCollector.result();
       ensureStarted();
       const finalPrompt =
         promptTokens ||
@@ -835,7 +974,8 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
           id: responseId,
           model: responseModel,
           content,
-          finishReason,
+          finishReason: resolveFinishReason(rawFinishReason, toolCalls),
+          ...(toolCalls ? { toolCalls } : {}),
           usage: {
             promptTokens: finalPrompt,
             completionTokens: finalCompletion,

@@ -195,7 +195,13 @@ export function formatMessagesAsPrompt(messages: CompletionMessage[]): string {
   const sections: string[] = [];
   for (const msg of messages) {
     const tag = msg.role.toUpperCase();
-    sections.push(`[${tag}]\n${msg.content}`);
+    const lines = msg.content || !msg.toolCalls?.length ? [msg.content] : [];
+    // Earlier turns may have run on an account that could call tools. Keep them readable.
+    if (msg.toolCallId) lines[0] = `[tool_result:${msg.toolCallId}] ${msg.content}`;
+    for (const call of msg.toolCalls ?? []) {
+      lines.push(`[tool_use:${call.name}] ${call.arguments}`);
+    }
+    sections.push(`[${tag}]\n${lines.join("\n")}`);
   }
   return sections.join("\n\n");
 }
