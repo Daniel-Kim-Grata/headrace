@@ -20,7 +20,7 @@ flowchart TB
     subgraph Clients["Clients & Entry Points"]
         CLI["headrace CLI"]
         UI["Control Plane & Hive Web Dashboard (/)"]
-        Tools["OpenAI (/v1/chat/completions) & Anthropic (/v1/messages)\nSSE Streaming Clients & SDKs"]
+        Tools["OpenAI (/v1/chat/completions, /v1/responses) & Anthropic (/v1/messages)\nSSE Streaming Clients & SDKs"]
         MCP["MCP JSON-RPC 2.0 Clients (POST /mcp)\n10 Tools: Routing, Compose, Radar, Savings & Hive"]
     end
 

@@ -128,7 +128,7 @@ npm run headrace -- serve --port 7842
 ```
 
 - Open **`http://127.0.0.1:7842`** for the interactive Reservoir Dashboard (with Spillover-Rescue Savings KPIs, Ledger Audit Integrity + CSV Export, Daily Spillover Trends, In-Flight Reservations, Live Host Headroom Telemetry, Routing Simulator, Auto-Composer DAG Visualizer, and interactive **Hive Blackboard & Consolidated Memory** panel).
-- Point any **OpenAI-compatible** client/SDK at **`http://127.0.0.1:7842/v1`** (`POST /v1/chat/completions` with `stream: true|false`, `GET /v1/models`).
+- Point any **OpenAI-compatible** client/SDK at **`http://127.0.0.1:7842/v1`** (`POST /v1/chat/completions` and `POST /v1/responses` with `stream: true|false`, `GET /v1/models`).
 - Point **Anthropic Messages API** clients at **`http://127.0.0.1:7842`** (`POST /v1/messages` with `stream: true|false`) — both protocols share spillover routing, pre-commit `429`/`401`/`529` failover, pacing, ZDR gates, Spillover Savings Ledger recording, and `X-Headrace-*` provenance headers.
 - Connect any **MCP** client (Claude Code, Codex, Cursor) to **`http://127.0.0.1:7842/mcp`** (see [examples/mcp-client-config.json](examples/mcp-client-config.json)) to invoke all 17 tools: `headrace_pool_status`, `headrace_routing_trajectories`, `headrace_route_task`, `headrace_compose_goal`, `headrace_session_radar`, `headrace_spillover_savings`, `headrace_savings_audit`, `headrace_host_headroom`, `headrace_memory_query`, `headrace_blackboard_post`, `headrace_blackboard_read`, `headrace_handoff_capsule`, `headrace_memory_consolidate`, `headrace_hive_claim`, `headrace_hive_release`, `headrace_hive_signal`, and `headrace_hive_poll`.
 - Query, coordinate, or stream live zero-token updates via **`/v1/hive/blackboard`**, **`/v1/hive/memory/query`**, **`/v1/hive/leases/*`**, **`/v1/hive/signals`**, **`/v1/hive/events` (SSE)**, **`/api/auth/health`**, **`/api/routing/trajectories`**, **`/api/routing/reservations`**, **`/api/host/headroom`**, and **`/api/savings/{audit,series,export}`**.
@@ -159,6 +159,22 @@ To run Claude Code through the gateway:
 ```bash
 ANTHROPIC_BASE_URL=http://127.0.0.1:7842 ANTHROPIC_API_KEY=<gateway token, or any text without one> claude
 ```
+
+To run Codex through it, add this to `~/.codex/config.toml`:
+
+```toml
+model = "gpt-5.4" # a model of one of your connected accounts
+model_provider = "headrace"
+web_search = "disabled"
+
+[model_providers.headrace]
+name = "Headrace"
+base_url = "http://127.0.0.1:7842/v1"
+wire_api = "responses"
+# env_key = "HEADRACE_GATEWAY_TOKEN" # with --require-auth
+```
+
+Tools that run on OpenAI's servers, such as web search, are left out, because other accounts do not have them. Headrace stores no responses, so a request with `previous_response_id` gets `400`.
 
 The gateway starts with the accounts you saved and picks up any you add later. With none saved it answers `503` and says so. Pass `--demo` to get synthetic answers instead. With `--require-auth`, the dashboard asks for the token, which is in the file that the command prints.
 

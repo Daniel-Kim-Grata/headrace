@@ -63,7 +63,7 @@ Subscription pooling and intelligent routing are only the foundation. The real l
 
 ## 2. Additional Platform Layers on the Roadmap
 
-1. **Drop-In OpenAI / Anthropic / MCP Local Gateway** *(shipped in v0.1 for OpenAI `/v1/chat/completions` & `/v1/models`)*: Point Claude Code, Cursor, Goose, Aider, or any SDK that uses Chat Completions or Anthropic Messages at the gateway with zero code changes. Codex CLI needs the Responses API, which the gateway does not offer yet.
+1. **Drop-In OpenAI / Anthropic / MCP Local Gateway** *(shipped in v0.1 for OpenAI `/v1/chat/completions` & `/v1/models`)*: Point Claude Code, Codex CLI, Cursor, Goose, Aider, or any SDK that uses Chat Completions, Responses or Anthropic Messages at the gateway with zero code changes.
 2. **Cross-Tool Session Radar & Stalled-Work Handoffs** *(v0.2)*: Scan local git worktrees and agent transcripts across Claude Code, Codex, Cursor, and Antigravity; detect sessions stopped by 429s or expired auth; offer one-click handoff onto an account with expiring surplus quota.
 3. **Budget & Spillover Rescue Telemetry** *(v0.1 metrics + v0.2 historical ledger)*: Track exact "% of paid weekly capacity utilized" and "estimated subscription value rescued from spillover expiry" vs "PAYG API spend avoided."
 4. **Live Multi-Sandbox Takeover Console** *(v0.3)*: Unified Web UI embedding live WebRTC browser streams (Tier 3), mirrored iOS/Android screens (Tier 4), and approval queues bound to exact git SHAs.
