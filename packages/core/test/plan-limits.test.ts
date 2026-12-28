@@ -187,6 +187,9 @@ describe("messages from the Claude and Codex command lines", () => {
     expect(parseLimitRetryAfterMs("Try again in 3 days 4 hours.", NOW)).toBe(76 * 3_600_000);
     expect(parseLimitRetryAfterMs(`usage limit reached|${NOW / 1000 + 60}`, NOW)).toBe(60_000);
     expect(parseLimitRetryAfterMs("resets soon", NOW)).toBeUndefined();
+    expect(
+      parseLimitRetryAfterMs("5-hour limit, resets in 2h. Weekly limit resets Jan 3 (UTC)", NOW),
+    ).toBeUndefined();
     expect(parseLimitRetryAfterMs("resets 3pm (Not/AZone)", NOW)).toBeUndefined();
     // The minute on the clock has just passed, so the reset is due now, not tomorrow.
     expect(parseLimitRetryAfterMs("weekly limit · resets 11:59pm (UTC)", NOW + 20_000)).toBe(
@@ -209,6 +212,7 @@ describe("messages from the Claude and Codex command lines", () => {
     ["daily limit reached · resets 11am (UTC)", 11],
     ["monthly spend limit · resets Feb 1 (UTC)", 37 * 24],
     ["usage limit. Try again at 1:30 PM (UTC)", 13.5],
+    ["usage limit. Try again later. Your limit resets Jan 3, 9am (UTC)", 7 * 24 + 9],
     ["usage limit. Try again at Jan 3rd, 2027 9:00 AM (UTC)", 7 * 24 + 9],
   ])("reads the reset time in %j", (message, hours) => {
     expect(parseLimitRetryAfterMs(message, NOW)).toBe(hours * HOUR_MS);

@@ -132,15 +132,23 @@ function redactPemPrivateKeys(text: string): string {
   return parts.join("");
 }
 
+/** A key can also follow an escaped newline ("\nsk-...") or a terminal color code ("[31msk-..."). */
+const KEY_START = String.raw`(?:\b|(?<=\\[nrt]|\[\d[\d;]*m))`;
+
 const SECRET_PATTERNS: RegExp[] = [
-  /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b/g,
-  /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/g,
-  /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g,
-  /\bAIza[A-Za-z0-9_-]{20,}\b/g,
-  /\bxox[baprs]-[A-Za-z0-9-]{12,}\b/g,
-  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
-  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
   /\bBearer\s+[A-Za-z0-9._~+/-]{16,}=*/gi,
+  ...[
+    String.raw`sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b`,
+    String.raw`(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b`,
+    String.raw`(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b`,
+    String.raw`AIza[A-Za-z0-9_-]{20,}\b`,
+    String.raw`xox[baprs]-[A-Za-z0-9-]{12,}\b`,
+    String.raw`xai-[A-Za-z0-9]{20,}\b`,
+    String.raw`(?:gsk|hf)_[A-Za-z0-9]{20,}\b`,
+    String.raw`ya29\.[A-Za-z0-9_-]{20,}`,
+    String.raw`(?:AKIA|ASIA)[0-9A-Z]{16}\b`,
+    String.raw`eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`,
+  ].map((key) => new RegExp(KEY_START + key, "g")),
   /((?:https?|postgres(?:ql)?|redis(?:s)?|mongodb(?:\+srv)?|mysql|amqp(?:s)?):\/\/)[^/\s:@]*:[^/\s@]+@/gi,
 ];
 

@@ -29,7 +29,7 @@
 - **Do not share `HEADRACE_HOME` between OS users, including runs elevated to root.** Locks and lock directories created by another user (for example a run elevated to root) cannot be read or written: a lock file that cannot be opened is treated as held (never reclaimed), so callers time out with an error naming the file, or fail on the lock directory itself, until the files are removed or their ownership is fixed by hand.
 - **Packages are not yet published to npm**; v0.8.x is distributed as source from GitHub (each package includes `LICENSE` and `NOTICE` for future publishing).
 
-## Planned Security Hardening (Roadmap v0.8+)
+## Planned Security Hardening (Roadmap v0.9+)
 
 - Make per-install loopback gateway token authentication enabled by default (currently opt-in via `--require-auth` / `--auth-token-file` / `HEADRACE_GATEWAY_TOKEN`).
 - OS Keychain / SecretService master-key wrapping for `$HEADRACE_HOME/vault/keys/master.key` and isolated CLI credential vaults.

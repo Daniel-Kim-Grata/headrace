@@ -71,6 +71,22 @@ describe("first run and recovery", () => {
     expect(gw.accounts).toHaveLength(2);
   });
 
+  it("runs one task at a time on an added entry that names no limit", async () => {
+    const [first] = createDemoPool();
+    if (!first) throw new Error("missing demo account");
+    const store = new HeadraceStore(home);
+    store.savePool([first]);
+    gw = await startGateway({ port: 0, headraceHome: home });
+    const { activeTasks, maxConcurrency, reliabilityScore, health, ...entry } = first;
+    fs.writeFileSync(store.poolPath, JSON.stringify([first, { ...entry, id: "by-hand" }]));
+    await ask(gw.url);
+    expect(gw.accounts.find((a) => a.id === "by-hand")).toMatchObject({
+      activeTasks: 0,
+      maxConcurrency: 1,
+      health: "healthy",
+    });
+  });
+
   it("answers a malformed path with a client error", async () => {
     gw = await startGateway({ port: 0, headraceHome: home });
     const status = await new Promise<number | undefined>((resolve, reject) => {
