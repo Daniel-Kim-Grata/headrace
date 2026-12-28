@@ -52,6 +52,15 @@ describe("v0.7.0 Vault Envelope Crypto, Per-Install Token, Spillover Analytics &
     expect(loadVaultSecret("Work-Key", { headraceHome })).toBe("rotated");
   });
 
+  it("still replaces a secret whose name an earlier version let differ only by case", async () => {
+    const headraceHome = makeTempHome("hr-v07-case-old-");
+    const saved = await saveVaultSecret("work-key", "first", { headraceHome });
+    const dir = path.join(headraceHome, "vault", "secrets");
+    fs.copyFileSync(path.join(dir, `${saved.name}.enc.json`), path.join(dir, "Work-Key.enc.json"));
+    await saveVaultSecret("work-key", "rotated", { headraceHome });
+    expect(loadVaultSecret("work-key", { headraceHome })).toBe("rotated");
+  });
+
   it("seals and opens AES-256-GCM vault envelopes and fails closed on wrong key, wrong AAD, or tampering", () => {
     const keyA = randomBytes(32);
     const keyB = randomBytes(32);

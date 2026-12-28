@@ -1,4 +1,4 @@
-import type { AccountRecord } from "@headrace/core";
+import { type AccountRecord, redactPotentialSecrets } from "@headrace/core";
 import { ClaudeCliAdapter } from "./claudeCli.js";
 import { CodexCliAdapter } from "./codexCli.js";
 import { GeminiCliAdapter } from "./geminiCli.js";
@@ -14,6 +14,13 @@ import type {
 
 export interface AdapterRegistryOptions {
   headraceHome?: string;
+}
+
+/** Providers and CLIs can print a key in an error, and callers save and show these messages. */
+function withoutSecrets(result: AdapterExecutionResult): AdapterExecutionResult {
+  if (result.ok) return result;
+  const message = redactPotentialSecrets(result.error.message);
+  return { ok: false, error: { ...result.error, message } };
 }
 
 export class AdapterRegistry {
@@ -50,7 +57,7 @@ export class AdapterRegistry {
     signal?: AbortSignal,
   ): Promise<AdapterExecutionResult> {
     const adapter = this.resolve(account);
-    return adapter.complete(account, request, signal);
+    return withoutSecrets(await adapter.complete(account, request, signal));
   }
 
   async completeStream(
@@ -61,9 +68,9 @@ export class AdapterRegistry {
   ): Promise<AdapterExecutionResult> {
     const adapter = this.resolve(account);
     if (adapter.completeStream) {
-      return adapter.completeStream(account, request, callbacks, signal);
+      return withoutSecrets(await adapter.completeStream(account, request, callbacks, signal));
     }
-    const result = await adapter.complete(account, request, signal);
+    const result = withoutSecrets(await adapter.complete(account, request, signal));
     if (result.ok) {
       callbacks.onStart?.({ id: result.response.id, model: result.response.model });
       if (result.response.content) {
@@ -84,6 +91,7 @@ export class AdapterRegistry {
         error: `Adapter '${adapter.name}' does not expose a zero-burn quota probe.`,
       };
     }
-    return adapter.probeQuota(account, timeoutMs);
+    const probe = await adapter.probeQuota(account, timeoutMs);
+    return probe.ok ? probe : { ...probe, error: redactPotentialSecrets(probe.error) };
   }
 }

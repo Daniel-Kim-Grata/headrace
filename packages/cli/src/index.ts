@@ -834,7 +834,9 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         async () => {
           const saved = store.loadPool();
           // On a case-insensitive disk "Work" and "work" would share one login directory.
-          caseClash = saved.find((a) => a.id !== id && a.id.toLowerCase() === id.toLowerCase())?.id;
+          caseClash = saved.some((a) => a.id === id)
+            ? undefined
+            : saved.find((a) => a.id.toLowerCase() === id.toLowerCase())?.id;
           if (caseClash) return;
           const pool = saved.filter((a) => a.id !== id);
           pool.push(record);

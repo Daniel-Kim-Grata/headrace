@@ -144,7 +144,7 @@ The gateway starts with the accounts you saved and picks up any you add later. W
 
 If an account drops out of rotation, fix it and run `headrace auth login <id>` for a CLI account or `headrace auth reset <id>` for an API key. A running gateway picks up either one, unless the key comes from an environment variable. Then restart it. A restart is also needed after you change an account that is already loaded.
 
-When one subscription reaches its limit, Headrace stops using your other subscriptions at that provider until the limit resets. Work moves to another provider, an API key or a local model. If you have none of those, requests fail until then. This gives you less total capacity from two plans at one provider, and keeps Headrace from working around a provider's limit. `HEADRACE_RESPECT_PLAN_LIMITS=false` turns it off. [Check the provider's terms](SECURITY.md#responsible-usage--provider-terms) first.
+When one subscription reaches its limit, Headrace stops using your other subscriptions at that provider until the limit resets. If the provider names no reset time, Headrace waits 15 minutes, or an hour for a weekly limit, before it tries a subscription there again. Work moves to another provider, an API key or a local model. If you have none of those, requests fail until then. This gives you less total capacity from two plans at one provider, and keeps Headrace from working around a provider's limit. `HEADRACE_RESPECT_PLAN_LIMITS=false` turns it off. [Check the provider's terms](SECURITY.md#responsible-usage--provider-terms) first.
 
 ### 6. Run Tier 0–5 Verification, Hive Blackboard, Handoff Capsules, Resumable DAGs & Session Radar
 

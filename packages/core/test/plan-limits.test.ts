@@ -98,6 +98,24 @@ describe("plan limits", () => {
   });
 });
 
+describe("plan limits and unrelated accounts", () => {
+  it("treats two custom services as separate providers", () => {
+    const { pool, sibling, limited } = limitedPool();
+    sibling.provider = "custom";
+    limited.provider = "custom";
+    expect(isAccountUnavailable(sibling, pool, NOW)).toBe(false);
+  });
+
+  it("names the plan limit and its end when nothing else is left", () => {
+    const { limited, sibling } = limitedPool();
+    const decision = routeTask([limited, sibling], REQUEST, { nowMs: NOW });
+    expect(decision.selected).toBeNull();
+    expect(decision.explanation).toContain(
+      `${limited.label} is at its plan limit until 2026-12-27T01:00:00.000Z.`,
+    );
+  });
+});
+
 describe("resets from another process", () => {
   let home: string;
 
@@ -142,6 +160,10 @@ describe("messages from the Claude and Codex command lines", () => {
     ["You've hit your weekly limit", "rate_limit_weekly"],
     ["You've hit your org's monthly spend limit", "rate_limit_weekly"],
     ["You've hit your team's shared budget", "rate_limit_weekly"],
+    ["5-hour limit reached ∙ resets 3pm", "rate_limit_burst"],
+    ["Weekly limit reached ∙ resets Oct 6", "rate_limit_weekly"],
+    ["You're out of usage credits", "rate_limit_weekly"],
+    ["Server is temporarily limiting requests (not your usage limit)", "provider_outage"],
     ["Prompt is too long", "invalid_request"],
     ["Context limit reached · /clear to continue", "invalid_request"],
     ["Codex ran out of room in the model's context window", "invalid_request"],
@@ -160,6 +182,46 @@ describe("messages from the Claude and Codex command lines", () => {
   it("reads a wait from the message only when it is unambiguous", () => {
     expect(parseLimitRetryAfterMs("Try again in 3 days 4 hours.", NOW)).toBe(76 * 3_600_000);
     expect(parseLimitRetryAfterMs(`usage limit reached|${NOW / 1000 + 60}`, NOW)).toBe(60_000);
-    expect(parseLimitRetryAfterMs("resets 3:45pm", NOW)).toBeUndefined();
+    expect(parseLimitRetryAfterMs("resets soon", NOW)).toBeUndefined();
+    expect(parseLimitRetryAfterMs("resets 3pm (Not/AZone)", NOW)).toBeUndefined();
+    // Eleven hours away: a session limit never lasts that long, so the time must be stale.
+    expect(parseLimitRetryAfterMs("session limit · resets 11am (UTC)", NOW)).toBeUndefined();
+  });
+
+  // NOW is midnight UTC on Dec 27, which is 4pm on Dec 26 in Los Angeles.
+  it.each([
+    ["session limit · resets 3:45am (UTC)", 3.75],
+    ["session limit · resets 7pm (America/Los_Angeles)", 3],
+    ["session limit · resets 12am (America/New_York)", 5],
+    ["weekly limit · resets 11am (UTC)", 11],
+    ["weekly limit · resets Jan 3, 9am (UTC)", 7 * 24 + 9],
+    ["weekly limit · resets Jan 3 at 9am (America/Los_Angeles)", 7 * 24 + 17],
+    ["weekly limit · resets Dec 28 (UTC)", 48],
+  ])("reads the reset time in %j", (message, hours) => {
+    expect(parseLimitRetryAfterMs(message, NOW)).toBe(hours * HOUR_MS);
+  });
+
+  it("reads a reset time without a zone as this machine's time", () => {
+    const now = new Date(2026, 11, 27, 10, 0).getTime();
+    expect(parseLimitRetryAfterMs("session limit · resets 12:30pm", now)).toBe(2.5 * HOUR_MS);
+  });
+
+  it("keeps a second subscription out until the time the CLI named", () => {
+    const pool = createDemoPool(NOW).filter((a) => a.provider === "openai");
+    const [first, second] = pool;
+    if (!first || !second) throw new Error("missing demo account");
+    Object.assign(second, { health: "healthy", cooldownUntil: undefined });
+    new AuthBroker().recordError(
+      first,
+      {
+        accountId: first.id,
+        provider: first.provider,
+        message: "You've hit your weekly limit · resets Dec 29, 9am (UTC)",
+      },
+      NOW,
+    );
+    const at = (hours: number) => routeTask(pool, REQUEST, { nowMs: NOW + hours * HOUR_MS });
+    expect(at(56).selected?.billingKind).toBe("api_payg");
+    expect(at(58).selected?.billingKind).toBe("subscription");
   });
 });

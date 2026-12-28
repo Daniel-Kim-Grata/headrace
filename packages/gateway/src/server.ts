@@ -207,6 +207,23 @@ function formatHostForUrl(host: string): string {
   return host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
 }
 
+/** Whether an entry of a hand-edited pool file has the fields that routing reads. */
+function isUsableAccount(account: AccountRecord | null): boolean {
+  return (
+    typeof account?.id === "string" &&
+    typeof account.label === "string" &&
+    typeof account.provider === "string" &&
+    typeof account.billingKind === "string" &&
+    typeof account.health === "string" &&
+    typeof account.maxConcurrency === "number" &&
+    typeof account.activeTasks === "number" &&
+    typeof account.reliabilityScore === "number" &&
+    Array.isArray(account.models) &&
+    Array.isArray(account.allowedTrustTiers) &&
+    Array.isArray(account.quota?.windows)
+  );
+}
+
 function isLoopbackHost(host: string): boolean {
   const normalized = host.replace(/^\[|\]$/g, "").toLowerCase();
   return LOOPBACK_BIND_HOSTS.has(normalized);
@@ -690,13 +707,13 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       if (!stamp || stamp === lastPoolStamp) return;
       lastPoolStamp = stamp;
       const known = new Set(accounts.map((a) => a.id));
-      const added = store.loadPool().filter((a) => !known.has(a.id));
+      const added = store.loadPool().filter((a) => isUsableAccount(a) && !known.has(a.id));
       if (added.length === 0) return;
       accounts.push(...added);
       trajectoryTracker.recordPool(added, nowFn());
       if (persistAuthState) authBroker.loadFromStore(store, added, trajectoryTracker, nowFn());
     } catch {
-      // A half-written or invalid pool file leaves the accounts already in use alone.
+      // A half-written pool file leaves the accounts already in use alone.
     }
   };
 
