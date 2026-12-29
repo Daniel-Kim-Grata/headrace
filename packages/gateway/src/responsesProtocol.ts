@@ -418,7 +418,7 @@ function callItem(id: string, call: ToolCall, names: ToolNames, status: ItemStat
       arguments: parseObject(call.arguments) ?? {},
     };
   }
-  const args = status === "in_progress" ? "" : call.arguments.trim() || "{}";
+  const args = status === "completed" ? call.arguments.trim() || "{}" : call.arguments;
   return {
     type: "function_call",
     id,
@@ -557,6 +557,12 @@ export class ResponsesStreamWriter {
     this.closeText(status);
     for (const { id, index, call } of this.calls.values()) {
       const item = callItem(id, call, this.names, status);
+      if (status === "incomplete") {
+        // Clients can act on output_item.done before seeing response.incomplete.
+        // Keep partial calls in the final output without signaling completion.
+        this.output[index] = item;
+        continue;
+      }
       const position = { item_id: id, output_index: index };
       if (item.type === "function_call") {
         this.send("response.function_call_arguments.done", {

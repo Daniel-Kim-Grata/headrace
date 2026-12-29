@@ -374,6 +374,51 @@ describe("OpenAI Responses API", () => {
     ]);
   });
 
+  it.each(["length", "tool_calls"])(
+    "keeps streamed and ordinary tool calls consistent on %s",
+    async (finish) => {
+      const cut = finish === "length";
+      const status = cut ? "incomplete" : "completed";
+      const args = cut ? '{"cmd":"l' : '{"cmd":"ls"}';
+      const patch = cut ? '{"input":"part' : '{"input":"patch"}';
+      const tool_calls = [
+        call(0, "shell", args, "c1"),
+        call(1, "apply_patch", patch, "c2"),
+        call(2, "mcp__docs__find", "", "c3"),
+        call(3, "tool_search", '{"query":"q"}', "c4"),
+      ];
+      const expected = {
+        status,
+        output: [
+          { type: "function_call", status, call_id: "c1", arguments: args },
+          { type: "custom_tool_call", status, call_id: "c2", input: cut ? patch : "patch" },
+          { type: "function_call", status, call_id: "c3", arguments: cut ? "" : "{}" },
+          { type: "tool_search_call", status, call_id: "c4", arguments: { query: "q" } },
+        ],
+      };
+      answer = { chunks: [chunk({ tool_calls }), chunk({}, finish)] };
+      const events = await stream({ input: "go", tools: TOOLS });
+      const done = events.filter((event) => String(event.type).endsWith(".done"));
+      expect(done.map((event) => event.type)).toEqual(
+        cut
+          ? []
+          : [
+              "response.function_call_arguments.done",
+              "response.output_item.done",
+              "response.custom_tool_call_input.done",
+              "response.output_item.done",
+              "response.function_call_arguments.done",
+              "response.output_item.done",
+              "response.output_item.done",
+            ],
+      );
+      expect(events.at(-1)).toMatchObject({ type: `response.${status}`, response: expected });
+
+      answer = { json: { choices: [{ message: { tool_calls }, finish_reason: finish }] } };
+      expect(await (await post({ input: "go", tools: TOOLS })).json()).toMatchObject(expected);
+    },
+  );
+
   it("reports an answer that was cut short, and a stream that broke", async () => {
     answer = { chunks: [chunk({ content: "Hel" }), chunk({}, "length")] };
     const short = await stream({ input: "hi" });
