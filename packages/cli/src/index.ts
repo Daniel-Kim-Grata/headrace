@@ -101,17 +101,23 @@ import {
   startPersistedDagRun,
   verifyEvidencePack,
 } from "@headrace/sandboxes";
+import { DEFAULT_DAEMON_AUTOSYNC_INTERVAL_MS, readGatewayTokenFile } from "./daemon.js";
+import { runMcpCommand } from "./mcpStdio.js";
 import {
   type CliRuntimeDeps,
   collectDoctorExtras,
   runDaemonCommand,
   runDiscoverCommand,
   runInfraCommand,
+  runOpenCommand,
   runSwarmCommand,
   runUsageCommand,
 } from "./v09Commands.js";
+import { runWatchCommand } from "./watchCommand.js";
 
 export {
+  DEFAULT_DAEMON_AUTOSYNC_INTERVAL_MS,
+  DEFAULT_DAEMON_AUTOSYNC_INTERVAL_SEC,
   DEFAULT_DAEMON_HOST,
   DEFAULT_DAEMON_PORT,
   DEFAULT_DAEMON_PROBE_INTERVAL_SEC,
@@ -124,6 +130,7 @@ export {
   type DaemonInstallResult,
   type DaemonLifecycleOptions,
   type DaemonLogsResult,
+  type DaemonPlistConfig,
   type DaemonStatusResult,
   type DaemonTokenFilesResult,
   type LaunchAgentPlistOptions,
@@ -131,7 +138,10 @@ export {
   generateLaunchAgentPlist,
   getDaemonStatus,
   installDaemon,
+  parseAutoSyncStatus,
   readDaemonLogs,
+  readDaemonPlistConfig,
+  readGatewayTokenFile,
   resolveCliBinPath,
   resolveDaemonLogPath,
   resolveDefaultLaunchPath,
@@ -141,7 +151,33 @@ export {
   stopDaemon,
   uninstallDaemon,
 } from "./daemon.js";
-export { type CliRuntimeDeps, findExecutableOnPath } from "./v09Commands.js";
+export {
+  MAX_STDIO_MESSAGE_BYTES,
+  type AdminHeaderScope,
+  type McpBridgeMode,
+  type ResolveLocalGatewayBridgeTargetOptions,
+  type ResolvedGatewayBridgeTarget,
+  type StdioMcpBridgeHandle,
+  type StdioMcpBridgeOptions,
+  type StdioMcpBridgeStats,
+  createStdioMcpBridge,
+  resolveLocalGatewayBridgeTarget,
+  runMcpCommand,
+  shouldAttachAdminHeader,
+} from "./mcpStdio.js";
+export { type CliRuntimeDeps, findExecutableOnPath, runOpenCommand } from "./v09Commands.js";
+export {
+  WATCH_CORE_TASK_CLASSES,
+  type CollectWatchSnapshotOptions,
+  type RenderWatchFrameOptions,
+  type WatchBestModelEntry,
+  type WatchPoolRow,
+  type WatchRecentEvent,
+  type WatchSnapshot,
+  collectWatchSnapshot,
+  renderWatchFrame,
+  runWatchCommand,
+} from "./watchCommand.js";
 
 export interface CliIo {
   stdout: (line: string) => void;
@@ -181,6 +217,11 @@ const BOOLEAN_FLAGS = new Set([
   "stream",
   "apply",
   "cross-family",
+  "once",
+  "standalone",
+  "allow-live-swarms",
+  "allow-admin",
+  "print-only",
 ]);
 
 async function readBoundedResponseText(res: Response, maxBytes: number): Promise<string> {
@@ -221,40 +262,6 @@ function readBoundedUtf8FromFd(fd: number, maxBytes: number, filePath: string): 
     chunks.push(Buffer.from(buf.subarray(0, n)));
   }
   return Buffer.concat(chunks, total).toString("utf8");
-}
-
-/**
- * Reads a gateway token from a file (first line, trimmed). Refuses symlinks, non-regular
- * files, empty tokens, oversized files, and files readable by group/other on POSIX systems.
- */
-export function readGatewayTokenFile(filePath: string): string {
-  // O_NONBLOCK: a FIFO (or other special file) must not hang `headrace serve` at startup;
-  // it is rejected below as not a regular file.
-  const fd = fs.openSync(
-    filePath,
-    fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
-  );
-  try {
-    const st = fs.fstatSync(fd);
-    if (!st.isFile()) {
-      throw new Error(`Gateway token file '${filePath}' is not a regular file.`);
-    }
-    if (process.platform !== "win32" && (st.mode & 0o077) !== 0) {
-      throw new Error(
-        `Gateway token file '${filePath}' must not be readable by group or others (chmod 600).`,
-      );
-    }
-    if (st.size > 4096) {
-      throw new Error(`Gateway token file '${filePath}' is too large.`);
-    }
-    const token = readBoundedUtf8FromFd(fd, 4096, filePath).split(/\r?\n/)[0]?.trim() ?? "";
-    if (!token) {
-      throw new Error(`Gateway token file '${filePath}' is empty.`);
-    }
-    return token;
-  } finally {
-    fs.closeSync(fd);
-  }
 }
 
 /**
@@ -375,6 +382,8 @@ const VALUE_FLAGS = new Set([
   "hours",
   "plist-dir",
   "lines",
+  "interval",
+  "autosync-interval",
 ]);
 
 const VALID_TASK_CLASSES = new Set<TaskClass>([
@@ -612,7 +621,19 @@ Usage:
       Discover local subscriptions (Antigravity dual-pool, Claude Max, Codex, Gemini CLI, Ollama) and optionally sync into pool.json.
 
   headrace usage [--provider <p>] [--hours <n>] [--ollama-url <url>] [--home <dir>] [--json]
-      Show live ASCII quota bars, reset countdowns, token & USD burn, spillover savings ledger, and active sessions radar.
+      Show live ASCII quota bars, quota runway forecasts & pace badges, reset countdowns, token & USD burn, spillover savings ledger, and active sessions radar.
+
+  headrace watch [--interval <sec>] [--once] [--gateway <url>] [--auth-token-file <path>]
+                 [--preset <p>] [--hours <n>] [--home <dir>] [--json]
+  headrace top   (alias for watch)
+      Interactive 6-panel live terminal dashboard showing subscriptions, dual-pool quotas, runway advisories, best model matrix, host infra, and recent events.
+
+  headrace mcp [--mode auto|gateway|direct] [--standalone] [--gateway <url>] [--auth-token-file <path>]
+               [--allow-live-swarms] [--allow-admin] [--admin-token-file <path>] [--home <dir>]
+      Zero-secret-leak local stdio MCP bridge (NDJSON) with automatic loopback gateway auth, token rotation retry, and offline direct fallback.
+
+  headrace open [--gateway <url>] [--print-only] [--home <dir>]
+      Open the local Headrace Cockpit in your browser (or print the resolved URL and auth requirement with --print-only).
 
   headrace swarm run "<goal>" [--mode dag|fanout|pipeline] [--pack <id>] [--preset <p>] [--parallel <1..8>]
                               [--models <csv>] [--cross-family] [--dry-run] [--gateway <url>]
@@ -627,8 +648,8 @@ Usage:
 
   headrace daemon <install|uninstall|status|start|stop|restart|logs>
                   [--port 7842] [--host 127.0.0.1] [--require-auth] [--probe-interval 300]
-                  [--lines 50] [--home <dir>] [--plist-dir <dir>] [--json]
-      Install and manage the macOS LaunchAgent (com.headrace.gateway) with 0600 file-based auth/admin tokens.
+                  [--autosync-interval 300] [--lines 50] [--home <dir>] [--plist-dir <dir>] [--json]
+      Install and manage the macOS LaunchAgent (com.headrace.gateway) with 0600 file-based auth/admin tokens and background auto-sync.
 
   headrace pool remove <accountId> [--home <dir>] [--json]
   headrace pool <enable|disable|reset-health> <accountId> [--home <dir>] [--json]
@@ -649,9 +670,9 @@ Usage:
                           [--gateway <url>] [--auth-token-file <path>] [--home <dir>] [--json]
       Dispatch a prompt directly through the spillover router (locally or via a running gateway) with automatic failover.
 
-  headrace connect [all|env|openai|anthropic|claude-code|codex|cursor|mcp]
+  headrace connect [all|env|openai|anthropic|claude-code|codex|cursor|mcp|mcp-stdio]
                    [--url <http://127.0.0.1:7842>] [--require-auth] [--home <dir>] [--json]
-      Print ready-to-paste client integration snippets for OpenAI/Anthropic SDKs, Claude Code, Codex, Cursor, and MCP.
+      Print ready-to-paste client integration snippets for OpenAI/Anthropic SDKs, Claude Code, Codex, Cursor, and MCP (HTTP & zero-token stdio).
 
   headrace ping [--url <http://127.0.0.1:7842>] [--auth-token-file <path>] [--json]
       Check health, latency, and pool summary of a running local Headrace gateway.
@@ -725,8 +746,8 @@ Usage:
   headrace savings [--audit] [--series hour|day|week] [--export csv|ndjson] [--out <file>] [--home <dir>] [--json]
       Inspect, audit, trend-bucket, or export the Spillover-Rescue Savings Ledger.
 
-  headrace serve [--port 7842] [--host 127.0.0.1] [--probe-interval 300] [--require-auth | --auth-token-file <path> | --auth-token <token>] [--admin-token-file <path>] [--demo] [--home <dir>]
-      Start the local OpenAI + Anthropic SSE gateway, 21-tool MCP endpoint (/mcp), Swarm SSE & Telemetry APIs, Hive API (/v1/hive/*), & Unified Cockpit Dashboard.
+  headrace serve [--port 7842] [--host 127.0.0.1] [--probe-interval 300] [--autosync-interval 300] [--require-auth | --auth-token-file <path> | --auth-token <token>] [--admin-token-file <path>] [--demo] [--home <dir>]
+      Start the local OpenAI + Anthropic SSE gateway, 22-tool MCP endpoint (/mcp), Swarm SSE & Telemetry APIs, Hive API (/v1/hive/*), & Unified Cockpit Dashboard.
 `);
 }
 
@@ -4790,6 +4811,46 @@ export async function runCli(
     });
   }
 
+  if (cmd === "mcp") {
+    return runMcpCommand({
+      flags,
+      homeOverride,
+      stderr: io.stderr,
+      signal: io.signal,
+      deps: {
+        input: deps?.mcpInput,
+        output: deps?.mcpOutput,
+        errorOutput: deps?.mcpError,
+        fetch: deps?.fetch,
+        nowMs: deps?.nowMs,
+        collectLocalTelemetry: deps?.collectLocalTelemetry,
+        collectHostInfraHealth: deps?.collectHostInfraHealth,
+        radarScanRoots: deps?.radarScanRoots,
+        env: deps?.mcpEnv,
+      },
+    });
+  }
+
+  if (cmd === "watch" || cmd === "top") {
+    return runWatchCommand({
+      flags,
+      store,
+      homeOverride,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "open") {
+    return runOpenCommand({
+      flags,
+      homeOverride,
+      io,
+      deps,
+    });
+  }
+
   if (cmd === "doctor") {
     const plistDir = typeof flags["plist-dir"] === "string" ? flags["plist-dir"] : undefined;
     const ollamaUrl = typeof flags["ollama-url"] === "string" ? flags["ollama-url"] : undefined;
@@ -4926,8 +4987,25 @@ export async function runCli(
       probeIntervalSec = probeRes.value;
     }
 
+    let autoSyncIntervalMs: number | undefined;
+    if (flags["autosync-interval"] !== undefined) {
+      const autoSyncRes = parseStrictIntFlag(
+        flags["autosync-interval"],
+        "autosync-interval",
+        0,
+        86_400,
+      );
+      if (!autoSyncRes.ok) {
+        io.stderr(autoSyncRes.error);
+        return 1;
+      }
+      autoSyncIntervalMs = autoSyncRes.value * 1000;
+    }
+
     try {
-      const gw = await startGateway({
+      const gatewayOpts: Parameters<typeof startGateway>[0] & {
+        autoSyncIntervalMs?: number;
+      } = {
         host,
         port,
         authToken,
@@ -4935,7 +5013,9 @@ export async function runCli(
         headraceHome: homeOverride,
         demoPool: flags.demo === true,
         probeIntervalMs: probeIntervalSec > 0 ? probeIntervalSec * 1000 : 0,
-      });
+        ...(autoSyncIntervalMs !== undefined ? { autoSyncIntervalMs } : {}),
+      };
+      const gw = await startGateway(gatewayOpts);
       if (gw.accounts.length === 0) {
         io.stderr(
           "Warning: no accounts are connected, so completions return 503. Add one with 'headrace pool add', or use '--demo' for synthetic answers.",
@@ -4961,6 +5041,23 @@ export async function runCli(
       }
       io.stdout(`  DAG Runs API:      ${gw.url}/api/runs`);
       io.stdout(`  Session Radar API: ${gw.url}/api/radar`);
+      const runtimeAutoSync =
+        "getAutoSyncStatus" in gw && typeof gw.getAutoSyncStatus === "function"
+          ? gw.getAutoSyncStatus()
+          : undefined;
+      const envAutoSyncRaw = process.env.HEADRACE_AUTOSYNC_INTERVAL_MS?.trim();
+      const effectiveAutoSyncMs =
+        runtimeAutoSync !== undefined
+          ? runtimeAutoSync.enabled
+            ? runtimeAutoSync.intervalMs
+            : 0
+          : (autoSyncIntervalMs ??
+            (envAutoSyncRaw !== undefined && /^\d+$/.test(envAutoSyncRaw)
+              ? Number(envAutoSyncRaw)
+              : DEFAULT_DAEMON_AUTOSYNC_INTERVAL_MS));
+      io.stdout(
+        `  Auto-Sync:         ${effectiveAutoSyncMs > 0 ? `enabled (every ${Math.round(effectiveAutoSyncMs / 1000)}s)` : "disabled"}`,
+      );
       io.stdout(
         `  Auth Persistence:  enabled (background zero-burn probe: ${probeIntervalSec > 0 ? `every ${probeIntervalSec}s` : "disabled"})`,
       );

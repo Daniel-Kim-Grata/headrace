@@ -7,6 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
+  type AutoSyncStatus,
   assertNotSymlink,
   ensurePrivateDir,
   redactPotentialSecrets,
@@ -22,6 +23,8 @@ export const LAUNCH_AGENT_FILENAME = `${LAUNCH_AGENT_LABEL}.plist`;
 export const DEFAULT_DAEMON_PORT = 7842;
 export const DEFAULT_DAEMON_HOST = "127.0.0.1";
 export const DEFAULT_DAEMON_PROBE_INTERVAL_SEC = 300;
+export const DEFAULT_DAEMON_AUTOSYNC_INTERVAL_SEC = 300;
+export const DEFAULT_DAEMON_AUTOSYNC_INTERVAL_MS = 300_000;
 const MAX_TOKEN_FILE_BYTES = 4096;
 const MAX_LOG_TAIL_BYTES = 512 * 1024;
 const MAX_HEALTH_RESPONSE_BYTES = 64 * 1024;
@@ -67,10 +70,20 @@ export interface LaunchAgentPlistOptions {
   port: number;
   host: string;
   probeIntervalSec: number;
+  autoSyncIntervalMs?: number;
   logPath: string;
   launchPath?: string;
   authTokenFile?: string;
   adminTokenFile?: string;
+}
+
+export interface DaemonPlistConfig {
+  exists: boolean;
+  host?: string;
+  port?: number;
+  authTokenFile?: string;
+  adminTokenFile?: string;
+  logPath?: string;
 }
 
 export interface DaemonTokenFilesResult {
@@ -87,6 +100,7 @@ export interface DaemonLifecycleOptions {
   host?: string;
   requireAuth?: boolean;
   probeIntervalSec?: number;
+  autoSyncIntervalMs?: number;
   explicitPort?: boolean;
   explicitHost?: boolean;
 }
@@ -110,6 +124,7 @@ export interface DaemonStatusResult {
   healthLatencyMs?: number;
   gatewayVersion?: string;
   gatewayAccounts?: number;
+  autoSync?: AutoSyncStatus;
   healthError?: string;
   logPath: string;
   requireAuth: boolean;
@@ -125,6 +140,7 @@ export interface DaemonInstallResult {
   host: string;
   port: number;
   probeIntervalSec: number;
+  autoSyncIntervalMs: number;
   requireAuth: boolean;
   authTokenPath?: string;
   adminTokenPath?: string;
@@ -310,6 +326,111 @@ function isTokenPathInsideVault(candidatePath: string, headraceHome: string): bo
   } catch {
     return false;
   }
+}
+
+function readBoundedUtf8FromFd(fd: number, maxBytes: number, filePath: string): string {
+  const chunks: Buffer[] = [];
+  const buf = Buffer.allocUnsafe(Math.min(8192, Math.max(1, maxBytes)));
+  let total = 0;
+  while (true) {
+    const n = fs.readSync(fd, buf, 0, buf.length, null);
+    if (n <= 0) break;
+    total += n;
+    if (total > maxBytes) {
+      throw new Error(`File '${filePath}' exceeds ${maxBytes}-byte limit.`);
+    }
+    chunks.push(Buffer.from(buf.subarray(0, n)));
+  }
+  return Buffer.concat(chunks, total).toString("utf8");
+}
+
+/**
+ * Reads a gateway token from a file (first line, trimmed). Refuses symlinks, non-regular
+ * files, empty tokens, oversized files, and files readable by group/other on POSIX systems.
+ */
+export function readGatewayTokenFile(filePath: string): string {
+  // O_NONBLOCK: a FIFO (or other special file) must not hang `headrace serve` at startup;
+  // it is rejected below as not a regular file.
+  const fd = fs.openSync(
+    filePath,
+    fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
+  );
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) {
+      throw new Error(`Gateway token file '${filePath}' is not a regular file.`);
+    }
+    if (process.platform !== "win32" && (st.mode & 0o077) !== 0) {
+      throw new Error(
+        `Gateway token file '${filePath}' must not be readable by group or others (chmod 600).`,
+      );
+    }
+    if (st.size > MAX_TOKEN_FILE_BYTES) {
+      throw new Error(`Gateway token file '${filePath}' is too large.`);
+    }
+    const token =
+      readBoundedUtf8FromFd(fd, MAX_TOKEN_FILE_BYTES, filePath).split(/\r?\n/)[0]?.trim() ?? "";
+    if (!token) {
+      throw new Error(`Gateway token file '${filePath}' is empty.`);
+    }
+    return token;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export function parseAutoSyncStatus(
+  raw: unknown,
+  scrubSecret?: string,
+): AutoSyncStatus | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return undefined;
+  }
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.enabled !== "boolean" ||
+    typeof obj.intervalMs !== "number" ||
+    !Number.isFinite(obj.intervalMs) ||
+    obj.intervalMs < 0 ||
+    typeof obj.running !== "boolean" ||
+    typeof obj.runsTotal !== "number" ||
+    !Number.isFinite(obj.runsTotal) ||
+    obj.runsTotal < 0
+  ) {
+    return undefined;
+  }
+  if (obj.lastRunAt !== null && typeof obj.lastRunAt !== "string") {
+    return undefined;
+  }
+  if (obj.lastSuccessAt !== null && typeof obj.lastSuccessAt !== "string") {
+    return undefined;
+  }
+  if (obj.lastError !== null && typeof obj.lastError !== "string") {
+    return undefined;
+  }
+  const scrubError = (value: string): string => {
+    const stripped = scrubSecret ? value.split(scrubSecret).join("[REDACTED]") : value;
+    return scrubSensitiveTelemetryText(redactPotentialSecrets(stripped));
+  };
+  return {
+    enabled: obj.enabled,
+    intervalMs: Math.round(obj.intervalMs),
+    running: obj.running,
+    lastRunAt: obj.lastRunAt,
+    lastSuccessAt: obj.lastSuccessAt,
+    lastError: obj.lastError !== null ? scrubError(obj.lastError) : null,
+    runsTotal: Math.floor(obj.runsTotal),
+    ...(typeof obj.lastAddedCount === "number" &&
+    Number.isInteger(obj.lastAddedCount) &&
+    obj.lastAddedCount >= 0
+      ? { lastAddedCount: obj.lastAddedCount }
+      : {}),
+    ...(typeof obj.lastUpdatedCount === "number" &&
+    Number.isInteger(obj.lastUpdatedCount) &&
+    obj.lastUpdatedCount >= 0
+      ? { lastUpdatedCount: obj.lastUpdatedCount }
+      : {}),
+  };
 }
 
 function readPrivateTokenFileIfExists(filePath: string): string | null {
@@ -503,6 +624,19 @@ export function generateLaunchAgentPlist(options: LaunchAgentPlistOptions): stri
       `Invalid daemon probe interval '${String(options.probeIntervalSec)}': expected integer in 0..86400.`,
     );
   }
+  const autoSyncIntervalMs =
+    options.autoSyncIntervalMs !== undefined
+      ? options.autoSyncIntervalMs
+      : DEFAULT_DAEMON_AUTOSYNC_INTERVAL_MS;
+  if (
+    !Number.isInteger(autoSyncIntervalMs) ||
+    autoSyncIntervalMs < 0 ||
+    autoSyncIntervalMs > 86_400_000
+  ) {
+    throw new Error(
+      `Invalid daemon autoSyncIntervalMs '${String(options.autoSyncIntervalMs)}': expected integer in 0..86400000.`,
+    );
+  }
 
   const programArgs: string[] = [
     nodePath,
@@ -550,6 +684,8 @@ export function generateLaunchAgentPlist(options: LaunchAgentPlistOptions): stri
     `      <string>${escapeXml(launchPath)}</string>`,
     "      <key>HEADRACE_HOME</key>",
     `      <string>${escapeXml(headraceHome)}</string>`,
+    "      <key>HEADRACE_AUTOSYNC_INTERVAL_MS</key>",
+    `      <string>${autoSyncIntervalMs}</string>`,
     "    </dict>",
     "    <key>WorkingDirectory</key>",
     `    <string>${escapeXml(headraceHome)}</string>`,
@@ -690,6 +826,19 @@ function readPlistMetaIfExists(plistPath: string): { exists: boolean; meta: Pars
   }
 }
 
+export function readDaemonPlistConfig(plistDir?: string): DaemonPlistConfig {
+  const plistPath = resolvePlistPath(plistDir);
+  const { exists, meta } = readPlistMetaIfExists(plistPath);
+  return {
+    exists,
+    ...(meta.host !== undefined ? { host: meta.host } : {}),
+    ...(meta.port !== undefined ? { port: meta.port } : {}),
+    ...(meta.authTokenFile !== undefined ? { authTokenFile: meta.authTokenFile } : {}),
+    ...(meta.adminTokenFile !== undefined ? { adminTokenFile: meta.adminTokenFile } : {}),
+    ...(meta.logPath !== undefined ? { logPath: meta.logPath } : {}),
+  };
+}
+
 function parseLaunchctlPrint(stdout: string): {
   loaded: boolean;
   running: boolean;
@@ -728,6 +877,7 @@ export async function installDaemon(
   const port = options.port ?? DEFAULT_DAEMON_PORT;
   const host = resolveSafeHost(options.host);
   const probeIntervalSec = options.probeIntervalSec ?? DEFAULT_DAEMON_PROBE_INTERVAL_SEC;
+  const autoSyncIntervalMs = options.autoSyncIntervalMs ?? DEFAULT_DAEMON_AUTOSYNC_INTERVAL_MS;
   const requireAuth = options.requireAuth === true;
 
   if (!isLoopbackDaemonHost(host) && !requireAuth) {
@@ -752,6 +902,7 @@ export async function installDaemon(
     port,
     host,
     probeIntervalSec,
+    autoSyncIntervalMs,
     logPath,
     launchPath: deps.launchPath,
     authTokenFile: tokens?.authTokenPath,
@@ -793,6 +944,7 @@ export async function installDaemon(
     host,
     port,
     probeIntervalSec,
+    autoSyncIntervalMs,
     requireAuth,
     ...(tokens
       ? {
@@ -1086,7 +1238,7 @@ export async function getDaemonStatus(
   const legacyGatewayTokenPath = path.join(headraceHome, "vault", "gateway.token");
   const defaultAdminTokenPath = path.join(headraceHome, "vault", "gateway-admin.token");
 
-  const useDefaultVaultFallback = requireAuth || !plistInstalled;
+  const useDefaultVaultFallback = requireAuth;
   const authTokenPath =
     safePlistAuthTokenFile ??
     (useDefaultVaultFallback
@@ -1130,6 +1282,7 @@ export async function getDaemonStatus(
   let healthLatencyMs: number | undefined;
   let gatewayVersion: string | undefined;
   let gatewayAccounts: number | undefined;
+  let autoSync: AutoSyncStatus | undefined;
   let healthError: string | undefined;
 
   const started = Date.now();
@@ -1161,6 +1314,7 @@ export async function getDaemonStatus(
       healthReachable = true;
       if (typeof body.version === "string") gatewayVersion = body.version;
       if (typeof body.accounts === "number") gatewayAccounts = body.accounts;
+      autoSync = parseAutoSyncStatus(body.autoSync, bearerToken);
     } else {
       healthError = `HTTP ${res.status}`;
     }
@@ -1191,6 +1345,7 @@ export async function getDaemonStatus(
     ...(healthLatencyMs !== undefined ? { healthLatencyMs } : {}),
     ...(gatewayVersion ? { gatewayVersion } : {}),
     ...(gatewayAccounts !== undefined ? { gatewayAccounts } : {}),
+    ...(autoSync ? { autoSync } : {}),
     ...(healthError ? { healthError } : {}),
     logPath,
     requireAuth,

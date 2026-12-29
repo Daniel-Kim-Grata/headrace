@@ -436,19 +436,60 @@ export function respectPlanLimitsByDefault(): boolean {
 }
 
 /**
- * Scope key for plan-limited subscriptions:
- * - plan-group / provider wide: `account.planGroup ?? account.provider` (e.g. `"anthropic:sub-a1b2c3d4e5f6"` or `"openai"`)
- * - dual-pool scoped: `"${baseScope}:${poolId}"` (e.g. `"antigravity:3p"` or `"antigravity:sub-a1b2c3d4e5f6:3p"`)
+ * Collision-proof scope key for plan-limited subscriptions:
+ * - Grouped accounts (explicit `planGroup`):
+ *   - account-wide: `"group/${provider}/${planGroup}"`
+ *   - pool-scoped:  `"group/${provider}/${planGroup}/${poolId}"`
+ *   Because `/` is forbidden in `ProviderKind`, `SAFE_PLAN_GROUP_REGEX`, and `SAFE_POOL_ID_REGEX`,
+ *   grouped keys can never collide with ungrouped provider or `provider:poolId` keys.
+ * - Ungrouped accounts (no `planGroup`, 100% backwards-compatible with v0.9.0):
+ *   - account-wide: `"${provider}"`
+ *   - pool-scoped:  `"${provider}:${poolId}"`
  */
 export type PlanLimitScopeKey = string;
 
 /**
- * Resolves the subscription plan-limit grouping key for an account.
- * Accounts sharing an explicit opaque `planGroup` share plan limits; accounts without
- * `planGroup` fall back to `account.provider` for full backwards compatibility.
+ * Resolves the collision-proof plan-limit scope key for an account (and optional `poolId`).
+ * Explicit `planGroup` values are namespaced under `group/${provider}/${planGroup}[/${poolId}]`
+ * so an ungrouped account exhausting an attacker-controlled `poolId` can never collide with a
+ * grouped subscription's `planGroup`.
  */
-export function resolvePlanGroupScope(account: AccountRecord): string {
-  return normalizePlanGroup(account.planGroup) ?? account.provider;
+export function resolvePlanLimitScopeKey(
+  account: Pick<AccountRecord, "provider" | "planGroup">,
+  poolId?: string,
+): PlanLimitScopeKey {
+  const explicitGroup = normalizePlanGroup(account.planGroup);
+  const safePool = normalizePoolId(poolId);
+  if (explicitGroup) {
+    return safePool
+      ? `group/${account.provider}/${explicitGroup}/${safePool}`
+      : `group/${account.provider}/${explicitGroup}`;
+  }
+  return safePool ? `${account.provider}:${safePool}` : account.provider;
+}
+
+/**
+ * Resolves the account-wide subscription plan-limit grouping key for an account.
+ * Delegates to `resolvePlanLimitScopeKey(account)` so all callers share one canonical key format.
+ */
+export function resolvePlanGroupScope(
+  account: Pick<AccountRecord, "provider" | "planGroup">,
+): PlanLimitScopeKey {
+  return resolvePlanLimitScopeKey(account);
+}
+
+function extractPoolIdFromPlanLimitScopeKey(
+  account: Pick<AccountRecord, "provider" | "planGroup">,
+  scopeKey: PlanLimitScopeKey,
+): string | undefined {
+  const baseScope = resolvePlanLimitScopeKey(account);
+  if (scopeKey === baseScope) return undefined;
+  const separator = normalizePlanGroup(account.planGroup) ? "/" : ":";
+  const prefix = `${baseScope}${separator}`;
+  if (scopeKey.startsWith(prefix)) {
+    return normalizePoolId(scopeKey.slice(prefix.length));
+  }
+  return undefined;
 }
 
 function collectAccountPoolIds(account: AccountRecord): string[] {
@@ -499,7 +540,7 @@ export function findPlanLimitedProviders(
     const health = effectiveHealthState(account, nowMs);
     if (health === "disabled") continue;
 
-    const baseScope = explicitPlanGroup ?? account.provider;
+    const baseScope = resolvePlanLimitScopeKey(account);
     const accountWideThrottled = health === "throttled_burst" || health === "throttled_weekly";
     const unscopedSpent = account.quota.windows.some(
       (w) =>
@@ -518,7 +559,7 @@ export function findPlanLimitedProviders(
       const pid = normalizePoolId(w.poolId);
       if (!pid) continue;
       if (Date.parse(w.resetsAt) > nowMs && w.remainingFraction <= BURST_HARD_FLOOR) {
-        const scopeKey: PlanLimitScopeKey = `${baseScope}:${pid}`;
+        const scopeKey = resolvePlanLimitScopeKey(account, pid);
         if (!limited.has(scopeKey)) {
           limited.set(scopeKey, account);
         }
@@ -531,13 +572,13 @@ export function findPlanLimitedProviders(
 /** When the last plan limit in a plan scope (or `(scope, poolId)`) ends, if known. */
 function planLimitEndsAt(
   pool: readonly AccountRecord[],
-  baseScope: string,
+  baseScope: PlanLimitScopeKey,
   nowMs: number,
   poolId?: string,
 ): string | undefined {
   const safePool = normalizePoolId(poolId);
   const ends = pool
-    .filter((a) => resolvePlanGroupScope(a) === baseScope && a.billingKind === "subscription")
+    .filter((a) => resolvePlanLimitScopeKey(a) === baseScope && a.billingKind === "subscription")
     .filter((a) => a.health !== "disabled")
     .flatMap((a) => [
       ...a.quota.windows
@@ -579,21 +620,21 @@ export function isAccountUnavailable(
   if (UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, nowMs))) return true;
   if (account.billingKind !== "subscription") return false;
   const planLimited = findPlanLimitedProviders(pool, nowMs, options?.respectPlanLimits);
-  const baseScope = resolvePlanGroupScope(account);
+  const baseScope = resolvePlanLimitScopeKey(account);
   if (planLimited.has(baseScope)) return true;
 
   const targetPool =
     normalizePoolId(options?.poolId) ??
     (options?.modelId ? resolveModelQuotaPool(account, options.modelId) : undefined);
   if (targetPool) {
-    return planLimited.has(`${baseScope}:${targetPool}`);
+    return planLimited.has(resolvePlanLimitScopeKey(account, targetPool));
   }
 
   const poolIds = collectAccountPoolIds(account);
   if (poolIds.length === 0) return false;
   const hasUnscopedModel = account.models.some((m) => !resolveModelQuotaPool(account, m));
   if (hasUnscopedModel) return false;
-  return poolIds.every((pid) => planLimited.has(`${baseScope}:${pid}`));
+  return poolIds.every((pid) => planLimited.has(resolvePlanLimitScopeKey(account, pid)));
 }
 
 function computeMarginalCostPenalty(account: AccountRecord, model: ModelSpec): number {
@@ -683,7 +724,7 @@ export function routeTask(
       continue;
     }
 
-    const accountPlanScope = resolvePlanGroupScope(account);
+    const accountPlanScope = resolvePlanLimitScopeKey(account);
     const limitedBy =
       account.billingKind === "subscription" ? planLimited.get(accountPlanScope) : undefined;
     // The account that ran out is reported as `burst_exhausted` below, not as its own sibling.
@@ -809,7 +850,7 @@ export function routeTask(
       const modelPoolId = resolveModelQuotaPool(account, modelId);
 
       if (modelPoolId && account.billingKind === "subscription") {
-        const poolLimitedBy = planLimited.get(`${accountPlanScope}:${modelPoolId}`);
+        const poolLimitedBy = planLimited.get(resolvePlanLimitScopeKey(account, modelPoolId));
         if (poolLimitedBy && poolLimitedBy !== account) {
           disqualified.push({
             accountId: account.id,
@@ -1035,10 +1076,8 @@ export function routeTask(
     const limits = [
       ...new Set(
         [...planLimited.entries()].map(([scopeKey, limitedAccount]) => {
-          const baseScope = resolvePlanGroupScope(limitedAccount);
-          const poolId = scopeKey.startsWith(`${baseScope}:`)
-            ? scopeKey.slice(baseScope.length + 1)
-            : undefined;
+          const baseScope = resolvePlanLimitScopeKey(limitedAccount);
+          const poolId = extractPoolIdFromPlanLimitScopeKey(limitedAccount, scopeKey);
           const until = planLimitEndsAt(pool, baseScope, nowMs, poolId);
           const label = poolId
             ? `${limitedAccount.provider} (${poolId} pool)`
@@ -1096,11 +1135,11 @@ export function summarizePoolSpillover(
       (m) =>
         m.kind === "weekly" || m.kind === "monthly" || m.kind === "credits" || m.kind === "daily",
     );
-    const accountPlanScope = resolvePlanGroupScope(account);
+    const accountPlanScope = resolvePlanLimitScopeKey(account);
     const eligibleLongWindows = longWindows.filter((m) => {
       if (account.billingKind !== "subscription") return true;
       if (planLimited.has(accountPlanScope)) return false;
-      if (m.poolId && planLimited.has(`${accountPlanScope}:${m.poolId}`)) return false;
+      if (m.poolId && planLimited.has(resolvePlanLimitScopeKey(account, m.poolId))) return false;
       return true;
     });
     const primaryLong =

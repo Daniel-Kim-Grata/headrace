@@ -491,7 +491,7 @@ describe("v0.8.0 core pool lifecycle ops, virtual model aliases, and client snip
       target: "all",
       requireAuth: false,
     });
-    expect(openSnippets).toHaveLength(7);
+    expect(openSnippets).toHaveLength(8);
     const envOpen = openSnippets.find((s) => s.target === "env");
     expect(envOpen?.snippet).toContain("OPENAI_BASE_URL='http://127.0.0.1:7842/v1'");
     expect(envOpen?.snippet).toContain('OPENAI_API_KEY="headrace-local"');
@@ -521,6 +521,8 @@ describe("v0.8.0 core pool lifecycle ops, virtual model aliases, and client snip
     });
     const mcpSnippet = mcp[0]?.snippet;
     if (!mcpSnippet) throw new Error("expected mcp snippet");
+    expect(mcp[0]?.title).toContain("22 Tools");
+    expect(mcp[0]?.notes).toContain("22 Headrace MCP tools");
     const parsedMcp = JSON.parse(mcpSnippet) as {
       mcpServers: { headrace: { url: string; headers?: { Authorization: string } } };
     };
@@ -528,6 +530,27 @@ describe("v0.8.0 core pool lifecycle ops, virtual model aliases, and client snip
     expect(parsedMcp.mcpServers.headrace.headers?.Authorization).toContain(
       "HEADRACE_GATEWAY_TOKEN",
     );
+
+    const mcpStdio = buildClientConnectSnippets({
+      gatewayUrl: "http://127.0.0.1:7842",
+      target: "mcp-stdio",
+      requireAuth: true,
+    });
+    expect(mcpStdio).toHaveLength(1);
+    expect(mcpStdio[0]?.target).toBe("mcp-stdio");
+    expect(mcpStdio[0]?.requireAuth).toBe(false);
+    expect(mcpStdio[0]?.notes).toContain("--allow-live-swarms");
+    expect(mcpStdio[0]?.snippet).toContain('"command": "headrace"');
+    expect(mcpStdio[0]?.snippet).toContain('"args": [\n        "mcp"\n      ]');
+    expect(JSON.stringify(mcpStdio)).not.toMatch(/bearer/i);
+    expect(JSON.stringify(mcpStdio)).not.toContain("HEADRACE_GATEWAY_TOKEN");
+    const parsedStdio = JSON.parse(mcpStdio[0]?.snippet ?? "{}") as {
+      mcpServers: { headrace: { command: string; args: string[]; headers?: unknown } };
+    };
+    expect(parsedStdio.mcpServers.headrace).toEqual({
+      command: "headrace",
+      args: ["mcp"],
+    });
 
     // Auto-detects $HEADRACE_HOME/vault/gateway-auth.token when present (without reading its value!)
     const authHome = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-connect-auth-"));
@@ -552,6 +575,16 @@ describe("v0.8.0 core pool lifecycle ops, virtual model aliases, and client snip
       );
       expect(autoMcp[0]?.notes).toContain(tokenPath);
       expect(JSON.stringify(autoMcp)).not.toContain(rawSecret);
+
+      // mcp-stdio never requires auth or embeds tokens even when gateway-auth.token exists
+      const autoStdio = buildClientConnectSnippets({
+        gatewayUrl: "http://127.0.0.1:7842",
+        target: "mcp-stdio",
+        headraceHome: authHome,
+      });
+      expect(autoStdio[0]?.requireAuth).toBe(false);
+      expect(JSON.stringify(autoStdio)).not.toContain(rawSecret);
+      expect(JSON.stringify(autoStdio)).not.toMatch(/bearer/i);
 
       // Explicit requireAuth: false overrides auto-detection cleanly
       const explicitOpen = buildClientConnectSnippets({

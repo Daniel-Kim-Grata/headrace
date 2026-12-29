@@ -368,6 +368,151 @@ export function renderDashboardHtml(): string {
       font-family: var(--mono);
       font-weight: 600;
     }
+    .cockpit-toolbar {
+      border-bottom: 1px solid var(--border);
+      background: rgba(14, 19, 29, 0.94);
+      padding: 10px 28px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .toolbar-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    .profiles-strip {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+    .profile-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 7px;
+      border-radius: 7px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+    }
+    .toolbar-hint {
+      width: 100%;
+      padding: 7px 11px;
+      border-radius: 8px;
+      background: rgba(251, 191, 36, 0.1);
+      border: 1px solid rgba(251, 191, 36, 0.35);
+      color: var(--amber);
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+    .shortcuts-help-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 14px;
+      border-radius: 10px;
+      background: #0e131d;
+      border: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .kbd {
+      display: inline-block;
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 700;
+    }
+    .qa-drawer {
+      background: var(--surface);
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      border-radius: 12px;
+      padding: 16px 18px;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+    }
+    .qa-drawer-head {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .qa-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+    button.qa-tab-active {
+      background: var(--accent);
+      color: #06121f;
+      border: 1px solid var(--accent);
+      font-weight: 700;
+    }
+    .badge.plan-tone-0 { color: #38bdf8; border-color: rgba(56,189,248,0.45); background: rgba(56,189,248,0.1); }
+    .badge.plan-tone-1 { color: #34d399; border-color: rgba(52,211,153,0.45); background: rgba(52,211,153,0.1); }
+    .badge.plan-tone-2 { color: #a78bfa; border-color: rgba(167,139,250,0.45); background: rgba(167,139,250,0.1); }
+    .badge.plan-tone-3 { color: #fbbf24; border-color: rgba(251,191,36,0.45); background: rgba(251,191,36,0.1); }
+    .badge.plan-tone-4 { color: #f472b6; border-color: rgba(244,114,182,0.45); background: rgba(244,114,182,0.1); }
+    .badge.plan-tone-5 { color: #2dd4bf; border-color: rgba(45,212,191,0.45); background: rgba(45,212,191,0.1); }
+    .badge.runway-surplus { color: #fbbf24; border-color: rgba(251,191,36,0.5); background: rgba(251,191,36,0.12); }
+    .runway-list {
+      display: grid;
+      gap: 8px;
+    }
+    .runway-row {
+      background: #0e131d;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 10px 12px;
+      display: grid;
+      gap: 5px;
+    }
+    .runway-action {
+      font-size: 12px;
+      color: var(--text);
+    }
+    .runway-action-sub {
+      font-size: 11px;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+    .table-scroll {
+      width: 100%;
+      overflow-x: auto;
+    }
+    @media (max-width: 720px) {
+      header { padding: 12px 14px; }
+      .cockpit-toolbar { padding: 10px 14px; gap: 8px; }
+      main { padding: 14px 14px 44px; gap: 14px; }
+      .card { padding: 14px; }
+      .grid-2, .cockpit-grid, .dual-pool-grid, .worker-grid, .kpis { grid-template-columns: 1fr; }
+      .account-row { grid-template-columns: 1fr; }
+      .qa-drawer-head { flex-direction: column; align-items: flex-start; }
+      .controls input[type="text"],
+      .controls input[type="password"],
+      .controls input:not([type]),
+      .controls select {
+        min-width: 0;
+        width: 100%;
+      }
+      .table-scroll {
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+      }
+      .data-table { min-width: 520px; }
+    }
   </style>
 </head>
 <body>
@@ -377,12 +522,109 @@ export function renderDashboardHtml(): string {
       <span>Model &amp; Subscription Orchestration Control Plane · Multi-Model Swarms &amp; Hive Memory</span>
     </div>
     <div class="header-right">
-      <div class="pill" id="endpoint-pill">v${HEADRACE_VERSION} · OpenAI + Anthropic SSE · 21-Tool MCP · Swarms SSE · Telemetry</div>
+      <div class="pill" id="endpoint-pill">v${HEADRACE_VERSION} · OpenAI + Anthropic SSE · 22-Tool MCP · Swarms SSE · Telemetry</div>
       <button class="secondary small" id="lock-gateway-btn" style="display:none;">Lock Session</button>
     </div>
   </header>
 
+  <nav class="cockpit-toolbar" id="cockpit-toolbar" aria-label="Cockpit Utility and Quick Navigation">
+    <div class="toolbar-group">
+      <span class="badge muted-badge" id="autosync-pill">Auto-Sync: checking...</span>
+      <div class="profiles-strip" id="active-profiles-strip"></div>
+    </div>
+    <div class="toolbar-group">
+      <button class="small" id="top-sync-now-btn" title="Sync local subscriptions into reservoir pool (S)">Sync Local Now</button>
+      <button class="secondary small" id="quick-action-open-btn" title="Toggle Quick-Action Drawer (K or Cmd/Ctrl+K)">Quick Action (K)</button>
+      <button class="chip-btn" id="jump-telemetry-btn" title="Jump to Live Telemetry (1)">1 Telemetry</button>
+      <button class="chip-btn" id="jump-usage-btn" title="Jump to Usage &amp; Runway (2)">2 Usage</button>
+      <button class="chip-btn" id="jump-swarm-btn" title="Jump to Swarm Mission Control (3)">3 Swarms</button>
+      <button class="chip-btn" id="jump-pool-btn" title="Jump to Reservoir Pool (4)">4 Pool</button>
+      <button class="chip-btn" id="jump-hive-btn" title="Jump to Hive Memory (5)">5 Hive</button>
+      <button class="secondary small" id="shortcuts-help-btn" title="Toggle Keyboard Shortcuts (?)">?</button>
+    </div>
+    <div class="toolbar-hint" id="toolbar-hint" style="display:none;"></div>
+  </nav>
+
   <main>
+    <div class="shortcuts-help-bar" id="shortcuts-help-bar" style="display:none;">
+      <span><span class="kbd">K</span> / <span class="kbd">Cmd+K</span> Quick Action</span>
+      <span><span class="kbd">R</span> Refresh All</span>
+      <span><span class="kbd">S</span> Sync Local Now</span>
+      <span><span class="kbd">1</span>–<span class="kbd">5</span> Jump Sections</span>
+      <span><span class="kbd">?</span> Shortcuts</span>
+      <span><span class="kbd">Esc</span> Close Drawer</span>
+    </div>
+
+    <section class="qa-drawer" id="quick-action-drawer" style="display:none;" aria-label="Quick-Action Drawer">
+      <div class="qa-drawer-head">
+        <div class="qa-tabs">
+          <button class="small qa-tab-active" id="qa-tab-ask">Ask</button>
+          <button class="secondary small" id="qa-tab-route">Route</button>
+          <button class="secondary small" id="qa-tab-swarm">Swarm</button>
+        </div>
+        <button class="secondary small" id="qa-close-btn">Close (Esc)</button>
+      </div>
+
+      <div id="qa-panel-ask">
+        <div class="controls" style="margin-bottom:8px;">
+          <select id="qa-ask-model" aria-label="Quick Ask model or preset">
+            <option value="auto">auto</option>
+            <option value="headrace/balanced">headrace/balanced</option>
+            <option value="headrace/drain_first">headrace/drain_first</option>
+            <option value="headrace/quality_first">headrace/quality_first</option>
+            <option value="headrace/conserve_cost">headrace/conserve_cost</option>
+          </select>
+          <input id="qa-ask-prompt" type="text" placeholder="Ask any model/preset in your pool (Enter to send)..." aria-label="Quick Ask Prompt" />
+          <button id="qa-ask-send-btn">Run Ask</button>
+        </div>
+        <div class="hive-summary" id="qa-ask-provenance" style="margin-bottom:8px;"></div>
+        <div class="out" id="qa-ask-output" style="display:none; max-height:220px; overflow-y:auto;"></div>
+      </div>
+
+      <div id="qa-panel-route" style="display:none;">
+        <div class="controls" style="margin-bottom:8px;">
+          <select id="qa-route-class" aria-label="Quick Route task class">
+            <option value="backend_implementation">backend_implementation</option>
+            <option value="architecture_planning">architecture_planning</option>
+            <option value="frontend_ui_design">frontend_ui_design</option>
+            <option value="adversarial_code_review">adversarial_code_review</option>
+            <option value="browser_e2e_qa">browser_e2e_qa</option>
+            <option value="mobile_qa">mobile_qa</option>
+            <option value="multimodal_creative_review">multimodal_creative_review</option>
+            <option value="copy_and_scriptwriting">copy_and_scriptwriting</option>
+            <option value="quant_math_modeling">quant_math_modeling</option>
+            <option value="fast_indexing_grep">fast_indexing_grep</option>
+          </select>
+          <select id="qa-route-preset" aria-label="Quick Route preset">
+            <option value="balanced">balanced</option>
+            <option value="drain_first">drain_first</option>
+            <option value="quality_first">quality_first</option>
+            <option value="conserve_cost">conserve_cost</option>
+          </select>
+          <select id="qa-route-weight" aria-label="Quick Route weight">
+            <option value="light">light</option>
+            <option value="medium" selected>medium</option>
+            <option value="heavy">heavy</option>
+          </select>
+          <button id="qa-route-run-btn">Explain Route</button>
+        </div>
+        <div class="out" id="qa-route-output" style="display:none; max-height:200px; overflow-y:auto;"></div>
+      </div>
+
+      <div id="qa-panel-swarm" style="display:none;">
+        <div class="controls" style="margin-bottom:8px;">
+          <input id="qa-swarm-goal" type="text" placeholder="Quick Swarm goal (launches live SSE in Mission Control)..." aria-label="Quick Swarm Goal" />
+          <select id="qa-swarm-topology" aria-label="Quick Swarm Topology">
+            <option value="fanout">fanout</option>
+            <option value="dag">dag</option>
+            <option value="pipeline">pipeline</option>
+          </select>
+          <label class="check"><input type="checkbox" id="qa-swarm-dry-run" /> Dry Run</label>
+          <button id="qa-swarm-launch-btn">Launch Swarm</button>
+        </div>
+        <div class="out" id="qa-swarm-output" style="display:none; max-height:160px; overflow-y:auto;"></div>
+      </div>
+    </section>
     <div class="banner" id="auth-banner">
       <div id="auth-banner-msg"></div>
       <div class="auth-unlock-row" id="auth-unlock-row">
@@ -414,15 +656,25 @@ export function renderDashboardHtml(): string {
 
     <section class="card" id="usage-card">
       <div class="dag-head" style="margin-bottom:12px;">
-        <h2 style="margin:0;">Usage, Cost-Equivalent &amp; Active Sessions Radar</h2>
-        <button class="secondary small" id="refresh-usage-btn">Refresh Usage</button>
+        <h2 style="margin:0;">Usage, Cost-Equivalent, Quota Runway &amp; Active Sessions Radar</h2>
+        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+          <select id="usage-window-select" aria-label="Usage Window">
+            <option value="24" selected>24h window</option>
+            <option value="168">7d window</option>
+          </select>
+          <button class="secondary small" id="refresh-usage-btn">Refresh Usage</button>
+        </div>
       </div>
       <div class="kpis" id="usage-kpis"></div>
       <div style="height:14px"></div>
+      <div style="margin-bottom:14px;">
+        <div class="acc-sub" style="margin-bottom:8px; text-transform:uppercase;">Quota Runway &amp; Recommended Actions</div>
+        <div id="usage-runway-wrap"></div>
+      </div>
       <div class="grid-2">
         <div>
           <div class="acc-sub" style="margin-bottom:8px; text-transform:uppercase;">Recent Token Burn &amp; USD-Equivalent by Model</div>
-          <div id="usage-table-wrap"></div>
+          <div class="table-scroll" id="usage-table-wrap"></div>
         </div>
         <div>
           <div class="acc-sub" style="margin-bottom:8px; text-transform:uppercase;">Active &amp; Stalled CLI / IDE Sessions</div>
@@ -464,7 +716,7 @@ export function renderDashboardHtml(): string {
       <div class="out" id="swarm-synthesis-out" style="display:none; margin-top:12px;"></div>
     </section>
 
-    <section class="card">
+    <section class="card" id="pool-card">
       <div class="dag-head" style="margin-bottom:12px;">
         <h2 style="margin:0;">Reservoir Pool, Burn Trajectories, Reservations &amp; Host Headroom</h2>
         <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
@@ -565,7 +817,8 @@ export function renderDashboardHtml(): string {
             <option value="claude-code">Claude Code CLI</option>
             <option value="codex">Codex CLI</option>
             <option value="cursor">Cursor / OpenAI IDE</option>
-            <option value="mcp">MCP Config (21 Tools)</option>
+            <option value="mcp">MCP Config (22 Tools)</option>
+            <option value="mcp-stdio">MCP Stdio (Zero-Token, 22 Tools)</option>
           </select>
           <button class="secondary" id="connect-copy-btn">Copy Snippet</button>
         </div>
@@ -688,21 +941,38 @@ export function renderDashboardHtml(): string {
       let poolAdminMode = "open_loopback";
       let sessionSeq = 0;
       let poolLoadSeq = 0;
+      let healthLoadSeq = 0;
       let telemetryLoadSeq = 0;
       let usageLoadSeq = 0;
       let infraLoadSeq = 0;
+      let syncActionSeq = 0;
       let swarmsLoadSeq = 0;
       let swarmStreamSeq = 0;
       let routeSeq = 0;
       let composeSeq = 0;
       let chatSeq = 0;
+      let qaAskSeq = 0;
+      let qaRouteSeq = 0;
+      let qaSwarmSeq = 0;
       let activeChatAbort = null;
+      let activeQaAskAbort = null;
+      let activeQaRouteAbort = null;
       let activeSwarmStreamAbort = null;
       let activeSwarmId = "";
       let liveSwarmWorkers = new Map();
       let liveSwarmEvents = [];
       let hiveQuerySeq = 0;
       let hiveCoordSeq = 0;
+      let latestRunwayByKey = new Map();
+      let latestAutoSync = null;
+      let latestAgswitchProfile = "";
+      let latestTelemetryProviders = [];
+      let latestPoolData = null;
+      let latestPoolReservations = null;
+      let latestTelemetrySnapshot = null;
+      let quickDrawerOpen = false;
+      let shortcutsHelpOpen = false;
+      let activeQuickTab = "ask";
       const STATIC_VIRTUAL_MODELS = [
         "auto",
         "headrace/balanced",
@@ -753,6 +1023,283 @@ export function renderDashboardHtml(): string {
         const diff = ms - Date.now();
         if (diff <= 0) return "resetting";
         return fmtHours(diff);
+      }
+
+      function safeScrollIntoView(node) {
+        if (node && typeof node.scrollIntoView === "function") {
+          node.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      }
+
+      function safeFocus(node) {
+        if (node && typeof node.focus === "function") {
+          node.focus();
+        }
+      }
+
+      function fmtDurationShort(ms) {
+        const n = Number(ms);
+        if (!Number.isFinite(n) || n <= 0) return "—";
+        if (n >= 3600000) {
+          const h = n / 3600000;
+          return (Math.abs(h - Math.round(h)) < 0.05 ? String(Math.round(h)) : h.toFixed(1)) + "h";
+        }
+        if (n >= 60000) {
+          return String(Math.round(n / 60000)) + "m";
+        }
+        return String(Math.max(1, Math.round(n / 1000))) + "s";
+      }
+
+      function fmtAgeShort(iso) {
+        const ms = Date.parse(String(iso || ""));
+        if (!Number.isFinite(ms)) return "ready";
+        const diff = Math.max(0, Date.now() - ms);
+        if (diff < 60000) return "just now";
+        if (diff < 3600000) return String(Math.round(diff / 60000)) + "m ago";
+        if (diff < 86400000) return String(Math.round(diff / 3600000)) + "h ago";
+        return String(Math.round(diff / 86400000)) + "d ago";
+      }
+
+      function fmtRunwayHours(hours) {
+        const h = Number(hours);
+        if (!Number.isFinite(h) || h < 0) return "n/a";
+        if (h >= 48) return (h / 24).toFixed(1) + "d";
+        if (h >= 1 && Math.abs(h - Math.round(h)) < 0.05) return String(Math.round(h)) + "h";
+        return h.toFixed(1) + "h";
+      }
+
+      function shortPlanGroup(planGroup) {
+        const raw = String(planGroup || "").trim();
+        if (!raw) return "";
+        const tail = raw.includes(":") ? raw.slice(raw.indexOf(":") + 1) : raw;
+        if (tail.startsWith("sub-") && tail.length > 10) {
+          return "sub-" + tail.slice(4, 10);
+        }
+        return tail.length > 10 ? tail.slice(0, 10) : tail;
+      }
+
+      function planGroupToneIndex(planGroup) {
+        const raw = String(planGroup || "");
+        let hash = 2166136261;
+        for (let i = 0; i < raw.length; i += 1) {
+          hash ^= raw.charCodeAt(i);
+          hash = Math.imul(hash, 16777619);
+        }
+        return (hash >>> 0) % 6;
+      }
+
+      function makePlanGroupBadge(planGroup, compact) {
+        const shortId = shortPlanGroup(planGroup);
+        if (!shortId) return null;
+        const tone = planGroupToneIndex(planGroup);
+        const badge = el("span", "badge plan-tone-" + tone, compact ? shortId : "plan: " + shortId);
+        badge.title = "Subscription planGroup: " + String(planGroup);
+        return badge;
+      }
+
+      function lookupRunway(accountId, poolId) {
+        if (!accountId) return null;
+        if (poolId) {
+          return latestRunwayByKey.get(accountId + ":" + poolId) || null;
+        }
+        return latestRunwayByKey.get(accountId + ":") || latestRunwayByKey.get(accountId) || null;
+      }
+
+      function makeRunwayPaceBadge(entry) {
+        if (!entry || !entry.paceStatus) return null;
+        let cls = "healthy";
+        let label = "ON PACE";
+        if (entry.paceStatus === "exhausted") {
+          cls = "throttled";
+          label = "EXHAUSTED";
+        } else if (entry.paceStatus === "burning_fast") {
+          cls = "critical";
+          const eta = entry.projectedHoursToExhaustion;
+          label = eta !== null && eta !== undefined && Number.isFinite(Number(eta))
+            ? "BURN FAST ~" + fmtRunwayHours(Number(eta))
+            : "BURN FAST";
+        } else if (entry.paceStatus === "surplus_expiring") {
+          cls = "runway-surplus";
+          label = "SURPLUS";
+        } else {
+          cls = "healthy";
+          label = "ON PACE";
+        }
+        const badge = el("span", "badge " + cls, label);
+        if (entry.recommendedAction) {
+          badge.title = String(entry.recommendedAction);
+        }
+        return badge;
+      }
+
+      function showToolbarHint(text) {
+        const hint = document.getElementById("toolbar-hint");
+        if (!hint) return;
+        hint.textContent = text;
+        hint.style.display = "block";
+      }
+
+      function hideToolbarHint() {
+        const hint = document.getElementById("toolbar-hint");
+        if (!hint) return;
+        hint.textContent = "";
+        hint.style.display = "none";
+      }
+
+      function canMutateAdmin() {
+        return (
+          poolAdminMode === "open_loopback" ||
+          (poolAdminMode === "admin_token" && Boolean(gatewayAdminToken))
+        );
+      }
+
+      function renderAutoSyncPill(status) {
+        const pill = document.getElementById("autosync-pill");
+        if (!pill) return;
+        if (!status || typeof status !== "object") {
+          pill.className = "badge muted-badge";
+          pill.textContent = "Auto-Sync: off";
+          pill.title = "Background auto-sync is disabled.";
+          return;
+        }
+        latestAutoSync = status;
+        if (!status.enabled) {
+          pill.className = "badge muted-badge";
+          pill.textContent = "Auto-Sync: off";
+          pill.title = "Background auto-sync is disabled.";
+          return;
+        }
+        const intervalTxt = fmtDurationShort(status.intervalMs);
+        if (status.lastError) {
+          pill.className = "badge throttled";
+          pill.textContent = "Auto-Sync: error (" + String(status.lastError).slice(0, 48) + ")";
+          pill.title = "Interval: " + intervalTxt + " · Error: " + String(status.lastError);
+          return;
+        }
+        if (status.running) {
+          pill.className = "badge family";
+          pill.textContent = "Auto-Sync: " + intervalTxt + " · syncing...";
+          pill.title = "Auto-sync run in progress (runs: " + String(status.runsTotal || 0) + ")";
+          return;
+        }
+        const ageTxt = status.lastSuccessAt ? fmtAgeShort(status.lastSuccessAt) : "ready";
+        const countParts = [];
+        if (typeof status.lastAddedCount === "number" && status.lastAddedCount > 0) {
+          countParts.push("+" + status.lastAddedCount);
+        }
+        if (typeof status.lastUpdatedCount === "number" && status.lastUpdatedCount > 0) {
+          countParts.push("~" + status.lastUpdatedCount);
+        }
+        const detail = countParts.length > 0 ? ageTxt + ", " + countParts.join("/") : ageTxt;
+        pill.className = "badge healthy";
+        pill.textContent = "Auto-Sync: " + intervalTxt + " · ok (" + detail + ")";
+        pill.title =
+          "Runs: " +
+          String(status.runsTotal || 0) +
+          (status.lastSuccessAt ? " · Last success: " + status.lastSuccessAt : "");
+      }
+
+      function renderActiveProfilesStrip() {
+        const strip = document.getElementById("active-profiles-strip");
+        if (!strip) return;
+        strip.replaceChildren();
+        if (latestAgswitchProfile) {
+          const agBadge = el("span", "badge family", "agswitch: " + latestAgswitchProfile);
+          agBadge.title = "Active agswitch profile";
+          strip.append(agBadge);
+        }
+        const byId = new Map();
+        for (const p of latestTelemetryProviders) {
+          if (p && p.accountId) byId.set(p.accountId, p);
+        }
+        const claudeProfiles = [];
+        const c1 = byId.get("claude-code-primary");
+        if (c1) claudeProfiles.push({ tag: "Claude #1", rec: c1 });
+        const c2 = byId.get("claude-code-account2");
+        if (c2) claudeProfiles.push({ tag: "Claude #2", rec: c2 });
+        if (claudeProfiles.length === 0) {
+          let idx = 1;
+          for (const p of latestTelemetryProviders) {
+            if (p && p.adapterKind === "claude_cli") {
+              claudeProfiles.push({ tag: "Claude #" + idx, rec: p });
+              idx += 1;
+            }
+          }
+        }
+        for (const item of claudeProfiles) {
+          const p = item.rec;
+          const chip = el("span", "profile-chip");
+          const authText = p.authenticated ? "ok" : p.installed ? "signed out" : "missing";
+          const authCls = p.authenticated ? "healthy" : p.installed ? "critical" : "muted-badge";
+          chip.append(el("span", "badge " + authCls, item.tag + ": " + authText));
+          if (p.planGroup) {
+            const pgBadge = makePlanGroupBadge(p.planGroup, true);
+            if (pgBadge) chip.append(pgBadge);
+          }
+          chip.title = (p.label || p.accountId) + (p.planGroup ? " · " + p.planGroup : "");
+          strip.append(chip);
+        }
+      }
+
+      function setQuickActionTab(tab) {
+        activeQuickTab = tab === "route" || tab === "swarm" ? tab : "ask";
+        const askPanel = document.getElementById("qa-panel-ask");
+        const routePanel = document.getElementById("qa-panel-route");
+        const swarmPanel = document.getElementById("qa-panel-swarm");
+        if (askPanel) askPanel.style.display = activeQuickTab === "ask" ? "" : "none";
+        if (routePanel) routePanel.style.display = activeQuickTab === "route" ? "" : "none";
+        if (swarmPanel) swarmPanel.style.display = activeQuickTab === "swarm" ? "" : "none";
+        const askTab = document.getElementById("qa-tab-ask");
+        const routeTab = document.getElementById("qa-tab-route");
+        const swarmTab = document.getElementById("qa-tab-swarm");
+        if (askTab) askTab.className = activeQuickTab === "ask" ? "small qa-tab-active" : "secondary small";
+        if (routeTab) routeTab.className = activeQuickTab === "route" ? "small qa-tab-active" : "secondary small";
+        if (swarmTab) swarmTab.className = activeQuickTab === "swarm" ? "small qa-tab-active" : "secondary small";
+      }
+
+      function setQuickDrawerOpen(nextOpen) {
+        quickDrawerOpen = Boolean(nextOpen);
+        const drawer = document.getElementById("quick-action-drawer");
+        if (drawer) drawer.style.display = quickDrawerOpen ? "block" : "none";
+        if (quickDrawerOpen) {
+          setQuickActionTab(activeQuickTab);
+          if (activeQuickTab === "ask") {
+            safeFocus(document.getElementById("qa-ask-prompt"));
+          } else if (activeQuickTab === "swarm") {
+            safeFocus(document.getElementById("qa-swarm-goal"));
+          }
+        }
+      }
+
+      function toggleQuickActionDrawer() {
+        setQuickDrawerOpen(!quickDrawerOpen);
+      }
+
+      function setShortcutsHelpOpen(nextOpen) {
+        shortcutsHelpOpen = Boolean(nextOpen);
+        const bar = document.getElementById("shortcuts-help-bar");
+        if (bar) bar.style.display = shortcutsHelpOpen ? "flex" : "none";
+      }
+
+      function toggleShortcutsHelpBar() {
+        setShortcutsHelpOpen(!shortcutsHelpOpen);
+      }
+
+      function closeQuickOverlays() {
+        let closed = false;
+        if (quickDrawerOpen) {
+          setQuickDrawerOpen(false);
+          closed = true;
+        }
+        if (shortcutsHelpOpen) {
+          setShortcutsHelpOpen(false);
+          closed = true;
+        }
+        return closed;
+      }
+
+      function jumpToSection(sectionId) {
+        safeScrollIntoView(document.getElementById(sectionId));
       }
 
       function barToneForRemaining(frac) {
@@ -895,19 +1442,32 @@ export function renderDashboardHtml(): string {
         poolAdminMode = "cli_only";
         sessionSeq += 1;
         poolLoadSeq += 1;
+        healthLoadSeq += 1;
         telemetryLoadSeq += 1;
         usageLoadSeq += 1;
         infraLoadSeq += 1;
+        syncActionSeq += 1;
         swarmsLoadSeq += 1;
         swarmStreamSeq += 1;
         routeSeq += 1;
         composeSeq += 1;
         chatSeq += 1;
+        qaAskSeq += 1;
+        qaRouteSeq += 1;
+        qaSwarmSeq += 1;
         hiveQuerySeq += 1;
         hiveCoordSeq += 1;
         if (activeChatAbort) {
           try { activeChatAbort.abort(); } catch {}
           activeChatAbort = null;
+        }
+        if (activeQaAskAbort) {
+          try { activeQaAskAbort.abort(); } catch {}
+          activeQaAskAbort = null;
+        }
+        if (activeQaRouteAbort) {
+          try { activeQaRouteAbort.abort(); } catch {}
+          activeQaRouteAbort = null;
         }
         if (activeSwarmStreamAbort) {
           try { activeSwarmStreamAbort.abort(); } catch {}
@@ -916,6 +1476,13 @@ export function renderDashboardHtml(): string {
         activeSwarmId = "";
         liveSwarmWorkers = new Map();
         liveSwarmEvents = [];
+        latestRunwayByKey = new Map();
+        latestAutoSync = null;
+        latestAgswitchProfile = "";
+        latestTelemetryProviders = [];
+        latestPoolData = null;
+        latestPoolReservations = null;
+        latestTelemetrySnapshot = null;
         renderConnectSnippet();
         updatePoolAdminControls();
         const exportLink = document.getElementById("export-csv-link");
@@ -935,6 +1502,8 @@ export function renderDashboardHtml(): string {
         if (adminInput) adminInput.value = "";
         for (const draftId of [
           "chat-prompt",
+          "qa-ask-prompt",
+          "qa-swarm-goal",
           "compose-goal",
           "swarm-goal",
           "add-acc-id",
@@ -948,6 +1517,64 @@ export function renderDashboardHtml(): string {
           const draftEl = document.getElementById(draftId);
           if (draftEl) draftEl.value = "";
         }
+        setQuickDrawerOpen(false);
+        setShortcutsHelpOpen(false);
+        hideToolbarHint();
+        const autoSyncPill = document.getElementById("autosync-pill");
+        if (autoSyncPill) {
+          autoSyncPill.className = "badge muted-badge";
+          autoSyncPill.textContent = "Auto-Sync: locked";
+          autoSyncPill.title = "";
+        }
+        const activeProfilesStrip = document.getElementById("active-profiles-strip");
+        if (activeProfilesStrip) activeProfilesStrip.replaceChildren();
+        const topSyncBtn = document.getElementById("top-sync-now-btn");
+        if (topSyncBtn) {
+          topSyncBtn.disabled = false;
+          topSyncBtn.textContent = "Sync Local Now";
+        }
+        const qaAskProv = document.getElementById("qa-ask-provenance");
+        if (qaAskProv) qaAskProv.replaceChildren();
+        const qaAskOut = document.getElementById("qa-ask-output");
+        if (qaAskOut) {
+          qaAskOut.textContent = "";
+          qaAskOut.style.display = "none";
+        }
+        const qaRouteOut = document.getElementById("qa-route-output");
+        if (qaRouteOut) {
+          qaRouteOut.textContent = "";
+          qaRouteOut.style.display = "none";
+        }
+        const qaSwarmOut = document.getElementById("qa-swarm-output");
+        if (qaSwarmOut) {
+          qaSwarmOut.textContent = "";
+          qaSwarmOut.style.display = "none";
+        }
+        const qaAskBtn = document.getElementById("qa-ask-send-btn");
+        if (qaAskBtn) {
+          qaAskBtn.disabled = false;
+          qaAskBtn.textContent = "Run Ask";
+        }
+        const qaRouteBtn = document.getElementById("qa-route-run-btn");
+        if (qaRouteBtn) {
+          qaRouteBtn.disabled = false;
+          qaRouteBtn.textContent = "Explain Route";
+        }
+        const qaSwarmBtn = document.getElementById("qa-swarm-launch-btn");
+        if (qaSwarmBtn) {
+          qaSwarmBtn.disabled = false;
+          qaSwarmBtn.textContent = "Launch Swarm";
+        }
+        const qaModelSel = document.getElementById("qa-ask-model");
+        if (qaModelSel) {
+          qaModelSel.replaceChildren();
+          for (const vm of STATIC_VIRTUAL_MODELS) {
+            const opt = document.createElement("option");
+            opt.value = vm;
+            opt.textContent = vm;
+            qaModelSel.append(opt);
+          }
+        }
         document.getElementById("infra-health-strip").replaceChildren();
         document.getElementById("telemetry-grid").replaceChildren();
         const telAdv = document.getElementById("telemetry-advisories");
@@ -957,6 +1584,8 @@ export function renderDashboardHtml(): string {
         telAct.textContent = "";
         telAct.style.display = "none";
         document.getElementById("usage-kpis").replaceChildren();
+        const runwayWrap = document.getElementById("usage-runway-wrap");
+        if (runwayWrap) runwayWrap.replaceChildren();
         document.getElementById("usage-table-wrap").replaceChildren();
         document.getElementById("active-sessions-list").replaceChildren();
         const swarmsRecent = document.getElementById("swarms-recent-strip");
@@ -1118,6 +1747,18 @@ export function renderDashboardHtml(): string {
             null,
             2
           ),
+          "mcp-stdio": JSON.stringify(
+            {
+              mcpServers: {
+                headrace: {
+                  command: "headrace",
+                  args: ["mcp"],
+                },
+              },
+            },
+            null,
+            2
+          ),
         };
         document.getElementById("connect-output").textContent = snippets[target] || snippets.env;
       }
@@ -1173,17 +1814,20 @@ export function renderDashboardHtml(): string {
         const series = seriesRes.ok ? seriesRes.data : null;
 
         if (modelsRes.ok && Array.isArray(modelsRes.data.data)) {
-          const sel = document.getElementById("chat-model");
-          const prev = sel.value;
-          sel.replaceChildren();
-          for (const m of modelsRes.data.data) {
-            const opt = document.createElement("option");
-            opt.value = m.id;
-            opt.textContent = m.owned_by === "headrace" ? m.id + " (smart router)" : m.id;
-            sel.append(opt);
-          }
-          if ([...sel.options].some((o) => o.value === prev)) {
-            sel.value = prev;
+          for (const selId of ["chat-model", "qa-ask-model"]) {
+            const sel = document.getElementById(selId);
+            if (!sel) continue;
+            const prev = sel.value;
+            sel.replaceChildren();
+            for (const m of modelsRes.data.data) {
+              const opt = document.createElement("option");
+              opt.value = m.id;
+              opt.textContent = m.owned_by === "headrace" ? m.id + " (smart router)" : m.id;
+              sel.append(opt);
+            }
+            if ([...sel.options].some((o) => o.value === prev)) {
+              sel.value = prev;
+            }
           }
         }
 
@@ -1256,14 +1900,47 @@ export function renderDashboardHtml(): string {
           trendStrip.style.display = "none";
         }
 
+        latestPoolData = data;
+        latestPoolReservations = reservations;
+        renderPoolList(data, reservations);
+
+        if (data.hive && Array.isArray(data.hive.workspaces)) {
+          const dl = document.getElementById("hive-workspaces-list");
+          dl.replaceChildren();
+          const wsInput = document.getElementById("hive-workspace");
+          for (const ws of data.hive.workspaces) {
+            const opt = document.createElement("option");
+            opt.value = ws.workspaceId;
+            dl.append(opt);
+          }
+          if (
+            data.hive.workspaces.length > 0 &&
+            (!wsInput.value || wsInput.value === "default-workspace") &&
+            !data.hive.workspaces.some(w => w.workspaceId === wsInput.value)
+          ) {
+            wsInput.value = data.hive.workspaces[0].workspaceId;
+          }
+        }
+        return true;
+      }
+
+      function renderPoolList(data, reservations) {
+        if (!data || !Array.isArray(data.accounts)) return;
+        const canMutatePool = canMutateAdmin();
         const list = document.getElementById("pool-list");
         list.replaceChildren();
         for (const item of data.accounts) {
           const card = el("div", "account-card");
           const row = el("div", "account-row");
           const left = el("div");
+          const titleRow = el("div", "hive-actions");
+          titleRow.append(el("div", "acc-title", item.account.label + " (" + item.account.id + ")"));
+          if (item.account.planGroup) {
+            const pgBadge = makePlanGroupBadge(item.account.planGroup, false);
+            if (pgBadge) titleRow.append(pgBadge);
+          }
           left.append(
-            el("div", "acc-title", item.account.label + " (" + item.account.id + ")"),
+            titleRow,
             el("div", "acc-sub", item.account.provider + " · " + item.account.planName + " · " + item.account.models.join(", "))
           );
 
@@ -1310,6 +1987,11 @@ export function renderDashboardHtml(): string {
             ? (weekly && (weekly.riskLevel === "critical" || weekly.riskLevel === "high") ? "critical" : "healthy")
             : "throttled";
           right.append(el("span", "badge " + stateCls, item.account.health));
+          const accRunway = lookupRunway(item.account.id, null);
+          if (accRunway) {
+            const paceBadge = makeRunwayPaceBadge(accRunway);
+            if (paceBadge) right.append(paceBadge);
+          }
           const accRes = reservations && reservations.reservations ? reservations.reservations[item.account.id] : null;
           if (accRes && accRes.activeCount > 0) {
             right.append(el("span", "badge family", "reserved: " + accRes.activeCount));
@@ -1341,13 +2023,25 @@ export function renderDashboardHtml(): string {
               const cfg = item.account.quotaPools && item.account.quotaPools[poolId];
               const bucket = el("div", "pool-bucket");
               const titleText = cfg && cfg.label ? "Pool: " + poolId + " (" + cfg.label + ")" : "Pool: " + poolId;
-              bucket.append(el("div", "pool-bucket-title", titleText));
+              const bucketHead = el("div", "dag-head");
+              bucketHead.append(el("div", "pool-bucket-title", titleText));
+              const poolRunway = lookupRunway(item.account.id, poolId);
+              if (poolRunway) {
+                const pBadge = makeRunwayPaceBadge(poolRunway);
+                if (pBadge) bucketHead.append(pBadge);
+              }
+              bucket.append(bucketHead);
               for (const w of wins) {
                 bucket.append(renderWindowBar(w, ""));
+              }
+              if (poolRunway && poolRunway.recommendedAction) {
+                bucket.append(el("div", "runway-action-sub", poolRunway.recommendedAction));
               }
               dpGrid.append(bucket);
             }
             card.append(dpGrid);
+          } else if (accRunway && accRunway.recommendedAction) {
+            card.append(el("div", "runway-action-sub", accRunway.recommendedAction));
           }
 
           if (item.account.effortCap) {
@@ -1450,25 +2144,6 @@ export function renderDashboardHtml(): string {
           }
           list.append(card);
         }
-
-        if (data.hive && Array.isArray(data.hive.workspaces)) {
-          const dl = document.getElementById("hive-workspaces-list");
-          dl.replaceChildren();
-          const wsInput = document.getElementById("hive-workspace");
-          for (const ws of data.hive.workspaces) {
-            const opt = document.createElement("option");
-            opt.value = ws.workspaceId;
-            dl.append(opt);
-          }
-          if (
-            data.hive.workspaces.length > 0 &&
-            (!wsInput.value || wsInput.value === "default-workspace") &&
-            !data.hive.workspaces.some(w => w.workspaceId === wsInput.value)
-          ) {
-            wsInput.value = data.hive.workspaces[0].workspaceId;
-          }
-        }
-        return true;
       }
 
       async function addPoolAccount() {
@@ -2249,6 +2924,22 @@ export function renderDashboardHtml(): string {
         box.style.display = "block";
       }
 
+      async function loadGatewayHealth() {
+        const reqSeq = ++healthLoadSeq;
+        const reqSession = sessionSeq;
+        const res = await fetchJsonSafe("/health");
+        if (reqSeq !== healthLoadSeq || reqSession !== sessionSeq) return;
+        if (res.status === 401) {
+          handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
+          return;
+        }
+        if (res.ok && res.data && res.data.autoSync && typeof res.data.autoSync === "object") {
+          renderAutoSyncPill(res.data.autoSync);
+        } else if (res.ok && !latestAutoSync) {
+          renderAutoSyncPill(null);
+        }
+      }
+
       async function loadInfraHealth(forceRefresh) {
         const reqSeq = ++infraLoadSeq;
         const reqSession = sessionSeq;
@@ -2274,6 +2965,7 @@ export function renderDashboardHtml(): string {
           const overallCls = data.overallStatus === "ok" ? "healthy" : data.overallStatus === "error" ? "throttled" : "critical";
           strip.append(el("span", "badge " + overallCls, "INFRA " + String(data.overallStatus || "ok").toUpperCase()));
           const checks = Array.isArray(data.checks) ? data.checks : [];
+          let foundAgswitchProfile = "";
           for (const chk of checks) {
             const cls =
               chk.status === "ok"
@@ -2284,10 +2976,22 @@ export function renderDashboardHtml(): string {
                     ? "throttled"
                     : "muted-badge";
             const shortName = String(chk.name || "").replace(/^cli:/, "").replace(/^launchd:/, "");
-            const badge = el("span", "badge " + cls, shortName + ": " + chk.status);
+            let badgeText = shortName + ": " + chk.status;
+            if (chk.name === "agswitch") {
+              if (chk.details && chk.details.profile) {
+                foundAgswitchProfile = String(chk.details.profile);
+                badgeText = "agswitch: " + foundAgswitchProfile;
+              } else if (chk.status === "ok" && typeof chk.summary === "string") {
+                const match = chk.summary.match(/Active(?:\s+agswitch\s+profile)?:\s*([^\s]+)/i);
+                if (match && match[1]) foundAgswitchProfile = match[1];
+              }
+            }
+            const badge = el("span", "badge " + cls, badgeText);
             badge.title = String(chk.summary || "");
             strip.append(badge);
           }
+          latestAgswitchProfile = foundAgswitchProfile;
+          renderActiveProfilesStrip();
           if (data.hostHeadroom) {
             const hr = data.hostHeadroom;
             const diskText = hr.diskAvailableGb !== undefined ? " · Disk " + Number(hr.diskAvailableGb).toFixed(1) + " GB free" : "";
@@ -2303,6 +3007,132 @@ export function renderDashboardHtml(): string {
           if (forceRefresh && btn && reqSession === sessionSeq && reqSeq === infraLoadSeq) {
             btn.disabled = false;
             btn.textContent = "Refresh Infra";
+          }
+        }
+      }
+
+      function renderTelemetryGrid(snap) {
+        if (!snap || typeof snap !== "object") return;
+        const grid = document.getElementById("telemetry-grid");
+        const advStrip = document.getElementById("telemetry-advisories");
+        grid.replaceChildren();
+        advStrip.replaceChildren();
+        advStrip.style.display = "none";
+
+        const providers = Array.isArray(snap.providers) ? snap.providers : [];
+        if (providers.length === 0) {
+          grid.append(el("div", "acc-sub", "No local subscriptions detected yet."));
+          return;
+        }
+
+        for (const p of providers) {
+          const card = el("div", "sub-card");
+          const head = el("div", "dag-head");
+          head.append(el("div", "acc-title", p.label || p.accountId));
+          const badges = el("div", "hive-actions");
+          badges.append(
+            el("span", "badge " + (p.authenticated ? "healthy" : p.installed ? "critical" : "muted-badge"), p.authenticated ? "auth ok" : p.installed ? "signed out" : "not installed")
+          );
+          if (p.planTier || p.subscriptionType) {
+            badges.append(el("span", "badge memory", p.planTier || p.subscriptionType));
+          }
+          if (p.planGroup) {
+            const pgBadge = makePlanGroupBadge(p.planGroup, false);
+            if (pgBadge) badges.append(pgBadge);
+          }
+          const windows = Array.isArray(p.windows) ? p.windows : [];
+          const poolScoped = windows.filter((w) => Boolean(w.poolId));
+          const accRunway = poolScoped.length === 0 ? lookupRunway(p.accountId, null) : null;
+          if (accRunway) {
+            const paceBadge = makeRunwayPaceBadge(accRunway);
+            if (paceBadge) badges.append(paceBadge);
+          }
+          if (Array.isArray(p.activeSessions) && p.activeSessions.length > 0) {
+            badges.append(el("span", "badge family", p.activeSessions.length + " active"));
+          }
+          head.append(badges);
+          card.append(head);
+
+          const modelsCount = Array.isArray(p.models) ? p.models.length : 0;
+          card.append(
+            el(
+              "div",
+              "acc-sub",
+              p.provider + " · " + p.adapterKind + " · " + modelsCount + " model(s)"
+            )
+          );
+
+          if (poolScoped.length > 0) {
+            const byPool = new Map();
+            for (const w of poolScoped) {
+              if (!byPool.has(w.poolId)) byPool.set(w.poolId, []);
+              byPool.get(w.poolId).push(w);
+            }
+            const dpGrid = el("div", "dual-pool-grid");
+            for (const [poolId, wins] of byPool.entries()) {
+              const cfg = p.quotaPools && p.quotaPools[poolId];
+              const bucket = el("div", "pool-bucket");
+              const pTitle = cfg && cfg.label ? poolId + " · " + cfg.label : poolId;
+              const bucketHead = el("div", "dag-head");
+              bucketHead.append(el("div", "pool-bucket-title", pTitle));
+              const poolRunway = lookupRunway(p.accountId, poolId);
+              if (poolRunway) {
+                const pBadge = makeRunwayPaceBadge(poolRunway);
+                if (pBadge) bucketHead.append(pBadge);
+              }
+              bucket.append(bucketHead);
+              for (const w of wins) {
+                bucket.append(renderWindowBar(w, ""));
+              }
+              if (poolRunway && poolRunway.recommendedAction) {
+                bucket.append(el("div", "runway-action-sub", poolRunway.recommendedAction));
+              }
+              dpGrid.append(bucket);
+            }
+            card.append(dpGrid);
+          } else if (windows.length > 0) {
+            for (const w of windows) {
+              card.append(renderWindowBar(w, ""));
+            }
+          } else if (p.adapterKind === "ollama") {
+            const loaded = Array.isArray(snap.ollamaLoadedModels) ? snap.ollamaLoadedModels : [];
+            if (loaded.length > 0) {
+              const vramRow = el("div", "hive-actions");
+              for (const lm of loaded.slice(0, 4)) {
+                const vramTxt = lm.sizeVramBytes ? " (" + fmtBytes(lm.sizeVramBytes) + " VRAM)" : "";
+                vramRow.append(el("span", "badge healthy", lm.name + vramTxt));
+              }
+              card.append(vramRow);
+            } else {
+              card.append(el("div", "acc-sub", p.authenticated ? "0 models currently resident in VRAM" : "Ollama daemon offline"));
+            }
+          } else {
+            card.append(el("div", "acc-sub", "No active quota windows reported."));
+          }
+
+          if (accRunway && accRunway.recommendedAction) {
+            card.append(el("div", "runway-action-sub", accRunway.recommendedAction));
+          }
+
+          if (Array.isArray(p.advisories) && p.advisories.length > 0) {
+            const has429 = p.advisories.some((a) => String(a).toLowerCase().includes("429") || String(a).toLowerCase().includes("cooldown"));
+            card.append(
+              el(
+                "div",
+                "acc-sub",
+                (has429 ? "429/Cooldown: " : "Note: ") + p.advisories.slice(0, 2).join(" · ")
+              )
+            );
+          }
+
+          grid.append(card);
+        }
+
+        if (Array.isArray(snap.advisories) && snap.advisories.length > 0) {
+          advStrip.style.display = "flex";
+          advStrip.append(el("span", "badge critical", "TELEMETRY ADVISORIES"));
+          for (const adv of snap.advisories.slice(0, 4)) {
+            advStrip.append(el("span", "acc-sub", String(adv)));
           }
         }
       }
@@ -2324,110 +3154,23 @@ export function renderDashboardHtml(): string {
             handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
             return;
           }
-          const grid = document.getElementById("telemetry-grid");
-          const advStrip = document.getElementById("telemetry-advisories");
-          grid.replaceChildren();
-          advStrip.replaceChildren();
-          advStrip.style.display = "none";
-
           if (!res.ok) {
+            const grid = document.getElementById("telemetry-grid");
+            const advStrip = document.getElementById("telemetry-advisories");
+            grid.replaceChildren();
+            advStrip.replaceChildren();
+            advStrip.style.display = "none";
             grid.append(el("div", "out", "Telemetry unavailable: " + res.error));
             return;
           }
           const snap = res.data;
-          const providers = Array.isArray(snap.providers) ? snap.providers : [];
-          if (providers.length === 0) {
-            grid.append(el("div", "acc-sub", "No local subscriptions detected yet."));
-            return;
+          if (snap.autoSync && typeof snap.autoSync === "object") {
+            renderAutoSyncPill(snap.autoSync);
           }
-
-          for (const p of providers) {
-            const card = el("div", "sub-card");
-            const head = el("div", "dag-head");
-            head.append(el("div", "acc-title", p.label || p.accountId));
-            const badges = el("div", "hive-actions");
-            badges.append(
-              el("span", "badge " + (p.authenticated ? "healthy" : p.installed ? "critical" : "muted-badge"), p.authenticated ? "auth ok" : p.installed ? "signed out" : "not installed")
-            );
-            if (p.planTier || p.subscriptionType) {
-              badges.append(el("span", "badge memory", p.planTier || p.subscriptionType));
-            }
-            if (Array.isArray(p.activeSessions) && p.activeSessions.length > 0) {
-              badges.append(el("span", "badge family", p.activeSessions.length + " active"));
-            }
-            head.append(badges);
-            card.append(head);
-
-            const modelsCount = Array.isArray(p.models) ? p.models.length : 0;
-            card.append(
-              el(
-                "div",
-                "acc-sub",
-                p.provider + " · " + p.adapterKind + " · " + modelsCount + " model(s)"
-              )
-            );
-
-            const windows = Array.isArray(p.windows) ? p.windows : [];
-            const poolScoped = windows.filter((w) => Boolean(w.poolId));
-            if (poolScoped.length > 0) {
-              const byPool = new Map();
-              for (const w of poolScoped) {
-                if (!byPool.has(w.poolId)) byPool.set(w.poolId, []);
-                byPool.get(w.poolId).push(w);
-              }
-              const dpGrid = el("div", "dual-pool-grid");
-              for (const [poolId, wins] of byPool.entries()) {
-                const cfg = p.quotaPools && p.quotaPools[poolId];
-                const bucket = el("div", "pool-bucket");
-                const pTitle = cfg && cfg.label ? poolId + " · " + cfg.label : poolId;
-                bucket.append(el("div", "pool-bucket-title", pTitle));
-                for (const w of wins) {
-                  bucket.append(renderWindowBar(w, ""));
-                }
-                dpGrid.append(bucket);
-              }
-              card.append(dpGrid);
-            } else if (windows.length > 0) {
-              for (const w of windows) {
-                card.append(renderWindowBar(w, ""));
-              }
-            } else if (p.adapterKind === "ollama") {
-              const loaded = Array.isArray(snap.ollamaLoadedModels) ? snap.ollamaLoadedModels : [];
-              if (loaded.length > 0) {
-                const vramRow = el("div", "hive-actions");
-                for (const lm of loaded.slice(0, 4)) {
-                  const vramTxt = lm.sizeVramBytes ? " (" + fmtBytes(lm.sizeVramBytes) + " VRAM)" : "";
-                  vramRow.append(el("span", "badge healthy", lm.name + vramTxt));
-                }
-                card.append(vramRow);
-              } else {
-                card.append(el("div", "acc-sub", p.authenticated ? "0 models currently resident in VRAM" : "Ollama daemon offline"));
-              }
-            } else {
-              card.append(el("div", "acc-sub", "No active quota windows reported."));
-            }
-
-            if (Array.isArray(p.advisories) && p.advisories.length > 0) {
-              const has429 = p.advisories.some((a) => String(a).toLowerCase().includes("429") || String(a).toLowerCase().includes("cooldown"));
-              card.append(
-                el(
-                  "div",
-                  "acc-sub",
-                  (has429 ? "429/Cooldown: " : "Note: ") + p.advisories.slice(0, 2).join(" · ")
-                )
-              );
-            }
-
-            grid.append(card);
-          }
-
-          if (Array.isArray(snap.advisories) && snap.advisories.length > 0) {
-            advStrip.style.display = "flex";
-            advStrip.append(el("span", "badge critical", "TELEMETRY ADVISORIES"));
-            for (const adv of snap.advisories.slice(0, 4)) {
-              advStrip.append(el("span", "acc-sub", String(adv)));
-            }
-          }
+          latestTelemetrySnapshot = snap;
+          latestTelemetryProviders = Array.isArray(snap.providers) ? snap.providers : [];
+          renderActiveProfilesStrip();
+          renderTelemetryGrid(snap);
         } finally {
           if (forceRefresh && btn && reqSession === sessionSeq && reqSeq === telemetryLoadSeq) {
             btn.disabled = false;
@@ -2438,9 +3181,17 @@ export function renderDashboardHtml(): string {
 
       async function syncLocalSubscriptions() {
         const reqSession = sessionSeq;
+        const reqSyncSeq = ++syncActionSeq;
         const btn = document.getElementById("sync-telemetry-btn");
-        btn.disabled = true;
-        btn.textContent = "Syncing...";
+        const topBtn = document.getElementById("top-sync-now-btn");
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = "Syncing...";
+        }
+        if (topBtn) {
+          topBtn.disabled = true;
+          topBtn.textContent = "Syncing...";
+        }
         try {
           const res = await fetchJsonSafe(
             "/api/telemetry/sync",
@@ -2451,7 +3202,7 @@ export function renderDashboardHtml(): string {
             },
             true
           );
-          if (reqSession !== sessionSeq) return;
+          if (reqSession !== sessionSeq || reqSyncSeq !== syncActionSeq) return;
           if (res.status === 401) {
             handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
             return;
@@ -2472,25 +3223,132 @@ export function renderDashboardHtml(): string {
               String(d.totalPoolAccounts || 0) +
               " total accounts)."
           );
-          await Promise.all([loadPool(), loadLocalTelemetry(false), loadUsageRadar(false)]);
+          hideToolbarHint();
+          await Promise.all([loadPool(), loadGatewayHealth(), loadLocalTelemetry(false), loadUsageRadar(false)]);
         } finally {
-          if (reqSession === sessionSeq) {
-            btn.disabled = false;
-            btn.textContent = "Sync Local Subscriptions";
+          if (reqSession === sessionSeq && reqSyncSeq === syncActionSeq) {
+            if (btn) {
+              btn.disabled = false;
+              btn.textContent = "Sync Local Subscriptions";
+            }
+            if (topBtn) {
+              topBtn.disabled = false;
+              topBtn.textContent = "Sync Local Now";
+            }
           }
         }
+      }
+
+      function renderUsageRunway(runway, fallbackWindowHours) {
+        const wrap = document.getElementById("usage-runway-wrap");
+        if (!wrap) return;
+        wrap.replaceChildren();
+        if (!runway || !Array.isArray(runway.entries) || runway.entries.length === 0) {
+          wrap.append(el("div", "acc-sub", "No quota runway forecasts reported yet."));
+          return;
+        }
+        const summary = runway.summary || {};
+        const sumStrip = el("div", "hive-summary");
+        if (summary.exhaustedCount > 0) {
+          sumStrip.append(el("span", "badge throttled", "exhausted: " + summary.exhaustedCount));
+        }
+        if (summary.burningFastCount > 0) {
+          sumStrip.append(el("span", "badge critical", "burn fast: " + summary.burningFastCount));
+        }
+        if (summary.surplusExpiringCount > 0) {
+          sumStrip.append(el("span", "badge runway-surplus", "surplus: " + summary.surplusExpiringCount));
+        }
+        if (summary.onPaceCount > 0) {
+          sumStrip.append(el("span", "badge healthy", "on pace: " + summary.onPaceCount));
+        }
+        if (summary.topAction) {
+          sumStrip.append(el("span", "acc-sub", "Top action: " + summary.topAction));
+        }
+        if (sumStrip.childElementCount > 0) {
+          wrap.append(sumStrip);
+        }
+
+        const list = el("div", "runway-list");
+        for (const entry of runway.entries) {
+          const row = el("div", "runway-row");
+          const head = el("div", "dag-head");
+          const titleText = entry.poolLabel
+            ? entry.label + " (" + entry.poolLabel + ")"
+            : entry.poolId
+              ? entry.label + " (" + entry.poolId + ")"
+              : entry.label || entry.accountId;
+          head.append(el("strong", "", titleText));
+
+          const badges = el("div", "hive-actions");
+          if (entry.planGroup) {
+            const pgBadge = makePlanGroupBadge(entry.planGroup, false);
+            if (pgBadge) badges.append(pgBadge);
+          }
+          const paceBadge = makeRunwayPaceBadge(entry);
+          if (paceBadge) badges.append(paceBadge);
+          head.append(badges);
+          row.append(head);
+
+          const remText =
+            entry.remainingFraction !== null && entry.remainingFraction !== undefined
+              ? Math.round(Number(entry.remainingFraction) * 100) + "% left"
+              : "no rolling window";
+          const etaText =
+            entry.projectedHoursToExhaustion !== null && entry.projectedHoursToExhaustion !== undefined
+              ? "ETA ~" + fmtRunwayHours(entry.projectedHoursToExhaustion)
+              : "ETA: safe";
+          const resetText =
+            entry.hoursUntilReset !== null && entry.hoursUntilReset !== undefined
+              ? "resets in " + fmtRunwayHours(entry.hoursUntilReset)
+              : "reset n/a";
+          const burnPctText =
+            typeof entry.burnRateFractionPerHour === "number" && entry.burnRateFractionPerHour > 0
+              ? (entry.burnRateFractionPerHour * 100).toFixed(1) + "%/h"
+              : "0%/h";
+          const winHrs =
+            entry.recentUsage && entry.recentUsage.windowHours
+              ? entry.recentUsage.windowHours
+              : runway.windowHours || fallbackWindowHours || 24;
+          const winLabel = winHrs === 168 ? "7d" : String(winHrs) + "h";
+          const usageRateText = entry.recentUsage
+            ? fmtTokens(entry.recentUsage.tokensPerHour || 0) +
+              " tok/h · $" +
+              Number(entry.recentUsage.usdPerHour || 0).toFixed(2) +
+              "/h (" +
+              winLabel +
+              ")"
+            : winLabel + " burn";
+          row.append(
+            el(
+              "div",
+              "acc-sub",
+              [remText, etaText + " vs " + resetText, "burn " + burnPctText, usageRateText].join(" · ")
+            )
+          );
+          if (entry.recommendedAction) {
+            row.append(el("div", "runway-action", entry.recommendedAction));
+          }
+          list.append(row);
+        }
+        wrap.append(list);
       }
 
       async function loadUsageRadar(forceRefresh) {
         const reqSeq = ++usageLoadSeq;
         const reqSession = sessionSeq;
         const btn = document.getElementById("refresh-usage-btn");
+        const winSel = document.getElementById("usage-window-select");
+        const windowHours = winSel && Number(winSel.value) === 168 ? 168 : 24;
         if (forceRefresh && btn) {
           btn.disabled = true;
           btn.textContent = "Refreshing...";
         }
         try {
-          const res = await fetchJsonSafe(forceRefresh ? "/api/usage?refresh=1" : "/api/usage");
+          const url =
+            "/api/usage?windowHours=" +
+            String(windowHours) +
+            (forceRefresh ? "&refresh=1" : "");
+          const res = await fetchJsonSafe(url);
           if (reqSeq !== usageLoadSeq || reqSession !== sessionSeq) return;
           if (res.status === 401) {
             handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
@@ -2504,16 +3362,35 @@ export function renderDashboardHtml(): string {
           sessionsEl.replaceChildren();
 
           if (!res.ok) {
+            renderUsageRunway(null, windowHours);
             tableWrap.append(el("div", "out", "Usage unavailable: " + res.error));
             return;
           }
           const data = res.data;
+          latestRunwayByKey = new Map();
+          if (data.runway && Array.isArray(data.runway.entries)) {
+            for (const entry of data.runway.entries) {
+              if (!entry || !entry.accountId) continue;
+              latestRunwayByKey.set(entry.accountId + ":" + (entry.poolId || ""), entry);
+              if (!latestRunwayByKey.has(entry.accountId)) {
+                latestRunwayByKey.set(entry.accountId, entry);
+              }
+            }
+          }
+          renderUsageRunway(data.runway || null, data.windowHours || windowHours);
+          if (latestPoolData) {
+            renderPoolList(latestPoolData, latestPoolReservations);
+          }
+          if (latestTelemetrySnapshot) {
+            renderTelemetryGrid(latestTelemetrySnapshot);
+          }
+
           const totals = data.totals || {};
           const activeSessions = Array.isArray(data.activeSessions) ? data.activeSessions : [];
           const stalledSessions = Array.isArray(data.stalledSessions) ? data.stalledSessions : [];
 
           const usageKpiItems = [
-            ["Local Tokens (" + String(data.windowHours || 24) + "h)", fmtTokens(totals.totalLocalTokens || 0)],
+            ["Local Tokens (" + String(data.windowHours || windowHours) + "h)", fmtTokens(totals.totalLocalTokens || 0)],
             ["USD-Equivalent Spend", "$" + Number(totals.localEstimatedCostUsd || 0).toFixed(2)],
             ["Spillover Rescued", "$" + Number(totals.estimatedRescuedSpilloverUsd || 0).toFixed(2)],
             ["Total Avoided PAYG", "$" + Number(totals.estimatedAvoidedPaygUsd || 0).toFixed(2)],
@@ -3087,6 +3964,410 @@ export function renderDashboardHtml(): string {
         }
       }
 
+      async function runQuickActionAsk() {
+        const modelSel = document.getElementById("qa-ask-model");
+        const promptInput = document.getElementById("qa-ask-prompt");
+        const btn = document.getElementById("qa-ask-send-btn");
+        const provEl = document.getElementById("qa-ask-provenance");
+        const outEl = document.getElementById("qa-ask-output");
+        const model = (modelSel && modelSel.value) || "auto";
+        const prompt = promptInput ? promptInput.value.trim() : "";
+        if (!prompt) {
+          if (outEl) {
+            outEl.textContent = "Enter a prompt first.";
+            outEl.style.display = "block";
+          }
+          return;
+        }
+        if (activeQaAskAbort) {
+          try { activeQaAskAbort.abort(); } catch {}
+          activeQaAskAbort = null;
+        }
+        const controller = new AbortController();
+        activeQaAskAbort = controller;
+        const reqAskSeq = ++qaAskSeq;
+        const reqSession = sessionSeq;
+        const isCurrent = () => reqAskSeq === qaAskSeq && reqSession === sessionSeq;
+
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = "Asking...";
+        }
+        if (provEl) provEl.replaceChildren();
+        if (outEl) {
+          outEl.textContent = "";
+          outEl.style.display = "block";
+        }
+        try {
+          const res = await fetch("/v1/chat/completions", {
+            method: "POST",
+            headers: authHeaders({ "content-type": "application/json" }),
+            signal: controller.signal,
+            body: JSON.stringify({
+              model,
+              stream: false,
+              messages: [{ role: "user", content: prompt }],
+            }),
+          });
+          if (!isCurrent()) return;
+          if (res.status === 401) {
+            handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
+            return;
+          }
+          const acc = res.headers && typeof res.headers.get === "function" ? res.headers.get("x-headrace-account") : null;
+          const mod = res.headers && typeof res.headers.get === "function" ? res.headers.get("x-headrace-model") : null;
+          const scr = res.headers && typeof res.headers.get === "function" ? res.headers.get("x-headrace-score") : null;
+          const pre = res.headers && typeof res.headers.get === "function" ? res.headers.get("x-headrace-preset") : null;
+          if (provEl) {
+            if (acc) provEl.append(el("span", "badge healthy", "account: " + acc));
+            if (mod) provEl.append(el("span", "badge family", "model: " + mod));
+            if (scr) provEl.append(el("span", "badge memory", "score: " + scr));
+            if (pre) provEl.append(el("span", "badge family", "preset: " + pre));
+          }
+          if (!res.ok) {
+            const errBody = await res.json().catch(() => null);
+            if (!isCurrent()) return;
+            if (outEl) outEl.textContent = extractApiError(errBody, res.status);
+            return;
+          }
+          const data = await res.json().catch(() => null);
+          if (!isCurrent()) return;
+          const text =
+            data && data.choices && data.choices[0] && data.choices[0].message
+              ? data.choices[0].message.content
+              : "";
+          if (outEl) outEl.textContent = text || "(empty response)";
+          await loadPool();
+        } catch (err) {
+          if (!isCurrent()) return;
+          if (err && err.name === "AbortError") return;
+          if (outEl) outEl.textContent = "Quick Ask failed: " + (err && err.message ? err.message : String(err));
+        } finally {
+          if (activeQaAskAbort === controller) {
+            activeQaAskAbort = null;
+          }
+          if (isCurrent() && btn) {
+            btn.disabled = false;
+            btn.textContent = "Run Ask";
+          }
+        }
+      }
+
+      async function runQuickActionRoute() {
+        const clsEl = document.getElementById("qa-route-class");
+        const presetEl = document.getElementById("qa-route-preset");
+        const weightEl = document.getElementById("qa-route-weight");
+        const btn = document.getElementById("qa-route-run-btn");
+        const outEl = document.getElementById("qa-route-output");
+        if (activeQaRouteAbort) {
+          try { activeQaRouteAbort.abort(); } catch {}
+          activeQaRouteAbort = null;
+        }
+        const controller = new AbortController();
+        activeQaRouteAbort = controller;
+        const reqRouteSeq = ++qaRouteSeq;
+        const reqSession = sessionSeq;
+        const isCurrent = () => reqRouteSeq === qaRouteSeq && reqSession === sessionSeq;
+
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = "Explaining...";
+        }
+        try {
+          const res = await fetchJsonSafe("/api/route/explain", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            signal: controller.signal,
+            body: JSON.stringify({
+              promptSummary: "Quick-Action route check",
+              taskClass: (clsEl && clsEl.value) || "backend_implementation",
+              preset: (presetEl && presetEl.value) || "balanced",
+              weight: (weightEl && weightEl.value) || "medium",
+            }),
+          });
+          if (!isCurrent()) return;
+          if (res.status === 401) {
+            handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
+            return;
+          }
+          if (outEl) outEl.style.display = "block";
+          if (!res.ok) {
+            if (outEl) outEl.textContent = res.error;
+            return;
+          }
+          const d = res.data || {};
+          const ranked = Array.isArray(d.rankedCandidates) ? d.rankedCandidates : [];
+          const top = d.selected || ranked[0] || null;
+          const runnerUp =
+            ranked.find(
+              (c) =>
+                !top ||
+                c.accountId !== top.accountId ||
+                c.modelId !== top.modelId
+            ) || null;
+          const lines = [];
+          if (top && top.breakdown) {
+            lines.push(
+              "TOP CHOICE: " +
+                top.accountId +
+                " / " +
+                top.modelId +
+                " · score=" +
+                Number(top.breakdown.totalScore || 0).toFixed(3) +
+                " (eval=" +
+                Number(top.breakdown.evalScore || 0).toFixed(2) +
+                ", spill=" +
+                Number(top.breakdown.spilloverUrgency || 0).toFixed(2) +
+                ", burst=" +
+                Number(top.breakdown.burstHeadroom || 0).toFixed(2) +
+                ")"
+            );
+          } else {
+            lines.push("TOP CHOICE: (none)");
+          }
+          if (runnerUp && runnerUp.breakdown) {
+            lines.push(
+              "RUNNER-UP:  " +
+                runnerUp.accountId +
+                " / " +
+                runnerUp.modelId +
+                " · score=" +
+                Number(runnerUp.breakdown.totalScore || 0).toFixed(3)
+            );
+          } else {
+            lines.push("RUNNER-UP:  (none)");
+          }
+          if (d.explanation) lines.push("", d.explanation);
+          if (outEl) outEl.textContent = lines.join("\\n");
+        } catch (err) {
+          if (!isCurrent()) return;
+          if (err && err.name === "AbortError") return;
+          if (outEl) {
+            outEl.style.display = "block";
+            outEl.textContent = "Quick Route failed: " + (err && err.message ? err.message : String(err));
+          }
+        } finally {
+          if (activeQaRouteAbort === controller) {
+            activeQaRouteAbort = null;
+          }
+          if (isCurrent() && btn) {
+            btn.disabled = false;
+            btn.textContent = "Explain Route";
+          }
+        }
+      }
+
+      async function runQuickActionSwarm() {
+        const goalEl = document.getElementById("qa-swarm-goal");
+        const topoEl = document.getElementById("qa-swarm-topology");
+        const dryRunEl = document.getElementById("qa-swarm-dry-run");
+        const btn = document.getElementById("qa-swarm-launch-btn");
+        const outEl = document.getElementById("qa-swarm-output");
+        const goal = goalEl ? goalEl.value.trim() : "";
+        const topology = (topoEl && topoEl.value) || "fanout";
+        const dryRun = Boolean(dryRunEl && dryRunEl.checked);
+        if (!goal) {
+          if (outEl) {
+            outEl.textContent = "Enter a Swarm goal first.";
+            outEl.style.display = "block";
+          }
+          return;
+        }
+        const reqSession = sessionSeq;
+        const reqQaSeq = ++qaSwarmSeq;
+        const reqStreamSeq = ++swarmStreamSeq;
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = dryRun ? "Planning..." : "Launching...";
+        }
+        if (outEl) {
+          outEl.textContent = "";
+          outEl.style.display = "block";
+        }
+        const swarmLaunchBtn = document.getElementById("swarm-launch-btn");
+        const swarmCancelBtn = document.getElementById("swarm-cancel-btn");
+        liveSwarmWorkers = new Map();
+        liveSwarmEvents = [];
+        const workersGrid = document.getElementById("swarm-workers-grid");
+        if (workersGrid) workersGrid.replaceChildren();
+        const logEl = document.getElementById("swarm-events-log");
+        if (logEl) {
+          logEl.textContent = "";
+          logEl.style.display = "none";
+        }
+        const synthOut = document.getElementById("swarm-synthesis-out");
+        if (synthOut) {
+          synthOut.textContent = "";
+          synthOut.style.display = "none";
+        }
+        try {
+          const payload = {
+            goal,
+            topology,
+            preset: "balanced",
+            maxParallel: 3,
+            crossFamily: true,
+            dryRun,
+          };
+          if (topology === "fanout") payload.fanoutCount = 3;
+          const res = await fetchJsonSafe(
+            "/api/swarms",
+            {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify(payload),
+            },
+            !dryRun
+          );
+          if (reqSession !== sessionSeq || reqQaSeq !== qaSwarmSeq || reqStreamSeq !== swarmStreamSeq) return;
+          if (res.status === 401) {
+            handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
+            return;
+          }
+          if (!res.ok) {
+            if (outEl) outEl.textContent = "Swarm error: " + res.error;
+            return;
+          }
+          if (res.data.dryRun) {
+            setSwarmStatusPill(res.data.swarmId + " · dry-run", "memory");
+            renderSwarmRecordView(res.data.record, res.data.plan);
+            if (outEl) {
+              outEl.textContent =
+                "Dry-run planned " +
+                res.data.swarmId +
+                " (" +
+                topology +
+                ") — details rendered in Swarm Mission Control.";
+            }
+            return;
+          }
+          activeSwarmId = res.data.swarmId;
+          setSwarmStatusPill(activeSwarmId + " · running", "critical");
+          if (swarmLaunchBtn) {
+            swarmLaunchBtn.disabled = true;
+            swarmLaunchBtn.textContent = "Running...";
+          }
+          renderSwarmRecordView(res.data.record, null);
+          if (swarmCancelBtn) {
+            swarmCancelBtn.disabled = false;
+            swarmCancelBtn.textContent = "Cancel Swarm";
+          }
+          if (outEl) {
+            outEl.textContent =
+              "Launched live swarm " + activeSwarmId + " (" + topology + ") — streaming in Swarm Mission Control.";
+          }
+          void loadRecentSwarms();
+          void streamSwarmEvents(activeSwarmId, reqSession, reqStreamSeq);
+          jumpToSection("swarm-card");
+        } catch (err) {
+          if (reqSession !== sessionSeq || reqQaSeq !== qaSwarmSeq) return;
+          if (outEl) outEl.textContent = "Quick Swarm failed: " + (err && err.message ? err.message : String(err));
+        } finally {
+          if (reqSession === sessionSeq && reqQaSeq === qaSwarmSeq && btn) {
+            btn.disabled = false;
+            btn.textContent = "Launch Swarm";
+          }
+        }
+      }
+
+      function handleTopSyncNow() {
+        if (authRequiredMode && !gatewayAuthToken) {
+          showToolbarHint("Gateway locked — paste your Bearer token below to unlock before syncing.");
+          const authInput = document.getElementById("auth-token-input");
+          safeScrollIntoView(authInput || document.getElementById("auth-banner"));
+          safeFocus(authInput);
+          return;
+        }
+        if (canMutateAdmin()) {
+          hideToolbarHint();
+          void syncLocalSubscriptions();
+          return;
+        }
+        const bar = document.getElementById("pool-admin-bar");
+        const adminInput = document.getElementById("admin-token-input");
+        if (poolAdminMode === "admin_token") {
+          if (bar) bar.style.display = "flex";
+          if (adminInput) adminInput.style.display = "";
+          showToolbarHint("Pool admin locked — paste X-Headrace-Admin-Token below and click Unlock Pool Admin to sync.");
+          safeScrollIntoView(adminInput || bar || document.getElementById("pool-card"));
+          safeFocus(adminInput);
+        } else {
+          showToolbarHint("HTTP sync is disabled in cli_only mode — start gateway with --admin-token-file or run 'headrace telemetry sync'.");
+          safeScrollIntoView(bar || document.getElementById("pool-card"));
+          safeFocus(adminInput);
+        }
+      }
+
+      async function refreshAllCockpit() {
+        if (authRequiredMode && !gatewayAuthToken) {
+          showToolbarHint("Unlock the gateway first to refresh live telemetry.");
+          return;
+        }
+        hideToolbarHint();
+        await Promise.all([
+          loadPool(),
+          loadGatewayHealth(),
+          loadInfraHealth(true),
+          loadLocalTelemetry(true),
+          loadUsageRadar(true),
+        ]);
+      }
+
+      function handleGlobalKeydown(ev) {
+        if (!ev) return;
+        const key = typeof ev.key === "string" ? ev.key : "";
+        const lowerKey = key.toLowerCase();
+        const hasMod = Boolean(ev.metaKey || ev.ctrlKey);
+        const target = ev.target || null;
+        const targetTag = target ? String(target.tagName || target.tag || "").toUpperCase() : "";
+        const isFormControl =
+          targetTag === "INPUT" ||
+          targetTag === "TEXTAREA" ||
+          targetTag === "SELECT" ||
+          Boolean(target && target.isContentEditable);
+
+        if (key === "Escape") {
+          const closed = closeQuickOverlays();
+          if (closed && typeof ev.preventDefault === "function") ev.preventDefault();
+          return;
+        }
+        if (hasMod && lowerKey === "k") {
+          if (typeof ev.preventDefault === "function") ev.preventDefault();
+          toggleQuickActionDrawer();
+          return;
+        }
+        if (isFormControl || hasMod || ev.altKey) return;
+
+        if (lowerKey === "k") {
+          if (typeof ev.preventDefault === "function") ev.preventDefault();
+          toggleQuickActionDrawer();
+        } else if (lowerKey === "r") {
+          if (typeof ev.preventDefault === "function") ev.preventDefault();
+          void refreshAllCockpit();
+        } else if (lowerKey === "s") {
+          if (typeof ev.preventDefault === "function") ev.preventDefault();
+          handleTopSyncNow();
+        } else if (key === "?") {
+          if (typeof ev.preventDefault === "function") ev.preventDefault();
+          toggleShortcutsHelpBar();
+        } else if (key === "1") {
+          if (typeof ev.preventDefault === "function") ev.preventDefault();
+          jumpToSection("telemetry-card");
+        } else if (key === "2") {
+          if (typeof ev.preventDefault === "function") ev.preventDefault();
+          jumpToSection("usage-card");
+        } else if (key === "3") {
+          if (typeof ev.preventDefault === "function") ev.preventDefault();
+          jumpToSection("swarm-card");
+        } else if (key === "4") {
+          if (typeof ev.preventDefault === "function") ev.preventDefault();
+          jumpToSection("pool-card");
+        } else if (key === "5") {
+          if (typeof ev.preventDefault === "function") ev.preventDefault();
+          jumpToSection("hive-card");
+        }
+      }
+
       async function unlockWithToken() {
         const input = document.getElementById("auth-token-input");
         const supplied = input.value.trim();
@@ -3098,7 +4379,9 @@ export function renderDashboardHtml(): string {
         input.value = "";
         const ok = await loadPool();
         if (ok) {
+          hideToolbarHint();
           await Promise.all([
+            loadGatewayHealth(),
             loadInfraHealth(false),
             loadLocalTelemetry(false),
             loadUsageRadar(false),
@@ -3124,6 +4407,7 @@ export function renderDashboardHtml(): string {
         }
         gatewayAdminToken = supplied;
         input.value = "";
+        hideToolbarHint();
         updatePoolAdminControls();
         void loadPool();
       }
@@ -3141,19 +4425,32 @@ export function renderDashboardHtml(): string {
         gatewayAdminToken = "";
         sessionSeq += 1;
         poolLoadSeq += 1;
+        healthLoadSeq += 1;
         telemetryLoadSeq += 1;
         usageLoadSeq += 1;
         infraLoadSeq += 1;
+        syncActionSeq += 1;
         swarmsLoadSeq += 1;
         swarmStreamSeq += 1;
         routeSeq += 1;
         composeSeq += 1;
         chatSeq += 1;
+        qaAskSeq += 1;
+        qaRouteSeq += 1;
+        qaSwarmSeq += 1;
         hiveQuerySeq += 1;
         hiveCoordSeq += 1;
         if (activeChatAbort) {
           try { activeChatAbort.abort(); } catch {}
           activeChatAbort = null;
+        }
+        if (activeQaAskAbort) {
+          try { activeQaAskAbort.abort(); } catch {}
+          activeQaAskAbort = null;
+        }
+        if (activeQaRouteAbort) {
+          try { activeQaRouteAbort.abort(); } catch {}
+          activeQaRouteAbort = null;
         }
         if (activeSwarmStreamAbort) {
           try { activeSwarmStreamAbort.abort(); } catch {}
@@ -3162,6 +4459,13 @@ export function renderDashboardHtml(): string {
         activeSwarmId = "";
         liveSwarmWorkers = new Map();
         liveSwarmEvents = [];
+        latestRunwayByKey = new Map();
+        latestAutoSync = null;
+        latestAgswitchProfile = "";
+        latestTelemetryProviders = [];
+        latestPoolData = null;
+        latestPoolReservations = null;
+        latestTelemetrySnapshot = null;
         poolAdminMode = "cli_only";
         updatePoolAdminControls();
         const exportLink = document.getElementById("export-csv-link");
@@ -3169,6 +4473,38 @@ export function renderDashboardHtml(): string {
         document.getElementById("lock-gateway-btn").style.display = "none";
         clearDashboardDataViews();
         showAuthBanner("Dashboard locked. Paste your Bearer token to unlock again.", true);
+      }
+
+      document.getElementById("top-sync-now-btn").addEventListener("click", handleTopSyncNow);
+      document.getElementById("quick-action-open-btn").addEventListener("click", toggleQuickActionDrawer);
+      document.getElementById("shortcuts-help-btn").addEventListener("click", toggleShortcutsHelpBar);
+      document.getElementById("jump-telemetry-btn").addEventListener("click", () => { jumpToSection("telemetry-card"); });
+      document.getElementById("jump-usage-btn").addEventListener("click", () => { jumpToSection("usage-card"); });
+      document.getElementById("jump-swarm-btn").addEventListener("click", () => { jumpToSection("swarm-card"); });
+      document.getElementById("jump-pool-btn").addEventListener("click", () => { jumpToSection("pool-card"); });
+      document.getElementById("jump-hive-btn").addEventListener("click", () => { jumpToSection("hive-card"); });
+      document.getElementById("qa-close-btn").addEventListener("click", () => { setQuickDrawerOpen(false); });
+      document.getElementById("qa-tab-ask").addEventListener("click", () => { setQuickActionTab("ask"); });
+      document.getElementById("qa-tab-route").addEventListener("click", () => { setQuickActionTab("route"); });
+      document.getElementById("qa-tab-swarm").addEventListener("click", () => { setQuickActionTab("swarm"); });
+      document.getElementById("qa-ask-send-btn").addEventListener("click", () => { void runQuickActionAsk(); });
+      document.getElementById("qa-ask-prompt").addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          if (typeof ev.preventDefault === "function") ev.preventDefault();
+          void runQuickActionAsk();
+        }
+      });
+      document.getElementById("qa-route-run-btn").addEventListener("click", () => { void runQuickActionRoute(); });
+      document.getElementById("qa-swarm-launch-btn").addEventListener("click", () => { void runQuickActionSwarm(); });
+      document.getElementById("qa-swarm-goal").addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          if (typeof ev.preventDefault === "function") ev.preventDefault();
+          void runQuickActionSwarm();
+        }
+      });
+      document.getElementById("usage-window-select").addEventListener("change", () => { void loadUsageRadar(false); });
+      if (typeof document.addEventListener === "function") {
+        document.addEventListener("keydown", handleGlobalKeydown);
       }
 
       document.getElementById("add-acc-provider").addEventListener("change", (ev) => {
@@ -3243,6 +4579,7 @@ export function renderDashboardHtml(): string {
         .then((ok) => {
           if (ok) {
             return Promise.all([
+              loadGatewayHealth(),
               loadInfraHealth(false),
               loadLocalTelemetry(false),
               loadUsageRadar(false),

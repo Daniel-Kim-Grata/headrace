@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -10,6 +11,7 @@ import {
 } from "@headrace/adapters";
 import {
   type AccountRecord,
+  type AccountRunwayForecast,
   type AuthBroker,
   type CollectHostInfraOptions,
   type CollectLocalTelemetryOptions,
@@ -18,6 +20,7 @@ import {
   type HostInfraHealthSnapshot,
   type LocalProviderTelemetry,
   type LocalTelemetrySnapshot,
+  type PoolRunwayReport,
   type ProviderKind,
   type QuotaWindow,
   type RoutingPreset,
@@ -31,8 +34,11 @@ import {
   type WorkflowPackId,
   collectHostInfraHealth,
   collectLocalTelemetry,
+  computePoolRunwayReport,
   probeHostCapabilities,
+  projectSafePoolRunwayReport,
   redactPotentialSecrets,
+  resolveHeadraceHome,
   scrubSensitiveTelemetryText,
   summarizeStoreLedger,
   syncLocalTelemetryToPool,
@@ -46,6 +52,7 @@ import {
   executeSwarm,
 } from "@headrace/sandboxes";
 import {
+  DEFAULT_DAEMON_AUTOSYNC_INTERVAL_SEC,
   DEFAULT_DAEMON_HOST,
   DEFAULT_DAEMON_PORT,
   DEFAULT_DAEMON_PROBE_INTERVAL_SEC,
@@ -54,6 +61,7 @@ import {
   getDaemonStatus,
   installDaemon,
   readDaemonLogs,
+  readDaemonPlistConfig,
   restartDaemon,
   startDaemon,
   stopDaemon,
@@ -89,6 +97,20 @@ export interface CliRuntimeDeps {
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   findGlobalBinary?: (name: string) => { found: boolean; path?: string };
   nowMs?: () => number;
+  mcpInput?: NodeJS.ReadableStream;
+  mcpOutput?: NodeJS.WritableStream;
+  mcpError?: NodeJS.WritableStream;
+  mcpEnv?: NodeJS.ProcessEnv;
+  radarScanRoots?: Array<{ tool: "claude" | "codex"; dir: string }>;
+  watchStdin?: NodeJS.ReadableStream & {
+    isTTY?: boolean;
+    setRawMode?: (mode: boolean) => void;
+  };
+  watchStdoutIsTty?: boolean;
+  watchColumns?: number;
+  watchEnv?: NodeJS.ProcessEnv;
+  spawnOpen?: (command: string, args: readonly string[]) => void;
+  platform?: NodeJS.Platform;
 }
 
 export interface CliCommandHelpers {
@@ -623,6 +645,78 @@ interface UsageQuotaPoolRow {
   };
 }
 
+function formatRunwayHoursShort(hours: number | null): string {
+  if (hours === null || !Number.isFinite(hours)) return "";
+  if (hours <= 0) return "0m";
+  if (hours < 1) return `${Math.max(1, Math.round(hours * 60))}m`;
+  if (hours < 48) return `${hours.toFixed(1)}h`;
+  return `${(hours / 24).toFixed(1)}d`;
+}
+
+function formatUsageRunwayBadge(entry: AccountRunwayForecast | undefined): string {
+  if (!entry) return "";
+  switch (entry.paceStatus) {
+    case "surplus_expiring":
+      return " [SURPLUS]";
+    case "burning_fast": {
+      const eta = formatRunwayHoursShort(entry.projectedHoursToExhaustion);
+      return eta ? ` [BURN FAST ~${eta}]` : " [BURN FAST]";
+    }
+    case "exhausted":
+      return " [EXHAUSTED]";
+    default:
+      return " [ON PACE]";
+  }
+}
+
+function filterPoolRunwayReportByProvider(
+  report: PoolRunwayReport,
+  providerFilter: ProviderKind,
+): PoolRunwayReport {
+  const entries = report.entries.filter((e) => e.provider === providerFilter);
+  let surplusExpiringCount = 0;
+  let onPaceCount = 0;
+  let burningFastCount = 0;
+  let exhaustedCount = 0;
+  let firstActionable: AccountRunwayForecast | undefined;
+
+  for (const e of entries) {
+    if (e.paceStatus === "surplus_expiring") {
+      surplusExpiringCount += 1;
+      if (!firstActionable) firstActionable = e;
+    } else if (e.paceStatus === "burning_fast") {
+      burningFastCount += 1;
+      if (!firstActionable || firstActionable.paceStatus === "surplus_expiring") {
+        firstActionable = e;
+      }
+    } else if (e.paceStatus === "exhausted") {
+      exhaustedCount += 1;
+      if (!firstActionable || firstActionable.paceStatus !== "exhausted") {
+        firstActionable = e;
+      }
+    } else {
+      onPaceCount += 1;
+    }
+  }
+
+  const topAction = firstActionable
+    ? `${firstActionable.poolLabel && firstActionable.poolLabel !== firstActionable.label ? `${firstActionable.label} (${firstActionable.poolLabel})` : firstActionable.poolId ? `${firstActionable.label} (${firstActionable.poolId})` : firstActionable.label}: ${firstActionable.recommendedAction}`
+    : null;
+
+  return {
+    capturedAt: report.capturedAt,
+    windowHours: report.windowHours,
+    entries,
+    summary: {
+      surplusExpiringCount,
+      onPaceCount,
+      burningFastCount,
+      exhaustedCount,
+      topAction,
+    },
+  };
+}
+
 export async function runUsageCommand(params: {
   flags: Record<string, string | boolean>;
   store: HeadraceStore;
@@ -675,7 +769,7 @@ export async function runUsageCommand(params: {
   }
 
   try {
-    const { pool } = helpers.loadHydratedPoolContext(store, nowMs);
+    const { pool, trajectoryTracker } = helpers.loadHydratedPoolContext(store, nowMs);
     const persistedPool = store.loadPool();
     const hydratedById = new Map<string, AccountRecord>();
     if (persistedPool.length > 0) {
@@ -690,6 +784,23 @@ export async function runUsageCommand(params: {
       pool: persistedPool.length > 0 ? pool : [],
       ...(ollamaBaseUrl ? { ollamaBaseUrl } : {}),
     });
+
+    const rawRunway = computePoolRunwayReport({
+      accounts: persistedPool.length > 0 ? pool : [],
+      telemetry: snapshot,
+      trajectories:
+        persistedPool.length > 0 ? trajectoryTracker.forecastPool(pool, nowMs) : undefined,
+      windowHours,
+      nowMs,
+    });
+    const safeRunway = projectSafePoolRunwayReport(rawRunway);
+    const runway = providerFilter
+      ? filterPoolRunwayReportByProvider(safeRunway, providerFilter)
+      : safeRunway;
+    const runwayByKey = new Map<string, AccountRunwayForecast>();
+    for (const entry of runway.entries) {
+      runwayByKey.set(`${entry.accountId}::${entry.poolId ?? ""}`, entry);
+    }
 
     const filteredProviders = providerFilter
       ? snapshot.providers.filter((p) => p.provider === providerFilter)
@@ -965,6 +1076,7 @@ export async function runUsageCommand(params: {
       windowHours,
       ...(providerFilter ? { providerFilter } : {}),
       quotaPools,
+      runway,
       usageByProvider,
       usageByModel,
       totalEstimatedCostUsd,
@@ -1023,8 +1135,27 @@ export async function runUsageCommand(params: {
             : !row.authenticated
               ? " [UNAUTHENTICATED]"
               : "";
+        const runwayEntry = runwayByKey.get(`${row.accountId}::${row.poolId ?? ""}`);
+        const paceBadge =
+          row.windows.length > 0 || (runwayEntry && runwayEntry.paceStatus !== "on_pace")
+            ? formatUsageRunwayBadge(runwayEntry)
+            : "";
         const metricsStr = bars.length > 0 ? bars.join("  |  ") : (row.health ?? "ready");
-        io.stdout(`  ${nameCol} ${metricsStr}${cdBadge}`);
+        io.stdout(`  ${nameCol} ${metricsStr}${paceBadge}${cdBadge}`);
+      }
+    }
+
+    const actionableRunway = runway.entries.filter((e) => e.paceStatus !== "on_pace");
+    if (actionableRunway.length > 0 || runway.summary.topAction) {
+      io.stdout("");
+      io.stdout(
+        `  Runway Forecast: ${runway.summary.surplusExpiringCount} surplus · ${runway.summary.burningFastCount} burning fast · ${runway.summary.exhaustedCount} exhausted · ${runway.summary.onPaceCount} on pace`,
+      );
+      for (const entry of actionableRunway.slice(0, 4)) {
+        const displayName = entry.poolId ? `${entry.label} (${entry.poolId})` : entry.label;
+        io.stdout(
+          `    •${formatUsageRunwayBadge(entry)} ${displayName}: ${entry.recommendedAction}`,
+        );
       }
     }
 
@@ -2135,6 +2266,21 @@ export async function runDaemonCommand(params: {
     probeIntervalSec = piRes.value;
   }
 
+  let autoSyncIntervalSec = DEFAULT_DAEMON_AUTOSYNC_INTERVAL_SEC;
+  if (flags["autosync-interval"] !== undefined) {
+    const asRes = helpers.parseStrictIntFlag(
+      flags["autosync-interval"],
+      "autosync-interval",
+      0,
+      86_400,
+    );
+    if (!asRes.ok) {
+      io.stderr(asRes.error);
+      return 1;
+    }
+    autoSyncIntervalSec = asRes.value;
+  }
+
   const requireAuth = flags["require-auth"] === true;
   const daemonOpts = {
     headraceHome: homeOverride,
@@ -2143,6 +2289,7 @@ export async function runDaemonCommand(params: {
     host,
     requireAuth,
     probeIntervalSec,
+    autoSyncIntervalMs: autoSyncIntervalSec * 1000,
     explicitPort,
     explicitHost,
   };
@@ -2155,7 +2302,7 @@ export async function runDaemonCommand(params: {
       } else {
         io.stdout(`Installed LaunchAgent ${res.label} -> ${res.plistPath}`);
         io.stdout(
-          `  Endpoint:       http://${res.host}:${res.port} (probeInterval=${res.probeIntervalSec}s)`,
+          `  Endpoint:       http://${res.host}:${res.port} (probeInterval=${res.probeIntervalSec}s, autoSync=${res.autoSyncIntervalMs > 0 ? `${Math.round(res.autoSyncIntervalMs / 1000)}s` : "disabled"})`,
         );
         io.stdout(`  Logs:           ${res.logPath}`);
         io.stdout(
@@ -2203,6 +2350,20 @@ export async function runDaemonCommand(params: {
           `  Health:   ${st.healthReachable ? `✓ reachable (${st.healthUrl}, ${st.healthLatencyMs ?? 0}ms${st.gatewayVersion ? `, v${st.gatewayVersion}` : ""})` : `· unreachable (${st.healthUrl}${st.healthError ? `: ${st.healthError}` : ""})`}`,
         );
         io.stdout(`  Cockpit:  ${st.cockpitUrl}`);
+        if (st.autoSync) {
+          if (!st.autoSync.enabled) {
+            io.stdout("  AutoSync: disabled");
+          } else if (st.autoSync.lastError) {
+            io.stdout(
+              `  AutoSync: ! error (${scrubSensitiveTelemetryText(st.autoSync.lastError)})`,
+            );
+          } else {
+            const sec = Math.max(1, Math.round(st.autoSync.intervalMs / 1000));
+            io.stdout(
+              `  AutoSync: ✓ enabled (every ${sec}s · ${st.autoSync.runsTotal} runs · last ok ${st.autoSync.lastSuccessAt ?? "pending"})`,
+            );
+          }
+        }
         io.stdout(`  Auth:     ${st.requireAuth ? "enabled (token files)" : "open loopback"}`);
         if (st.authTokenPath) {
           io.stdout(`  Token:    ${st.authTokenPath} (Bearer / Cockpit unlock)`);
@@ -2373,4 +2534,154 @@ export async function collectDoctorExtras(params: {
     globalBinary,
     launchAgent,
   };
+}
+
+// ============================================================================
+// 7. `headrace open [--gateway <url>] [--print-only] [--home <dir>]`
+// ============================================================================
+
+function isRegularNonSymlinkFile(filePath: string): boolean {
+  try {
+    const st = fs.lstatSync(filePath);
+    return !st.isSymbolicLink() && st.isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isCockpitLoopbackUrl(parsedUrl: URL): boolean {
+  const host = parsedUrl.hostname.toLowerCase();
+  return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+}
+
+export async function runOpenCommand(params: {
+  flags: Record<string, string | boolean>;
+  homeOverride?: string;
+  io: CliCommandIo;
+  deps?: CliRuntimeDeps;
+}): Promise<number> {
+  const { flags, homeOverride, io, deps } = params;
+  const asJson = flags.json === true;
+  const printOnly = flags["print-only"] === true;
+  const plistDir = typeof flags["plist-dir"] === "string" ? flags["plist-dir"] : undefined;
+  const headraceHome = path.resolve(resolveHeadraceHome(homeOverride));
+  const plist = readDaemonPlistConfig(plistDir);
+
+  let rawUrl: string;
+  let source: "explicit" | "plist" | "default";
+  if (flags.gateway !== undefined) {
+    if (typeof flags.gateway !== "string" || !flags.gateway.trim()) {
+      io.stderr("Flag '--gateway' requires a valid loopback HTTP or HTTPS URL.");
+      return 1;
+    }
+    rawUrl = flags.gateway.trim();
+    source = "explicit";
+  } else if (plist.exists) {
+    const rawHost = (plist.host ?? DEFAULT_DAEMON_HOST).trim();
+    const safeHost =
+      rawHost === "0.0.0.0" || rawHost === "::" || rawHost === "[::]"
+        ? "127.0.0.1"
+        : rawHost.includes(":") && !rawHost.startsWith("[")
+          ? `[${rawHost}]`
+          : rawHost;
+    const port = plist.port ?? DEFAULT_DAEMON_PORT;
+    rawUrl = `http://${safeHost}:${port}/`;
+    source = "plist";
+  } else {
+    rawUrl = `http://${DEFAULT_DAEMON_HOST}:${DEFAULT_DAEMON_PORT}/`;
+    source = "default";
+  }
+
+  let parsedUrl: URL;
+  try {
+    parsedUrl = validateUpstreamBaseUrl(rawUrl);
+  } catch (err) {
+    io.stderr(err instanceof Error ? err.message : "Invalid Cockpit URL.");
+    return 1;
+  }
+
+  const cleanPath = parsedUrl.pathname.replace(/\/+$/, "");
+  const cockpitUrl = `${parsedUrl.origin}${cleanPath}/`;
+  const isLoopback = isCockpitLoopbackUrl(parsedUrl);
+
+  const defaultAuthPath = path.join(headraceHome, "vault", "gateway-auth.token");
+  const legacyAuthPath = path.join(headraceHome, "vault", "gateway.token");
+
+  let authTokenPath: string | undefined;
+  if (isLoopback) {
+    if (plist.authTokenFile && isRegularNonSymlinkFile(plist.authTokenFile)) {
+      authTokenPath = plist.authTokenFile;
+    } else if (isRegularNonSymlinkFile(defaultAuthPath)) {
+      authTokenPath = defaultAuthPath;
+    } else if (isRegularNonSymlinkFile(legacyAuthPath)) {
+      authTokenPath = legacyAuthPath;
+    }
+  }
+  const authRequired = Boolean(plist.authTokenFile) || Boolean(authTokenPath) || !isLoopback;
+
+  const platform = deps?.platform ?? process.platform;
+  let opened = false;
+  let note: string | undefined;
+
+  if (!printOnly) {
+    const openCmd = platform === "darwin" ? "open" : platform === "linux" ? "xdg-open" : null;
+    if (openCmd) {
+      if (deps?.spawnOpen) {
+        deps.spawnOpen(openCmd, [cockpitUrl]);
+        opened = true;
+      } else {
+        try {
+          const child = spawn(openCmd, [cockpitUrl], {
+            shell: false,
+            detached: true,
+            stdio: "ignore",
+          });
+          child.unref();
+          opened = true;
+        } catch (err) {
+          note = `Could not launch '${openCmd}': ${scrubSensitiveTelemetryText(err instanceof Error ? err.message : String(err))}`;
+        }
+      }
+    } else {
+      note = `Automatic browser launch is not supported on platform '${platform}'; open the URL manually.`;
+    }
+  }
+
+  if (asJson) {
+    io.stdout(
+      JSON.stringify(
+        {
+          url: cockpitUrl,
+          source,
+          opened,
+          printOnly,
+          authRequired,
+          ...(authTokenPath ? { authTokenPath } : {}),
+          ...(note ? { note } : {}),
+        },
+        null,
+        2,
+      ),
+    );
+    return 0;
+  }
+
+  io.stdout(`Headrace Cockpit: ${cockpitUrl}`);
+  if (authRequired) {
+    io.stdout(
+      authTokenPath
+        ? `  Auth: token required (unlock Cockpit with token from ${authTokenPath})`
+        : "  Auth: token required (configure your gateway auth token to unlock Cockpit)",
+    );
+  } else {
+    io.stdout("  Auth: open loopback (no token required)");
+  }
+  if (opened) {
+    io.stdout("  Browser: launched");
+  } else if (printOnly) {
+    io.stdout("  Browser: skipped (--print-only)");
+  } else if (note) {
+    io.stdout(`  Note: ${note}`);
+  }
+  return 0;
 }

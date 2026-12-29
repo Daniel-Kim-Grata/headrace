@@ -11,6 +11,8 @@ export type ModelFamily = "openai" | "anthropic" | "google" | "open_weights";
 
 export type AccountBillingKind = "subscription" | "prepaid_credits" | "api_payg" | "local_free";
 
+export type BillingKind = AccountBillingKind;
+
 export type AccountHealthState =
   | "healthy"
   | "degraded"
@@ -971,6 +973,78 @@ export interface HostInfraHealthSnapshot {
   overallStatus: "ok" | "warn" | "error";
   checks: HostInfraCheck[];
   hostHeadroom?: HostHeadroomSnapshot;
+}
+
+export interface AutoSyncStatus {
+  enabled: boolean;
+  intervalMs: number;
+  running: boolean;
+  lastRunAt: string | null;
+  lastSuccessAt: string | null;
+  lastError: string | null;
+  runsTotal: number;
+  lastAddedCount?: number;
+  lastUpdatedCount?: number;
+}
+
+export type RunwayPaceStatus = "surplus_expiring" | "on_pace" | "burning_fast" | "exhausted";
+
+export interface QuotaWindowRunway {
+  kind: QuotaWindowKind;
+  poolId?: string;
+  remainingFraction: number;
+  remainingPercent: number;
+  resetsAt: string;
+  hoursUntilReset: number;
+  windowDurationHours: number;
+  burnRateFractionPerHour: number;
+  burnRateSource: "trajectory" | "window_elapsed" | "idle";
+  projectedHoursToExhaustion: number | null;
+  projectedRemainingAtReset: number;
+  paceRatio: number;
+  paceStatus: RunwayPaceStatus;
+}
+
+export interface AccountRunwayForecast {
+  accountId: string;
+  label: string;
+  provider: ProviderKind;
+  planGroup?: string;
+  poolId?: string;
+  poolLabel?: string;
+  billingKind: BillingKind;
+  health: AccountHealthState;
+  primaryWindowKind?: QuotaWindowKind;
+  remainingFraction: number | null;
+  hoursUntilReset: number | null;
+  projectedHoursToExhaustion: number | null;
+  projectedRemainingAtReset: number | null;
+  burnRateFractionPerHour: number;
+  paceStatus: RunwayPaceStatus;
+  recentUsage: {
+    windowHours: number;
+    turns: number;
+    totalTokens: number;
+    estimatedCostUsd: number;
+    tokensPerHour: number;
+    usdPerHour: number;
+  };
+  windows: QuotaWindowRunway[];
+  recommendedAction: string;
+  shiftTargets?: string[];
+}
+
+export interface PoolRunwayReport {
+  capturedAt: string;
+  windowHours: number;
+  entries: AccountRunwayForecast[];
+  summary: {
+    surplusExpiringCount: number;
+    onPaceCount: number;
+    burningFastCount: number;
+    exhaustedCount: number;
+    topAction: string | null;
+  };
 }
 
 export * from "./hiveTypes.js";

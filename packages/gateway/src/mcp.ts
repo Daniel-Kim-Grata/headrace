@@ -4,6 +4,7 @@ import { assertSafeModelId } from "@headrace/adapters";
 import {
   type AccountRecord,
   type AuthBroker,
+  type AutoSyncStatus,
   type ComposedPlan,
   type ConsolidationCompleter,
   type CustomModelCatalogConfig,
@@ -29,6 +30,7 @@ import {
   type HostInfraHealthSnapshot,
   type LocalTelemetrySnapshot,
   type ModelFamily,
+  type ProviderKind,
   type QuotaReservationBook,
   QuotaTrajectoryTracker,
   type RadarReport,
@@ -46,10 +48,12 @@ import {
   assertSafeWorkspaceId,
   auditStoreLedger,
   buildHandoffCapsule,
+  buildUsageReportPayload,
   collectHostInfraHealth,
   collectLocalTelemetry,
   composeGoal,
   computeAccountSpilloverUrgency,
+  computePoolRunwayReport,
   consolidateHiveMemory,
   lookupModelSpec,
   normalizePlanGroup,
@@ -59,6 +63,7 @@ import {
   routeTask,
   scrubSensitiveTelemetryText,
   summarizePoolSpillover,
+  summarizeSpilloverLedger,
   summarizeStoreLedger,
 } from "@headrace/core";
 import {
@@ -141,6 +146,12 @@ export interface McpContext {
     refresh?: boolean;
     windowHours?: number;
   }) => Promise<LocalTelemetrySnapshot>;
+  getUsageReport?: (opts: {
+    refresh?: boolean;
+    windowHours?: number;
+    provider?: ProviderKind;
+  }) => Promise<unknown>;
+  getAutoSyncStatus?: () => AutoSyncStatus;
   getInfraHealth?: (options?: { refresh?: boolean }) => Promise<HostInfraHealthSnapshot>;
   startSwarm?: (input: McpSwarmStartInput) => Promise<Record<string, unknown>>;
   getSwarmStatus?: (swarmId: string) => Record<string, unknown> | null;
@@ -197,6 +208,15 @@ const VALID_CONSOLIDATE_MODES = new Set<"auto" | "local" | "spillover">([
   "spillover",
 ]);
 const VALID_SWARM_TOPOLOGIES = new Set<SwarmTopology>(["dag", "fanout", "pipeline"]);
+const VALID_PROVIDERS = new Set<ProviderKind>([
+  "openai",
+  "anthropic",
+  "google",
+  "antigravity",
+  "openrouter",
+  "local",
+  "custom",
+]);
 
 class McpParamError extends Error {
   constructor(message: string) {
@@ -602,6 +622,32 @@ export const HEADRACE_MCP_TOOLS: McpToolDefinition[] = [
           minimum: 1,
           maximum: 100,
           description: "Max recent swarms to return when swarmId is omitted (default 20).",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "headrace_usage",
+    description:
+      "Return combined local subscription/CLI token usage, Spillover-Rescue savings ledger, live quotas, active/stalled sessions, and per-account quota runway forecasts with pace classification and shift recommendations.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        refresh: {
+          type: "boolean",
+          description: "Bypass the short 10s cache and run a fresh local telemetry probe.",
+        },
+        windowHours: {
+          type: "integer",
+          minimum: 1,
+          maximum: 720,
+          description: "Usage aggregation window in hours (default 24).",
+        },
+        provider: {
+          type: "string",
+          enum: [...VALID_PROVIDERS],
+          description: "Optional provider filter to narrow usage, quotas, sessions, and runway.",
         },
       },
       additionalProperties: false,
@@ -1697,7 +1743,46 @@ export async function handleMcpJsonRpcRequest(
         payload = {
           ...safeSnapshot,
           spilloverSavings,
+          ...(ctx.getAutoSyncStatus ? { autoSync: ctx.getAutoSyncStatus() } : {}),
         };
+      } else if (toolName === "headrace_usage") {
+        const refresh = parseMcpOptionalBool(args.refresh, "refresh", false);
+        const windowHours = parseMcpOptionalInt(args.windowHours, "windowHours", 1, 720) ?? 24;
+        const provider =
+          args.provider !== undefined
+            ? parseOptionalEnum(args.provider, VALID_PROVIDERS, "provider", "openai")
+            : undefined;
+        if (ctx.getUsageReport) {
+          payload = await ctx.getUsageReport({
+            refresh,
+            windowHours,
+            ...(provider ? { provider } : {}),
+          });
+        } else {
+          const rawSnapshot = ctx.getLocalTelemetry
+            ? await ctx.getLocalTelemetry({ refresh, windowHours })
+            : await collectLocalTelemetry({
+                nowMs: ctx.nowMs,
+                pool: ctx.accounts,
+                windowHours,
+              });
+          const safeTelemetry = projectSafeLocalTelemetry(rawSnapshot);
+          const savings = summarizeSpilloverLedger(ctx.store.iterateLedgerEntries(), ctx.nowMs);
+          const runway = computePoolRunwayReport({
+            accounts: ctx.accounts,
+            telemetry: rawSnapshot,
+            trajectories,
+            windowHours,
+            nowMs: ctx.nowMs,
+          });
+          payload = buildUsageReportPayload({
+            safeTelemetry,
+            savings,
+            runway,
+            windowHours,
+            ...(provider ? { providerFilter: provider } : {}),
+          });
+        }
       } else if (toolName === "headrace_infra_health") {
         const refresh = parseMcpOptionalBool(args.refresh, "refresh", false);
         const rawInfra = ctx.getInfraHealth

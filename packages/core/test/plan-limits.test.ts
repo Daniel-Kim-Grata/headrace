@@ -15,6 +15,8 @@ import {
   isAccountUnavailable,
   normalizePlanGroup,
   parseLimitRetryAfterMs,
+  resolvePlanGroupScope,
+  resolvePlanLimitScopeKey,
   routeTask,
   summarizePoolSpillover,
 } from "../src/index.js";
@@ -325,8 +327,10 @@ describe("multi-subscription planGroup isolation (v0.9.1)", () => {
     const pool = [primary, secondary];
 
     const limited = findPlanLimitedProviders(pool, NOW);
-    expect(limited.has("anthropic:sub-111111111111")).toBe(true);
-    expect(limited.has("anthropic:sub-222222222222")).toBe(false);
+    expect(limited.has(resolvePlanLimitScopeKey(primary))).toBe(true);
+    expect(limited.has("group/anthropic/anthropic:sub-111111111111")).toBe(true);
+    expect(limited.has(resolvePlanLimitScopeKey(secondary))).toBe(false);
+    expect(limited.has("anthropic:sub-111111111111")).toBe(false);
     expect(limited.has("anthropic")).toBe(false);
 
     expect(isAccountUnavailable(primary, pool, NOW)).toBe(true);
@@ -425,8 +429,10 @@ describe("multi-subscription planGroup isolation (v0.9.1)", () => {
     const pool = [agyOrg1A, agyOrg1B, agyOrg2];
 
     const limited = findPlanLimitedProviders(pool, NOW);
-    expect(limited.has("antigravity:sub-111111111111:3p")).toBe(true);
-    expect(limited.has("antigravity:sub-222222222222:3p")).toBe(false);
+    expect(limited.has(resolvePlanLimitScopeKey(agyOrg1A, "3p"))).toBe(true);
+    expect(limited.has("group/antigravity/antigravity:sub-111111111111/3p")).toBe(true);
+    expect(limited.has(resolvePlanLimitScopeKey(agyOrg2, "3p"))).toBe(false);
+    expect(limited.has("antigravity:sub-111111111111:3p")).toBe(false);
 
     // Same org: 3p blocked, gemini still eligible
     expect(isAccountUnavailable(agyOrg1B, pool, NOW, { poolId: "3p" })).toBe(true);
@@ -440,13 +446,298 @@ describe("multi-subscription planGroup isolation (v0.9.1)", () => {
     const legacy2 = makeClaudeMaxAccount("legacy-2", { weeklyRemaining: 0.9 });
     expect(isAccountUnavailable(legacy2, [legacy1, legacy2], NOW)).toBe(true);
 
-    // Strict planGroup slug validation
+    // Strict planGroup slug validation (including rejecting leading punctuation)
     expect(assertSafePlanGroup("anthropic:sub-a1b2c3d4e5f6")).toBe("anthropic:sub-a1b2c3d4e5f6");
     expect(normalizePlanGroup("  openai:org_1.2-3  ")).toBe("openai:org_1.2-3");
     expect(normalizePlanGroup("has spaces")).toBeUndefined();
     expect(normalizePlanGroup("__proto__")).toBeUndefined();
     expect(normalizePlanGroup("a".repeat(65))).toBeUndefined();
+    expect(normalizePlanGroup(".bad")).toBeUndefined();
+    expect(normalizePlanGroup(":bad")).toBeUndefined();
+    expect(normalizePlanGroup("-bad")).toBeUndefined();
+    expect(normalizePlanGroup("_bad")).toBeUndefined();
+    expect(normalizePlanGroup(".")).toBeUndefined();
+    expect(normalizePlanGroup("..")).toBeUndefined();
+    expect(normalizePlanGroup(":::")).toBeUndefined();
     expect(() => assertSafePlanGroup("bad/slash")).toThrow(/Plan group/i);
+    expect(() => assertSafePlanGroup(".bad")).toThrow(/Plan group/i);
+    expect(() => assertSafePlanGroup(":bad")).toThrow(/Plan group/i);
+    expect(() => assertSafePlanGroup("-bad")).toThrow(/Plan group/i);
+  });
+
+  it("prevents ungrouped poolId exhaustion from colliding with a grouped victim's planGroup across all routing and consolidation entrypoints (v1.0.0 P2 fix)", async () => {
+    const iso = (deltaMs: number) => new Date(NOW + deltaMs).toISOString();
+
+    // Attacker creates an ungrouped anthropic subscription and exhausts a custom poolId
+    // crafted to match the victim's planGroup suffix ("sub-111111111111").
+    const attacker: AccountRecord = {
+      id: "attacker-ungrouped",
+      label: "Ungrouped Anthropic",
+      provider: "anthropic",
+      planName: "pro",
+      billingKind: "subscription",
+      adapterKind: "claude_cli",
+      quotaPools: {
+        "sub-111111111111": { label: "Spoofed Pool", modelPatterns: ["claude-*"] },
+      },
+      models: ["claude-opus-4-6", "claude-sonnet-4-6"],
+      maxConcurrency: 2,
+      activeTasks: 0,
+      zeroDataRetention: false,
+      allowedTrustTiers: ["public", "private"],
+      health: "healthy",
+      reliabilityScore: 0.99,
+      quota: {
+        capturedAt: iso(0),
+        source: "manual",
+        windows: [
+          {
+            kind: "weekly",
+            poolId: "sub-111111111111",
+            remainingFraction: 0,
+            windowDurationMs: 7 * 24 * HOUR_MS,
+            resetsAt: iso(24 * HOUR_MS),
+          },
+        ],
+      },
+    };
+
+    const victim = makeClaudeMaxAccount("claude-victim-grouped", {
+      label: "Claude Max Victim",
+      planGroup: "anthropic:sub-111111111111",
+      weeklyRemaining: 0.92,
+      weeklyResetHours: 18,
+      burstRemaining: 0.95,
+    });
+
+    // Verify scope keys live in completely disjoint namespaces
+    expect(resolvePlanLimitScopeKey(attacker, "sub-111111111111")).toBe(
+      "anthropic:sub-111111111111",
+    );
+    expect(resolvePlanLimitScopeKey(victim)).toBe("group/anthropic/anthropic:sub-111111111111");
+    expect(resolvePlanGroupScope(victim)).toBe("group/anthropic/anthropic:sub-111111111111");
+
+    const pool = [attacker, victim];
+
+    // 1. findPlanLimitedProviders
+    const limited = findPlanLimitedProviders(pool, NOW);
+    expect(limited.has("anthropic:sub-111111111111")).toBe(true);
+    expect(limited.has("group/anthropic/anthropic:sub-111111111111")).toBe(false);
+
+    // 2. isAccountUnavailable
+    expect(isAccountUnavailable(victim, pool, NOW)).toBe(false);
+    expect(isAccountUnavailable(victim, pool, NOW, { modelId: "claude-opus-4-6" })).toBe(false);
+
+    // 3. routeTask
+    const decision = routeTask(pool, REQUEST, { nowMs: NOW });
+    expect(decision.selected?.accountId).toBe("claude-victim-grouped");
+    expect(decision.disqualified.some((d) => d.accountId === "claude-victim-grouped")).toBe(false);
+
+    // 4. summarizePoolSpillover
+    const spillover = summarizePoolSpillover(pool, NOW);
+    expect(spillover.urgentDrainAccounts.map((a) => a.accountId)).toContain(
+      "claude-victim-grouped",
+    );
+
+    // 5. consolidateHiveMemory
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-p2-collision-"));
+    try {
+      const store = new HeadraceStore(tmpDir);
+      const hiveStore = new HiveMemoryStore(store);
+      await hiveStore.post(
+        {
+          workspaceId: "ws-p2",
+          kind: "fact",
+          title: "Disjoint namespace for planGroup keys",
+          summary: "Ungrouped provider:poolId keys must never collide with grouped keys.",
+          trustTier: "public",
+          provenance: { origin: "agent" },
+        },
+        NOW - 2_000,
+      );
+      await hiveStore.post(
+        {
+          workspaceId: "ws-p2",
+          kind: "fact",
+          title: "Verify consolidation isolates plan scopes",
+          summary: "Grouped victim remains eligible for spillover consolidation.",
+          trustTier: "public",
+          provenance: { origin: "agent" },
+        },
+        NOW - 1_000,
+      );
+
+      const seenAccounts: string[] = [];
+      const report = await consolidateHiveMemory({
+        workspaceId: "ws-p2",
+        hiveStore,
+        store,
+        mode: "spillover",
+        accounts: pool,
+        completer: async (accountId) => {
+          seenAccounts.push(accountId);
+          return {
+            ok: true,
+            promptTokens: 100,
+            completionTokens: 40,
+            content: JSON.stringify({ memories: [] }),
+          };
+        },
+        nowMs: NOW,
+      });
+      expect(seenAccounts).toEqual(["claude-victim-grouped"]);
+      expect(report.llmConsolidationRan).toBe(true);
+      expect(report.spilloverAccountId).toBe("claude-victim-grouped");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("prevents grouped accounts with planGroup matching 'antigravity:3p' or 'openai' from colliding with ungrouped providers/pools", () => {
+    const iso = (deltaMs: number) => new Date(NOW + deltaMs).toISOString();
+
+    const groupedAntigravity: AccountRecord = {
+      id: "agy-grouped-spoof",
+      label: "Grouped Antigravity",
+      provider: "antigravity",
+      planName: "ultra",
+      planGroup: "antigravity:3p",
+      billingKind: "subscription",
+      adapterKind: "agy_cli",
+      models: ["claude-opus-5-5-high", "gemini-4-neon-xhigh"],
+      maxConcurrency: 2,
+      activeTasks: 0,
+      zeroDataRetention: false,
+      allowedTrustTiers: ["public", "private"],
+      health: "throttled_burst",
+      cooldownUntil: iso(2 * HOUR_MS),
+      reliabilityScore: 0.99,
+      quota: { capturedAt: iso(0), source: "manual", windows: [] },
+    };
+
+    const ungroupedAntigravity: AccountRecord = {
+      id: "agy-ungrouped-victim",
+      label: "Ungrouped Antigravity",
+      provider: "antigravity",
+      planName: "ultra",
+      billingKind: "subscription",
+      adapterKind: "agy_cli",
+      quotaPools: {
+        gemini: { label: "Gemini", modelPatterns: ["gemini-*"] },
+        "3p": { label: "3P", modelPatterns: ["claude-*"] },
+      },
+      models: ["claude-opus-5-5-high", "gemini-4-neon-xhigh"],
+      maxConcurrency: 2,
+      activeTasks: 0,
+      zeroDataRetention: false,
+      allowedTrustTiers: ["public", "private"],
+      health: "healthy",
+      reliabilityScore: 0.99,
+      quota: {
+        capturedAt: iso(0),
+        source: "manual",
+        windows: [
+          {
+            kind: "burst_5h",
+            poolId: "3p",
+            remainingFraction: 0.9,
+            windowDurationMs: 5 * HOUR_MS,
+            resetsAt: iso(3 * HOUR_MS),
+          },
+          {
+            kind: "burst_5h",
+            poolId: "gemini",
+            remainingFraction: 0.9,
+            windowDurationMs: 5 * HOUR_MS,
+            resetsAt: iso(3 * HOUR_MS),
+          },
+        ],
+      },
+    };
+
+    const agyPool = [groupedAntigravity, ungroupedAntigravity];
+    const agyLimited = findPlanLimitedProviders(agyPool, NOW);
+    expect(agyLimited.has("group/antigravity/antigravity:3p")).toBe(true);
+    expect(agyLimited.has("antigravity:3p")).toBe(false);
+    expect(isAccountUnavailable(ungroupedAntigravity, agyPool, NOW, { poolId: "3p" })).toBe(false);
+    expect(
+      routeTask(
+        agyPool,
+        { ...REQUEST, preferredModel: "claude-opus-5-5-high", requireModel: true },
+        { nowMs: NOW },
+      ).selected?.accountId,
+    ).toBe("agy-ungrouped-victim");
+
+    // Grouped account with planGroup: "openai" must not collide with ungrouped openai subscription
+    const groupedOpenAi: AccountRecord = {
+      id: "openai-grouped-spoof",
+      label: "Grouped OpenAI",
+      provider: "openai",
+      planName: "pro",
+      planGroup: "openai",
+      billingKind: "subscription",
+      adapterKind: "codex_cli",
+      models: ["gpt-5.3-codex"],
+      maxConcurrency: 2,
+      activeTasks: 0,
+      zeroDataRetention: false,
+      allowedTrustTiers: ["public", "private"],
+      health: "throttled_weekly",
+      cooldownUntil: iso(12 * HOUR_MS),
+      reliabilityScore: 0.99,
+      quota: { capturedAt: iso(0), source: "manual", windows: [] },
+    };
+
+    const ungroupedOpenAi: AccountRecord = {
+      ...groupedOpenAi,
+      id: "openai-ungrouped-victim",
+      label: "Ungrouped OpenAI",
+      planGroup: undefined,
+      health: "healthy",
+      cooldownUntil: undefined,
+      quota: {
+        capturedAt: iso(0),
+        source: "manual",
+        windows: [
+          {
+            kind: "weekly",
+            remainingFraction: 0.85,
+            windowDurationMs: 7 * 24 * HOUR_MS,
+            resetsAt: iso(24 * HOUR_MS),
+          },
+        ],
+      },
+    };
+
+    const openaiPool = [groupedOpenAi, ungroupedOpenAi];
+    const openaiLimited = findPlanLimitedProviders(openaiPool, NOW);
+    expect(openaiLimited.has("group/openai/openai")).toBe(true);
+    expect(openaiLimited.has("openai")).toBe(false);
+    expect(isAccountUnavailable(ungroupedOpenAi, openaiPool, NOW)).toBe(false);
+    expect(routeTask(openaiPool, REQUEST, { nowMs: NOW }).selected?.accountId).toBe(
+      "openai-ungrouped-victim",
+    );
+
+    // Reverse direction: ungrouped openai exhausted must not block grouped openai with planGroup: "openai"
+    const ungroupedExhausted: AccountRecord = {
+      ...ungroupedOpenAi,
+      id: "openai-ungrouped-spent",
+      health: "throttled_weekly",
+      cooldownUntil: iso(12 * HOUR_MS),
+    };
+    const groupedHealthy: AccountRecord = {
+      ...groupedOpenAi,
+      id: "openai-grouped-healthy",
+      health: "healthy",
+      cooldownUntil: undefined,
+      quota: ungroupedOpenAi.quota,
+    };
+    expect(isAccountUnavailable(groupedHealthy, [ungroupedExhausted, groupedHealthy], NOW)).toBe(
+      false,
+    );
+    expect(
+      routeTask([ungroupedExhausted, groupedHealthy], REQUEST, { nowMs: NOW }).selected?.accountId,
+    ).toBe("openai-grouped-healthy");
   });
 
   it("enforces same-org planGroup limits and allows distinct-org spillover in consolidateHiveMemory", async () => {

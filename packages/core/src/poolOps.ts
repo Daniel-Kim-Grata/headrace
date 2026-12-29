@@ -18,7 +18,7 @@ const MAX_DURATION_MS = 365 * DAY_MS;
 
 const SAFE_ACCOUNT_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
 const UNSAFE_ACCOUNT_IDS = new Set(["__proto__", "constructor", "prototype"]);
-const SAFE_PLAN_GROUP_REGEX = /^[a-z0-9._:-]{1,64}$/i;
+const SAFE_PLAN_GROUP_REGEX = /^[a-z0-9][a-z0-9._:-]{0,63}$/i;
 const SAFE_ENV_VAR_REGEX = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const BLOCKED_API_KEY_ENV_PREFIXES = ["HEADRACE_", "AWS_"];
 const BLOCKED_API_KEY_ENV_NAMES = new Set([
@@ -142,7 +142,7 @@ export function assertSafePlanGroup(raw: string): string {
     !SAFE_PLAN_GROUP_REGEX.test(trimmed)
   ) {
     throw new Error(
-      "Plan group must be 1-64 chars matching /^[a-z0-9._:-]{1,64}$/i and not a reserved prototype key.",
+      "Plan group must be 1-64 chars matching /^[a-z0-9][a-z0-9._:-]{0,63}$/i and not a reserved prototype key.",
     );
   }
   return trimmed;
@@ -600,7 +600,8 @@ export type ClientConnectTarget =
   | "claude-code"
   | "codex"
   | "cursor"
-  | "mcp";
+  | "mcp"
+  | "mcp-stdio";
 
 export const VALID_CONNECT_TARGETS: ReadonlySet<ClientConnectTarget> = new Set([
   "all",
@@ -611,6 +612,7 @@ export const VALID_CONNECT_TARGETS: ReadonlySet<ClientConnectTarget> = new Set([
   "codex",
   "cursor",
   "mcp",
+  "mcp-stdio",
 ]);
 
 export interface ClientConnectSnippet {
@@ -690,6 +692,18 @@ export function buildClientConnectSnippets(options: {
           ...(requireAuth
             ? { headers: { Authorization: "Bearer ${HEADRACE_GATEWAY_TOKEN}" } }
             : {}),
+        },
+      },
+    },
+    null,
+    2,
+  );
+  const mcpStdioConfigJson = JSON.stringify(
+    {
+      mcpServers: {
+        headrace: {
+          command: "headrace",
+          args: ["mcp"],
         },
       },
     },
@@ -804,13 +818,22 @@ export function buildClientConnectSnippets(options: {
     },
     {
       target: "mcp",
-      title: "MCP Server Configuration (Claude Code / Codex / Cursor)",
+      title: "MCP Config (22 Tools)",
       gatewayUrl: `${base}/mcp`,
       requireAuth,
       snippet: mcpConfigJson,
       notes: requireAuth
-        ? `Exposes all 21 Headrace MCP tools (pool status, live local telemetry, host infra health, multi-model swarm orchestration, routing simulation, Auto-Composer, Hive blackboard/memory/leases/signals, savings audit, and host headroom). Export HEADRACE_GATEWAY_TOKEN from ${tokenPath} before launching your MCP client: export HEADRACE_GATEWAY_TOKEN="${shellTokenExpr}"`
-        : "Exposes all 21 Headrace MCP tools (pool status, live local telemetry, host infra health, multi-model swarm orchestration, routing simulation, Auto-Composer, Hive blackboard/memory/leases/signals, savings audit, and host headroom).",
+        ? `Exposes all 22 Headrace MCP tools (pool status, live local telemetry, usage & quota runway forecast, host infra health, multi-model swarm orchestration, routing simulation, Auto-Composer, Hive blackboard/memory/leases/signals, savings audit, and host headroom). Export HEADRACE_GATEWAY_TOKEN from ${tokenPath} before launching your MCP client: export HEADRACE_GATEWAY_TOKEN="${shellTokenExpr}"`
+        : "Exposes all 22 Headrace MCP tools (pool status, live local telemetry, usage & quota runway forecast, host infra health, multi-model swarm orchestration, routing simulation, Auto-Composer, Hive blackboard/memory/leases/signals, savings audit, and host headroom).",
+    },
+    {
+      target: "mcp-stdio",
+      title: "MCP Stdio Config (22 Tools, Zero-Token)",
+      gatewayUrl: "stdio://headrace",
+      requireAuth: false,
+      snippet: mcpStdioConfigJson,
+      notes:
+        'Zero-token local stdio MCP transport exposing all 22 Headrace MCP tools with no running HTTP gateway or auth token required. Add \'--allow-live-swarms\' to args (e.g. ["mcp", "--allow-live-swarms"]) only when you explicitly want MCP clients to launch live swarm executions.',
     },
   ];
 

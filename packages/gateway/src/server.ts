@@ -17,6 +17,7 @@ import {
   type AccountRecord,
   type AdapterKind,
   AuthBroker,
+  type AutoSyncStatus,
   type CollectHostInfraOptions,
   type CollectLocalTelemetryOptions,
   type ConsolidationCompleter,
@@ -59,7 +60,6 @@ import {
   type RoutingPreset,
   type RoutingRequest,
   SPILLOVER_LEDGER_CSV_HEADER,
-  type SpilloverLedgerSummary,
   type SpilloverSeriesBucketKind,
   type SwarmAgentRole,
   type SwarmEvent,
@@ -82,11 +82,13 @@ import {
   buildHandoffCapsule,
   buildSpilloverLedgerEntry,
   buildSpilloverTimeSeries,
+  buildUsageReportPayload,
   classifyProviderError,
   collectHostInfraHealth,
   collectLocalTelemetry,
   composeGoal,
   computeAccountSpilloverUrgency,
+  computePoolRunwayReport,
   consolidateHiveMemory,
   createDemoPool,
   formatSpilloverLedgerCsvRow,
@@ -100,6 +102,7 @@ import {
   parseVirtualModelAlias,
   probeHostCapabilities,
   projectSafeInfraHealth,
+  redactLocalPathsInTelemetryText,
   removeAccountQuotaWindow,
   resolveModelQuotaPool,
   routeTask,
@@ -166,6 +169,10 @@ const HEADROOM_CACHE_TTL_MS = 5_000;
 const LOCAL_TELEMETRY_CACHE_TTL_MS = 10_000;
 const INFRA_CACHE_TTL_MS = 15_000;
 const AUTH_PERSIST_DEBOUNCE_MS = 250;
+const DEFAULT_AUTOSYNC_INTERVAL_MS = 300_000;
+const MIN_AUTOSYNC_INTERVAL_MS = 100;
+const MAX_AUTOSYNC_INTERVAL_MS = 2_147_483_647;
+const AUTOSYNC_INITIAL_DELAY_MAX_MS = 5_000;
 const MAX_ACTIVE_SWARMS = 4;
 const MAX_RECENT_MANAGED_SWARMS = 50;
 const MAX_SWARM_BUFFERED_EVENTS = 500;
@@ -306,6 +313,8 @@ export interface GatewayOptions {
   persistPoolState?: boolean;
   /** Optional periodic zero-burn quota + proactive refresh interval in ms (0 disables). */
   probeIntervalMs?: number;
+  /** Optional periodic local subscription auto-sync interval in ms (0 disables; positive clamped to >= 100ms). */
+  autoSyncIntervalMs?: number;
   /** Optional proactive OAuth refresh callback invoked when an account crosses 70% token TTL. */
   refreshAccountFn?: (account: AccountRecord) => Promise<RefreshResult>;
   /** Optional Ollama base URL override passed to local telemetry collection. */
@@ -335,6 +344,8 @@ export interface RunningGateway {
   quotaReservations: QuotaReservationBook;
   persistAuthStateNow(): Promise<void>;
   probePoolNow(): Promise<{ probed: number; refreshed: number; transitions: string[] }>;
+  autoSyncNow(): Promise<AutoSyncStatus>;
+  getAutoSyncStatus(): AutoSyncStatus;
   close(): Promise<void>;
 }
 
@@ -960,149 +971,35 @@ function parseSwarmStagesField(raw: unknown): SwarmPipelineStageInput[] | undefi
   return out;
 }
 
-function round4(n: number): number {
-  return Math.round(n * 10_000) / 10_000;
-}
-
-function buildUsagePayload(
-  safeTelemetry: LocalTelemetrySnapshot,
-  savings: SpilloverLedgerSummary,
-  windowHours: number,
-) {
-  let inputTokens = 0;
-  let outputTokens = 0;
-  let thinkingTokens = 0;
-  let cacheReadTokens = 0;
-  let cacheCreationTokens = 0;
-
-  interface ProviderUsageBucket {
-    provider: ProviderKind;
-    inputTokens: number;
-    outputTokens: number;
-    thinkingTokens: number;
-    cacheReadTokens: number;
-    cacheCreationTokens: number;
-    totalLocalTokens: number;
-    turns: number;
-    estimatedCostUsd: number;
-    ledgerRequests: number;
-    ledgerTokens: number;
-    rescuedRequests: number;
-    rescuedTokens: number;
-    estimatedAvoidedPaygUsd: number;
-    estimatedRescuedSpilloverUsd: number;
-  }
-
-  const byProviderMap = new Map<ProviderKind, ProviderUsageBucket>();
-  const ensureBucket = (provider: ProviderKind): ProviderUsageBucket => {
-    let bucket = byProviderMap.get(provider);
-    if (!bucket) {
-      bucket = {
-        provider,
-        inputTokens: 0,
-        outputTokens: 0,
-        thinkingTokens: 0,
-        cacheReadTokens: 0,
-        cacheCreationTokens: 0,
-        totalLocalTokens: 0,
-        turns: 0,
-        estimatedCostUsd: 0,
-        ledgerRequests: 0,
-        ledgerTokens: 0,
-        rescuedRequests: 0,
-        rescuedTokens: 0,
-        estimatedAvoidedPaygUsd: 0,
-        estimatedRescuedSpilloverUsd: 0,
-      };
-      byProviderMap.set(provider, bucket);
-    }
-    return bucket;
-  };
-
-  for (const item of safeTelemetry.usageByModel) {
-    inputTokens += item.inputTokens;
-    outputTokens += item.outputTokens;
-    thinkingTokens += item.thinkingTokens ?? 0;
-    cacheReadTokens += item.cacheReadTokens ?? 0;
-    cacheCreationTokens += item.cacheCreationTokens ?? 0;
-    const b = ensureBucket(item.provider);
-    b.inputTokens += item.inputTokens;
-    b.outputTokens += item.outputTokens;
-    b.thinkingTokens += item.thinkingTokens ?? 0;
-    b.cacheReadTokens += item.cacheReadTokens ?? 0;
-    b.cacheCreationTokens += item.cacheCreationTokens ?? 0;
-    b.totalLocalTokens +=
-      item.inputTokens +
-      item.outputTokens +
-      (item.thinkingTokens ?? 0) +
-      (item.cacheReadTokens ?? 0) +
-      (item.cacheCreationTokens ?? 0);
-    b.turns += item.turns;
-    b.estimatedCostUsd = round4(b.estimatedCostUsd + item.estimatedCostUsd);
-  }
-
-  for (const acc of savings.byAccount) {
-    const b = ensureBucket(acc.provider);
-    b.ledgerRequests += acc.requests;
-    b.ledgerTokens += acc.totalTokens;
-    b.rescuedRequests += acc.rescuedRequests;
-    b.rescuedTokens += acc.rescuedTokens;
-    b.estimatedAvoidedPaygUsd = round4(b.estimatedAvoidedPaygUsd + acc.estimatedAvoidedPaygUsd);
-    b.estimatedRescuedSpilloverUsd = round4(
-      b.estimatedRescuedSpilloverUsd + acc.estimatedRescuedSpilloverUsd,
+function resolveAutoSyncIntervalMs(options: GatewayOptions): number {
+  if (
+    typeof options.autoSyncIntervalMs === "number" &&
+    Number.isFinite(options.autoSyncIntervalMs) &&
+    options.autoSyncIntervalMs >= 0
+  ) {
+    if (options.autoSyncIntervalMs === 0) return 0;
+    return Math.min(
+      MAX_AUTOSYNC_INTERVAL_MS,
+      Math.max(MIN_AUTOSYNC_INTERVAL_MS, Math.floor(options.autoSyncIntervalMs)),
     );
   }
+  const rawEnv = process.env.HEADRACE_AUTOSYNC_INTERVAL_MS?.trim();
+  if (rawEnv && /^\d+$/.test(rawEnv)) {
+    const parsed = Number.parseInt(rawEnv, 10);
+    if (Number.isSafeInteger(parsed) && parsed >= 0) {
+      if (parsed === 0) return 0;
+      return Math.min(MAX_AUTOSYNC_INTERVAL_MS, Math.max(MIN_AUTOSYNC_INTERVAL_MS, parsed));
+    }
+  }
+  const isIsolatedDefault =
+    options.accounts !== undefined || options.demoPool === true || process.env.VITEST === "true";
+  return isIsolatedDefault ? 0 : DEFAULT_AUTOSYNC_INTERVAL_MS;
+}
 
-  const byProvider = [...byProviderMap.values()].sort(
-    (a, b) =>
-      b.estimatedCostUsd +
-        b.estimatedAvoidedPaygUsd -
-        (a.estimatedCostUsd + a.estimatedAvoidedPaygUsd) ||
-      b.totalLocalTokens + b.ledgerTokens - (a.totalLocalTokens + a.ledgerTokens),
-  );
-
-  const totalLocalTokens =
-    inputTokens + outputTokens + thinkingTokens + cacheReadTokens + cacheCreationTokens;
-
-  return {
-    capturedAt: safeTelemetry.capturedAt,
-    windowHours,
-    totals: {
-      inputTokens,
-      outputTokens,
-      thinkingTokens,
-      cacheReadTokens,
-      cacheCreationTokens,
-      totalLocalTokens,
-      localEstimatedCostUsd: safeTelemetry.totalEstimatedCostUsd,
-      ledgerEntryCount: savings.entryCount,
-      ledgerTotalTokens: savings.totalTokens,
-      ledgerRescuedRequests: savings.rescuedRequestCount,
-      ledgerRescuedTokens: savings.rescuedTokens,
-      estimatedAvoidedPaygUsd: savings.estimatedAvoidedPaygUsd,
-      estimatedRescuedSpilloverUsd: savings.estimatedRescuedSpilloverUsd,
-    },
-    byProvider,
-    byModel: safeTelemetry.usageByModel,
-    spilloverSavings: savings,
-    liveQuotas: safeTelemetry.providers.map((p) => ({
-      accountId: p.accountId,
-      label: p.label,
-      provider: p.provider,
-      adapterKind: p.adapterKind,
-      installed: p.installed,
-      authenticated: p.authenticated,
-      ...(p.planTier ? { planTier: p.planTier } : {}),
-      ...(p.subscriptionType ? { subscriptionType: p.subscriptionType } : {}),
-      ...(p.quotaPools ? { quotaPools: p.quotaPools } : {}),
-      windows: p.windows,
-      models: p.models,
-    })),
-    activeSessions: safeTelemetry.activeSessions,
-    stalledSessions: safeTelemetry.stalledSessions,
-    ollamaLoadedModels: safeTelemetry.ollamaLoadedModels,
-    advisories: safeTelemetry.advisories,
-  };
+function scrubAutoSyncError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? "Unknown auto-sync error");
+  const scrubbed = scrubSensitiveTelemetryText(redactLocalPathsInTelemetryText(raw));
+  return (scrubbed || "Auto-sync failed.").slice(0, 240);
 }
 
 function parseStrictHeaderEnum<T extends string>(
@@ -2020,6 +1917,264 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       });
     }
     return infraHealthInFlight;
+  };
+
+  interface LocalTelemetrySyncResultPayload {
+    syncedAt: string;
+    addedAccountIds: string[];
+    updatedAccountIds: string[];
+    skippedAccountIds: string[];
+    totalPoolAccounts: number;
+    accounts: ReturnType<typeof projectSafeAccount>[];
+    telemetry: LocalTelemetrySnapshot;
+  }
+
+  const performLocalTelemetrySync = async (syncOpts: {
+    discoverNewAccounts: boolean;
+    includeUnauthenticated: boolean;
+    bailOnClose?: boolean;
+  }): Promise<LocalTelemetrySyncResultPayload | null> => {
+    if (closingGateway) {
+      if (syncOpts.bailOnClose) return null;
+      throw httpError(503, "Gateway is shutting down.");
+    }
+
+    // Collect local telemetry BEFORE entering withPoolMutation / flushing auth state so
+    // slow CLI/filesystem scans never stall pool mutations or clobber concurrent failovers.
+    const rawSnapshot = await getCachedLocalTelemetry(nowFn(), { forceRefresh: true });
+    if (closingGateway) {
+      if (syncOpts.bailOnClose) return null;
+      throw httpError(503, "Gateway is shutting down.");
+    }
+    const snapshotCapturedMs = Date.parse(rawSnapshot.capturedAt);
+
+    return withPoolMutation(async () => {
+      const mutNow = Math.max(nowFn(), lastPoolMutationMs);
+      // Bump quota mutation gen BEFORE disk sync so any concurrent probePoolNow() that
+      // started before this sync cannot overwrite synced telemetry quotas on resolution.
+      for (const existing of accounts) {
+        bumpQuotaMutationGen(existing.id);
+      }
+      // Flush any pending debounced auth/trajectory writes right before disk merge so
+      // syncLocalTelemetryToPool merges on top of the latest live FSM state.
+      await persistAuthStateNow();
+      // If an in-memory test pool was supplied without a pre-existing pool.json, seed it
+      // before syncing so existing accounts are preserved alongside discovered telemetry.
+      if (!followsSavedPool && accounts.length > 0 && !fs.existsSync(store.poolPath)) {
+        store.initDirs();
+        await withVaultLock(
+          store.locksDir,
+          "pool-state",
+          async () => {
+            if (!fs.existsSync(store.poolPath)) {
+              store.savePool(accounts.map((a) => ({ ...a, activeTasks: 0 })));
+            }
+          },
+          { timeoutMs: 5_000 },
+        );
+      }
+
+      // Pass ONLY trajectoryTracker (additively updated inside syncLocalTelemetryToPool);
+      // do NOT pass live authBroker to loadFromStore() so in-memory counters/failovers are never wiped.
+      const syncRes = await syncLocalTelemetryToPool(store, rawSnapshot, {
+        nowMs: mutNow,
+        trajectoryTracker,
+        discoverNewAccounts: syncOpts.discoverNewAccounts,
+        includeUnauthenticated: syncOpts.includeUnauthenticated,
+        ...(options.ollamaBaseUrl ? { ollamaBaseUrl: options.ollamaBaseUrl } : {}),
+      });
+
+      const authenticatedIds = new Set(syncRes.authenticatedAccountIds);
+
+      // Selectively merge ONLY durable config, additive quotas, and eligible auth_expired
+      // recoveries onto live accounts — never overwrite concurrent in-memory failovers,
+      // cooldowns, unsupportedModels, or activeTasks via Object.assign().
+      for (const synced of syncRes.accounts) {
+        if (deletingAccountIds.has(synced.id)) continue;
+        const live = accounts.find((a) => a.id === synced.id);
+        if (live) {
+          if (synced.models.length > 0) {
+            live.models = [...new Set([...synced.models, ...live.models])];
+          }
+          if (synced.quotaPools && Object.keys(synced.quotaPools).length > 0) {
+            live.quotaPools = {
+              ...synced.quotaPools,
+              ...(live.quotaPools ?? {}),
+            };
+          }
+          if (synced.configDir && !live.configDir) {
+            live.configDir = synced.configDir;
+          }
+          if (synced.useHostHome !== undefined && live.useHostHome === undefined) {
+            live.useHostHome = synced.useHostHome;
+          }
+          if (synced.planName && (!live.planName || live.planName === "local-subscription")) {
+            live.planName = synced.planName;
+          }
+          const safeSyncedPlanGroup = normalizePlanGroup(synced.planGroup);
+          if (safeSyncedPlanGroup) {
+            live.planGroup = safeSyncedPlanGroup;
+          }
+          if (synced.tokenExpiresAt) {
+            const newExp = Date.parse(synced.tokenExpiresAt);
+            const curExp = live.tokenExpiresAt ? Date.parse(live.tokenExpiresAt) : 0;
+            if (Number.isFinite(newExp) && newExp > curExp) {
+              live.tokenExpiresAt = synced.tokenExpiresAt;
+            }
+          }
+          if (synced.quota.windows.length > 0) {
+            live.quota = mergeQuotaSnapshot(live.quota, synced.quota);
+          }
+          if (synced.lastProbedAt) {
+            const curProbe = live.lastProbedAt ? Date.parse(live.lastProbedAt) : 0;
+            const nextProbe = Date.parse(synced.lastProbedAt);
+            if (Number.isFinite(nextProbe) && nextProbe >= curProbe) {
+              live.lastProbedAt = synced.lastProbedAt;
+            }
+          }
+          // Only recover live `auth_expired` -> `healthy` if telemetry confirmed auth for
+          // this matched account and no strictly newer failure occurred after snapshot capture.
+          if (
+            live.health === "auth_expired" &&
+            synced.health === "healthy" &&
+            authenticatedIds.has(live.id)
+          ) {
+            const liveUpdatedAt = authBroker.getAccountStateUpdatedAtMs?.(live.id) ?? 0;
+            const snapMs = Number.isFinite(snapshotCapturedMs) ? snapshotCapturedMs : mutNow;
+            if (liveUpdatedAt <= snapMs) {
+              live.health = "healthy";
+              live.cooldownUntil = undefined;
+              live.lastHealthMessage = "Recovered via live local telemetry probe.";
+              authBroker.markAccountMutated(live.id, snapMs);
+            }
+          }
+        } else {
+          accounts.push({ ...synced, activeTasks: 0 });
+        }
+      }
+      for (const id of [...syncRes.addedAccountIds, ...syncRes.updatedAccountIds]) {
+        bumpQuotaMutationGen(id);
+      }
+      lastPoolMutationMs = mutNow + 1;
+      if (followsSavedPool) {
+        lastPoolStamp = fileStamp(store.poolPath);
+      }
+      if (persistAuthState) {
+        lastAuthStateStamp = fileStamp(store.authStatePath);
+      }
+
+      return {
+        syncedAt: syncRes.syncedAt,
+        addedAccountIds: syncRes.addedAccountIds,
+        updatedAccountIds: syncRes.updatedAccountIds,
+        skippedAccountIds: syncRes.skippedAccountIds,
+        totalPoolAccounts: accounts.length,
+        accounts: accounts.map((a) => projectSafeAccount(a)),
+        telemetry: projectSafeLocalTelemetry(rawSnapshot),
+      };
+    });
+  };
+
+  // Single-flight background local subscription auto-sync supervisor.
+  const resolvedAutoSyncIntervalMs = resolveAutoSyncIntervalMs(options);
+  const autoSyncState: AutoSyncStatus = {
+    enabled: resolvedAutoSyncIntervalMs > 0,
+    intervalMs: resolvedAutoSyncIntervalMs,
+    running: false,
+    lastRunAt: null,
+    lastSuccessAt: null,
+    lastError: null,
+    runsTotal: 0,
+  };
+  let autoSyncTimer: ReturnType<typeof setTimeout> | null = null;
+  let autoSyncInFlight: Promise<AutoSyncStatus> | null = null;
+
+  const getAutoSyncStatus = (): AutoSyncStatus => ({ ...autoSyncState });
+
+  const autoSyncNow = async (): Promise<AutoSyncStatus> => {
+    if (autoSyncInFlight) return autoSyncInFlight;
+    if (closingGateway) return { ...autoSyncState };
+
+    const runPromise = (async (): Promise<AutoSyncStatus> => {
+      autoSyncState.running = true;
+      autoSyncState.lastRunAt = new Date(nowFn()).toISOString();
+      autoSyncState.runsTotal += 1;
+      try {
+        const result = await performLocalTelemetrySync({
+          discoverNewAccounts: true,
+          includeUnauthenticated: false,
+          bailOnClose: true,
+        });
+        if (result !== null) {
+          autoSyncState.lastSuccessAt = result.syncedAt;
+          autoSyncState.lastError = null;
+          autoSyncState.lastAddedCount = result.addedAccountIds.length;
+          autoSyncState.lastUpdatedCount = result.updatedAccountIds.length;
+        }
+      } catch (err) {
+        if (!closingGateway) {
+          autoSyncState.lastError = scrubAutoSyncError(err);
+        }
+      } finally {
+        autoSyncState.running = false;
+      }
+      return { ...autoSyncState };
+    })().finally(() => {
+      autoSyncInFlight = null;
+    });
+
+    autoSyncInFlight = runPromise;
+    return runPromise;
+  };
+
+  const scheduleNextAutoSync = (delayMs: number): void => {
+    if (closingGateway || resolvedAutoSyncIntervalMs <= 0) return;
+    if (autoSyncTimer) {
+      clearTimeout(autoSyncTimer);
+      autoSyncTimer = null;
+    }
+    autoSyncTimer = setTimeout(() => {
+      autoSyncTimer = null;
+      if (closingGateway) return;
+      void autoSyncNow()
+        .catch(() => {})
+        .finally(() => {
+          if (!closingGateway) {
+            scheduleNextAutoSync(resolvedAutoSyncIntervalMs);
+          }
+        });
+    }, delayMs);
+    autoSyncTimer.unref();
+  };
+
+  const getUsageReport = async (
+    atMs: number,
+    usageOpts?: { refresh?: boolean; windowHours?: number; provider?: ProviderKind },
+  ) => {
+    const effectiveWindowHours = usageOpts?.windowHours ?? 24;
+    const visibleAccounts = activeAccountsView();
+    authBroker.reconcileClock(visibleAccounts, atMs);
+    const rawSnapshot = await getCachedLocalTelemetry(atMs, {
+      forceRefresh: usageOpts?.refresh,
+      windowHours: effectiveWindowHours,
+    });
+    const safeTelemetry = projectSafeLocalTelemetry(rawSnapshot);
+    const savings = summarizeStoreLedger(store, atMs);
+    const trajectories = trajectoryTracker.forecastPool(visibleAccounts, atMs);
+    const runway = computePoolRunwayReport({
+      accounts: visibleAccounts,
+      telemetry: rawSnapshot,
+      trajectories,
+      windowHours: effectiveWindowHours,
+      nowMs: atMs,
+    });
+    return buildUsageReportPayload({
+      safeTelemetry,
+      savings,
+      runway,
+      windowHours: effectiveWindowHours,
+      ...(usageOpts?.provider ? { providerFilter: usageOpts.provider } : {}),
+    });
   };
 
   // Multi-model Swarm runtime registry & real-time SSE hub.
@@ -3360,6 +3515,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           accounts: visibleAccounts.length,
           hiveWorkspaces: hiveStore.listWorkspaces(50).length,
           summary: summarizePoolSpillover(visibleAccounts, nowMs),
+          autoSync: getAutoSyncStatus(),
         });
         return;
       }
@@ -4153,7 +4309,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         const forceRefresh = parseRefreshQueryParam(url.searchParams.get("refresh"));
         const windowHours = parseOptionalWindowHoursQuery(url.searchParams.get("windowHours"));
         const rawSnapshot = await getCachedLocalTelemetry(nowMs, { forceRefresh, windowHours });
-        sendJson(res, 200, projectSafeLocalTelemetry(rawSnapshot));
+        sendJson(res, 200, {
+          ...projectSafeLocalTelemetry(rawSnapshot),
+          autoSync: getAutoSyncStatus(),
+        });
         return;
       }
 
@@ -4171,150 +4330,40 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           false,
         );
 
-        // Collect local telemetry BEFORE entering withPoolMutation / flushing auth state so
-        // slow CLI/filesystem scans never stall pool mutations or clobber concurrent failovers.
-        const rawSnapshot = await getCachedLocalTelemetry(nowFn(), { forceRefresh: true });
-        const snapshotCapturedMs = Date.parse(rawSnapshot.capturedAt);
-
-        const syncPayload = await withPoolMutation(async () => {
-          const mutNow = Math.max(nowFn(), lastPoolMutationMs);
-          // Bump quota mutation gen BEFORE disk sync so any concurrent probePoolNow() that
-          // started before this sync cannot overwrite synced telemetry quotas on resolution.
-          for (const existing of accounts) {
-            bumpQuotaMutationGen(existing.id);
-          }
-          // Flush any pending debounced auth/trajectory writes right before disk merge so
-          // syncLocalTelemetryToPool merges on top of the latest live FSM state.
-          await persistAuthStateNow();
-          // If an in-memory test pool was supplied without a pre-existing pool.json, seed it
-          // before syncing so existing accounts are preserved alongside discovered telemetry.
-          if (!followsSavedPool && accounts.length > 0 && !fs.existsSync(store.poolPath)) {
-            await withVaultLock(
-              store.locksDir,
-              "pool-state",
-              async () => {
-                if (!fs.existsSync(store.poolPath)) {
-                  store.savePool(accounts.map((a) => ({ ...a, activeTasks: 0 })));
-                }
-              },
-              { timeoutMs: 5_000 },
-            );
-          }
-
-          // Pass ONLY trajectoryTracker (additively updated inside syncLocalTelemetryToPool);
-          // do NOT pass live authBroker to loadFromStore() so in-memory counters/failovers are never wiped.
-          const syncRes = await syncLocalTelemetryToPool(store, rawSnapshot, {
-            nowMs: mutNow,
-            trajectoryTracker,
-            discoverNewAccounts,
-            includeUnauthenticated,
-            ...(options.ollamaBaseUrl ? { ollamaBaseUrl: options.ollamaBaseUrl } : {}),
-          });
-
-          const authenticatedIds = new Set(syncRes.authenticatedAccountIds);
-
-          // Selectively merge ONLY durable config, additive quotas, and eligible auth_expired
-          // recoveries onto live accounts — never overwrite concurrent in-memory failovers,
-          // cooldowns, unsupportedModels, or activeTasks via Object.assign().
-          for (const synced of syncRes.accounts) {
-            const live = accounts.find((a) => a.id === synced.id);
-            if (live) {
-              if (synced.models.length > 0) {
-                live.models = [...new Set([...synced.models, ...live.models])];
-              }
-              if (synced.quotaPools && Object.keys(synced.quotaPools).length > 0) {
-                live.quotaPools = {
-                  ...synced.quotaPools,
-                  ...(live.quotaPools ?? {}),
-                };
-              }
-              if (synced.configDir && !live.configDir) {
-                live.configDir = synced.configDir;
-              }
-              if (synced.useHostHome !== undefined && live.useHostHome === undefined) {
-                live.useHostHome = synced.useHostHome;
-              }
-              if (synced.planName && (!live.planName || live.planName === "local-subscription")) {
-                live.planName = synced.planName;
-              }
-              const safeSyncedPlanGroup = normalizePlanGroup(synced.planGroup);
-              if (safeSyncedPlanGroup) {
-                live.planGroup = safeSyncedPlanGroup;
-              }
-              if (synced.tokenExpiresAt) {
-                const newExp = Date.parse(synced.tokenExpiresAt);
-                const curExp = live.tokenExpiresAt ? Date.parse(live.tokenExpiresAt) : 0;
-                if (Number.isFinite(newExp) && newExp > curExp) {
-                  live.tokenExpiresAt = synced.tokenExpiresAt;
-                }
-              }
-              if (synced.quota.windows.length > 0) {
-                live.quota = mergeQuotaSnapshot(live.quota, synced.quota);
-              }
-              if (synced.lastProbedAt) {
-                const curProbe = live.lastProbedAt ? Date.parse(live.lastProbedAt) : 0;
-                const nextProbe = Date.parse(synced.lastProbedAt);
-                if (Number.isFinite(nextProbe) && nextProbe >= curProbe) {
-                  live.lastProbedAt = synced.lastProbedAt;
-                }
-              }
-              // Only recover live `auth_expired` -> `healthy` if telemetry confirmed auth for
-              // this matched account and no strictly newer failure occurred after snapshot capture.
-              if (
-                live.health === "auth_expired" &&
-                synced.health === "healthy" &&
-                authenticatedIds.has(live.id)
-              ) {
-                const liveUpdatedAt = authBroker.getAccountStateUpdatedAtMs?.(live.id) ?? 0;
-                const snapMs = Number.isFinite(snapshotCapturedMs) ? snapshotCapturedMs : mutNow;
-                if (liveUpdatedAt <= snapMs) {
-                  live.health = "healthy";
-                  live.cooldownUntil = undefined;
-                  live.lastHealthMessage = "Recovered via live local telemetry probe.";
-                  authBroker.markAccountMutated(live.id, snapMs);
-                }
-              }
-            } else {
-              accounts.push({ ...synced, activeTasks: 0 });
-            }
-          }
-          for (const id of [...syncRes.addedAccountIds, ...syncRes.updatedAccountIds]) {
-            bumpQuotaMutationGen(id);
-          }
-          lastPoolMutationMs = mutNow + 1;
-          if (followsSavedPool) {
-            lastPoolStamp = fileStamp(store.poolPath);
-          }
-          if (persistAuthState) {
-            lastAuthStateStamp = fileStamp(store.authStatePath);
-          }
-
-          return {
-            syncedAt: syncRes.syncedAt,
-            addedAccountIds: syncRes.addedAccountIds,
-            updatedAccountIds: syncRes.updatedAccountIds,
-            skippedAccountIds: syncRes.skippedAccountIds,
-            totalPoolAccounts: accounts.length,
-            accounts: accounts.map((a) => projectSafeAccount(a)),
-            telemetry: projectSafeLocalTelemetry(rawSnapshot),
-          };
+        const syncPayload = await performLocalTelemetrySync({
+          discoverNewAccounts,
+          includeUnauthenticated,
         });
-
-        sendJson(res, 200, syncPayload);
+        if (!syncPayload) {
+          throw httpError(503, "Gateway is shutting down.");
+        }
+        sendJson(res, 200, {
+          ...syncPayload,
+          autoSync: getAutoSyncStatus(),
+        });
         return;
       }
 
       if (method === "GET" && url.pathname === "/api/usage") {
         const forceRefresh = parseRefreshQueryParam(url.searchParams.get("refresh"));
         const windowHours = parseOptionalWindowHoursQuery(url.searchParams.get("windowHours"));
-        const effectiveWindowHours = windowHours ?? 24;
-        const rawSnapshot = await getCachedLocalTelemetry(nowMs, {
-          forceRefresh,
-          windowHours: effectiveWindowHours,
+        const rawProvider = url.searchParams.get("provider");
+        let providerFilter: ProviderKind | undefined;
+        if (rawProvider !== null && rawProvider !== "") {
+          if (!VALID_PROVIDERS.has(rawProvider as ProviderKind)) {
+            throw httpError(
+              400,
+              `Query parameter 'provider' must be one of [${[...VALID_PROVIDERS].join(", ")}].`,
+            );
+          }
+          providerFilter = rawProvider as ProviderKind;
+        }
+        const usagePayload = await getUsageReport(nowMs, {
+          refresh: forceRefresh,
+          windowHours,
+          provider: providerFilter,
         });
-        const safeSnapshot = projectSafeLocalTelemetry(rawSnapshot);
-        const savings = summarizeStoreLedger(store, nowMs);
-        sendJson(res, 200, buildUsagePayload(safeSnapshot, savings, effectiveWindowHours));
+        sendJson(res, 200, usagePayload);
         return;
       }
 
@@ -4817,6 +4866,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
               forceRefresh: opts?.refresh,
               windowHours: opts?.windowHours,
             }),
+          getUsageReport: (opts) => getUsageReport(nowMs, opts),
+          getAutoSyncStatus,
           getInfraHealth: (opts) => getCachedInfraHealth(nowMs, { forceRefresh: opts?.refresh }),
           startSwarm: async (input: McpSwarmStartInput) => {
             const res = await launchOrSimulateSwarm({
@@ -6165,6 +6216,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
   const baseUrl = `http://${formatHostForUrl(host)}:${actualPort}`;
   let closePromise: Promise<void> | null = null;
 
+  if (resolvedAutoSyncIntervalMs > 0) {
+    scheduleNextAutoSync(Math.min(AUTOSYNC_INITIAL_DELAY_MAX_MS, resolvedAutoSyncIntervalMs));
+  }
+
   return {
     server,
     url: baseUrl,
@@ -6178,6 +6233,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     quotaReservations,
     persistAuthStateNow,
     probePoolNow,
+    autoSyncNow,
+    getAutoSyncStatus,
     async close() {
       if (closePromise) return closePromise;
       closingGateway = true;
@@ -6185,6 +6242,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         if (backgroundProbeTimer) {
           clearInterval(backgroundProbeTimer);
           backgroundProbeTimer = null;
+        }
+        if (autoSyncTimer) {
+          clearTimeout(autoSyncTimer);
+          autoSyncTimer = null;
         }
         if (authPersistTimer) {
           clearTimeout(authPersistTimer);
@@ -6237,6 +6298,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           } catch {
             // Best-effort wait so in-flight probes finish before final auth-state persistence.
           }
+        }
+        if (autoSyncInFlight) {
+          await autoSyncInFlight.catch(() => {});
         }
         await poolMutationChain.catch(() => {});
         await persistAuthStateNow();

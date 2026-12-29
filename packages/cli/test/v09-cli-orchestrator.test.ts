@@ -23,7 +23,9 @@ import {
   LAUNCH_AGENT_FILENAME,
   LAUNCH_AGENT_LABEL,
   generateLaunchAgentPlist,
+  getDaemonStatus,
   parseArgs,
+  readDaemonPlistConfig,
   runCli,
 } from "../src/index.js";
 
@@ -2347,5 +2349,193 @@ describe("v0.9.0 CLI: upgraded doctor", () => {
     const usageRes = await execCli(["usage", "--home", home], { deps });
     expect(usageRes.code).toBe(0);
     expect(usageRes.out).toContain("gemini-4-hydrogen-tiered-high     ");
+  });
+
+  it("omits stale vault token paths in open-loopback daemon status (with or without plist) and supports autoSync plist/status", async () => {
+    const tmpDir = makeTempDir("headrace-v10-daemon-hygiene-");
+    const home = path.join(tmpDir, "home");
+    const plistDir = path.join(tmpDir, "LaunchAgents");
+    fs.mkdirSync(path.join(home, "vault"), { recursive: true });
+    fs.mkdirSync(plistDir, { recursive: true });
+
+    const authTokenPath = path.join(home, "vault", "gateway-auth.token");
+    const adminTokenPath = path.join(home, "vault", "gateway-admin.token");
+    const authSecret = "c".repeat(64);
+    const adminSecret = "d".repeat(64);
+    fs.writeFileSync(authTokenPath, `${authSecret}\n`, { mode: 0o600 });
+    fs.writeFileSync(adminTokenPath, `${adminSecret}\n`, { mode: 0o600 });
+
+    const noopExec: DaemonExecFileFn = async () => ({ stdout: "", stderr: "" });
+    let healthBody: Record<string, unknown> = {
+      service: "headrace-gateway",
+      status: "ok",
+      version: "1.0.0",
+      accounts: 3,
+      autoSync: {
+        enabled: true,
+        intervalMs: 300_000,
+        running: false,
+        lastRunAt: "2026-12-29T18:00:00.000Z",
+        lastSuccessAt: "2026-12-29T18:00:00.000Z",
+        lastError: null,
+        runsTotal: 7,
+        lastAddedCount: 1,
+        lastUpdatedCount: 2,
+      },
+    };
+    const mockFetch = async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify(healthBody),
+    });
+
+    // Case A: No plist installed + vault tokens exist on disk + requireAuth=false
+    const noPlistStatus = await getDaemonStatus(
+      { headraceHome: home, plistDir, requireAuth: false },
+      { execFile: noopExec, fetch: mockFetch, platform: "linux" },
+    );
+    expect(noPlistStatus.plistInstalled).toBe(false);
+    expect(noPlistStatus.requireAuth).toBe(false);
+    expect(noPlistStatus.authTokenPath).toBeUndefined();
+    expect(noPlistStatus.adminTokenPath).toBeUndefined();
+    expect(noPlistStatus.autoSync).toMatchObject({
+      enabled: true,
+      intervalMs: 300_000,
+      runsTotal: 7,
+      lastSuccessAt: "2026-12-29T18:00:00.000Z",
+    });
+
+    const noPlistCli = await execCli(
+      ["daemon", "status", "--home", home, "--plist-dir", plistDir],
+      {
+        deps: { daemon: { execFile: noopExec, fetch: mockFetch, platform: "linux" } },
+      },
+    );
+    expect(noPlistCli.code).toBe(0);
+    expect(noPlistCli.out).toContain("Auth:     open loopback");
+    expect(noPlistCli.out).not.toContain("Token:");
+    expect(noPlistCli.out).not.toContain("Admin:");
+    expect(noPlistCli.out).not.toContain(authTokenPath);
+    expect(noPlistCli.out).not.toContain(adminTokenPath);
+    expect(noPlistCli.out).toContain(
+      "AutoSync: ✓ enabled (every 300s · 7 runs · last ok 2026-12-29T18:00:00.000Z)",
+    );
+
+    // Case B: Open-loopback plist installed (without --require-auth) + --autosync-interval 120
+    const openInstall = await execCli(
+      [
+        "daemon",
+        "install",
+        "--port",
+        "7849",
+        "--autosync-interval",
+        "120",
+        "--home",
+        home,
+        "--plist-dir",
+        plistDir,
+        "--json",
+      ],
+      { deps: { daemon: { execFile: noopExec, platform: "linux" } } },
+    );
+    expect(openInstall.code).toBe(0);
+    const openInstallJson = JSON.parse(openInstall.out) as {
+      autoSyncIntervalMs: number;
+      plistPath: string;
+      requireAuth: boolean;
+    };
+    expect(openInstallJson.autoSyncIntervalMs).toBe(120_000);
+    expect(openInstallJson.requireAuth).toBe(false);
+    const openPlistXml = fs.readFileSync(openInstallJson.plistPath, "utf8");
+    expect(openPlistXml).toContain("<key>HEADRACE_AUTOSYNC_INTERVAL_MS</key>");
+    expect(openPlistXml).toContain("<string>120000</string>");
+
+    // readDaemonPlistConfig returns parsed plist metadata cleanly
+    const plistCfg = readDaemonPlistConfig(plistDir);
+    expect(plistCfg).toMatchObject({
+      exists: true,
+      host: "127.0.0.1",
+      port: 7849,
+      logPath: path.join(path.resolve(home), "logs", "gateway.log"),
+    });
+    expect(plistCfg.authTokenFile).toBeUndefined();
+
+    // Open-loopback plist status still omits stale vault token paths
+    const withOpenPlistStatus = await getDaemonStatus(
+      { headraceHome: home, plistDir },
+      { execFile: noopExec, fetch: mockFetch, platform: "linux" },
+    );
+    expect(withOpenPlistStatus.plistInstalled).toBe(true);
+    expect(withOpenPlistStatus.requireAuth).toBe(false);
+    expect(withOpenPlistStatus.authTokenPath).toBeUndefined();
+    expect(withOpenPlistStatus.adminTokenPath).toBeUndefined();
+
+    const withOpenPlistCli = await execCli(
+      ["daemon", "status", "--home", home, "--plist-dir", plistDir],
+      { deps: { daemon: { execFile: noopExec, fetch: mockFetch, platform: "linux" } } },
+    );
+    expect(withOpenPlistCli.code).toBe(0);
+    expect(withOpenPlistCli.out).toContain("Auth:     open loopback");
+    expect(withOpenPlistCli.out).not.toContain("Token:");
+    expect(withOpenPlistCli.out).not.toContain("Admin:");
+
+    // Disabled and error AutoSync formatting
+    healthBody = {
+      service: "headrace-gateway",
+      status: "ok",
+      version: "1.0.0",
+      autoSync: {
+        enabled: false,
+        intervalMs: 0,
+        running: false,
+        lastRunAt: null,
+        lastSuccessAt: null,
+        lastError: null,
+        runsTotal: 0,
+      },
+    };
+    const disabledAutoSync = await execCli(
+      ["daemon", "status", "--home", home, "--plist-dir", plistDir],
+      { deps: { daemon: { execFile: noopExec, fetch: mockFetch, platform: "linux" } } },
+    );
+    expect(disabledAutoSync.out).toContain("AutoSync: disabled");
+
+    healthBody = {
+      service: "headrace-gateway",
+      status: "ok",
+      version: "1.0.0",
+      autoSync: {
+        enabled: true,
+        intervalMs: 60_000,
+        running: false,
+        lastRunAt: "2026-12-29T18:01:00.000Z",
+        lastSuccessAt: null,
+        lastError: `sync failed for user@example.com with ${authSecret}`,
+        runsTotal: 2,
+      },
+    };
+    const errAutoSync = await execCli(
+      ["daemon", "status", "--home", home, "--plist-dir", plistDir],
+      { deps: { daemon: { execFile: noopExec, fetch: mockFetch, platform: "linux" } } },
+    );
+    expect(errAutoSync.out).toContain("AutoSync: ! error (");
+    expect(errAutoSync.out).not.toContain("user@example.com");
+    expect(errAutoSync.out).not.toContain(authSecret);
+
+    // Invalid --autosync-interval rejected cleanly
+    const badAutoSync = await execCli(
+      [
+        "daemon",
+        "install",
+        "--autosync-interval",
+        "999999",
+        "--home",
+        home,
+        "--plist-dir",
+        plistDir,
+      ],
+      { deps: { daemon: { execFile: noopExec, platform: "linux" } } },
+    );
+    expect(badAutoSync.code).toBe(1);
   });
 });

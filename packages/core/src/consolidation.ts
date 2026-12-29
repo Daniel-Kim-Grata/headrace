@@ -28,7 +28,7 @@ import {
   computeBurstHeadroomScore,
   effectiveHealthState,
   findPlanLimitedProviders,
-  resolvePlanGroupScope,
+  resolvePlanLimitScopeKey,
 } from "./router.js";
 import { type HeadraceStore, ensurePrivateDir } from "./store.js";
 import type { AccountRecord, ModelFamily, TrustTier } from "./types.js";
@@ -126,7 +126,7 @@ function rankExpiringSpilloverAccounts(
   for (const account of accounts) {
     const health = effectiveHealthState(account, nowMs);
     if (UNAVAILABLE_HEALTH_STATES.has(health)) continue;
-    const planScope = resolvePlanGroupScope(account);
+    const planScope = resolvePlanLimitScopeKey(account);
     if (account.billingKind === "subscription" && planLimited.has(planScope)) continue;
     if (account.activeTasks >= account.maxConcurrency) continue;
     if (!allowPayg && account.billingKind === "api_payg") continue;
@@ -154,7 +154,7 @@ function rankExpiringSpilloverAccounts(
       if (account.unsupportedModels?.includes(m)) return false;
       if (account.billingKind === "subscription") {
         const poolId = resolveModelQuotaPool(account, m);
-        if (poolId && planLimited.has(`${planScope}:${poolId}`)) return false;
+        if (poolId && planLimited.has(resolvePlanLimitScopeKey(account, poolId))) return false;
       }
       return true;
     });

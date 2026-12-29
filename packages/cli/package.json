@@ -1,6 +1,6 @@
 {
   "name": "@headrace/cli",
-  "version": "0.9.1",
+  "version": "1.0.0",
   "description": "CLI and macOS LaunchAgent daemon manager for live subscription telemetry, dual-pool routing, multi-model swarms, Hive Memory, Auto-Composer, Tier 0-5 verification, and the Headrace gateway.",
   "license": "Apache-2.0",
   "author": "Daniel Kim",
@@ -29,10 +29,10 @@
     }
   },
   "dependencies": {
-    "@headrace/core": "0.9.1",
-    "@headrace/adapters": "0.9.1",
-    "@headrace/sandboxes": "0.9.1",
-    "@headrace/gateway": "0.9.1"
+    "@headrace/core": "1.0.0",
+    "@headrace/adapters": "1.0.0",
+    "@headrace/sandboxes": "1.0.0",
+    "@headrace/gateway": "1.0.0"
   },
   "files": ["dist", "LICENSE", "NOTICE"]
 }

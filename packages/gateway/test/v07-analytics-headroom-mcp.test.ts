@@ -23,8 +23,8 @@ afterEach(() => {
   }
 });
 
-describe("v0.7.0 Gateway Savings Analytics/Export, Host Headroom API, Dashboard & 21-Tool MCP", () => {
-  it("exposes /api/savings/audit, /api/savings/series, /api/savings/export (formula-safe CSV/NDJSON), /api/host/headroom, and 21 MCP tools", async () => {
+describe("v0.7.0 Gateway Savings Analytics/Export, Host Headroom API, Dashboard & 22-Tool MCP", () => {
+  it("exposes /api/savings/audit, /api/savings/series, /api/savings/export (formula-safe CSV/NDJSON), /api/host/headroom, and 22 MCP tools", async () => {
     const home = makeTmp("headrace-v07-gw-");
     const pool = createDemoPool(NOW);
     const sub = pool.find((a) => a.billingKind === "subscription");
@@ -112,7 +112,7 @@ describe("v0.7.0 Gateway Savings Analytics/Export, Host Headroom API, Dashboard 
       expect(Number(hrJson.snapshot.cpuCount)).toBeGreaterThanOrEqual(1);
       expect(typeof hrJson.evaluation.admitted).toBe("boolean");
 
-      // 5. MCP tools/list exposes 21 tools including headrace_savings_audit & headrace_host_headroom
+      // 5. MCP tools/list exposes 22 tools including headrace_savings_audit & headrace_host_headroom
       const listRes = (await (
         await fetch(`${gw.url}/mcp`, {
           method: "POST",
@@ -120,7 +120,7 @@ describe("v0.7.0 Gateway Savings Analytics/Export, Host Headroom API, Dashboard 
           body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
         })
       ).json()) as { result: { tools: Array<{ name: string }> } };
-      expect(listRes.result.tools).toHaveLength(21);
+      expect(listRes.result.tools).toHaveLength(22);
       const names = new Set(listRes.result.tools.map((t) => t.name));
       expect(names.has("headrace_savings_audit")).toBe(true);
       expect(names.has("headrace_host_headroom")).toBe(true);

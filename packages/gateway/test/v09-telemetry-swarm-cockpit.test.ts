@@ -316,7 +316,7 @@ function makeMockPoolForSwarms(nowMs = NOW): AccountRecord[] {
   }));
 }
 
-describe("v0.9.0 Gateway Telemetry, Dual-Pool CRUD, Usage, Infra, Multi-Model Swarms SSE, 21-Tool MCP & Cockpit", () => {
+describe("v0.9.0 Gateway Telemetry, Dual-Pool CRUD, Usage, Infra, Multi-Model Swarms SSE, 22-Tool MCP & Cockpit", () => {
   it("supports antigravity/agy_cli/ollama + quotaPools/effortCap/useHostHome Pool CRUD while blocking configDir & privileged fields", async () => {
     const home = makeTempHome("headrace-v09-crud-");
     const store = new HeadraceStore(home);
@@ -1186,7 +1186,7 @@ describe("v0.9.0 Gateway Telemetry, Dual-Pool CRUD, Usage, Infra, Multi-Model Sw
     }
   });
 
-  it("exposes 21 MCP tools including headrace_local_telemetry, headrace_infra_health, headrace_swarm_start, and headrace_swarm_status", async () => {
+  it("exposes 22 MCP tools including headrace_local_telemetry, headrace_infra_health, headrace_swarm_start, and headrace_swarm_status", async () => {
     const home = makeTempHome("headrace-v09-mcp-");
     const gw = await startGateway({
       host: "127.0.0.1",
@@ -1213,7 +1213,7 @@ describe("v0.9.0 Gateway Telemetry, Dual-Pool CRUD, Usage, Infra, Multi-Model Sw
 
     try {
       const listed = await callMcp(1, "tools/list");
-      expect(listed.result?.tools).toHaveLength(21);
+      expect(listed.result?.tools).toHaveLength(22);
       const names = new Set((listed.result?.tools ?? []).map((t) => t.name));
       expect(names.has("headrace_local_telemetry")).toBe(true);
       expect(names.has("headrace_infra_health")).toBe(true);
@@ -1413,7 +1413,7 @@ describe("v0.9.0 Gateway Telemetry, Dual-Pool CRUD, Usage, Infra, Multi-Model Sw
     expect(html).toContain('<option value="antigravity">antigravity</option>');
     expect(html).toContain('<option value="agy_cli">agy_cli</option>');
     expect(html).toContain('<option value="ollama">ollama</option>');
-    expect(html).toContain("MCP Config (21 Tools)");
+    expect(html).toContain("MCP Config (22 Tools)");
 
     const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
     expect(scriptMatch?.[1]).toBeTruthy();
