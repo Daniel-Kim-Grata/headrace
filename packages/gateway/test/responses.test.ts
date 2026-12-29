@@ -540,6 +540,10 @@ describe("OpenAI Responses API", () => {
     ],
     ["only dropped reasoning items", { input: [{ type: "reasoning", summary: [] }] }],
     [
+      "instructions with only dropped reasoning items",
+      { instructions: "Be brief.", input: [{ type: "reasoning", summary: [] }] },
+    ],
+    [
       "only an empty assistant message",
       {
         input: [
@@ -561,6 +565,21 @@ describe("OpenAI Responses API", () => {
     [
       "only an incomplete tool call",
       {
+        input: [
+          {
+            type: "function_call",
+            call_id: "c",
+            status: "incomplete",
+            name: "shell",
+            arguments: "",
+          },
+        ],
+      },
+    ],
+    [
+      "instructions with only an incomplete tool call",
+      {
+        instructions: "Be brief.",
         input: [
           {
             type: "function_call",
@@ -601,6 +620,28 @@ describe("OpenAI Responses API", () => {
       },
     ],
     ["an invalid text.format", { input: "hi", text: { format: { type: "xml" } } }],
+    ["a non-object text field", { input: "hi", text: "json_object" }],
+    ["a non-object text.format", { input: "hi", text: { format: "json_object" } }],
+    [
+      "a json_schema format missing name",
+      { input: "hi", text: { format: { type: "json_schema", schema: { type: "object" } } } },
+    ],
+    [
+      "a json_schema format missing schema",
+      { input: "hi", text: { format: { type: "json_schema", name: "plan" } } },
+    ],
+    [
+      "a Chat Completions-nested json_schema format",
+      {
+        input: "hi",
+        text: {
+          format: {
+            type: "json_schema",
+            json_schema: { name: "plan", schema: { type: "object" } },
+          },
+        },
+      },
+    ],
     ["an unknown headrace virtual model alias", { input: "hi", model: "headrace/not_a_preset" }],
   ])("refuses %s", async (_name, body) => {
     const res = await post(body);
@@ -672,6 +713,13 @@ describe("OpenAI Responses API", () => {
       type: "function",
       function: { name: "apply_patch" },
     });
+
+    const verbosityOnlyRes = await post({
+      input: "plain text",
+      text: { verbosity: "medium" },
+    });
+    expect(verbosityOnlyRes.status).toBe(200);
+    expect(requests[3]?.response_format).toBeUndefined();
   });
 
   it("enforces auth, trust-tier/ZDR routing, and scrubs + scopes 503 diagnostics", async () => {
@@ -687,7 +735,7 @@ describe("OpenAI Responses API", () => {
         {
           ...base,
           id: "pub-api",
-          label: "public-api",
+          label: "public-api (owner@example.com)",
           billingKind: "local_free" as const,
           models: ["gpt-5.4"],
           allowedTrustTiers: ["public"],
@@ -739,9 +787,13 @@ describe("OpenAI Responses API", () => {
       const leakedKey = `sk-proj-${"a1b2c3d4".repeat(4)}`;
       answer = {
         status: 401,
-        json: { error: { message: `Invalid key ${leakedKey} for ops@example.com` } },
+        json: {
+          error: {
+            message: `Invalid key ${leakedKey} from /Users/alice/.headrace/vault/key for ops@example.com`,
+          },
+        },
       };
-      const exhausted = await fetch(`${authGw.url}/v1/responses`, {
+      const reqInit = {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -749,14 +801,22 @@ describe("OpenAI Responses API", () => {
           "x-headrace-trust-tier": "public",
         },
         body: JSON.stringify({ model: "gpt-5.4", input: "public prompt", tools: TOOLS }),
-      });
-      expect(exhausted.status).toBe(503);
-      const errText = await exhausted.text();
-      expect(errText).toContain("public-api");
-      expect(errText).not.toContain(leakedKey);
-      expect(errText).not.toContain("ops@example.com");
-      expect(errText).not.toContain("regulated-vault-only");
-      expect(errText).not.toContain("regulated-only incident");
+      };
+      for (const exhausted of [
+        await fetch(`${authGw.url}/v1/responses`, reqInit),
+        await fetch(`${authGw.url}/v1/responses`, reqInit),
+      ]) {
+        expect(exhausted.status).toBe(503);
+        const errText = await exhausted.text();
+        expect(errText).toContain("public-api");
+        expect(errText).toContain("~/.headrace/vault/key");
+        expect(errText).not.toContain("/Users/alice");
+        expect(errText).not.toContain("owner@example.com");
+        expect(errText).not.toContain(leakedKey);
+        expect(errText).not.toContain("ops@example.com");
+        expect(errText).not.toContain("regulated-vault-only");
+        expect(errText).not.toContain("regulated-only incident");
+      }
     } finally {
       await authGw.close();
       fs.rmSync(authHome, { recursive: true, force: true });

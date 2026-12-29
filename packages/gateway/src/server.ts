@@ -3534,14 +3534,17 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             (!needZeroRetention || a.zeroDataRetention) &&
             (!needsClientTools || adapters.supportsClientTools(a)))),
     );
+    let exhaustedMessage =
+      redactLocalPathsInTelemetryText(lastErrorMessage) || "No eligible account available in pool.";
     for (const a of problems.slice(0, 3)) {
-      const detail = scrubSensitiveTelemetryText(a.lastHealthMessage ?? "");
-      if (detail) lastErrorMessage += ` ${a.label}: ${detail}`;
+      const detail = redactLocalPathsInTelemetryText(a.lastHealthMessage ?? "");
+      const label = redactLocalPathsInTelemetryText(a.label) || a.id;
+      if (detail) exhaustedMessage += ` ${label}: ${detail}`;
     }
     sendJson(res, 503, {
       type: "error",
       error: {
-        message: `Headrace exhausted all eligible accounts (${attemptedAccounts.length} accounts excluded): ${lastErrorMessage}`,
+        message: `Headrace exhausted all eligible accounts (${attemptedAccounts.length} accounts excluded): ${exhaustedMessage}`,
         type: protocol === "anthropic" ? "overloaded_error" : "pool_exhausted",
         attempted_accounts: attemptedAccounts,
       },

@@ -316,10 +316,18 @@ function parseToolChoice(raw: unknown): ToolChoice | undefined {
 }
 
 function parseTextFormat(raw: unknown): ResponseFormat | undefined {
-  const format = isObject(raw) ? raw.format : undefined;
-  if (!isObject(format) || format.type === "text") return undefined;
+  if (raw === undefined || raw === null) return undefined;
+  if (!isObject(raw)) throw httpError(400, "Field 'text' must be an object.");
+  const format = raw.format;
+  if (format === undefined || format === null) return undefined;
+  if (!isObject(format)) throw httpError(400, "Field 'text.format' must be an object.");
+  if (format.type === "text") return undefined;
   if (format.type === "json_object") return { type: "json_object" };
   if (format.type === "json_schema") {
+    nonEmptyString(format.name, "text.format.name");
+    if (!isObject(format.schema)) {
+      throw httpError(400, "Field 'text.format.schema' must be a JSON Schema object.");
+    }
     const { type: _type, ...schema } = format;
     return { type: "json_schema", json_schema: schema };
   }
@@ -345,8 +353,9 @@ export function parseResponsesBody(body: JsonObject): ParsedResponsesBody {
   const messages: CompletionMessage[] = [];
   const instructions = optionalString(body.instructions);
   if (instructions) messages.push({ role: "system", content: instructions });
+  const inputStart = messages.length;
   for (const item of input) addItem(messages, toolList, item);
-  if (messages.length === 0) {
+  if (messages.length === inputStart) {
     throw httpError(400, "Field 'input' must contain at least one supported message or tool item.");
   }
 
