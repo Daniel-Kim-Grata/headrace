@@ -1,5 +1,6 @@
 import { type AccountRecord, redactPotentialSecrets } from "@headrace/core";
 import { AgyCliAdapter } from "./agyCli.js";
+import { AnthropicCompatAdapter } from "./anthropicCompat.js";
 import { ClaudeCliAdapter } from "./claudeCli.js";
 import { CodexCliAdapter } from "./codexCli.js";
 import { GeminiCliAdapter } from "./geminiCli.js";
@@ -30,6 +31,7 @@ export class AdapterRegistry {
 
   constructor(adapters?: ProviderAdapter[], options: AdapterRegistryOptions = {}) {
     this.adapters = adapters ?? [
+      new AnthropicCompatAdapter({ headraceHome: options.headraceHome }),
       new OpenAICompatibleAdapter({ headraceHome: options.headraceHome }),
       new OllamaAdapter({ headraceHome: options.headraceHome }),
       new CodexCliAdapter({ headraceHome: options.headraceHome }),

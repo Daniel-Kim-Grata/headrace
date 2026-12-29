@@ -229,6 +229,18 @@ describe("v1.0.0 MCP stdio target resolution & least-privilege security invarian
       }),
     ).toThrow(/non-loopback/i);
 
+    // Double-dot filename inside vault (e.g. `..hidden.token`) is STILL inside vault and MUST be refused for non-loopback URLs
+    const doubleDotVaultToken = path.join(home, "vault", "..hidden.token");
+    fs.writeFileSync(doubleDotVaultToken, `${"d".repeat(64)}\n`, { mode: 0o600 });
+    expect(() =>
+      resolveLocalGatewayBridgeTarget({
+        gatewayUrl: "https://gateway.example.com",
+        authTokenFile: doubleDotVaultToken,
+        headraceHome: home,
+        env: {},
+      }),
+    ).toThrow(/non-loopback/i);
+
     // Case-varied vault path on case-insensitive filesystems (macOS/Windows) MUST NOT bypass guard
     if (process.platform === "darwin" || process.platform === "win32") {
       const upperVaultAuth = path.join(home, "VAULT", "gateway-auth.token");
@@ -968,5 +980,111 @@ describe("v1.0.0 MCP stdio bridge: NDJSON framing, rotation retry, fail-closed a
     expect(combined).toContain("401");
     expect(combined).not.toContain(tokenV1);
     expect(combined).not.toContain(tokenV2);
+  });
+
+  it("aborts slow gateway response body drains immediately on close() and enforces requestTimeoutMs across body reads", async () => {
+    const tmpDir = makeTempDir();
+    const home = path.join(tmpDir, "home");
+    const store = new HeadraceStore(home);
+    store.initDirs();
+    store.savePool(createDemoPool(Date.parse("2026-12-29T18:00:00.000Z")));
+
+    const target = resolveLocalGatewayBridgeTarget({
+      gatewayUrl: "http://127.0.0.1:19996",
+      headraceHome: home,
+      env: {},
+    });
+
+    // 1. Slow/stalled body stream aborts immediately on bridge.close() without waiting for timeout
+    let bodyReadingStartedResolve: (() => void) | undefined;
+    const bodyReadingStarted = new Promise<void>((resolve) => {
+      bodyReadingStartedResolve = resolve;
+    });
+    let streamCancelled = false;
+    const slowBodyFetch: typeof fetch = async () => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('{"jsonrpc":"2.0",'));
+        },
+        pull() {
+          bodyReadingStartedResolve?.();
+          return new Promise<void>(() => {});
+        },
+        cancel() {
+          streamCancelled = true;
+        },
+      });
+      return new Response(body, {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    const pipes1 = createMemoryPipes();
+    const bridge1 = createStdioMcpBridge({
+      mode: "auto",
+      target,
+      headraceHome: home,
+      input: pipes1.input,
+      output: pipes1.output,
+      errorOutput: pipes1.errorOutput,
+      fetch: slowBodyFetch,
+      requestTimeoutMs: 60_000,
+    });
+    const run1 = bridge1.start();
+    pipes1.input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 70, method: "tools/list" })}\n`);
+    await bodyReadingStarted;
+
+    const closeStart = Date.now();
+    await bridge1.close();
+    await run1;
+    expect(Date.now() - closeStart).toBeLessThan(2_000);
+    expect(streamCancelled).toBe(true);
+    expect(bridge1.getStats().directRequests).toBe(0);
+    expect(pipes1.getStdoutMessages()).toHaveLength(0);
+
+    // 2. Request timeout fires during stalled body read and returns clean -32000 JSON-RPC error
+    let timeoutStreamCancelled = false;
+    const timeoutBodyFetch: typeof fetch = async () => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('{"jsonrpc":"2.0",'));
+        },
+        pull() {
+          return new Promise<void>(() => {});
+        },
+        cancel() {
+          timeoutStreamCancelled = true;
+        },
+      });
+      return new Response(body, {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    const pipes2 = createMemoryPipes();
+    const bridge2 = createStdioMcpBridge({
+      mode: "gateway",
+      target,
+      headraceHome: home,
+      input: pipes2.input,
+      output: pipes2.output,
+      errorOutput: pipes2.errorOutput,
+      fetch: timeoutBodyFetch,
+      requestTimeoutMs: 80,
+    });
+    const run2 = bridge2.start();
+    pipes2.input.end(`${JSON.stringify({ jsonrpc: "2.0", id: 71, method: "ping" })}\n`);
+    await run2;
+
+    expect(timeoutStreamCancelled).toBe(true);
+    const msgs2 = pipes2.getStdoutMessages();
+    expect(msgs2).toHaveLength(1);
+    expect(msgs2[0]).toMatchObject({
+      jsonrpc: "2.0",
+      id: 71,
+      error: { code: -32000 },
+    });
   });
 });

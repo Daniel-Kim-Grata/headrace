@@ -1,6 +1,8 @@
+import { createHash } from "node:crypto";
 import type {
   CompletionMessage,
   CompletionResponse,
+  CompletionThinkingConfig,
   ContentPart,
   ImagePart,
   ResponseFormat,
@@ -10,10 +12,12 @@ import type {
   ToolDefinition,
 } from "@headrace/adapters";
 import {
+  type EffortLevel,
   HEADRACE_VERSION,
   type RoutingPreset,
   type TaskClass,
   parseVirtualModelAlias,
+  resolveAnthropicModelAlias,
 } from "@headrace/core";
 import { httpError } from "./httpError.js";
 
@@ -21,11 +25,21 @@ import { httpError } from "./httpError.js";
 export interface ParsedCompletionBody {
   messages: CompletionMessage[];
   requestedModel?: string;
+  /** Original concrete model string prior to Anthropic alias normalization. */
+  rawRequestedModel?: string;
   virtualPreset?: RoutingPreset;
   virtualTaskClass?: TaskClass;
   isVirtualModel: boolean;
   temperature?: number;
+  topP?: number;
   maxTokens?: number;
+  stopSequences?: string[];
+  thinking?: CompletionThinkingConfig;
+  effort?: EffortLevel;
+  /** SHA-256 hashed session affinity key derived from Anthropic `metadata.user_id`. */
+  metadataSessionId?: string;
+  /** Requested context window tokens when caller supplied a bracket suffix like `[1m]`. */
+  requestedContextTokens?: number;
   stream: boolean;
   tools?: ToolDefinition[];
   toolChoice?: ToolChoice;
@@ -387,10 +401,105 @@ function anthropicBlockText(block: JsonObject): string {
   return block.text;
 }
 
+function parseTopP(raw: unknown): number | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0 || raw > 1) {
+    throw httpError(400, "Field 'top_p' must be a finite number in [0, 1].");
+  }
+  return raw;
+}
+
+function parseStopSequences(raw: unknown): string[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw)) {
+    throw httpError(400, "Field 'stop_sequences' must be an array of non-empty strings.");
+  }
+  if (raw.length > 64) {
+    throw httpError(400, "Field 'stop_sequences' supports at most 64 entries.");
+  }
+  const sequences: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string" || item.length === 0 || item.length > 256) {
+      throw httpError(
+        400,
+        "Each entry in 'stop_sequences' must be a non-empty string (<= 256 chars).",
+      );
+    }
+    sequences.push(item);
+  }
+  return sequences.length > 0 ? sequences : undefined;
+}
+
+function parseAnthropicThinking(raw: unknown): {
+  thinking?: CompletionThinkingConfig;
+  inferredEffort?: EffortLevel;
+} {
+  if (raw === undefined || raw === null) return {};
+  if (!isObject(raw) || typeof raw.type !== "string") {
+    throw httpError(400, "Field 'thinking' must be an object with a 'type' field.");
+  }
+  if (raw.type === "disabled") {
+    return { thinking: { type: "disabled" } };
+  }
+  if (raw.type === "adaptive") {
+    return { thinking: { type: "adaptive" }, inferredEffort: "high" };
+  }
+  if (raw.type === "enabled") {
+    const budget = parsePositiveInt(raw.budget_tokens, "thinking.budget_tokens");
+    if (budget === undefined) {
+      throw httpError(
+        400,
+        "Field 'thinking.budget_tokens' must be a positive integer when thinking is enabled.",
+      );
+    }
+    const inferredEffort: EffortLevel =
+      budget >= 16_000 ? "max" : budget >= 8_000 ? "high" : budget >= 2_000 ? "medium" : "low";
+    return { thinking: { type: "enabled", budgetTokens: budget }, inferredEffort };
+  }
+  throw httpError(400, "Field 'thinking.type' must be 'enabled', 'disabled', or 'adaptive'.");
+}
+
+function parseAnthropicOutputConfigEffort(raw: unknown): EffortLevel | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isObject(raw)) {
+    throw httpError(400, "Field 'output_config' must be an object.");
+  }
+  if (raw.effort === undefined || raw.effort === null) return undefined;
+  if (typeof raw.effort !== "string") {
+    throw httpError(400, "Field 'output_config.effort' must be a string.");
+  }
+  const lower = raw.effort.trim().toLowerCase();
+  if (lower === "low" || lower === "medium" || lower === "high" || lower === "max") {
+    return lower;
+  }
+  if (lower === "xhigh") {
+    return "high";
+  }
+  throw httpError(
+    400,
+    "Field 'output_config.effort' must be one of 'low', 'medium', 'high', or 'max'.",
+  );
+}
+
+function parseAnthropicMetadataSessionId(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isObject(raw)) {
+    throw httpError(400, "Field 'metadata' must be an object.");
+  }
+  if (raw.user_id === undefined || raw.user_id === null) return undefined;
+  if (typeof raw.user_id !== "string") {
+    throw httpError(400, "Field 'metadata.user_id' must be a string.");
+  }
+  const trimmed = raw.user_id.trim();
+  if (!trimmed) return undefined;
+  const digest = createHash("sha256").update(trimmed).digest("hex").slice(0, 24);
+  return `anth_${digest}`;
+}
+
 function unsupportedBlock(type: unknown): Error {
   return httpError(
     400,
-    `Unsupported Anthropic content block type '${String(type)}' in v${HEADRACE_VERSION} (supported: text, image, tool_use, tool_result).`,
+    `Unsupported Anthropic content block type '${String(type)}' in v${HEADRACE_VERSION} (supported: text, image, document, tool_use, tool_result).`,
   );
 }
 
@@ -403,13 +512,47 @@ function anthropicImage(block: JsonObject): ImagePart {
   throw httpError(400, "An 'image' content block must have a source of type base64 or url.");
 }
 
+function anthropicDocument(block: JsonObject): ContentPart {
+  const source = isObject(block.source) ? block.source : undefined;
+  if (!source) {
+    throw httpError(400, "A 'document' content block must include a 'source' object.");
+  }
+  const titlePrefix =
+    typeof block.title === "string" && block.title.trim()
+      ? `[Document: ${block.title.trim()}]\n`
+      : "";
+  if (source.type === "text" && typeof source.data === "string") {
+    return { type: "text", text: `${titlePrefix}${source.data}` };
+  }
+  if (source.type === "content" && Array.isArray(source.content)) {
+    const innerTexts = source.content.map((inner) => {
+      if (!isObject(inner) || inner.type !== "text" || typeof inner.text !== "string") {
+        throw unsupportedBlock(`document/${isObject(inner) ? String(inner.type) : typeof inner}`);
+      }
+      return inner.text;
+    });
+    return { type: "text", text: `${titlePrefix}${innerTexts.join("\n")}` };
+  }
+  throw httpError(
+    400,
+    `Unsupported Anthropic 'document' source type '${String(source.type)}' (supported: text, content).`,
+  );
+}
+
 function anthropicToolResult(block: JsonObject): CompletionMessage {
   const raw = block.content;
+  if (raw !== undefined && raw !== null && typeof raw !== "string" && !Array.isArray(raw)) {
+    throw httpError(
+      400,
+      "Anthropic 'tool_result' content must be a string, an array of content blocks, or omitted.",
+    );
+  }
   const hasContent = typeof raw === "string" || (Array.isArray(raw) && raw.length > 0);
   const result = messageContent(
     (hasContent ? anthropicBlocks(raw) : []).map((inner): ContentPart => {
       if (inner.type === "text") return { type: "text", text: anthropicBlockText(inner) };
       if (inner.type === "image") return anthropicImage(inner);
+      if (inner.type === "document") return anthropicDocument(inner);
       throw unsupportedBlock(`tool_result/${String(inner.type)}`);
     }),
   );
@@ -436,6 +579,8 @@ function parseAnthropicMessage(raw: unknown): CompletionMessage[] {
       parts.push({ type: "text", text: anthropicBlockText(block) });
     } else if (block.type === "image" && role === "user") {
       parts.push(anthropicImage(block));
+    } else if (block.type === "document" && role === "user") {
+      parts.push(anthropicDocument(block));
     } else if (block.type === "tool_use" && role === "assistant") {
       toolCalls.push({
         id: nonEmptyString(block.id, "tool_use.id"),
@@ -495,26 +640,59 @@ function parseAnthropicToolChoice(raw: unknown): ToolChoice | undefined {
 
 export function parseAnthropicMessagesBody(body: JsonObject): ParsedCompletionBody {
   const messages: CompletionMessage[] = [];
-  if (body.system !== undefined) {
-    const system = anthropicBlocks(body.system)
-      .map((block) => {
-        if (block.type !== "text") throw unsupportedBlock(block.type);
-        return anthropicBlockText(block);
-      })
-      .join("\n");
-    if (system.trim()) messages.push({ role: "system", content: system });
+  if (body.system !== undefined && body.system !== null) {
+    if (!Array.isArray(body.system) || body.system.length > 0) {
+      const system = anthropicBlocks(body.system)
+        .map((block) => {
+          if (block.type !== "text") throw unsupportedBlock(block.type);
+          return anthropicBlockText(block);
+        })
+        .join("\n");
+      if (system.trim()) messages.push({ role: "system", content: system });
+    }
   }
   messages.push(...moveToolImages(requireMessages(body.messages).flatMap(parseAnthropicMessage)));
 
   const tools = parseAnthropicTools(body.tools);
   const serial = isObject(body.tool_choice) && body.tool_choice.disable_parallel_tool_use === true;
   const resolvedModel = resolveRequestedModelField(body.model);
+  let requestedModel = resolvedModel.requestedModel;
+  let rawRequestedModel: string | undefined;
+  let requestedContextTokens: number | undefined;
+  if (!resolvedModel.isVirtualModel && requestedModel) {
+    rawRequestedModel = requestedModel;
+    const aliasResolution = resolveAnthropicModelAlias(requestedModel);
+    requestedModel = aliasResolution.canonical;
+    requestedContextTokens = aliasResolution.requestedContextTokens;
+  }
+
+  const { thinking, inferredEffort } = parseAnthropicThinking(body.thinking);
+  const explicitEffort = parseAnthropicOutputConfigEffort(body.output_config);
+  const effort = explicitEffort ?? inferredEffort;
+  const stopSequences = parseStopSequences(body.stop_sequences);
+  const topP = parseTopP(body.top_p);
+  const metadataSessionId = parseAnthropicMetadataSessionId(body.metadata);
+
   return {
     stream: parseStream(body.stream),
     messages,
-    ...resolvedModel,
+    isVirtualModel: resolvedModel.isVirtualModel,
+    ...(requestedModel !== undefined ? { requestedModel } : {}),
+    ...(rawRequestedModel !== undefined ? { rawRequestedModel } : {}),
+    ...(resolvedModel.virtualPreset !== undefined
+      ? { virtualPreset: resolvedModel.virtualPreset }
+      : {}),
+    ...(resolvedModel.virtualTaskClass !== undefined
+      ? { virtualTaskClass: resolvedModel.virtualTaskClass }
+      : {}),
+    ...(requestedContextTokens !== undefined ? { requestedContextTokens } : {}),
     temperature: parseTemperature(body.temperature, 1),
+    ...(topP !== undefined ? { topP } : {}),
     maxTokens: parsePositiveInt(body.max_tokens, "max_tokens"),
+    ...(stopSequences ? { stopSequences } : {}),
+    ...(thinking ? { thinking } : {}),
+    ...(effort ? { effort } : {}),
+    ...(metadataSessionId ? { metadataSessionId } : {}),
     ...(tools
       ? {
           tools,
@@ -551,7 +729,9 @@ export function formatAnthropicContent(response: CompletionResponse): JsonObject
 
 export function anthropicStopReason(response: CompletionResponse): string {
   if (response.finishReason === "length") return "max_tokens";
-  return response.finishReason === "tool_calls" ? "tool_use" : "end_turn";
+  if (response.finishReason === "tool_calls") return "tool_use";
+  if (response.stopSequence) return "stop_sequence";
+  return "end_turn";
 }
 
 /**

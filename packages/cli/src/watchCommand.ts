@@ -1295,8 +1295,12 @@ export function renderWatchFrame(
         h.swapUsedMb !== undefined && h.swapTotalMb !== undefined
           ? ` · Swap ${h.swapUsedMb}/${h.swapTotalMb} MB`
           : "";
+      const usedPctStr = Number.isFinite(h.usedMemoryPercent)
+        ? h.usedMemoryPercent.toFixed(1)
+        : "0.0";
+      const loadStr = Number.isFinite(h.loadAvg1m) ? h.loadAvg1m.toFixed(2) : "0.00";
       lines.push(
-        `  Host:   RAM ${h.freeMemoryMb}/${h.totalMemoryMb} MB free (${h.usedMemoryPercent}% used)${disk}${swap} · Load ${h.loadAvg1m}/${h.cpuCount} CPUs`,
+        `  Host:   RAM ${h.freeMemoryMb}/${h.totalMemoryMb} MB free (${usedPctStr}% used)${disk}${swap} · Load ${loadStr}/${h.cpuCount} CPUs`,
       );
     }
   }
@@ -1398,7 +1402,8 @@ export async function runWatchCommand(params: {
   const stdinStream = deps?.watchStdin ?? process.stdin;
   const stdinIsTty = Boolean((stdinStream as NodeJS.ReadableStream & { isTTY?: boolean }).isTTY);
   const interactiveTty = !asJson && !once && stdoutIsTty;
-  const color = resolveColorEnabled(undefined, env);
+  const explicitColor = flags["no-color"] === true ? false : undefined;
+  const color = resolveColorEnabled(explicitColor, env);
   const width = deps?.watchColumns ?? (process.stdout.columns || 104);
 
   const collectOnce = (signal?: AbortSignal) =>

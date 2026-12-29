@@ -60,6 +60,7 @@ export interface DaemonDeps {
   nodePath?: string;
   binPath?: string;
   launchPath?: string;
+  sleepMs?: (ms: number) => Promise<void>;
 }
 
 export interface LaunchAgentPlistOptions {
@@ -75,6 +76,7 @@ export interface LaunchAgentPlistOptions {
   launchPath?: string;
   authTokenFile?: string;
   adminTokenFile?: string;
+  notifyMacOs?: boolean;
 }
 
 export interface DaemonPlistConfig {
@@ -84,6 +86,7 @@ export interface DaemonPlistConfig {
   authTokenFile?: string;
   adminTokenFile?: string;
   logPath?: string;
+  notifyMacOs?: boolean;
 }
 
 export interface DaemonTokenFilesResult {
@@ -101,6 +104,7 @@ export interface DaemonLifecycleOptions {
   requireAuth?: boolean;
   probeIntervalSec?: number;
   autoSyncIntervalMs?: number;
+  notifyMacOs?: boolean;
   explicitPort?: boolean;
   explicitHost?: boolean;
 }
@@ -141,6 +145,7 @@ export interface DaemonInstallResult {
   port: number;
   probeIntervalSec: number;
   autoSyncIntervalMs: number;
+  notifyMacOs?: boolean;
   requireAuth: boolean;
   authTokenPath?: string;
   adminTokenPath?: string;
@@ -686,6 +691,9 @@ export function generateLaunchAgentPlist(options: LaunchAgentPlistOptions): stri
     `      <string>${escapeXml(headraceHome)}</string>`,
     "      <key>HEADRACE_AUTOSYNC_INTERVAL_MS</key>",
     `      <string>${autoSyncIntervalMs}</string>`,
+    ...(options.notifyMacOs === true
+      ? ["      <key>HEADRACE_NOTIFY_MACOS</key>", "      <string>1</string>"]
+      : []),
     "    </dict>",
     "    <key>WorkingDirectory</key>",
     `    <string>${escapeXml(headraceHome)}</string>`,
@@ -764,6 +772,7 @@ interface ParsedPlistMeta {
   authTokenFile?: string;
   adminTokenFile?: string;
   logPath?: string;
+  notifyMacOs?: boolean;
 }
 
 function readPlistMetaIfExists(plistPath: string): { exists: boolean; meta: ParsedPlistMeta } {
@@ -814,6 +823,9 @@ function readPlistMetaIfExists(plistPath: string): { exists: boolean; meta: Pars
     if (logMatch?.[1]) {
       meta.logPath = unescapeXml(logMatch[1]);
     }
+    if (/<key>HEADRACE_NOTIFY_MACOS<\/key>\s*<string>1<\/string>/i.test(xml)) {
+      meta.notifyMacOs = true;
+    }
     return { exists: true, meta };
   } catch {
     return { exists: false, meta: {} };
@@ -836,6 +848,7 @@ export function readDaemonPlistConfig(plistDir?: string): DaemonPlistConfig {
     ...(meta.authTokenFile !== undefined ? { authTokenFile: meta.authTokenFile } : {}),
     ...(meta.adminTokenFile !== undefined ? { adminTokenFile: meta.adminTokenFile } : {}),
     ...(meta.logPath !== undefined ? { logPath: meta.logPath } : {}),
+    ...(meta.notifyMacOs === true ? { notifyMacOs: true } : {}),
   };
 }
 
@@ -864,11 +877,60 @@ function parseLaunchctlPrint(stdout: string): {
   };
 }
 
+const BOOTSTRAP_MAX_ATTEMPTS = 3;
+const BOOTSTRAP_RETRY_BASE_DELAY_MS = 350;
+
+const defaultSleepMs = (ms: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, ms));
+
+function isTransientLaunchctlBootstrapError(err: unknown): boolean {
+  const parts: string[] = [];
+  if (err instanceof Error && typeof err.message === "string") {
+    parts.push(err.message);
+  } else if (typeof err === "string") {
+    parts.push(err);
+  }
+  if (err && typeof err === "object") {
+    const rec = err as { stderr?: unknown; stdout?: unknown };
+    if (typeof rec.stderr === "string") {
+      parts.push(rec.stderr);
+    } else if (Buffer.isBuffer(rec.stderr)) {
+      parts.push(rec.stderr.toString("utf8"));
+    }
+    if (typeof rec.stdout === "string") {
+      parts.push(rec.stdout);
+    } else if (Buffer.isBuffer(rec.stdout)) {
+      parts.push(rec.stdout.toString("utf8"));
+    }
+  }
+  return /Bootstrap failed:\s*5\b|Input\/output error/i.test(parts.join("\n"));
+}
+
+async function bootstrapLaunchAgentWithRetry(
+  execFile: DaemonExecFileFn,
+  domain: string,
+  plistPath: string,
+  sleepMs: (ms: number) => Promise<void>,
+): Promise<void> {
+  for (let attempt = 1; attempt <= BOOTSTRAP_MAX_ATTEMPTS; attempt += 1) {
+    try {
+      await execFile("launchctl", ["bootstrap", domain, plistPath], { timeout: 8_000 });
+      return;
+    } catch (err) {
+      if (attempt >= BOOTSTRAP_MAX_ATTEMPTS || !isTransientLaunchctlBootstrapError(err)) {
+        throw err;
+      }
+      await sleepMs(BOOTSTRAP_RETRY_BASE_DELAY_MS * attempt);
+    }
+  }
+}
+
 export async function installDaemon(
   options: DaemonLifecycleOptions = {},
   deps: DaemonDeps = {},
 ): Promise<DaemonInstallResult> {
   const execFile = deps.execFile ?? defaultExecFile;
+  const sleepMs = deps.sleepMs ?? defaultSleepMs;
   const platform = deps.platform ?? os.platform();
   const headraceHome = path.resolve(resolveHeadraceHome(options.headraceHome));
   const plistPath = resolvePlistPath(options.plistDir);
@@ -878,6 +940,7 @@ export async function installDaemon(
   const host = resolveSafeHost(options.host);
   const probeIntervalSec = options.probeIntervalSec ?? DEFAULT_DAEMON_PROBE_INTERVAL_SEC;
   const autoSyncIntervalMs = options.autoSyncIntervalMs ?? DEFAULT_DAEMON_AUTOSYNC_INTERVAL_MS;
+  const notifyMacOs = options.notifyMacOs === true;
   const requireAuth = options.requireAuth === true;
 
   if (!isLoopbackDaemonHost(host) && !requireAuth) {
@@ -907,6 +970,7 @@ export async function installDaemon(
     launchPath: deps.launchPath,
     authTokenFile: tokens?.authTokenPath,
     adminTokenFile: tokens?.adminTokenPath,
+    notifyMacOs,
   });
 
   writeFileAtomic(plistPath, xml, 0o644);
@@ -930,7 +994,7 @@ export async function installDaemon(
 
     // Ignore bootout errors if the LaunchAgent is not currently loaded.
     await execFile("launchctl", ["bootout", serviceTarget], { timeout: 8_000 }).catch(() => {});
-    await execFile("launchctl", ["bootstrap", domain, plistPath], { timeout: 8_000 });
+    await bootstrapLaunchAgentWithRetry(execFile, domain, plistPath, sleepMs);
     loaded = true;
   } else {
     note = `LaunchAgent plist written, but launchctl load was skipped on non-macOS platform '${platform}'.`;
@@ -945,6 +1009,7 @@ export async function installDaemon(
     port,
     probeIntervalSec,
     autoSyncIntervalMs,
+    ...(notifyMacOs ? { notifyMacOs: true } : {}),
     requireAuth,
     ...(tokens
       ? {
@@ -1110,6 +1175,7 @@ export async function restartDaemon(
   deps: DaemonDeps = {},
 ): Promise<DaemonActionResult> {
   const execFile = deps.execFile ?? defaultExecFile;
+  const sleepMs = deps.sleepMs ?? defaultSleepMs;
   const platform = deps.platform ?? os.platform();
   const plistPath = resolvePlistPath(options.plistDir);
   const { exists } = readPlistMetaIfExists(plistPath);
@@ -1145,7 +1211,7 @@ export async function restartDaemon(
     await execFile("launchctl", ["kickstart", "-k", serviceTarget], { timeout: 8_000 });
   } catch {
     await execFile("launchctl", ["bootout", serviceTarget], { timeout: 8_000 }).catch(() => {});
-    await execFile("launchctl", ["bootstrap", domain, plistPath], { timeout: 8_000 });
+    await bootstrapLaunchAgentWithRetry(execFile, domain, plistPath, sleepMs);
   }
 
   return {

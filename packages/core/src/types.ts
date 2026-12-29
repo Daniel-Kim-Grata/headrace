@@ -76,6 +76,7 @@ export type TrustTier = "public" | "private" | "regulated";
 
 export type AdapterKind =
   | "openai_compat"
+  | "anthropic_compat"
   | "codex_cli"
   | "claude_cli"
   | "gemini_cli"

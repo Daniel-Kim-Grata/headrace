@@ -788,7 +788,7 @@ export function buildClientConnectSnippets(options: {
         "claude",
       ].join("\n"),
       notes:
-        "Sends Claude Code requests through Headrace's Anthropic Messages endpoint so quota bursts and spillover routing apply automatically.",
+        "Point Claude Code at Headrace via ANTHROPIC_BASE_URL for full /v1/messages + /v1/messages/count_tokens parity (thinking, effort, dated model aliases) and automatic multi-subscription failover (Claude Max #1 -> Claude Max #2 -> Antigravity 3p or native anthropic_compat).",
     },
     {
       target: "codex",
@@ -818,22 +818,22 @@ export function buildClientConnectSnippets(options: {
     },
     {
       target: "mcp",
-      title: "MCP Config (22 Tools)",
+      title: "MCP Config (24 Tools)",
       gatewayUrl: `${base}/mcp`,
       requireAuth,
       snippet: mcpConfigJson,
       notes: requireAuth
-        ? `Exposes all 22 Headrace MCP tools (pool status, live local telemetry, usage & quota runway forecast, host infra health, multi-model swarm orchestration, routing simulation, Auto-Composer, Hive blackboard/memory/leases/signals, savings audit, and host headroom). Export HEADRACE_GATEWAY_TOKEN from ${tokenPath} before launching your MCP client: export HEADRACE_GATEWAY_TOKEN="${shellTokenExpr}"`
-        : "Exposes all 22 Headrace MCP tools (pool status, live local telemetry, usage & quota runway forecast, host infra health, multi-model swarm orchestration, routing simulation, Auto-Composer, Hive blackboard/memory/leases/signals, savings audit, and host headroom).",
+        ? `Exposes all 24 Headrace MCP tools (pool status, live local telemetry, usage & quota runway forecast, cross-model A/B arena, quota alerts, host infra health, multi-model swarm orchestration, routing simulation, Auto-Composer, Hive blackboard/memory/leases/signals, savings audit, and host headroom). Export HEADRACE_GATEWAY_TOKEN from ${tokenPath} before launching your MCP client: export HEADRACE_GATEWAY_TOKEN="${shellTokenExpr}"`
+        : "Exposes all 24 Headrace MCP tools (pool status, live local telemetry, usage & quota runway forecast, cross-model A/B arena, quota alerts, host infra health, multi-model swarm orchestration, routing simulation, Auto-Composer, Hive blackboard/memory/leases/signals, savings audit, and host headroom).",
     },
     {
       target: "mcp-stdio",
-      title: "MCP Stdio Config (22 Tools, Zero-Token)",
+      title: "MCP Stdio Config (24 Tools, Zero-Token)",
       gatewayUrl: "stdio://headrace",
       requireAuth: false,
       snippet: mcpStdioConfigJson,
       notes:
-        'Zero-token local stdio MCP transport exposing all 22 Headrace MCP tools with no running HTTP gateway or auth token required. Add \'--allow-live-swarms\' to args (e.g. ["mcp", "--allow-live-swarms"]) only when you explicitly want MCP clients to launch live swarm executions.',
+        "Zero-token local stdio MCP transport exposing all 24 Headrace MCP tools with no running HTTP gateway or auth token required. Add '--allow-live-swarms' to args (e.g. [\"mcp\", \"--allow-live-swarms\"]) only when you explicitly want MCP clients to launch live swarm or arena executions (or '--allow-admin' to also authorize alert acknowledgements/evaluations).",
     },
   ];
 

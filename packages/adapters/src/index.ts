@@ -1,6 +1,7 @@
 export * from "./types.js";
 export * from "./parsers.js";
 export * from "./cliShared.js";
+export * from "./anthropicCompat.js";
 export * from "./openaiCompat.js";
 export * from "./ollamaAdapter.js";
 export * from "./codexCli.js";

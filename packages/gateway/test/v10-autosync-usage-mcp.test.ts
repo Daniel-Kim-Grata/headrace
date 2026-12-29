@@ -281,7 +281,7 @@ afterEach(() => {
   }
 });
 
-describe("v1.0.0 Background Auto-Sync, Usage Runway Forecast & 22-Tool MCP", () => {
+describe("v1.0.0 Background Auto-Sync, Usage Runway Forecast & 24-Tool MCP", () => {
   it("coalesces concurrent autoSyncNow() calls (single-flight) and updates pool, counts, and status endpoints", async () => {
     const home = makeTempHome("headrace-v10-singleflight-");
     const store = new HeadraceStore(home);
@@ -719,7 +719,7 @@ describe("v1.0.0 Background Auto-Sync, Usage Runway Forecast & 22-Tool MCP", () 
     }
   });
 
-  it("exposes 22 MCP tools including headrace_usage and works both via HTTP /mcp and directly via handleMcpJsonRpcRequest without gateway", async () => {
+  it("exposes 24 MCP tools including headrace_usage and works both via HTTP /mcp and directly via handleMcpJsonRpcRequest without gateway", async () => {
     const home = makeTempHome("headrace-v10-mcp-");
     const store = new HeadraceStore(home);
     store.initDirs();
@@ -767,9 +767,9 @@ describe("v1.0.0 Background Auto-Sync, Usage Runway Forecast & 22-Tool MCP", () 
       };
 
     try {
-      // 1. tools/list returns 22 tools including headrace_usage
+      // 1. tools/list returns 24 tools including headrace_usage
       const listed = await callHttpMcp(1, "tools/list");
-      expect(listed.result?.tools).toHaveLength(22);
+      expect(listed.result?.tools).toHaveLength(24);
       const usageTool = listed.result?.tools?.find((t) => t.name === "headrace_usage");
       expect(usageTool).toBeDefined();
       const props = (usageTool?.inputSchema.properties ?? {}) as Record<string, unknown>;

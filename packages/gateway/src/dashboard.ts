@@ -1,4 +1,16 @@
 import { HEADRACE_VERSION } from "@headrace/core";
+import {
+  renderAlertsBannerHtml,
+  renderAlertsCardHtml,
+  renderAlertsScriptJs,
+  renderAlertsStylesCss,
+} from "./dashboardAlerts.js";
+import {
+  renderArenaCardHtml,
+  renderArenaQuickPanelHtml,
+  renderArenaQuickTabHtml,
+  renderArenaScriptJs,
+} from "./dashboardArena.js";
 
 /**
  * Self-contained dark-mode Control Plane, Reservoir & Hive Memory Dashboard HTML.
@@ -140,6 +152,7 @@ export function renderDashboardHtml(): string {
       font-family: inherit;
     }
     input[type="text"], input[type="password"], input:not([type]) { flex: 1; min-width: 170px; }
+    #hive-query { min-width: 220px; }
     input[type="number"] { width: 96px; }
     input[type="checkbox"] { width: auto; min-width: 0; margin: 0; accent-color: var(--accent); }
     label.check {
@@ -507,12 +520,17 @@ export function renderDashboardHtml(): string {
         min-width: 0;
         width: 100%;
       }
+      #hive-query {
+        width: 100%;
+        min-width: 0;
+      }
       .table-scroll {
         overflow-x: auto;
         -webkit-overflow-scrolling: touch;
       }
       .data-table { min-width: 520px; }
     }
+    ${renderAlertsStylesCss()}
   </style>
 </head>
 <body>
@@ -522,7 +540,7 @@ export function renderDashboardHtml(): string {
       <span>Model &amp; Subscription Orchestration Control Plane · Multi-Model Swarms &amp; Hive Memory</span>
     </div>
     <div class="header-right">
-      <div class="pill" id="endpoint-pill">v${HEADRACE_VERSION} · OpenAI + Anthropic SSE · 22-Tool MCP · Swarms SSE · Telemetry</div>
+      <div class="pill" id="endpoint-pill">v${HEADRACE_VERSION} · OpenAI + Anthropic SSE · 24-Tool MCP · Arena · Alerts · Swarms SSE · Telemetry</div>
       <button class="secondary small" id="lock-gateway-btn" style="display:none;">Lock Session</button>
     </div>
   </header>
@@ -540,6 +558,8 @@ export function renderDashboardHtml(): string {
       <button class="chip-btn" id="jump-swarm-btn" title="Jump to Swarm Mission Control (3)">3 Swarms</button>
       <button class="chip-btn" id="jump-pool-btn" title="Jump to Reservoir Pool (4)">4 Pool</button>
       <button class="chip-btn" id="jump-hive-btn" title="Jump to Hive Memory (5)">5 Hive</button>
+      <button class="chip-btn" id="jump-arena-btn" title="Jump to Cross-Model Arena (6)">6 Arena</button>
+      <button class="chip-btn" id="jump-alerts-btn" title="Jump to Quota Alerts (7)">7 Alerts</button>
       <button class="secondary small" id="shortcuts-help-btn" title="Toggle Keyboard Shortcuts (?)">?</button>
     </div>
     <div class="toolbar-hint" id="toolbar-hint" style="display:none;"></div>
@@ -550,7 +570,7 @@ export function renderDashboardHtml(): string {
       <span><span class="kbd">K</span> / <span class="kbd">Cmd+K</span> Quick Action</span>
       <span><span class="kbd">R</span> Refresh All</span>
       <span><span class="kbd">S</span> Sync Local Now</span>
-      <span><span class="kbd">1</span>–<span class="kbd">5</span> Jump Sections</span>
+      <span><span class="kbd">1</span>–<span class="kbd">7</span> Jump Sections</span>
       <span><span class="kbd">?</span> Shortcuts</span>
       <span><span class="kbd">Esc</span> Close Drawer</span>
     </div>
@@ -561,6 +581,7 @@ export function renderDashboardHtml(): string {
           <button class="small qa-tab-active" id="qa-tab-ask">Ask</button>
           <button class="secondary small" id="qa-tab-route">Route</button>
           <button class="secondary small" id="qa-tab-swarm">Swarm</button>
+          ${renderArenaQuickTabHtml()}
         </div>
         <button class="secondary small" id="qa-close-btn">Close (Esc)</button>
       </div>
@@ -624,6 +645,7 @@ export function renderDashboardHtml(): string {
         </div>
         <div class="out" id="qa-swarm-output" style="display:none; max-height:160px; overflow-y:auto;"></div>
       </div>
+      ${renderArenaQuickPanelHtml()}
     </section>
     <div class="banner" id="auth-banner">
       <div id="auth-banner-msg"></div>
@@ -632,6 +654,7 @@ export function renderDashboardHtml(): string {
         <button class="small" id="auth-unlock-btn">Unlock Dashboard</button>
       </div>
     </div>
+    ${renderAlertsBannerHtml()}
 
     <section class="card" id="infra-card">
       <div class="dag-head" style="margin-bottom:10px;">
@@ -639,6 +662,7 @@ export function renderDashboardHtml(): string {
         <button class="secondary small" id="refresh-infra-btn">Refresh Infra</button>
       </div>
       <div class="infra-strip" id="infra-health-strip"></div>
+      <div class="acc-sub" id="infra-locked-note" style="display:none;">Locked — unlock with Bearer token above to load live data.</div>
     </section>
 
     <section class="card" id="telemetry-card">
@@ -651,6 +675,7 @@ export function renderDashboardHtml(): string {
       </div>
       <div class="out" id="telemetry-action-out" style="display:none; margin-bottom:12px;"></div>
       <div class="cockpit-grid" id="telemetry-grid"></div>
+      <div class="acc-sub" id="telemetry-locked-note" style="display:none;">Locked — unlock with Bearer token above to load live data.</div>
       <div class="telemetry-strip" id="telemetry-advisories" style="display:none;"></div>
     </section>
 
@@ -666,6 +691,7 @@ export function renderDashboardHtml(): string {
         </div>
       </div>
       <div class="kpis" id="usage-kpis"></div>
+      <div class="acc-sub" id="usage-locked-note" style="display:none;">Locked — unlock with Bearer token above to load live data.</div>
       <div style="height:14px"></div>
       <div style="margin-bottom:14px;">
         <div class="acc-sub" style="margin-bottom:8px; text-transform:uppercase;">Quota Runway &amp; Recommended Actions</div>
@@ -800,7 +826,7 @@ export function renderDashboardHtml(): string {
           <label class="check"><input type="checkbox" id="chat-stream" checked /> SSE Stream</label>
         </div>
         <div class="controls">
-          <input id="chat-prompt" value="Explain how reset-window spillover routing prevents wasted weekly quota." aria-label="Prompt" />
+          <input id="chat-prompt" value="Explain how reset-window spillover routing prevents wasted weekly quota." placeholder="Enter a prompt to test live routed completion and SSE streaming..." aria-label="Chat Playground Prompt" />
           <button id="chat-send-btn">Send Routed Prompt</button>
         </div>
         <div class="hive-summary" id="chat-provenance"></div>
@@ -817,8 +843,8 @@ export function renderDashboardHtml(): string {
             <option value="claude-code">Claude Code CLI</option>
             <option value="codex">Codex CLI</option>
             <option value="cursor">Cursor / OpenAI IDE</option>
-            <option value="mcp">MCP Config (22 Tools)</option>
-            <option value="mcp-stdio">MCP Stdio (Zero-Token, 22 Tools)</option>
+            <option value="mcp">MCP Config (24 Tools)</option>
+            <option value="mcp-stdio">MCP Stdio (Zero-Token, 24 Tools)</option>
           </select>
           <button class="secondary" id="connect-copy-btn">Copy Snippet</button>
         </div>
@@ -830,7 +856,7 @@ export function renderDashboardHtml(): string {
       <section class="card">
         <h2>Routing Simulator (Explainable Score Breakdown)</h2>
         <div class="controls">
-          <select id="route-class">
+          <select id="route-class" aria-label="Routing Simulator Task Class">
             <option value="backend_implementation">backend_implementation</option>
             <option value="architecture_planning">architecture_planning</option>
             <option value="frontend_ui_design">frontend_ui_design</option>
@@ -842,13 +868,13 @@ export function renderDashboardHtml(): string {
             <option value="quant_math_modeling">quant_math_modeling</option>
             <option value="fast_indexing_grep">fast_indexing_grep</option>
           </select>
-          <select id="route-preset">
+          <select id="route-preset" aria-label="Routing Simulator Preset">
             <option value="balanced">balanced</option>
             <option value="drain_first">drain_first</option>
             <option value="quality_first">quality_first</option>
             <option value="conserve_cost">conserve_cost</option>
           </select>
-          <select id="route-weight">
+          <select id="route-weight" aria-label="Routing Simulator Weight">
             <option value="light">light</option>
             <option value="medium" selected>medium</option>
             <option value="heavy">heavy</option>
@@ -861,8 +887,8 @@ export function renderDashboardHtml(): string {
       <section class="card">
         <h2>Auto-Composer (Multi-Model DAG + Persisted Runs)</h2>
         <div class="controls">
-          <input id="compose-goal" value="Ship Stripe webhook idempotency with MicroVM CI and human-grade QA" />
-          <select id="compose-pack">
+          <input id="compose-goal" value="Ship Stripe webhook idempotency with MicroVM CI and human-grade QA" placeholder="Describe a multi-stage goal to decompose into a DAG..." aria-label="Auto-Composer Goal" />
+          <select id="compose-pack" aria-label="Auto-Composer Workflow Pack">
             <option value="">auto-detect pack</option>
             <option value="backend-cicd">backend-cicd</option>
             <option value="web-human-qa">web-human-qa</option>
@@ -931,6 +957,10 @@ export function renderDashboardHtml(): string {
       <div id="hive-output"></div>
       <div class="out" id="hive-action-out" style="display:none; margin-top:12px;"></div>
     </section>
+
+    ${renderArenaCardHtml()}
+
+    ${renderAlertsCardHtml()}
   </main>
 
   <script>
@@ -1242,19 +1272,23 @@ export function renderDashboardHtml(): string {
       }
 
       function setQuickActionTab(tab) {
-        activeQuickTab = tab === "route" || tab === "swarm" ? tab : "ask";
+        activeQuickTab = tab === "route" || tab === "swarm" || tab === "arena" ? tab : "ask";
         const askPanel = document.getElementById("qa-panel-ask");
         const routePanel = document.getElementById("qa-panel-route");
         const swarmPanel = document.getElementById("qa-panel-swarm");
+        const arenaPanel = document.getElementById("qa-panel-arena");
         if (askPanel) askPanel.style.display = activeQuickTab === "ask" ? "" : "none";
         if (routePanel) routePanel.style.display = activeQuickTab === "route" ? "" : "none";
         if (swarmPanel) swarmPanel.style.display = activeQuickTab === "swarm" ? "" : "none";
+        if (arenaPanel) arenaPanel.style.display = activeQuickTab === "arena" ? "" : "none";
         const askTab = document.getElementById("qa-tab-ask");
         const routeTab = document.getElementById("qa-tab-route");
         const swarmTab = document.getElementById("qa-tab-swarm");
+        const arenaTab = document.getElementById("qa-tab-arena");
         if (askTab) askTab.className = activeQuickTab === "ask" ? "small qa-tab-active" : "secondary small";
         if (routeTab) routeTab.className = activeQuickTab === "route" ? "small qa-tab-active" : "secondary small";
         if (swarmTab) swarmTab.className = activeQuickTab === "swarm" ? "small qa-tab-active" : "secondary small";
+        if (arenaTab) arenaTab.className = activeQuickTab === "arena" ? "small qa-tab-active" : "secondary small";
       }
 
       function setQuickDrawerOpen(nextOpen) {
@@ -1267,6 +1301,8 @@ export function renderDashboardHtml(): string {
             safeFocus(document.getElementById("qa-ask-prompt"));
           } else if (activeQuickTab === "swarm") {
             safeFocus(document.getElementById("qa-swarm-goal"));
+          } else if (activeQuickTab === "arena") {
+            safeFocus(document.getElementById("qa-arena-prompt"));
           }
         }
       }
@@ -1504,6 +1540,10 @@ export function renderDashboardHtml(): string {
           "chat-prompt",
           "qa-ask-prompt",
           "qa-swarm-goal",
+          "qa-arena-prompt",
+          "arena-prompt",
+          "arena-models",
+          "arena-accounts",
           "compose-goal",
           "swarm-goal",
           "add-acc-id",
@@ -1516,6 +1556,37 @@ export function renderDashboardHtml(): string {
         ]) {
           const draftEl = document.getElementById(draftId);
           if (draftEl) draftEl.value = "";
+        }
+        const qaArenaOut = document.getElementById("qa-arena-output");
+        if (qaArenaOut) {
+          qaArenaOut.textContent = "";
+          qaArenaOut.style.display = "none";
+        }
+        if (typeof disconnectAlertsStream === "function") {
+          disconnectAlertsStream();
+        }
+        const alertsBanner = document.getElementById("alerts-banner");
+        if (alertsBanner) alertsBanner.style.display = "none";
+        const alertsList = document.getElementById("alerts-list");
+        if (alertsList) alertsList.replaceChildren();
+        const alertsSummary = document.getElementById("alerts-summary-strip");
+        if (alertsSummary) alertsSummary.replaceChildren();
+        const alertsActOut = document.getElementById("alerts-action-out");
+        if (alertsActOut) {
+          alertsActOut.textContent = "";
+          alertsActOut.style.display = "none";
+        }
+        const alertsCount = document.getElementById("alerts-count-badge");
+        if (alertsCount) {
+          alertsCount.className = "badge family";
+          alertsCount.textContent = "locked";
+        }
+        if (typeof globalThis !== "undefined" && globalThis.__headraceArenaUi) {
+          globalThis.__headraceArenaUi.clearArenaView();
+        }
+        for (const lockedId of ["infra-locked-note", "telemetry-locked-note", "usage-locked-note"]) {
+          const lockedEl = document.getElementById(lockedId);
+          if (lockedEl) lockedEl.style.display = "block";
         }
         setQuickDrawerOpen(false);
         setShortcutsHelpOpen(false);
@@ -1796,6 +1867,10 @@ export function renderDashboardHtml(): string {
         if (exportLink) exportLink.style.display = "";
         document.getElementById("lock-gateway-btn").style.display = gatewayAuthToken ? "" : "none";
         hideAuthBanner();
+        for (const lockedId of ["infra-locked-note", "telemetry-locked-note", "usage-locked-note"]) {
+          const lockedEl = document.getElementById(lockedId);
+          if (lockedEl) lockedEl.style.display = "none";
+        }
         renderConnectSnippet();
 
         const data = poolRes.data;
@@ -4310,6 +4385,10 @@ export function renderDashboardHtml(): string {
           loadInfraHealth(true),
           loadLocalTelemetry(true),
           loadUsageRadar(true),
+          typeof loadAlerts === "function" ? loadAlerts() : Promise.resolve(),
+          typeof globalThis !== "undefined" && globalThis.__headraceArenaUi
+            ? globalThis.__headraceArenaUi.loadRecentArenas()
+            : Promise.resolve(),
         ]);
       }
 
@@ -4365,6 +4444,9 @@ export function renderDashboardHtml(): string {
         } else if (key === "5") {
           if (typeof ev.preventDefault === "function") ev.preventDefault();
           jumpToSection("hive-card");
+        } else if (key === "7") {
+          if (typeof ev.preventDefault === "function") ev.preventDefault();
+          jumpToSection("alerts-card");
         }
       }
 
@@ -4386,10 +4468,17 @@ export function renderDashboardHtml(): string {
             loadLocalTelemetry(false),
             loadUsageRadar(false),
             loadRecentSwarms(),
+            typeof loadAlerts === "function" ? loadAlerts() : Promise.resolve(),
+            typeof globalThis !== "undefined" && globalThis.__headraceArenaUi
+              ? globalThis.__headraceArenaUi.loadRecentArenas()
+              : Promise.resolve(),
             runRoute(),
             runCompose(),
             runHiveQuery(),
           ]);
+          if (typeof connectAlertsStream === "function") {
+            void connectAlertsStream();
+          }
         } else if (gatewayAuthToken === supplied) {
           gatewayAuthToken = "";
           if (authRequiredMode) {
@@ -4483,10 +4572,22 @@ export function renderDashboardHtml(): string {
       document.getElementById("jump-swarm-btn").addEventListener("click", () => { jumpToSection("swarm-card"); });
       document.getElementById("jump-pool-btn").addEventListener("click", () => { jumpToSection("pool-card"); });
       document.getElementById("jump-hive-btn").addEventListener("click", () => { jumpToSection("hive-card"); });
+      const jumpArenaBtn = document.getElementById("jump-arena-btn");
+      if (jumpArenaBtn && typeof jumpArenaBtn.addEventListener === "function") {
+        jumpArenaBtn.addEventListener("click", () => { jumpToSection("arena-card"); });
+      }
+      const jumpAlertsBtn = document.getElementById("jump-alerts-btn");
+      if (jumpAlertsBtn && typeof jumpAlertsBtn.addEventListener === "function") {
+        jumpAlertsBtn.addEventListener("click", () => { jumpToSection("alerts-card"); });
+      }
       document.getElementById("qa-close-btn").addEventListener("click", () => { setQuickDrawerOpen(false); });
       document.getElementById("qa-tab-ask").addEventListener("click", () => { setQuickActionTab("ask"); });
       document.getElementById("qa-tab-route").addEventListener("click", () => { setQuickActionTab("route"); });
       document.getElementById("qa-tab-swarm").addEventListener("click", () => { setQuickActionTab("swarm"); });
+      const qaTabArenaBtn = document.getElementById("qa-tab-arena");
+      if (qaTabArenaBtn && typeof qaTabArenaBtn.addEventListener === "function") {
+        qaTabArenaBtn.addEventListener("click", () => { setQuickActionTab("arena"); });
+      }
       document.getElementById("qa-ask-send-btn").addEventListener("click", () => { void runQuickActionAsk(); });
       document.getElementById("qa-ask-prompt").addEventListener("keydown", (ev) => {
         if (ev.key === "Enter") {
@@ -4574,16 +4675,26 @@ export function renderDashboardHtml(): string {
       document.getElementById("hive-consolidate-btn").addEventListener("click", () => { void runHiveConsolidate(); });
       document.getElementById("hive-handoff-btn").addEventListener("click", () => { void runHiveHandoff(); });
 
+      ${renderAlertsScriptJs()}
+      ${renderArenaScriptJs()}
+
       renderConnectSnippet();
       loadPool()
         .then((ok) => {
           if (ok) {
+            if (typeof connectAlertsStream === "function") {
+              void connectAlertsStream();
+            }
             return Promise.all([
               loadGatewayHealth(),
               loadInfraHealth(false),
               loadLocalTelemetry(false),
               loadUsageRadar(false),
               loadRecentSwarms(),
+              typeof loadAlerts === "function" ? loadAlerts() : Promise.resolve(),
+              typeof globalThis !== "undefined" && globalThis.__headraceArenaUi
+                ? globalThis.__headraceArenaUi.loadRecentArenas()
+                : Promise.resolve(),
               runRoute(),
               runCompose(),
               runHiveQuery(),

@@ -101,6 +101,8 @@ import {
   startPersistedDagRun,
   verifyEvidencePack,
 } from "@headrace/sandboxes";
+import { runAlertsCommand } from "./alertsCommand.js";
+import { runArenaCommand } from "./arenaCommand.js";
 import { DEFAULT_DAEMON_AUTOSYNC_INTERVAL_MS, readGatewayTokenFile } from "./daemon.js";
 import { runMcpCommand } from "./mcpStdio.js";
 import {
@@ -166,6 +168,8 @@ export {
   shouldAttachAdminHeader,
 } from "./mcpStdio.js";
 export { type CliRuntimeDeps, findExecutableOnPath, runOpenCommand } from "./v09Commands.js";
+export { runAlertsCommand } from "./alertsCommand.js";
+export { type RunArenaCommandParams, runArenaCommand } from "./arenaCommand.js";
 export {
   WATCH_CORE_TASK_CLASSES,
   type CollectWatchSnapshotOptions,
@@ -222,6 +226,15 @@ const BOOLEAN_FLAGS = new Set([
   "allow-live-swarms",
   "allow-admin",
   "print-only",
+  "judge",
+  "no-judge",
+  "full",
+  "ack-all",
+  "evaluate",
+  "all",
+  "resolved",
+  "notify-macos",
+  "no-color",
 ]);
 
 async function readBoundedResponseText(res: Response, maxBytes: number): Promise<string> {
@@ -384,6 +397,15 @@ const VALUE_FLAGS = new Set([
   "lines",
   "interval",
   "autosync-interval",
+  "accounts",
+  "count",
+  "judge-model",
+  "timeout-sec",
+  "ack",
+  "severity",
+  "warn",
+  "critical",
+  "surplus-hours",
 ]);
 
 const VALID_TASK_CLASSES = new Set<TaskClass>([
@@ -420,6 +442,7 @@ const VALID_PROVIDERS = new Set<ProviderKind>([
 ]);
 const VALID_ADAPTERS = new Set<AdapterKind>([
   "openai_compat",
+  "anthropic_compat",
   "codex_cli",
   "claude_cli",
   "gemini_cli",
@@ -610,11 +633,24 @@ Usage:
       Display connected reservoirs, reset countdowns, and spillover drain urgency.
 
   headrace pool add --id <id> --provider <openai|anthropic|google|antigravity|openrouter|local>
-                    --adapter <codex_cli|claude_cli|gemini_cli|agy_cli|ollama|openai_compat>
+                    --adapter <codex_cli|claude_cli|gemini_cli|agy_cli|ollama|openai_compat|anthropic_compat>
                     --models <m1,m2> [--plan <name>] [--billing <subscription|prepaid_credits|api_payg|local_free>]
                     [--base-url <url>] [--api-key-env <ENV> | --api-key-secret <vaultName>]
                     [--zero-retention] [--home <dir>] [--json]
-      Register a subscription CLI vault, Ollama local daemon, or API account into pool.json.
+      Register a subscription CLI vault, Ollama local daemon, or OpenAI/Anthropic API account into pool.json.
+
+  headrace arena "<prompt>" [--models m1,m2] [--accounts a1,a2] [--count 2..4] [--class <c>] [--preset <p>]
+                            [--weight light|medium|heavy] [--judge|--no-judge] [--judge-model <m>]
+                            [--timeout-sec <n>] [--trust <t>] [--zero-retention] [--dry-run] [--full]
+                            [--gateway <url>] [--auth-token-file <path>] [--admin-token-file <path>] [--home <dir>] [--json]
+  headrace arena list [--limit <n>] [--gateway <url>] [--home <dir>] [--json]
+  headrace arena show <id> [--full] [--gateway <url>] [--home <dir>] [--json]
+      Run a Cross-Model Live A/B Arena comparing 2-4 models concurrently on TTFT, latency, tok/s, USD equivalent, and quota impact with optional blind 3rd-family rubric judging.
+
+  headrace alerts [--all|--resolved] [--severity info|warning|critical] [--ack <id>|--ack-all] [--evaluate]
+                  [--warn <pct>] [--critical <pct>] [--surplus-hours <h>] [--limit <n>]
+                  [--gateway <url>] [--auth-token-file <path>] [--admin-token-file <path>] [--home <dir>] [--json]
+      Inspect, evaluate, and acknowledge proactive quota alerts (low quota warnings/criticals, exhaustions, reset recoveries, and expiring surplus windows).
 
   headrace discover [--apply] [--ollama-url <url>] [--home <dir>] [--json]
   headrace sync-local [--apply] [--dry-run] [--watch <sec>] [--ollama-url <url>] [--home <dir>] [--json]
@@ -623,14 +659,14 @@ Usage:
   headrace usage [--provider <p>] [--hours <n>] [--ollama-url <url>] [--home <dir>] [--json]
       Show live ASCII quota bars, quota runway forecasts & pace badges, reset countdowns, token & USD burn, spillover savings ledger, and active sessions radar.
 
-  headrace watch [--interval <sec>] [--once] [--gateway <url>] [--auth-token-file <path>]
+  headrace watch [--interval <sec>] [--once] [--no-color] [--gateway <url>] [--auth-token-file <path>]
                  [--preset <p>] [--hours <n>] [--home <dir>] [--json]
   headrace top   (alias for watch)
       Interactive 6-panel live terminal dashboard showing subscriptions, dual-pool quotas, runway advisories, best model matrix, host infra, and recent events.
 
   headrace mcp [--mode auto|gateway|direct] [--standalone] [--gateway <url>] [--auth-token-file <path>]
                [--allow-live-swarms] [--allow-admin] [--admin-token-file <path>] [--home <dir>]
-      Zero-secret-leak local stdio MCP bridge (NDJSON) with automatic loopback gateway auth, token rotation retry, and offline direct fallback.
+      Zero-secret-leak local stdio MCP bridge (NDJSON) exposing 24 tools with automatic loopback gateway auth, token rotation retry, and offline direct fallback.
 
   headrace open [--gateway <url>] [--print-only] [--home <dir>]
       Open the local Headrace Cockpit in your browser (or print the resolved URL and auth requirement with --print-only).
@@ -648,8 +684,8 @@ Usage:
 
   headrace daemon <install|uninstall|status|start|stop|restart|logs>
                   [--port 7842] [--host 127.0.0.1] [--require-auth] [--probe-interval 300]
-                  [--autosync-interval 300] [--lines 50] [--home <dir>] [--plist-dir <dir>] [--json]
-      Install and manage the macOS LaunchAgent (com.headrace.gateway) with 0600 file-based auth/admin tokens and background auto-sync.
+                  [--autosync-interval 300] [--notify-macos] [--lines 50] [--home <dir>] [--plist-dir <dir>] [--json]
+      Install and manage the macOS LaunchAgent (com.headrace.gateway) with 0600 file-based auth/admin tokens, background auto-sync, and optional macOS quota alert notifications.
 
   headrace pool remove <accountId> [--home <dir>] [--json]
   headrace pool <enable|disable|reset-health> <accountId> [--home <dir>] [--json]
@@ -747,7 +783,7 @@ Usage:
       Inspect, audit, trend-bucket, or export the Spillover-Rescue Savings Ledger.
 
   headrace serve [--port 7842] [--host 127.0.0.1] [--probe-interval 300] [--autosync-interval 300] [--require-auth | --auth-token-file <path> | --auth-token <token>] [--admin-token-file <path>] [--demo] [--home <dir>]
-      Start the local OpenAI + Anthropic SSE gateway, 22-tool MCP endpoint (/mcp), Swarm SSE & Telemetry APIs, Hive API (/v1/hive/*), & Unified Cockpit Dashboard.
+      Start the local OpenAI + Anthropic SSE gateway (/v1/messages & count_tokens), 24-tool MCP endpoint (/mcp), Arena & Alerts SSE APIs, Swarm SSE & Telemetry APIs, Hive API (/v1/hive/*), & Unified Cockpit Dashboard.
 `);
 }
 
@@ -955,6 +991,8 @@ export async function runCli(
         adapterRes.value === "gemini_cli" ||
         adapterRes.value === "agy_cli";
       const isOllama = adapterRes.value === "ollama";
+      const isHttpCompat =
+        adapterRes.value === "openai_compat" || adapterRes.value === "anthropic_compat";
       const rawBaseUrl =
         typeof flags["base-url"] === "string" ? flags["base-url"].trim() : undefined;
       let validatedBaseUrl: string | undefined;
@@ -970,6 +1008,15 @@ export async function runCli(
           io.stderr(err instanceof Error ? err.message : "Invalid '--base-url'.");
           return 1;
         }
+      } else if (adapterRes.value === "anthropic_compat") {
+        const effectiveBaseUrl = rawBaseUrl || "https://api.anthropic.com";
+        try {
+          const parsedUrl = validateUpstreamBaseUrl(effectiveBaseUrl);
+          validatedBaseUrl = `${parsedUrl.origin}${parsedUrl.pathname.replace(/\/+$/, "")}`;
+        } catch (err) {
+          io.stderr(err instanceof Error ? err.message : "Invalid '--base-url'.");
+          return 1;
+        }
       } else if (isOllama) {
         try {
           validatedBaseUrl = resolveOllamaBaseUrl(rawBaseUrl);
@@ -979,16 +1026,16 @@ export async function runCli(
         }
       } else if (rawBaseUrl) {
         io.stderr(
-          `Flag '--base-url' is only valid with '--adapter openai_compat' or '--adapter ollama' (not '${adapterRes.value}').`,
+          `Flag '--base-url' is only valid with '--adapter openai_compat', '--adapter anthropic_compat', or '--adapter ollama' (not '${adapterRes.value}').`,
         );
         return 1;
       }
 
       let rawApiKeyEnv: string | undefined;
       if (flags["api-key-env"] !== undefined) {
-        if (adapterRes.value !== "openai_compat") {
+        if (!isHttpCompat) {
           io.stderr(
-            `Flag '--api-key-env' is only valid with '--adapter openai_compat' (not '${adapterRes.value}').`,
+            `Flag '--api-key-env' is only valid with '--adapter openai_compat' or '--adapter anthropic_compat' (not '${adapterRes.value}').`,
           );
           return 1;
         }
@@ -1008,9 +1055,9 @@ export async function runCli(
 
       let apiKeySecretRef: string | undefined;
       if (flags["api-key-secret"] !== undefined) {
-        if (adapterRes.value !== "openai_compat") {
+        if (!isHttpCompat) {
           io.stderr(
-            `Flag '--api-key-secret' is only valid with '--adapter openai_compat' (not '${adapterRes.value}').`,
+            `Flag '--api-key-secret' is only valid with '--adapter openai_compat' or '--adapter anthropic_compat' (not '${adapterRes.value}').`,
           );
           return 1;
         }
@@ -4759,6 +4806,22 @@ export async function runCli(
     resolveCliWorkspace,
   };
 
+  if (cmd === "arena") {
+    return runArenaCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "alerts") {
+    return runAlertsCommand(flags, positionals.slice(1), store, io, deps, v09Helpers);
+  }
+
   if (cmd === "discover" || cmd === "sync-local") {
     return runDiscoverCommand({
       commandName: cmd,
@@ -5026,8 +5089,10 @@ export async function runCli(
       io.stdout(`Headrace gateway v${HEADRACE_VERSION} listening on ${gw.url}`);
       io.stdout(`  Dashboard:         ${gw.url}/`);
       io.stdout(`  OpenAI Gateway:    ${gw.url}/v1/chat/completions (SSE enabled)`);
-      io.stdout(`  Anthropic Gateway: ${gw.url}/v1/messages (SSE enabled)`);
-      io.stdout(`  MCP JSON-RPC:      ${gw.url}/mcp`);
+      io.stdout(`  Anthropic Gateway: ${gw.url}/v1/messages (SSE + count_tokens enabled)`);
+      io.stdout(`  Arena API:         ${gw.url}/api/arena`);
+      io.stdout(`  Alerts API & SSE:  ${gw.url}/api/alerts (/api/alerts/events)`);
+      io.stdout(`  MCP JSON-RPC:      ${gw.url}/mcp (24 tools)`);
       io.stdout(`  Hive Memory API:   ${gw.url}/v1/hive/blackboard`);
       io.stdout(`  Hive Events SSE:   ${gw.url}/v1/hive/events`);
       io.stdout(`  Pool Status API:   ${gw.url}/api/pool/status`);

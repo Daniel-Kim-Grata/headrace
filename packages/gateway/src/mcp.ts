@@ -73,6 +73,13 @@ import {
   executeSwarm,
   probeHostHeadroom,
 } from "@headrace/sandboxes";
+import {
+  type AlertService,
+  AlertsMcpParamError,
+  HEADRACE_ALERTS_MCP_TOOL,
+  handleAlertsMcpCall,
+} from "./alertService.js";
+import { type ArenaService, HEADRACE_ARENA_MCP_TOOL, handleArenaMcpCall } from "./arenaService.js";
 
 export interface SanitizedHostHeadroomReport {
   snapshot: Omit<HostHeadroomSnapshot, "diskPath">;
@@ -155,6 +162,9 @@ export interface McpContext {
   startSwarm?: (input: McpSwarmStartInput) => Promise<Record<string, unknown>>;
   getSwarmStatus?: (swarmId: string) => Record<string, unknown> | null;
   listSwarms?: (limit: number) => Record<string, unknown>;
+  arenaService?: ArenaService;
+  alertService?: AlertService;
+  assertPoolAdminAuthorized?: () => void;
   projectSafeAccount: (account: AccountRecord) => Record<string, unknown>;
 }
 
@@ -652,6 +662,8 @@ export const HEADRACE_MCP_TOOLS: McpToolDefinition[] = [
       additionalProperties: false,
     },
   },
+  HEADRACE_ARENA_MCP_TOOL,
+  HEADRACE_ALERTS_MCP_TOOL,
 ];
 
 function jsonRpcError(id: unknown, code: number, message: string): Record<string, unknown> {
@@ -1980,6 +1992,51 @@ export async function handleMcpJsonRpcRequest(
             };
           }
         }
+      } else if (toolName === "headrace_arena") {
+        try {
+          payload = await handleArenaMcpCall(args, {
+            arenaService: ctx.arenaService,
+            accounts: ctx.accounts,
+            store: ctx.store,
+            authBroker: ctx.authBroker,
+            quotaReservations: ctx.quotaReservations,
+            trajectoryTracker: ctx.trajectoryTracker,
+            customModels,
+            nowMs: ctx.nowMs,
+            assertAuthorizedLive: ctx.assertPoolAdminAuthorized,
+          });
+        } catch (arenaErr) {
+          if (
+            !ctx.arenaService &&
+            arenaErr instanceof Error &&
+            !("statusCode" in arenaErr) &&
+            arenaErr.message.includes("Live arena execution requires")
+          ) {
+            throw new McpParamError(arenaErr.message);
+          }
+          throw arenaErr;
+        }
+      } else if (toolName === "headrace_alerts") {
+        payload = await handleAlertsMcpCall(args, {
+          alertService: ctx.alertService,
+          store: ctx.store,
+          accounts: ctx.accounts,
+          getRunwayReport: async (atMs) => {
+            const evalMs = atMs ?? ctx.nowMs;
+            const rawSnapshot = ctx.getLocalTelemetry
+              ? await ctx.getLocalTelemetry({ refresh: false }).catch(() => undefined)
+              : undefined;
+            return computePoolRunwayReport({
+              accounts: ctx.accounts,
+              telemetry: rawSnapshot,
+              trajectories: ctx.trajectoryTracker?.forecastPool(ctx.accounts, evalMs),
+              nowMs: evalMs,
+            });
+          },
+          nowMs: ctx.nowMs,
+          homeDir: ctx.headraceHome ?? ctx.store.homeDir,
+          assertAdminAuthorized: ctx.assertPoolAdminAuthorized,
+        });
       } else {
         return {
           statusCode: 200,
@@ -1997,6 +2054,7 @@ export async function handleMcpJsonRpcRequest(
     } catch (err) {
       if (
         err instanceof McpParamError ||
+        err instanceof AlertsMcpParamError ||
         err instanceof HiveValidationError ||
         err instanceof HiveNotFoundError ||
         err instanceof HandoffSessionNotFoundError

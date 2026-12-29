@@ -635,6 +635,165 @@ describe("v1.0.0 computePoolRunwayReport", () => {
     expect(report.summary.surplusExpiringCount).toBe(1);
     expect(report.summary.onPaceCount).toBe(1);
   });
+
+  it("excludes accounts with 0 models and discovered local providers with 0 installed models from shiftTargets", () => {
+    const exhaustedClaude = makeAccount("claude-empty-check", {
+      label: "Claude Exhausted",
+      provider: "anthropic",
+      planGroup: "anthropic:sub-empty-check",
+      quota: {
+        capturedAt: iso(0),
+        source: "local_telemetry",
+        windows: [
+          {
+            kind: "weekly",
+            remainingFraction: 0,
+            windowDurationMs: 7 * DAY_MS,
+            resetsAt: iso(18 * HOUR_MS),
+          },
+        ],
+      },
+    });
+    const configuredEmpty = makeAccount("codex-zero-models", {
+      label: "Codex Empty",
+      provider: "openai",
+      adapterKind: "codex_cli",
+      models: [],
+      quota: {
+        capturedAt: iso(0),
+        source: "local_telemetry",
+        windows: [
+          {
+            kind: "weekly",
+            remainingFraction: 0.95,
+            windowDurationMs: 7 * DAY_MS,
+            resetsAt: iso(24 * HOUR_MS),
+          },
+        ],
+      },
+    });
+    const staleLocalAccount = makeAccount("ollama-stale", {
+      label: "Ollama Stale",
+      provider: "local",
+      billingKind: "local_free",
+      adapterKind: "ollama",
+      models: ["qwen2.5-coder:32b"],
+      quota: {
+        capturedAt: iso(0),
+        source: "local_telemetry",
+        windows: [],
+      },
+    });
+    const readyBackup = makeAccount("codex-ready", {
+      label: "Codex Ready",
+      provider: "openai",
+      adapterKind: "codex_cli",
+      models: ["gpt-5.3-codex"],
+      quota: {
+        capturedAt: iso(0),
+        source: "local_telemetry",
+        windows: [
+          {
+            kind: "weekly",
+            remainingFraction: 0.7,
+            windowDurationMs: 7 * DAY_MS,
+            resetsAt: iso(120 * HOUR_MS),
+          },
+        ],
+      },
+    });
+
+    const telemetryWithEmptyLocal: LocalTelemetrySnapshot = {
+      capturedAt: iso(0),
+      providers: [
+        // Matches staleLocalAccount, reporting 0 installed models right now
+        {
+          provider: "local",
+          adapterKind: "ollama",
+          accountId: "ollama-stale",
+          label: "Ollama Stale",
+          installed: true,
+          authenticated: true,
+          models: [],
+          windows: [],
+          activeSessions: [],
+          usage: [],
+          advisories: [],
+        },
+        // Discovered local provider not in pool with 0 installed models
+        {
+          provider: "local",
+          adapterKind: "ollama",
+          accountId: "ollama-local",
+          label: "Ollama (Local)",
+          installed: true,
+          authenticated: true,
+          models: [],
+          windows: [],
+          activeSessions: [],
+          usage: [],
+          advisories: [],
+        },
+      ],
+      activeSessions: [],
+      stalledSessions: [],
+      usageByModel: [],
+      totalEstimatedCostUsd: 0,
+      ollamaModels: [],
+      ollamaLoadedModels: [],
+      advisories: [],
+    };
+
+    const reportWithoutModels = computePoolRunwayReport({
+      accounts: [exhaustedClaude, configuredEmpty, staleLocalAccount, readyBackup],
+      telemetry: telemetryWithEmptyLocal,
+      nowMs: NOW,
+    });
+
+    const exhaustedEntry = reportWithoutModels.entries.find(
+      (e) => e.accountId === "claude-empty-check",
+    );
+    expect(exhaustedEntry?.shiftTargets).toEqual(["codex-ready"]);
+    expect(exhaustedEntry?.shiftTargets).not.toContain("ollama-local");
+    expect(exhaustedEntry?.shiftTargets).not.toContain("ollama-stale");
+    expect(exhaustedEntry?.shiftTargets).not.toContain("codex-zero-models");
+    expect(exhaustedEntry?.recommendedAction).not.toContain("Ollama (Local)");
+    expect(exhaustedEntry?.recommendedAction).toContain("Codex Ready");
+
+    const emptyLocalEntry = reportWithoutModels.entries.find((e) => e.accountId === "ollama-local");
+    expect(emptyLocalEntry).toBeDefined();
+    expect(emptyLocalEntry?.recommendedAction).toMatch(/no local models installed/i);
+
+    // Once ollama-local has an installed model, it becomes eligible as a shiftTarget again
+    const telemetryWithInstalledLocal: LocalTelemetrySnapshot = {
+      ...telemetryWithEmptyLocal,
+      providers: [
+        {
+          provider: "local",
+          adapterKind: "ollama",
+          accountId: "ollama-local",
+          label: "Ollama (Local)",
+          installed: true,
+          authenticated: true,
+          models: ["qwen2.5-coder:32b"],
+          windows: [],
+          activeSessions: [],
+          usage: [],
+          advisories: [],
+        },
+      ],
+    };
+
+    const reportWithModels = computePoolRunwayReport({
+      accounts: [exhaustedClaude, readyBackup],
+      telemetry: telemetryWithInstalledLocal,
+      nowMs: NOW,
+    });
+    const exhaustedWithOllama = reportWithModels.entries.find(
+      (e) => e.accountId === "claude-empty-check",
+    );
+    expect(exhaustedWithOllama?.shiftTargets).toEqual(["codex-ready", "ollama-local"]);
+  });
 });
 
 describe("v1.0.0 projectSafePoolRunwayReport and buildUsageReportPayload", () => {

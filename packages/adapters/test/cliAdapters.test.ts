@@ -538,4 +538,184 @@ describe("Isolated-vault Codex, Claude, and Gemini CLI adapters", () => {
       expect(geminiEmptyRespRes.error.message).toBe("Please set an Auth method");
     }
   });
+
+  it("supports host-authenticated Gemini CLI accounts (useHostHome / configDir) while preserving vault isolation and deny-all policy", async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-gemini-host-"));
+    const homeDir = path.join(tmpDir, "headrace-home");
+    const fakeHostHome = path.join(tmpDir, "fake-host-home");
+    const hostGeminiDir = path.join(fakeHostHome, ".gemini");
+    const customNestedGeminiDir = path.join(fakeHostHome, "profiles", "work", ".gemini");
+    const customFlatGeminiDir = path.join(fakeHostHome, ".gemini-alt");
+    fs.mkdirSync(hostGeminiDir, { recursive: true });
+    fs.mkdirSync(customNestedGeminiDir, { recursive: true });
+    fs.mkdirSync(customFlatGeminiDir, { recursive: true });
+
+    const prevHome = process.env.HOME;
+    const prevGeminiKey = process.env.GEMINI_API_KEY;
+    const prevGoogleKey = process.env.GOOGLE_API_KEY;
+    process.env.HOME = fakeHostHome;
+    process.env.GEMINI_API_KEY = "AIzaHostSecretMustBeScrubbed";
+    process.env.GOOGLE_API_KEY = "AIzaGoogleSecretMustBeScrubbed";
+
+    try {
+      const fakeGemini = path.join(tmpDir, "fake-gemini-env.mjs");
+      writeExecutable(
+        fakeGemini,
+        `
+        const args = process.argv.slice(2);
+        const policyIdx = args.indexOf("--admin-policy");
+        console.log(JSON.stringify({
+          response: JSON.stringify({
+            home: process.env.HOME ?? null,
+            geminiCliHome: process.env.GEMINI_CLI_HOME ?? null,
+            xdgConfigHome: process.env.XDG_CONFIG_HOME ?? null,
+            geminiApiKey: process.env.GEMINI_API_KEY ?? null,
+            googleApiKey: process.env.GOOGLE_API_KEY ?? null,
+            policyPath: policyIdx >= 0 ? args[policyIdx + 1] : null,
+          }),
+        }));
+        `,
+      );
+
+      const baseGemini = createDemoPool(NOW)[2];
+      if (!baseGemini) throw new Error("missing demo gemini account");
+      const adapter = new GeminiCliAdapter({
+        binary: fakeGemini,
+        headraceHome: homeDir,
+        systemPoliciesDir: path.join(tmpDir, "no-sys-policies"),
+      });
+
+      // 1. Host account (useHostHome: true, configDir: ~/.gemini) leaves GEMINI_CLI_HOME & XDG unset,
+      //    preserves host HOME, scrubs API keys, and writes deny-all policy inside Headrace vault (not ~/.gemini).
+      const hostAccount: AccountRecord = {
+        ...baseGemini,
+        id: "gemini-cli-host",
+        adapterKind: "gemini_cli",
+        useHostHome: true,
+        configDir: hostGeminiDir,
+        vaultDir: undefined,
+      };
+      const hostRes = await adapter.complete(hostAccount, {
+        model: "gemini-2.5-pro",
+        messages: [{ role: "user", content: "ping" }],
+      });
+      expect(hostRes.ok).toBe(true);
+      if (hostRes.ok) {
+        const meta = JSON.parse(hostRes.response.content) as {
+          home: string | null;
+          geminiCliHome: string | null;
+          xdgConfigHome: string | null;
+          geminiApiKey: string | null;
+          googleApiKey: string | null;
+          policyPath: string | null;
+        };
+        expect(meta.home).toBe(fakeHostHome);
+        expect(meta.geminiCliHome).toBeNull();
+        expect(meta.xdgConfigHome).toBeNull();
+        expect(meta.geminiApiKey).toBeNull();
+        expect(meta.googleApiKey).toBeNull();
+        expect(meta.policyPath).toContain(
+          path.join(
+            "vault",
+            "accounts",
+            "gemini-cli-host",
+            "gemini",
+            "headrace-deny-all-tools.toml",
+          ),
+        );
+        expect(fs.existsSync(path.join(hostGeminiDir, "headrace-deny-all-tools.toml"))).toBe(false);
+      }
+
+      // 2. Custom configDir ending in `.gemini` sets GEMINI_CLI_HOME to its parent so Gemini CLI joins `.gemini`.
+      const nestedProfileAcc: AccountRecord = {
+        ...baseGemini,
+        id: "gemini-work",
+        adapterKind: "gemini_cli",
+        useHostHome: false,
+        configDir: customNestedGeminiDir,
+        vaultDir: undefined,
+      };
+      const nestedRes = await adapter.complete(nestedProfileAcc, {
+        model: "gemini-2.5-pro",
+        messages: [{ role: "user", content: "ping" }],
+      });
+      expect(nestedRes.ok).toBe(true);
+      if (nestedRes.ok) {
+        const meta = JSON.parse(nestedRes.response.content) as {
+          geminiCliHome: string | null;
+          xdgConfigHome: string | null;
+        };
+        expect(meta.geminiCliHome).toBe(path.join(fakeHostHome, "profiles", "work"));
+        expect(meta.xdgConfigHome).toBeNull();
+      }
+
+      // 3. Custom configDir without `.gemini` suffix sets GEMINI_CLI_HOME directly to that dir.
+      const flatProfileAcc: AccountRecord = {
+        ...baseGemini,
+        id: "gemini-alt",
+        adapterKind: "gemini_cli",
+        useHostHome: false,
+        configDir: customFlatGeminiDir,
+        vaultDir: undefined,
+      };
+      const flatRes = await adapter.complete(flatProfileAcc, {
+        model: "gemini-2.5-pro",
+        messages: [{ role: "user", content: "ping" }],
+      });
+      expect(flatRes.ok).toBe(true);
+      if (flatRes.ok) {
+        const meta = JSON.parse(flatRes.response.content) as { geminiCliHome: string | null };
+        expect(meta.geminiCliHome).toBe(customFlatGeminiDir);
+      }
+
+      // 4. Traversal configDir fails closed with account_misconfigured.
+      const badConfigAcc: AccountRecord = {
+        ...hostAccount,
+        configDir: "../../etc",
+      };
+      const badRes = await adapter.complete(badConfigAcc, {
+        model: "gemini-2.5-pro",
+        messages: [{ role: "user", content: "ping" }],
+      });
+      expect(badRes.ok).toBe(false);
+      if (!badRes.ok) {
+        expect(badRes.error.httpStatus).toBe(401);
+        expect(badRes.error.localCode).toBe("account_misconfigured");
+      }
+
+      // 5. Vault-backed account preserves strict isolated GEMINI_CLI_HOME & XDG_CONFIG_HOME.
+      const vaultAcc: AccountRecord = {
+        ...baseGemini,
+        id: "gemini-vault-iso",
+        adapterKind: "gemini_cli",
+        useHostHome: false,
+        configDir: undefined,
+        vaultDir: "gemini-vault-iso",
+      };
+      const vaultRes = await adapter.complete(vaultAcc, {
+        model: "gemini-2.5-pro",
+        messages: [{ role: "user", content: "ping" }],
+      });
+      expect(vaultRes.ok).toBe(true);
+      if (vaultRes.ok) {
+        const meta = JSON.parse(vaultRes.response.content) as {
+          geminiCliHome: string | null;
+          xdgConfigHome: string | null;
+        };
+        expect(meta.geminiCliHome).toContain(
+          path.join("vault", "accounts", "gemini-vault-iso", "gemini"),
+        );
+        expect(meta.xdgConfigHome).toContain(
+          path.join("vault", "accounts", "gemini-vault-iso", "gemini", ".config"),
+        );
+      }
+    } finally {
+      if (prevHome === undefined) Reflect.deleteProperty(process.env, "HOME");
+      else process.env.HOME = prevHome;
+      if (prevGeminiKey === undefined) Reflect.deleteProperty(process.env, "GEMINI_API_KEY");
+      else process.env.GEMINI_API_KEY = prevGeminiKey;
+      if (prevGoogleKey === undefined) Reflect.deleteProperty(process.env, "GOOGLE_API_KEY");
+      else process.env.GOOGLE_API_KEY = prevGoogleKey;
+    }
+  });
 });

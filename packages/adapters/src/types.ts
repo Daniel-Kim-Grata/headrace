@@ -50,12 +50,20 @@ export interface CompletionMessage {
   toolCallId?: string;
 }
 
+export type CompletionThinkingConfig =
+  | { type: "enabled"; budgetTokens: number }
+  | { type: "disabled" }
+  | { type: "adaptive" };
+
 export interface CompletionRequest {
   model: string;
   /** Send `parts` only to an adapter whose `supportsClientTools` accepts the account. */
   messages: CompletionMessage[];
   temperature?: number;
+  topP?: number;
   maxTokens?: number;
+  stopSequences?: string[];
+  thinking?: CompletionThinkingConfig;
   /** Optional reasoning effort level for CLIs/adapters supporting effort controls. */
   effort?: EffortLevel;
   /** Send these only to an adapter whose `supportsClientTools` accepts the account. */
@@ -76,6 +84,7 @@ export interface CompletionResponse {
   model: string;
   content: string;
   finishReason: "stop" | "length" | "tool_calls";
+  stopSequence?: string;
   toolCalls?: ToolCall[];
   usage: CompletionUsage;
   updatedQuota?: QuotaSnapshot;

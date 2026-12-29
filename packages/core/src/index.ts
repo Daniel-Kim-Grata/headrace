@@ -25,3 +25,6 @@ export * from "./hiveCoordination.js";
 export * from "./contextCompiler.js";
 export * from "./handoffCapsule.js";
 export * from "./consolidation.js";
+export * from "./arena.js";
+export * from "./alerts.js";
+export * from "./anthropicAliases.js";
