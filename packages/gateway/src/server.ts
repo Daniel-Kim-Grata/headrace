@@ -1001,12 +1001,13 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     if (probePoolInFlight) return probePoolInFlight;
     probePoolInFlight = (async () => {
       const tickMs = nowFn();
-      const transitions = authBroker.reconcileClock(accounts, tickMs);
+      const visibleAccounts = activeAccountsView();
+      const transitions = authBroker.reconcileClock(visibleAccounts, tickMs);
       let probed = 0;
       let refreshed = 0;
       let authStateChanged = false;
 
-      const probeSnapshot = [...accounts];
+      const probeSnapshot = [...visibleAccounts];
       const isCurrentActiveAccount = (target: AccountRecord): boolean =>
         !closingGateway &&
         !deletingAccountIds.has(target.id) &&
@@ -1569,7 +1570,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           return;
         }
         const tickNow = nowFn();
-        authBroker.reconcileClock(accounts, tickNow);
+        authBroker.reconcileClock(activeAccountsView(), tickNow);
 
         const customModels = store.loadCustomModels();
         const decision = routeTask(
@@ -2095,24 +2096,26 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       }
 
       if (method === "GET" && url.pathname === "/health") {
-        authBroker.reconcileClock(accounts, nowMs);
+        const visibleAccounts = activeAccountsView();
+        authBroker.reconcileClock(visibleAccounts, nowMs);
         sendJson(res, 200, {
           status: "ok",
           service: "headrace-gateway",
           version: HEADRACE_VERSION,
-          accounts: accounts.length,
+          accounts: visibleAccounts.length,
           hiveWorkspaces: hiveStore.listWorkspaces(50).length,
-          summary: summarizePoolSpillover(accounts, nowMs),
+          summary: summarizePoolSpillover(visibleAccounts, nowMs),
         });
         return;
       }
 
       if (method === "GET" && url.pathname === "/v1/models") {
-        authBroker.reconcileClock(accounts, nowMs);
+        const visibleAccounts = activeAccountsView();
+        authBroker.reconcileClock(visibleAccounts, nowMs);
         const virtualSet = new Set<string>(HEADRACE_VIRTUAL_MODELS);
         const modelIds = new Set<string>(HEADRACE_VIRTUAL_MODELS);
-        for (const acc of accounts) {
-          if (acc.health === "disabled" || deletingAccountIds.has(acc.id)) continue;
+        for (const acc of visibleAccounts) {
+          if (acc.health === "disabled") continue;
           const unsupported = new Set(acc.unsupportedModels ?? []);
           for (const m of acc.models) {
             if (!unsupported.has(m)) modelIds.add(m);
@@ -2130,9 +2133,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       }
 
       if (method === "GET" && url.pathname === "/api/pool/status") {
-        const transitions = authBroker.reconcileClock(accounts, nowMs);
-        const trajectories = trajectoryTracker.forecastPool(accounts, nowMs);
-        const enriched = accounts.map((account) => {
+        const visibleAccounts = activeAccountsView();
+        const transitions = authBroker.reconcileClock(visibleAccounts, nowMs);
+        const trajectories = trajectoryTracker.forecastPool(visibleAccounts, nowMs);
+        const enriched = visibleAccounts.map((account) => {
           const spillover = computeAccountSpilloverUrgency(
             account,
             nowMs,
@@ -2148,9 +2152,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         sendJson(res, 200, {
           transitions,
           poolAdminMode,
-          summary: summarizePoolSpillover(accounts, nowMs, trajectories),
+          summary: summarizePoolSpillover(visibleAccounts, nowMs, trajectories),
           providerHealthMultipliers: authBroker.getProviderHealthMultipliers(nowMs),
-          authDiagnostics: authBroker.getDiagnostics(accounts, nowMs),
+          authDiagnostics: authBroker.getDiagnostics(visibleAccounts, nowMs),
           trajectories,
           accounts: enriched,
           hive: summarizeHiveStatus(nowMs),
@@ -2552,6 +2556,13 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             }
           }
 
+          // Bump quota mutation generation BEFORE awaiting pool.json persistence so any
+          // concurrent probe/completion resolving during the lock await cannot merge stale
+          // quota or overwrite a patched window in auth-state.json.
+          if (typeof body.clearWindow === "string" || validatedQuotaUpdate || needsStoreReset) {
+            bumpQuotaMutationGen(account.id);
+          }
+
           // Persist pool.json FIRST so a lock timeout or I/O error never diverges in-memory state.
           const nextAccounts = accounts.map((a) => (a.id === accountId ? candidate : a));
           await persistPoolSnapshot(nextAccounts);
@@ -2632,12 +2643,13 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       }
 
       if (method === "GET" && url.pathname === "/api/auth/health") {
-        const transitions = authBroker.reconcileClock(accounts, nowMs);
+        const visibleAccounts = activeAccountsView();
+        const transitions = authBroker.reconcileClock(visibleAccounts, nowMs);
         sendJson(res, 200, {
           persisted: persistAuthState,
           transitions,
           providerHealthMultipliers: authBroker.getProviderHealthMultipliers(nowMs),
-          diagnostics: authBroker.getDiagnostics(accounts, nowMs),
+          diagnostics: authBroker.getDiagnostics(visibleAccounts, nowMs),
         });
         return;
       }
@@ -2646,20 +2658,23 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         await readJsonBody(req);
         const probeResult = await probePoolNow();
         await persistAuthStateNow();
+        const visibleAccounts = activeAccountsView();
+        const postProbeNow = nowFn();
         sendJson(res, 200, {
           ...probeResult,
-          diagnostics: authBroker.getDiagnostics(accounts, nowFn()),
-          trajectories: trajectoryTracker.forecastPool(accounts, nowFn()),
+          diagnostics: authBroker.getDiagnostics(visibleAccounts, postProbeNow),
+          trajectories: trajectoryTracker.forecastPool(visibleAccounts, postProbeNow),
         });
         return;
       }
 
       if (method === "GET" && url.pathname === "/api/routing/trajectories") {
-        authBroker.reconcileClock(accounts, nowMs);
-        const trajectories = trajectoryTracker.forecastPool(accounts, nowMs);
+        const visibleAccounts = activeAccountsView();
+        authBroker.reconcileClock(visibleAccounts, nowMs);
+        const trajectories = trajectoryTracker.forecastPool(visibleAccounts, nowMs);
         sendJson(res, 200, {
           capturedAt: new Date(nowMs).toISOString(),
-          summary: summarizePoolSpillover(accounts, nowMs, trajectories),
+          summary: summarizePoolSpillover(visibleAccounts, nowMs, trajectories),
           trajectories,
         });
         return;
@@ -2918,15 +2933,31 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
 
       if (method === "POST" && url.pathname === "/api/route/explain") {
         const body = await readJsonBody(req);
-        authBroker.reconcileClock(accounts, nowMs);
+        const visibleAccounts = activeAccountsView();
+        authBroker.reconcileClock(visibleAccounts, nowMs);
+
+        if (body.preferredModel !== undefined && typeof body.preferredModel !== "string") {
+          throw httpError(400, "Field 'preferredModel' must be a string.");
+        }
+        let parsedPreferred: ReturnType<typeof parseVirtualModelAlias>;
+        try {
+          parsedPreferred = parseVirtualModelAlias(body.preferredModel);
+        } catch (err) {
+          throw httpError(400, err instanceof Error ? err.message : "Invalid 'preferredModel'.");
+        }
 
         const taskClass = parseStrictEnum(
           body.taskClass,
           VALID_TASK_CLASSES,
           "taskClass",
-          "backend_implementation",
+          parsedPreferred.taskClass ?? "backend_implementation",
         );
-        const preset = parseStrictEnum(body.preset, VALID_PRESETS, "preset", "balanced");
+        const preset = parseStrictEnum(
+          body.preset,
+          VALID_PRESETS,
+          "preset",
+          parsedPreferred.preset ?? "balanced",
+        );
         const weight = parseStrictEnum(body.weight, VALID_WEIGHTS, "weight", "medium");
         const trustTier = parseStrictEnum(
           body.trustTier,
@@ -2939,6 +2970,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           "requireZeroDataRetention",
         );
         const requireModel = parseStrictOptionalBoolField(body.requireModel, "requireModel");
+        if (requireModel && parsedPreferred.isVirtual) {
+          throw httpError(
+            400,
+            "Field 'requireModel: true' requires a concrete model ID, not a virtual routing alias.",
+          );
+        }
 
         const routingRequest: RoutingRequest = {
           promptSummary:
@@ -2947,15 +2984,11 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           preset,
           weight,
           trustTier,
-          preferredModel:
-            typeof body.preferredModel === "string" && body.preferredModel !== "auto"
-              ? body.preferredModel
-              : undefined,
+          preferredModel: parsedPreferred.concreteModel,
           requireModel,
           requireZeroDataRetention,
         };
 
-        const visibleAccounts = activeAccountsView();
         const customModels = store.loadCustomModels();
         const decision = routeTask(visibleAccounts, routingRequest, {
           nowMs,

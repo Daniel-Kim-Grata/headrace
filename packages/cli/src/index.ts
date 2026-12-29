@@ -105,12 +105,17 @@ import {
 export interface CliIo {
   stdout: (line: string) => void;
   stderr: (line: string) => void;
+  stdoutRaw?: (chunk: string) => void;
   stdin?: () => Promise<string>;
+  signal?: AbortSignal;
 }
 
 const DEFAULT_IO: CliIo = {
   stdout: (line) => console.log(line),
   stderr: (line) => console.error(line),
+  stdoutRaw: (chunk) => {
+    process.stdout.write(chunk);
+  },
 };
 
 const BOOLEAN_FLAGS = new Set([
@@ -212,14 +217,23 @@ export function readGatewayTokenFile(filePath: string): string {
  * Runs a DAG operation with Ctrl-C wired to an AbortSignal, so an interrupted run is persisted
  * as failed (and resumable with `headrace runs resume`) instead of being abandoned mid-write.
  */
-async function withSigintAbort<T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
+async function withSigintAbort<T>(
+  fn: (signal: AbortSignal) => Promise<T>,
+  callerSignal?: AbortSignal,
+): Promise<T> {
   const controller = new AbortController();
-  const onSigint = () => controller.abort();
-  process.once("SIGINT", onSigint);
+  const onAbort = () => controller.abort();
+  if (callerSignal?.aborted) {
+    controller.abort();
+  } else if (callerSignal) {
+    callerSignal.addEventListener("abort", onAbort, { once: true });
+  }
+  process.once("SIGINT", onAbort);
   try {
     return await fn(controller.signal);
   } finally {
-    process.removeListener("SIGINT", onSigint);
+    process.removeListener("SIGINT", onAbort);
+    callerSignal?.removeEventListener("abort", onAbort);
   }
 }
 
@@ -727,10 +741,14 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         return 1;
       }
       const modelsRaw = typeof flags.models === "string" ? flags.models : "";
-      const models = modelsRaw
-        .split(",")
-        .map((m) => m.trim())
-        .filter(Boolean);
+      const models = Array.from(
+        new Set(
+          modelsRaw
+            .split(",")
+            .map((m) => m.trim())
+            .filter(Boolean),
+        ),
+      );
       if (models.length === 0) {
         io.stderr("Flag '--models' is required (comma-separated model IDs).");
         return 1;
@@ -1168,9 +1186,9 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         return 1;
       }
 
-      try {
-        const authBroker = new AuthBroker({ lockDir: store.locksDir });
-        if (hasClearWindowFlag) {
+      if (hasClearWindowFlag) {
+        try {
+          const authBroker = new AuthBroker({ lockDir: store.locksDir });
           const authCleared = await authBroker.clearQuotaWindowInStore(
             store,
             accountId,
@@ -1178,7 +1196,13 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
             effectiveUpdateNow,
           );
           if (authCleared) cleared = true;
-        } else {
+        } catch (err) {
+          io.stderr(err instanceof Error ? err.message : String(err));
+          return 1;
+        }
+      } else {
+        try {
+          const authBroker = new AuthBroker({ lockDir: store.locksDir });
           const trajectoryTracker = new QuotaTrajectoryTracker();
           const syncPool = structuredClone(updatedPool);
           try {
@@ -1205,9 +1229,9 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
             );
           }
           await authBroker.saveToStore(store, syncPool, trajectoryTracker, effectiveUpdateNow);
+        } catch {
+          // Best-effort trajectory persistence.
         }
-      } catch {
-        // Best-effort trajectory persistence.
       }
 
       const urgency = computeAccountSpilloverUrgency(updatedAccount, effectiveUpdateNow);
@@ -1786,6 +1810,8 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           }
 
           let content = "";
+          let streamedToStdout = false;
+          const writeStreamChunk = io.stdoutRaw;
           if (stream && res.body) {
             const reader = res.body.getReader();
             const decoder = new TextDecoder();
@@ -1793,6 +1819,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
             let totalBytes = 0;
             let currentEvent = "";
             let streamError: string | undefined;
+            let lastChunkEndedWithNewline = false;
             const MAX_GW_STREAM_BYTES = 8 * 1024 * 1024;
             const handleLine = (rawLine: string) => {
               const line = rawLine.trim();
@@ -1826,8 +1853,10 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
                 const delta = chunk.choices?.[0]?.delta?.content;
                 if (typeof delta === "string" && delta) {
                   content += delta;
-                  if (!asJson && io === DEFAULT_IO) {
-                    process.stdout.write(delta);
+                  if (!asJson && writeStreamChunk) {
+                    streamedToStdout = true;
+                    lastChunkEndedWithNewline = delta.endsWith("\n");
+                    writeStreamChunk(delta);
                   }
                 }
               } catch {
@@ -1858,11 +1887,17 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
               }
               buf += decoder.decode();
               if (buf.trim()) handleLine(buf);
+            } catch (err) {
+              if (signal.aborted) {
+                await reader.cancel().catch(() => {});
+                return { ok: false as const, error: "Aborted by caller." };
+              }
+              throw err;
             } finally {
               reader.releaseLock();
-            }
-            if (!asJson && io === DEFAULT_IO && content && !content.endsWith("\n")) {
-              process.stdout.write("\n");
+              if (streamedToStdout && !lastChunkEndedWithNewline && writeStreamChunk) {
+                writeStreamChunk("\n");
+              }
             }
             if (streamError) {
               return { ok: false as const, error: `Gateway stream error: ${streamError}` };
@@ -1883,8 +1918,9 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
             score,
             spilloverUrgency,
             content,
+            streamedToStdout,
           };
-        });
+        }, io.signal);
 
         if (!gwResult.ok) {
           io.stderr(gwResult.error);
@@ -1911,7 +1947,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
             ),
           );
         } else {
-          if (!stream || io !== DEFAULT_IO) {
+          if (!gwResult.streamedToStdout) {
             io.stdout(gwResult.content);
           }
           io.stdout(
@@ -1984,6 +2020,8 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
               : null;
           let result: Awaited<ReturnType<AdapterRegistry["complete"]>> | null = null;
           let emittedStdoutDelta = false;
+          let lastStdoutEndedWithNewline = false;
+          const writeStreamChunk = io.stdoutRaw;
           try {
             await pacer.waitForSlot(account, signal);
             if (UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, Date.now()))) {
@@ -1999,9 +2037,10 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
                 },
                 {
                   onDelta: (chunk) => {
-                    if (!asJson && io === DEFAULT_IO && chunk) {
+                    if (!asJson && writeStreamChunk && chunk) {
                       emittedStdoutDelta = true;
-                      process.stdout.write(chunk);
+                      lastStdoutEndedWithNewline = chunk.endsWith("\n");
+                      writeStreamChunk(chunk);
                     }
                   },
                 },
@@ -2037,6 +2076,9 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           } finally {
             if (reservation) quotaReservations.release(reservation.id);
             account.activeTasks = Math.max(0, account.activeTasks - 1);
+            if (emittedStdoutDelta && !lastStdoutEndedWithNewline && writeStreamChunk) {
+              writeStreamChunk("\n");
+            }
           }
 
           const completedNow = Date.now();
@@ -2082,6 +2124,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
               response: result.response,
               attempts: attempt,
               ledgerEntry,
+              streamedToStdout: emittedStdoutDelta,
             };
           }
 
@@ -2098,9 +2141,6 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
             lastError = failover.summary;
             if (emittedStdoutDelta) {
               // Never silently concatenate a failover response after partial stdout chunks were printed.
-              if (!asJson && io === DEFAULT_IO) {
-                process.stdout.write("\n");
-              }
               return null;
             }
             if (failover.action === "compact_or_fail_fast") {
@@ -2112,7 +2152,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           }
         }
         return null;
-      });
+      }, io.signal);
 
       if (!outcome) {
         io.stderr(`Headrace ask failed: ${lastError}`);
@@ -2143,10 +2183,8 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           ),
         );
       } else {
-        if (!stream || io !== DEFAULT_IO) {
+        if (!outcome.streamedToStdout) {
           io.stdout(outcome.response.content);
-        } else if (outcome.response.content && !outcome.response.content.endsWith("\n")) {
-          process.stdout.write("\n");
         }
         io.stdout(
           `[headrace: ${outcome.account.id}/${outcome.selected.modelId} · preset=${effectivePreset} · class=${effectiveTaskClass} · score=${outcome.selected.breakdown.totalScore.toFixed(3)} · spillover=${outcome.selected.breakdown.spilloverUrgency.toFixed(2)} · attempts=${outcome.attempts}]`,

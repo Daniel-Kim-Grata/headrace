@@ -667,6 +667,20 @@ export function renderDashboardHtml(): string {
         if (authInput) authInput.value = "";
         const adminInput = document.getElementById("admin-token-input");
         if (adminInput) adminInput.value = "";
+        for (const draftId of [
+          "chat-prompt",
+          "compose-goal",
+          "add-acc-id",
+          "add-acc-plan",
+          "add-acc-models",
+          "hive-query",
+          "hive-post-title",
+          "hive-post-files",
+          "hive-post-summary",
+        ]) {
+          const draftEl = document.getElementById(draftId);
+          if (draftEl) draftEl.value = "";
+        }
         document.getElementById("kpis").replaceChildren();
         document.getElementById("pool-list").replaceChildren();
         const headroomStrip = document.getElementById("host-headroom-strip");
@@ -1059,17 +1073,24 @@ export function renderDashboardHtml(): string {
             }
 
             let removeArmed = false;
+            let removeTimer = null;
             const removeBtn = el("button", "danger small", "Remove");
             removeBtn.addEventListener("click", () => {
               if (!removeArmed) {
                 removeArmed = true;
                 removeBtn.textContent = "Confirm Remove";
-                setTimeout(() => {
+                removeTimer = setTimeout(() => {
+                  removeTimer = null;
                   removeArmed = false;
                   removeBtn.textContent = "Remove";
                 }, 4000);
                 return;
               }
+              if (removeTimer !== null) {
+                clearTimeout(removeTimer);
+                removeTimer = null;
+              }
+              removeArmed = false;
               void deleteAccount(item.account.id, removeBtn);
             });
             accActions.append(removeBtn);
@@ -1142,7 +1163,9 @@ export function renderDashboardHtml(): string {
           showPoolAction("Added " + res.data.account.id + " (" + res.data.account.adapterKind + ")");
           await Promise.all([loadPool(), runRoute(), runCompose()]);
         } finally {
-          btn.disabled = false;
+          if (reqSession === sessionSeq) {
+            btn.disabled = false;
+          }
         }
       }
 
@@ -1171,7 +1194,7 @@ export function renderDashboardHtml(): string {
           showPoolAction("Updated '" + accountId + "' (health=" + res.data.account.health + ", spilloverUrgency=" + Number(res.data.spilloverUrgency || 0).toFixed(2) + ")");
           await Promise.all([loadPool(), runRoute(), runCompose()]);
         } finally {
-          if (triggerBtn) triggerBtn.disabled = false;
+          if (triggerBtn && reqSession === sessionSeq) triggerBtn.disabled = false;
         }
       }
 
@@ -1196,7 +1219,7 @@ export function renderDashboardHtml(): string {
           showPoolAction("Removed account '" + accountId + "' (" + res.data.totalAccounts + " remaining).");
           await Promise.all([loadPool(), runRoute(), runCompose()]);
         } finally {
-          if (triggerBtn) triggerBtn.disabled = false;
+          if (triggerBtn && reqSession === sessionSeq) triggerBtn.disabled = false;
         }
       }
 
@@ -1350,7 +1373,7 @@ export function renderDashboardHtml(): string {
           if (activeChatAbort === controller) {
             activeChatAbort = null;
           }
-          if (reqChatSeq === chatSeq) {
+          if (isStillCurrent()) {
             btn.disabled = false;
             btn.textContent = "Send Routed Prompt";
           }
@@ -1806,23 +1829,28 @@ export function renderDashboardHtml(): string {
         const btn = document.getElementById("probe-pool-btn");
         btn.disabled = true;
         btn.textContent = "Probing...";
-        const res = await fetchJsonSafe("/api/auth/probe", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({}),
-        });
-        btn.disabled = false;
-        btn.textContent = "Probe Auth & Quota";
-        if (reqSession !== sessionSeq) return;
-        if (res.status === 401) {
-          handleAuthExpired("Pool probe failed (HTTP 401). Unlock the gateway again.");
-          return;
+        try {
+          const res = await fetchJsonSafe("/api/auth/probe", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({}),
+          });
+          if (reqSession !== sessionSeq) return;
+          if (res.status === 401) {
+            handleAuthExpired("Pool probe failed (HTTP 401). Unlock the gateway again.");
+            return;
+          }
+          if (!res.ok) {
+            showAuthBanner("Pool probe failed: " + res.error, authRequiredMode && !gatewayAuthToken);
+            return;
+          }
+          await loadPool();
+        } finally {
+          if (reqSession === sessionSeq) {
+            btn.disabled = false;
+            btn.textContent = "Probe Auth & Quota";
+          }
         }
-        if (!res.ok) {
-          showAuthBanner("Pool probe failed: " + res.error, authRequiredMode && !gatewayAuthToken);
-          return;
-        }
-        await loadPool();
       }
 
       async function downloadSavingsCsv(ev) {

@@ -453,6 +453,31 @@ describe("v0.8.0 core pool lifecycle ops, virtual model aliases, and client snip
     expect(keptBurst?.capturedAt).toBe(untimestampedT1);
     expect(afterClear?.trajectories?.[acc.id]?.weekly).toBeUndefined();
 
+    // Trajectory-only clearQuotaWindowInStore removes residual trajectory without forward-dating untouched quota.capturedAt
+    const rawTrajOnly = store.loadAuthState();
+    if (!rawTrajOnly?.accounts[acc.id]) throw new Error("expected persisted auth-state account");
+    const untouchedCapturedAt = rawTrajOnly.accounts[acc.id]?.quota?.capturedAt;
+    if (!untouchedCapturedAt) throw new Error("expected untouched capturedAt");
+    rawTrajOnly.trajectories = {
+      ...(rawTrajOnly.trajectories ?? {}),
+      [acc.id]: {
+        ...(rawTrajOnly.trajectories?.[acc.id] ?? {}),
+        monthly: [{ timestampMs: NOW + 1_000, remainingFraction: 0.8 }],
+      },
+    };
+    store.saveAuthState(rawTrajOnly);
+
+    const clearedTrajOnly = await reloadedBroker.clearQuotaWindowInStore(
+      store,
+      acc.id,
+      "monthly",
+      NOW + 5_500,
+    );
+    expect(clearedTrajOnly).toBe(true);
+    const afterTrajOnly = store.loadAuthState();
+    expect(afterTrajOnly?.trajectories?.[acc.id]?.monthly).toBeUndefined();
+    expect(afterTrajOnly?.accounts[acc.id]?.quota?.capturedAt).toBe(untouchedCapturedAt);
+
     // resetAccountHealth preserves disabled when requested
     reloadedBroker.resetAccountHealth(freshAcc, NOW + 6_000, true);
     expect(freshAcc.health).toBe("disabled");

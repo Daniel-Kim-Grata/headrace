@@ -44,6 +44,7 @@ import {
   computeAccountSpilloverUrgency,
   consolidateHiveMemory,
   lookupModelSpec,
+  parseVirtualModelAlias,
   routeTask,
   summarizePoolSpillover,
   summarizeStoreLedger,
@@ -758,13 +759,26 @@ export async function handleMcpJsonRpcRequest(
         if (args.preferredModel !== undefined && typeof args.preferredModel !== "string") {
           throw new McpParamError("MCP parameter 'preferredModel' must be a string.");
         }
+        let parsedPreferred: ReturnType<typeof parseVirtualModelAlias>;
+        try {
+          parsedPreferred = parseVirtualModelAlias(args.preferredModel);
+        } catch (err) {
+          throw new McpParamError(
+            err instanceof Error ? err.message : "Invalid MCP parameter 'preferredModel'.",
+          );
+        }
         const taskClass = parseOptionalEnum(
           args.taskClass,
           VALID_TASK_CLASSES,
           "taskClass",
-          "backend_implementation",
+          parsedPreferred.taskClass ?? "backend_implementation",
         );
-        const preset = parseOptionalEnum(args.preset, VALID_PRESETS, "preset", "balanced");
+        const preset = parseOptionalEnum(
+          args.preset,
+          VALID_PRESETS,
+          "preset",
+          parsedPreferred.preset ?? "balanced",
+        );
         const weight = parseOptionalEnum(args.weight, VALID_WEIGHTS, "weight", "medium");
         const trustTier = parseOptionalEnum(
           args.trustTier,
@@ -787,10 +801,7 @@ export async function handleMcpJsonRpcRequest(
             weight,
             trustTier,
             requireZeroDataRetention: args.requireZeroDataRetention as boolean | undefined,
-            preferredModel:
-              typeof args.preferredModel === "string" && args.preferredModel !== "auto"
-                ? args.preferredModel
-                : undefined,
+            preferredModel: parsedPreferred.concreteModel,
           },
           {
             nowMs: ctx.nowMs,

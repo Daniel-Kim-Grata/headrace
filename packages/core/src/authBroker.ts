@@ -1678,15 +1678,17 @@ export class AuthBroker {
               }));
             if (keptWindows.length !== entry.quota.windows.length) {
               changed = true;
+              nextAccounts[key] = {
+                ...entry,
+                quota: {
+                  ...entry.quota,
+                  capturedAt: new Date(nowMs).toISOString(),
+                  windows: keptWindows,
+                },
+              };
+            } else {
+              nextAccounts[key] = entry;
             }
-            nextAccounts[key] = {
-              ...entry,
-              quota: {
-                ...entry.quota,
-                capturedAt: new Date(nowMs).toISOString(),
-                windows: keptWindows,
-              },
-            };
           } else {
             nextAccounts[key] = entry;
           }

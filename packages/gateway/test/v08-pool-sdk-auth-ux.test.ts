@@ -1090,6 +1090,84 @@ describe("v0.8.0 Gateway Pool CRUD, Modern OpenAI/Anthropic SDK Compat & Loopbac
         ),
       ).toBeFalsy();
 
+      // 2b. POST /api/route/explain resolves virtual routing aliases and rejects malformed/requireModel aliases
+      const explainVirtualRes = await fetch(`${gw.url}/api/route/explain`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ preferredModel: "headrace/drain_first" }),
+      });
+      expect(explainVirtualRes.status).toBe(200);
+      const explainVirtual = (await explainVirtualRes.json()) as {
+        selected?: { accountId: string };
+      };
+      expect(explainVirtual.selected?.accountId).toBe("stale-quota-acc");
+
+      expect(
+        (
+          await fetch(`${gw.url}/api/route/explain`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ preferredModel: "headrace/not_a_real_alias" }),
+          })
+        ).status,
+      ).toBe(400);
+
+      expect(
+        (
+          await fetch(`${gw.url}/api/route/explain`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              preferredModel: "headrace/drain_first",
+              requireModel: true,
+            }),
+          })
+        ).status,
+      ).toBe(400);
+
+      // 2c. MCP headrace_route_task resolves virtual routing aliases and rejects malformed ones
+      const mcpRouteRes = await fetch(`${gw.url}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "headrace_route_task",
+            arguments: {
+              promptSummary: "Virtual alias route over MCP",
+              preferredModel: "headrace/drain_first",
+            },
+          },
+        }),
+      });
+      expect(mcpRouteRes.status).toBe(200);
+      const mcpRouteBody = (await mcpRouteRes.json()) as {
+        result?: { structuredContent?: { selected?: { accountId: string } } };
+      };
+      expect(mcpRouteBody.result?.structuredContent?.selected?.accountId).toBe("stale-quota-acc");
+
+      const mcpBadRouteRes = await fetch(`${gw.url}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "headrace_route_task",
+            arguments: {
+              promptSummary: "Malformed alias over MCP",
+              preferredModel: "headrace/not_a_real_alias",
+            },
+          },
+        }),
+      });
+      expect(mcpBadRouteRes.status).toBe(200);
+      const mcpBadRouteBody = (await mcpBadRouteRes.json()) as { error?: { code: number } };
+      expect(mcpBadRouteBody.error?.code).toBe(-32602);
+
       // 3. gw.close() drains in-flight pool mutation before resolving and gates new mutations with 503
       const closeLock = await acquireVaultLock(store.locksDir, "pool-state", { timeoutMs: 2_000 });
       let closeResolved = false;
@@ -1243,16 +1321,17 @@ describe("v0.8.0 Gateway Pool CRUD, Modern OpenAI/Anthropic SDK Compat & Loopbac
     ]) {
       getEl(id);
     }
-    getEl("chat-prompt").value = "Live prompt in flight";
     getEl("chat-model").value = "auto";
     getEl("chat-stream").checked = false;
     getEl("connect-target").value = "env";
-    getEl("admin-token-input").value = "unsubmitted-admin-secret";
-    getEl("hive-action-out").textContent = "Sensitive handoff prompt";
-    getEl("hive-action-out").style.display = "block";
+    getEl("add-acc-provider").value = "openai";
+    getEl("add-acc-adapter").value = "mock";
+    getEl("add-acc-billing").value = "subscription";
 
     let capturedChatSignal: AbortSignal | undefined;
-    const mockFetch = async (url: string, init?: { signal?: AbortSignal }) => {
+    const probeResolvers: Array<() => void> = [];
+    const addResolvers: Array<() => void> = [];
+    const mockFetch = async (url: string, init?: { signal?: AbortSignal; method?: string }) => {
       if (url === "/v1/chat/completions") {
         capturedChatSignal = init?.signal;
         return new Promise((_resolve, reject) => {
@@ -1261,6 +1340,30 @@ describe("v0.8.0 Gateway Pool CRUD, Modern OpenAI/Anthropic SDK Compat & Loopbac
             abortErr.name = "AbortError";
             reject(abortErr);
           });
+        });
+      }
+      if (url === "/api/auth/probe") {
+        return new Promise((resolve) => {
+          probeResolvers.push(() =>
+            resolve({
+              ok: false,
+              status: 503,
+              headers: new Headers(),
+              json: async () => ({ error: "temporary probe failure" }),
+            }),
+          );
+        });
+      }
+      if (url === "/api/pool/accounts" && init?.method === "POST") {
+        return new Promise((resolve) => {
+          addResolvers.push(() =>
+            resolve({
+              ok: false,
+              status: 409,
+              headers: new Headers(),
+              json: async () => ({ error: "duplicate id" }),
+            }),
+          );
         });
       }
       return {
@@ -1291,7 +1394,12 @@ describe("v0.8.0 Gateway Pool CRUD, Modern OpenAI/Anthropic SDK Compat & Loopbac
     vm.runInContext(scriptMatch?.[1] ?? "", ctx);
     await new Promise((r) => setTimeout(r, 20));
 
-    // Trigger sendPlaygroundChat while fetch stays pending
+    // Populate user-typed drafts after initial load, then trigger sendPlaygroundChat while fetch stays pending
+    getEl("chat-prompt").value = "Live prompt in flight";
+    getEl("admin-token-input").value = "unsubmitted-admin-secret";
+    getEl("hive-action-out").textContent = "Sensitive handoff prompt";
+    getEl("hive-action-out").style.display = "block";
+
     getEl("chat-send-btn").listeners.click?.[0]?.({});
     expect(getEl("chat-send-btn").disabled).toBe(true);
     expect(getEl("chat-send-btn").textContent).toBe("Routing...");
@@ -1304,8 +1412,51 @@ describe("v0.8.0 Gateway Pool CRUD, Modern OpenAI/Anthropic SDK Compat & Loopbac
     expect(capturedChatSignal?.aborted).toBe(true);
     expect(getEl("chat-send-btn").disabled).toBe(false);
     expect(getEl("chat-send-btn").textContent).toBe("Send Routed Prompt");
+    expect(getEl("chat-prompt").value).toBe("");
     expect(getEl("admin-token-input").value).toBe("");
     expect(getEl("hive-action-out").textContent).toBe("");
     expect(getEl("hive-action-out").style.display).toBe("none");
+
+    // 5. Stale Session 1 probe/add completion MUST NOT prematurely unlock Session 2's active buttons
+    getEl("probe-pool-btn").listeners.click?.[0]?.({});
+    expect(getEl("probe-pool-btn").disabled).toBe(true);
+    expect(getEl("probe-pool-btn").textContent).toBe("Probing...");
+    // Lock increments sessionSeq and resets button
+    getEl("lock-gateway-btn").listeners.click?.[0]?.({});
+    expect(getEl("probe-pool-btn").disabled).toBe(false);
+    // Start Session 2 probe
+    getEl("probe-pool-btn").listeners.click?.[0]?.({});
+    expect(getEl("probe-pool-btn").disabled).toBe(true);
+    expect(getEl("probe-pool-btn").textContent).toBe("Probing...");
+    expect(probeResolvers.length).toBe(2);
+    // Resolve stale Session 1 probe: Session 2 button must STAY disabled
+    probeResolvers[0]?.();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(getEl("probe-pool-btn").disabled).toBe(true);
+    expect(getEl("probe-pool-btn").textContent).toBe("Probing...");
+    // Resolve Session 2 probe: button now resets cleanly
+    probeResolvers[1]?.();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(getEl("probe-pool-btn").disabled).toBe(false);
+    expect(getEl("probe-pool-btn").textContent).toBe("Probe Auth & Quota");
+
+    // Repeat for addPoolAccount (#add-acc-btn)
+    getEl("add-acc-id").value = "vm-add-1";
+    getEl("add-acc-models").value = "gpt-5-mini";
+    getEl("add-acc-btn").listeners.click?.[0]?.({});
+    expect(getEl("add-acc-btn").disabled).toBe(true);
+    getEl("lock-gateway-btn").listeners.click?.[0]?.({});
+    expect(getEl("add-acc-btn").disabled).toBe(false);
+    getEl("add-acc-id").value = "vm-add-2";
+    getEl("add-acc-models").value = "gpt-5-mini";
+    getEl("add-acc-btn").listeners.click?.[0]?.({});
+    expect(getEl("add-acc-btn").disabled).toBe(true);
+    expect(addResolvers.length).toBe(2);
+    addResolvers[0]?.();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(getEl("add-acc-btn").disabled).toBe(true);
+    addResolvers[1]?.();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(getEl("add-acc-btn").disabled).toBe(false);
   });
 });

@@ -8,6 +8,7 @@ import {
   AuthBroker,
   HeadraceStore,
   QuotaTrajectoryTracker,
+  acquireVaultLock,
   createDemoPool,
   ensureGatewayTokenFile,
 } from "@headrace/core";
@@ -774,4 +775,181 @@ describe("v0.8.0 CLI usability: pool lifecycle, quota updates, ask, connect, pin
     expect(identicalRes.code).toBe(1);
     expect(identicalRes.err).toMatch(/distinct/i);
   });
+
+  it("propagates auth-state lock failure on --clear-window, deduplicates pool add --models, and terminates stdout newline on mid-stream abort", async () => {
+    const home = makeTempHome();
+    const store = new HeadraceStore(home);
+    store.initDirs();
+
+    // 1. pool add deduplicates --models
+    const dedupAdd = await execCli([
+      "pool",
+      "add",
+      "--id",
+      "dedup-acc",
+      "--provider",
+      "openai",
+      "--adapter",
+      "mock",
+      "--billing",
+      "subscription",
+      "--models",
+      "gpt-5.3-codex,gpt-5.3-codex,gpt-5-mini",
+      "--home",
+      home,
+      "--json",
+    ]);
+    expect(dedupAdd.code).toBe(0);
+    expect(JSON.parse(dedupAdd.out).account.models).toEqual(["gpt-5.3-codex", "gpt-5-mini"]);
+
+    // Seed weekly window into both pool.json and auth-state.json, then hold auth-state lock during --clear-window
+    expect(
+      (
+        await execCli([
+          "pool",
+          "quota",
+          "dedup-acc",
+          "--window",
+          "weekly",
+          "--remaining",
+          "70",
+          "--resets-in",
+          "2d",
+          "--home",
+          home,
+        ])
+      ).code,
+    ).toBe(0);
+
+    const heldAuthLock = await acquireVaultLock(store.locksDir, "auth-state", { timeoutMs: 2_000 });
+    try {
+      const blockedClear = await execCli([
+        "pool",
+        "quota",
+        "dedup-acc",
+        "--clear-window",
+        "weekly",
+        "--home",
+        home,
+      ]);
+      expect(blockedClear.code).toBe(1);
+      expect(blockedClear.err).toMatch(/lock/i);
+    } finally {
+      heldAuthLock.release();
+    }
+
+    // 2. Gateway ask --stream aborted mid-stream after partial chunk terminates stdout with exactly one "\n"
+    const gwHome = makeTempHome();
+    const gwStore = new HeadraceStore(gwHome);
+    gwStore.initDirs();
+    gwStore.savePool(createDemoPool(Date.now()));
+    const slowGwAdapter = new MockProviderAdapter();
+    slowGwAdapter.completeStream = async (account, _req, callbacks, signal) => {
+      callbacks.onDelta("partial-gw-chunk");
+      await new Promise<void>((resolve) => {
+        if (signal?.aborted) {
+          resolve();
+          return;
+        }
+        signal?.addEventListener("abort", () => resolve(), { once: true });
+        setTimeout(resolve, 2_000);
+      });
+      return {
+        ok: false,
+        error: {
+          accountId: account.id,
+          provider: account.provider,
+          aborted: true,
+          message: "Aborted by caller.",
+        },
+      };
+    };
+    const gw = await startGateway({
+      host: "127.0.0.1",
+      port: 0,
+      headraceHome: gwHome,
+      adapters: new AdapterRegistry([slowGwAdapter]),
+    });
+    try {
+      const gwAbort = new AbortController();
+      const gwRaw: string[] = [];
+      const gwErr: string[] = [];
+      const gwCode = await runCli(
+        ["ask", "Abort gateway stream mid-flight", "--gateway", gw.url, "--stream"],
+        {
+          stdout: () => {},
+          stderr: (line) => gwErr.push(line),
+          stdoutRaw: (chunk) => {
+            gwRaw.push(chunk);
+            if (chunk === "partial-gw-chunk") gwAbort.abort();
+          },
+          signal: gwAbort.signal,
+        },
+      );
+      expect(gwCode).toBe(1);
+      expect(gwRaw.join("")).toBe("partial-gw-chunk\n");
+      expect(gwErr.join("\n")).toMatch(/aborted/i);
+    } finally {
+      await gw.close();
+    }
+
+    // 3. Local ask --stream aborted mid-stream after partial chunk also terminates stdout with exactly one "\n"
+    const sseSockets = new Set<import("node:net").Socket>();
+    const localSseServer = http.createServer((req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write('data: {"choices":[{"delta":{"content":"partial-local-chunk"}}]}\n\n');
+      req.on("close", () => {
+        res.end();
+      });
+    });
+    localSseServer.on("connection", (sock) => {
+      sseSockets.add(sock);
+      sock.on("close", () => sseSockets.delete(sock));
+    });
+    await new Promise<void>((resolve) => localSseServer.listen(0, "127.0.0.1", resolve));
+    const sseAddr = localSseServer.address();
+    if (!sseAddr || typeof sseAddr === "string") throw new Error("expected tcp address");
+
+    const localHome = makeTempHome();
+    const localStore = new HeadraceStore(localHome);
+    localStore.initDirs();
+    const localSeed = createDemoPool(Date.now())[0];
+    if (!localSeed) throw new Error("expected demo seed");
+    const localAcc: AccountRecord = {
+      ...structuredClone(localSeed),
+      id: "local-sse-abort",
+      provider: "local",
+      adapterKind: "openai_compat",
+      billingKind: "local_free",
+      baseUrl: `http://127.0.0.1:${sseAddr.port}/v1`,
+      apiKeyEnvVar: undefined,
+      apiKeySecretRef: undefined,
+      models: ["local-sse-model"],
+    };
+    localStore.savePool([localAcc]);
+
+    try {
+      const localAbort = new AbortController();
+      const localRaw: string[] = [];
+      const localErr: string[] = [];
+      const localCode = await runCli(
+        ["ask", "Abort local stream mid-flight", "--stream", "--home", localHome],
+        {
+          stdout: () => {},
+          stderr: (line) => localErr.push(line),
+          stdoutRaw: (chunk) => {
+            localRaw.push(chunk);
+            if (chunk === "partial-local-chunk") localAbort.abort();
+          },
+          signal: localAbort.signal,
+        },
+      );
+      expect(localCode).toBe(1);
+      expect(localRaw.join("")).toBe("partial-local-chunk\n");
+      expect(localErr.join("\n")).toMatch(/aborted/i);
+    } finally {
+      for (const sock of sseSockets) sock.destroy();
+      await new Promise<void>((resolve) => localSseServer.close(() => resolve()));
+    }
+  }, 15_000);
 });
