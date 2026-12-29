@@ -4207,10 +4207,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             ...(options.ollamaBaseUrl ? { ollamaBaseUrl: options.ollamaBaseUrl } : {}),
           });
 
-          const authRecoveredIds = new Set<string>();
-          for (const p of rawSnapshot.providers) {
-            if (p.authenticated) authRecoveredIds.add(p.accountId);
-          }
+          const authenticatedIds = new Set(syncRes.authenticatedAccountIds);
 
           // Selectively merge ONLY durable config, additive quotas, and eligible auth_expired
           // recoveries onto live accounts — never overwrite concurrent in-memory failovers,
@@ -4253,12 +4250,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
                   live.lastProbedAt = synced.lastProbedAt;
                 }
               }
-              // Only recover live `auth_expired` -> `healthy` if telemetry confirmed auth and
-              // no strictly newer failure occurred after the telemetry snapshot was captured.
+              // Only recover live `auth_expired` -> `healthy` if telemetry confirmed auth for
+              // this matched account and no strictly newer failure occurred after snapshot capture.
               if (
                 live.health === "auth_expired" &&
                 synced.health === "healthy" &&
-                (authRecoveredIds.has(live.id) || syncRes.updatedAccountIds.includes(live.id))
+                authenticatedIds.has(live.id)
               ) {
                 const liveUpdatedAt = authBroker.getAccountStateUpdatedAtMs?.(live.id) ?? 0;
                 const snapMs = Number.isFinite(snapshotCapturedMs) ? snapshotCapturedMs : mutNow;
@@ -4266,7 +4263,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
                   live.health = "healthy";
                   live.cooldownUntil = undefined;
                   live.lastHealthMessage = "Recovered via live local telemetry probe.";
-                  authBroker.markAccountMutated(live.id, mutNow);
+                  authBroker.markAccountMutated(live.id, snapMs);
                 }
               }
             } else {

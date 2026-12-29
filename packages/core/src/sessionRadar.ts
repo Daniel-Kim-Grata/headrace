@@ -473,6 +473,8 @@ export async function scanStalledSessionsAsync(
     );
   }
 
+  stalled.sort((a, b) => Date.parse(b.lastActivityAt) - Date.parse(a.lastActivityAt));
+
   return {
     scannedAt: new Date(nowMs).toISOString(),
     scannedFiles,

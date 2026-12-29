@@ -12,6 +12,7 @@ import {
   collectHostInfraHealth,
   collectLocalTelemetry,
   projectSafeInfraHealth,
+  scanStalledSessionsAsync,
   syncLocalTelemetryToPool,
 } from "../src/index.js";
 
@@ -1408,5 +1409,346 @@ describe("v0.9.0 live local telemetry extractors, PII scrubbing, pool sync, and 
     expect(rawPool[0]?.cooldownUntil).toBeUndefined();
     const history = liveTracker.exportHistory()[liveAcc.id]?.["gemini:burst_5h"] ?? [];
     expect(history.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("enforces stale-snapshot timestamp guard in syncLocalTelemetryToPool Phase 2, drops expired Codex buckets & ProMax legacy secondary, blocks intermediate ~/.gemini symlinks, hardens Ollama fetch, and sorts scanStalledSessionsAsync", async () => {
+    const baseTmp = makeTempDir("headrace-v09-rereview-");
+
+    // 1. syncLocalTelemetryToPool Phase 2 MUST NOT overwrite newer auth_expired in auth-state.json
+    const store = new HeadraceStore(path.join(baseTmp, "store"));
+    const acc: AccountRecord = {
+      id: "antigravity-host",
+      label: "Antigravity (Host)",
+      provider: "antigravity",
+      planName: "ultra",
+      billingKind: "subscription",
+      adapterKind: "agy_cli",
+      useHostHome: true,
+      models: ["gemini-4-neon-high"],
+      maxConcurrency: 2,
+      activeTasks: 0,
+      zeroDataRetention: false,
+      allowedTrustTiers: ["public", "private"],
+      health: "healthy",
+      reliabilityScore: 0.98,
+      quota: { capturedAt: new Date(NOW - HOUR_MS).toISOString(), source: "manual", windows: [] },
+    };
+    store.savePool([acc]);
+
+    const t1StaleSnap = NOW - 10_000;
+    const t2Live401 = NOW - 2_000;
+    const t3SyncRun = NOW;
+    const broker = new AuthBroker({ lockDir: store.locksDir });
+    const failedAcc = structuredClone(acc);
+    failedAcc.cooldownUntil = new Date(NOW + HOUR_MS).toISOString();
+    broker.recordError(
+      failedAcc,
+      {
+        accountId: failedAcc.id,
+        provider: failedAcc.provider,
+        httpStatus: 401,
+        message: "Token expired",
+      },
+      t2Live401,
+    );
+    await broker.saveToStore(store, [failedAcc], undefined, t2Live401);
+
+    const makeTelemetrySnap = (capMs: number, authenticated: boolean) => ({
+      capturedAt: new Date(capMs).toISOString(),
+      providers: [
+        {
+          provider: "antigravity" as const,
+          adapterKind: "agy_cli" as const,
+          accountId: "antigravity-host",
+          label: "Antigravity (Host)",
+          installed: true,
+          authenticated,
+          models: ["gemini-4-neon-high"],
+          windows: [],
+          activeSessions: [],
+          usage: [],
+          useHostHome: true,
+          advisories: [],
+        },
+      ],
+      activeSessions: [],
+      stalledSessions: [],
+      usageByModel: [],
+      totalEstimatedCostUsd: 0,
+      ollamaModels: [],
+      ollamaLoadedModels: [],
+      advisories: [],
+    });
+
+    const staleRes = await syncLocalTelemetryToPool(store, makeTelemetrySnap(t1StaleSnap, true), {
+      nowMs: t3SyncRun,
+    });
+    expect(staleRes.accounts[0]?.health).toBe("auth_expired");
+    expect(staleRes.authenticatedAccountIds).toEqual(["antigravity-host"]);
+    const diskAfterStale = store.loadAuthState();
+    expect(diskAfterStale?.accounts["antigravity-host"]?.health).toBe("auth_expired");
+    expect(diskAfterStale?.accounts["antigravity-host"]?.stateUpdatedAtMs).toBe(t2Live401);
+
+    // Fresh snapshot captured at T4 >= T2 recovers health, clears cooldownUntil, and stamps T4 (not T5)
+    const t4FreshSnap = NOW + 5_000;
+    const t5LaterRun = NOW + 9_000;
+    const freshRes = await syncLocalTelemetryToPool(store, makeTelemetrySnap(t4FreshSnap, true), {
+      nowMs: t5LaterRun,
+    });
+    expect(freshRes.accounts[0]?.health).toBe("healthy");
+    expect(freshRes.accounts[0]?.cooldownUntil).toBeUndefined();
+    const diskAfterFresh = store.loadAuthState();
+    expect(diskAfterFresh?.accounts["antigravity-host"]?.health).toBe("healthy");
+    expect(diskAfterFresh?.accounts["antigravity-host"]?.cooldownUntil).toBeUndefined();
+    expect(diskAfterFresh?.accounts["antigravity-host"]?.stateUpdatedAtMs).toBe(t4FreshSnap);
+
+    // Unauthenticated telemetry omits account from authenticatedAccountIds
+    const unauthRes = await syncLocalTelemetryToPool(
+      store,
+      makeTelemetrySnap(t4FreshSnap + 1_000, false),
+      { nowMs: t5LaterRun + 1_000 },
+    );
+    expect(unauthRes.authenticatedAccountIds).toEqual([]);
+
+    // 2. collectCodexTelemetry drops expired buckets and does NOT resurrect legacy secondary on ProMax (secondary: null)
+    const codexHome = path.join(baseTmp, "codex-home");
+    const olderFile = path.join(codexHome, ".codex/sessions/2026/12/28/rollout-old.jsonl");
+    const newerFile = path.join(codexHome, ".codex/sessions/2026/12/29/rollout-new.jsonl");
+    writeFileDeep(
+      olderFile,
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: new Date(NOW - 3 * HOUR_MS).toISOString(),
+        payload: {
+          type: "token_count",
+          rate_limits: {
+            plan_type: "plus",
+            primary: {
+              used_percent: 100,
+              window_minutes: 300,
+              resets_at: Math.floor((NOW - 60_000) / 1000), // EXPIRED
+            },
+            secondary: {
+              used_percent: 55,
+              window_minutes: 10080,
+              resets_at: Math.floor((NOW + 4 * DAY_MS) / 1000), // Active legacy secondary
+            },
+          },
+        },
+      }),
+    );
+    writeFileDeep(
+      newerFile,
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: new Date(NOW - 5 * 60_000).toISOString(),
+        payload: {
+          type: "token_count",
+          rate_limits: {
+            plan_type: "promax",
+            primary: {
+              used_percent: 20,
+              window_minutes: 300,
+              resets_at: Math.floor((NOW + 3 * HOUR_MS) / 1000),
+            },
+            secondary: null,
+          },
+        },
+      }),
+    );
+    fs.utimesSync(olderFile, new Date(NOW - 3 * HOUR_MS), new Date(NOW - 3 * HOUR_MS));
+    fs.utimesSync(newerFile, new Date(NOW - 5 * 60_000), new Date(NOW - 5 * 60_000));
+
+    const codexSnap = await collectLocalTelemetry({
+      homeDir: codexHome,
+      nowMs: NOW,
+      execFile: async () => {
+        const err = new Error("ENOENT") as NodeJS.ErrnoException;
+        err.code = "ENOENT";
+        throw err;
+      },
+      fetch: async () => ({ ok: false, status: 503, json: async () => ({}) }),
+    });
+    const codexProv = codexSnap.providers.find((p) => p.accountId === "codex-host");
+    expect(codexProv?.windows).toHaveLength(1);
+    expect(codexProv?.windows[0]?.kind).toBe("burst_5h");
+    expect(codexProv?.windows[0]?.remainingFraction).toBeCloseTo(0.8, 4);
+
+    // Expired-only rollout emits zero windows (never 5h 0% (now))
+    const expiredCodexHome = path.join(baseTmp, "codex-expired-home");
+    writeFileDeep(
+      path.join(expiredCodexHome, ".codex/sessions/2026/12/29/rollout-exp.jsonl"),
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: new Date(NOW - 10 * 60_000).toISOString(),
+        payload: {
+          type: "token_count",
+          rate_limits: {
+            primary: {
+              used_percent: 100,
+              window_minutes: 300,
+              resets_at: Math.floor((NOW - 1_000) / 1000),
+            },
+            secondary: null,
+          },
+        },
+      }),
+    );
+    const expSnap = await collectLocalTelemetry({
+      homeDir: expiredCodexHome,
+      nowMs: NOW,
+      execFile: async () => {
+        const err = new Error("ENOENT") as NodeJS.ErrnoException;
+        err.code = "ENOENT";
+        throw err;
+      },
+      fetch: async () => ({ ok: false, status: 503, json: async () => ({}) }),
+    });
+    expect(expSnap.providers.find((p) => p.accountId === "codex-host")?.windows).toEqual([]);
+
+    // 3. scanAntigravityBrains blocks intermediate ~/.gemini and ~/.gemini/antigravity symlink escapes
+    const outsideGemini = path.join(baseTmp, "outside-gemini");
+    writeFileDeep(
+      path.join(outsideGemini, "antigravity/brain/conv-top/transcript.jsonl"),
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(NOW - 30_000).toISOString(),
+        model: "gemini-escaped-top-symlink",
+        input_tokens: 100,
+        output_tokens: 50,
+      }),
+    );
+    writeFileDeep(
+      path.join(outsideGemini, "brain/conv-mid/transcript.jsonl"),
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(NOW - 30_000).toISOString(),
+        model: "gemini-escaped-mid-symlink",
+        input_tokens: 100,
+        output_tokens: 50,
+      }),
+    );
+
+    const symTopHome = path.join(baseTmp, "home-sym-top");
+    fs.mkdirSync(symTopHome, { recursive: true });
+    fs.symlinkSync(outsideGemini, path.join(symTopHome, ".gemini"));
+    const symTopSnap = await collectLocalTelemetry({
+      homeDir: symTopHome,
+      nowMs: NOW,
+      execFile: async () => {
+        const err = new Error("ENOENT") as NodeJS.ErrnoException;
+        err.code = "ENOENT";
+        throw err;
+      },
+      fetch: async () => ({ ok: false, status: 503, json: async () => ({}) }),
+    });
+    expect(JSON.stringify(symTopSnap)).not.toContain("gemini-escaped-top-symlink");
+
+    const symMidHome = path.join(baseTmp, "home-sym-mid");
+    fs.mkdirSync(path.join(symMidHome, ".gemini"), { recursive: true });
+    fs.symlinkSync(outsideGemini, path.join(symMidHome, ".gemini/antigravity"));
+    const symMidSnap = await collectLocalTelemetry({
+      homeDir: symMidHome,
+      nowMs: NOW,
+      execFile: async () => {
+        const err = new Error("ENOENT") as NodeJS.ErrnoException;
+        err.code = "ENOENT";
+        throw err;
+      },
+      fetch: async () => ({ ok: false, status: 503, json: async () => ({}) }),
+    });
+    expect(JSON.stringify(symMidSnap)).not.toContain("gemini-escaped-mid-symlink");
+
+    // 4. Ollama telemetry rejects embedded URL credentials, passes redirect: "error", and enforces 2 MiB response cap
+    const credSnap = await collectLocalTelemetry({
+      homeDir: symMidHome,
+      nowMs: NOW,
+      ollamaBaseUrl: "http://admin:secret@127.0.0.1:11434",
+      execFile: async () => {
+        const err = new Error("ENOENT") as NodeJS.ErrnoException;
+        err.code = "ENOENT";
+        throw err;
+      },
+      fetch: async () => {
+        throw new Error("Should not call fetch for credentialed URL");
+      },
+    });
+    const credOllama = credSnap.providers.find((p) => p.accountId === "ollama-local");
+    expect(credOllama?.authenticated).toBe(false);
+    expect(credOllama?.advisories.join(" ")).toMatch(/credentials/i);
+
+    let seenRedirect: string | undefined;
+    let streamCancelled = false;
+    const hugeOllamaSnap = await collectLocalTelemetry({
+      homeDir: symMidHome,
+      nowMs: NOW,
+      ollamaBaseUrl: "http://127.0.0.1:11434",
+      execFile: async () => {
+        const err = new Error("ENOENT") as NodeJS.ErrnoException;
+        err.code = "ENOENT";
+        throw err;
+      },
+      fetch: async (_url, init) => {
+        seenRedirect = init?.redirect;
+        let sent = 0;
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (sent >= 3 * 1024 * 1024) {
+              controller.close();
+              return;
+            }
+            const chunk = new Uint8Array(256 * 1024).fill(97);
+            sent += chunk.byteLength;
+            controller.enqueue(chunk);
+          },
+          cancel() {
+            streamCancelled = true;
+          },
+        });
+        return {
+          ok: true,
+          status: 200,
+          body,
+          json: async () => ({ models: [{ name: "should-never-be-read" }] }),
+        };
+      },
+    });
+    expect(seenRedirect).toBe("error");
+    expect(streamCancelled).toBe(true);
+    const hugeOllama = hugeOllamaSnap.providers.find((p) => p.accountId === "ollama-local");
+    expect(hugeOllama?.authenticated).toBe(false);
+    expect(hugeOllamaSnap.ollamaModels).toEqual([]);
+
+    // 5. scanStalledSessionsAsync returns deterministic descending lastActivityAt ordering
+    const radarRoot = path.join(baseTmp, "radar-claude");
+    const timestamps = [
+      NOW - 50 * 60_000,
+      NOW - 10 * 60_000,
+      NOW - 35 * 60_000,
+      NOW - 2 * 60_000,
+      NOW - 20 * 60_000,
+    ];
+    for (let i = 0; i < timestamps.length; i += 1) {
+      const ts = timestamps[i] ?? NOW;
+      const fp = path.join(radarRoot, `proj-${i}`, `sess-${i}.jsonl`);
+      writeFileDeep(
+        fp,
+        JSON.stringify({
+          type: "error",
+          timestamp: new Date(ts).toISOString(),
+          message: "HTTP 429 rate limit exceeded",
+        }),
+      );
+      fs.utimesSync(fp, new Date(ts), new Date(ts));
+    }
+    const asyncRadar = await scanStalledSessionsAsync([], {
+      nowMs: NOW,
+      scanRoots: [{ tool: "claude", dir: radarRoot }],
+    });
+    expect(asyncRadar.stalledSessions).toHaveLength(5);
+    const orderedMs = asyncRadar.stalledSessions.map((s) => Date.parse(s.lastActivityAt));
+    for (let i = 1; i < orderedMs.length; i += 1) {
+      expect(orderedMs[i - 1]).toBeGreaterThanOrEqual(orderedMs[i] ?? 0);
+    }
   });
 });

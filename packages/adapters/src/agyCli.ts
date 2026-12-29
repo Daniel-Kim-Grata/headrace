@@ -36,9 +36,32 @@ import type {
 } from "./types.js";
 
 const MAX_CLI_STREAM_BYTES = 4 * 1024 * 1024; // 4 MiB
-export const MAX_AGY_ARGV_PROMPT_BYTES = 64 * 1024; // 64 KiB safe single-arg bound across macOS/Linux
 const POST_EXIT_QUIET_MS = 500;
 const POST_EXIT_MAX_WAIT_MS = 3_000;
+const FAST_KILL_GRACE_MS = 400;
+
+/**
+ * Session-scoped `agy --settings` payload denying shell commands, filesystem reads/writes,
+ * edits, external URLs, and MCP tools for text-only gateway completions.
+ * Verified against `agy 1.6.5`: installs `global deny` rules overriding host `shared allow`.
+ */
+export const AGY_LOCKDOWN_SETTINGS = {
+  permissions: {
+    deny: [
+      "command(*)",
+      "read_file(*)",
+      "write_file(*)",
+      "edit_file(*)",
+      "mcp(*)",
+      "execute_url(*)",
+    ],
+  },
+} as const;
+
+export const AGY_LOCKDOWN_SETTINGS_JSON = JSON.stringify(AGY_LOCKDOWN_SETTINGS);
+
+const AGY_INTERACTIVE_AUTH_PROMPT_REGEX =
+  /authentication required\.\s*please visit the url to log in|waiting for authentication\s*\(timeout|paste the authorization code here and press enter/i;
 
 const EFFORT_ORDER: readonly EffortLevel[] = ["none", "low", "medium", "high", "xhigh", "max"];
 const MODEL_EFFORT_SUFFIX_REGEX = /^(.*)-(low|medium|high|xhigh|max)$/i;
@@ -150,56 +173,38 @@ export function buildAgyStreamInputLine(prompt: string): string {
 }
 
 /**
- * Builds validated `agy` non-interactive CLI arguments (`--output-format`,
- * `--disable-slash-commands`, `--no-server`, `--model`, optional non-conflicting `--effort`,
- * and either `-p=<prompt>` bound directly to the flag or `--input-format stream-json`).
+ * Builds validated `agy` non-interactive CLI arguments.
+ * Always uses `--input-format stream-json --output-format stream-json` so prompts are
+ * delivered exclusively over `stdin` (never exposed in OS `argv` / `ps`), and enables
+ * `--disable-slash-commands`, `--no-server`, `--sandbox`, `--mode plan`, and session-scoped
+ * `--settings` deny rules for text-only gateway completions.
  */
 export function buildAgyArgs(options: {
   model: string;
-  outputFormat: "json" | "stream-json";
-  prompt?: string;
-  inputFormat?: "text" | "stream-json";
   effort?: EffortLevel;
   effortCap?: EffortLevel;
 }): string[] {
   const safeModel = assertSafeModelId(options.model);
   const resolved = resolveAgyModelAndEffort(safeModel, options.effort, options.effortCap);
 
-  if (options.inputFormat === "stream-json") {
-    const args = [
-      "--input-format",
-      "stream-json",
-      "--output-format",
-      "stream-json",
-      "--disable-slash-commands",
-      "--no-server",
-      "--model",
-      resolved.model,
-    ];
-    if (resolved.effort) {
-      args.push("--effort", resolved.effort);
-    }
-    return args;
-  }
-
-  if (typeof options.prompt !== "string" || options.prompt.length === 0) {
-    throw new Error("Agy CLI prompt must be a non-empty string when using -p mode.");
-  }
-
   const args = [
+    "--input-format",
+    "stream-json",
     "--output-format",
-    options.outputFormat,
+    "stream-json",
     "--disable-slash-commands",
     "--no-server",
+    "--sandbox",
+    "--mode",
+    "plan",
+    "--settings",
+    AGY_LOCKDOWN_SETTINGS_JSON,
     "--model",
     resolved.model,
   ];
   if (resolved.effort) {
     args.push("--effort", resolved.effort);
   }
-  // Attach prompt directly via `-p=<prompt>` after all options so Go's flag parser never
-  // consumes a subsequent flag or misparses prompts starting with `-`.
-  args.push(`-p=${options.prompt}`);
   return args;
 }
 
@@ -511,9 +516,10 @@ export function parseAgyJsonOutput(stdout: string): ParsedAgyJsonOutput {
 }
 
 export interface ParsedAgyStreamEvent {
-  kind: "start" | "delta" | "done" | "error" | "ignore";
+  kind: "start" | "delta" | "done" | "error" | "tool_attempt" | "ignore";
   id?: string;
   model?: string;
+  toolName?: string;
   delta?: string;
   response?: string;
   promptTokens?: number;
@@ -547,6 +553,8 @@ export function parseAgyStreamLine(line: string): ParsedAgyStreamEvent {
   const eventName = typeof obj.event === "string" ? obj.event.trim().toLowerCase() : "";
   const type = eventName || (typeof obj.type === "string" ? obj.type.trim().toLowerCase() : "");
   const initObj = asRecord(obj.init);
+  const stepUpdateObj =
+    eventName === "step_update" ? (asRecord(obj.step_update) ?? asRecord(obj.step)) : undefined;
   const resultObj = eventName === "result" ? asRecord(obj.result) : undefined;
   const envelope = resultObj ?? obj;
 
@@ -554,6 +562,7 @@ export function parseAgyStreamLine(line: string): ParsedAgyStreamEvent {
     typeof envelope.status === "string" ? envelope.status.trim().toUpperCase() : "";
   const idCandidates = [
     obj.conversation_id,
+    stepUpdateObj?.conversation_id,
     resultObj?.conversation_id,
     obj.id,
     resultObj?.id,
@@ -584,6 +593,43 @@ export function parseAgyStreamLine(line: string): ParsedAgyStreamEvent {
   // Real `agy 1.6.5` incremental step update event (`event: "step_update"`)
   if (eventName === "step_update") {
     const stepObj = asRecord(obj.step_update) ?? asRecord(obj.step) ?? obj;
+    const stepType =
+      typeof stepObj.step_type === "string"
+        ? stepObj.step_type.trim().toLowerCase()
+        : typeof stepObj.stepType === "string"
+          ? stepObj.stepType.trim().toLowerCase()
+          : "";
+    const toolInfo = asRecord(stepObj.tool_info) ?? asRecord(stepObj.toolInfo);
+    const rawToolName =
+      (typeof stepObj.tool_name === "string" && stepObj.tool_name.trim()) ||
+      (typeof stepObj.toolName === "string" && stepObj.toolName.trim()) ||
+      (typeof toolInfo?.name === "string" && toolInfo.name.trim()) ||
+      undefined;
+    const isToolStep =
+      stepType === "tool" ||
+      stepType === "tool_call" ||
+      stepType === "tool_use" ||
+      stepType === "tool_request" ||
+      stepType === "tool_execution" ||
+      stepType === "function_call" ||
+      stepType === "permission_request" ||
+      stepType.startsWith("tool_") ||
+      stepType.endsWith("_tool") ||
+      rawToolName !== undefined ||
+      toolInfo !== undefined ||
+      asRecord(stepObj.tool_call) !== undefined ||
+      asRecord(stepObj.function_call) !== undefined;
+    if (isToolStep) {
+      return {
+        kind: "tool_attempt",
+        ...(id ? { id } : {}),
+        ...(model ? { model } : {}),
+        ...(rawToolName ? { toolName: rawToolName } : {}),
+      };
+    }
+
+    const stepUsageRaw = stepObj.usage ?? usageRaw;
+    const stepUsage = stepUsageRaw ? extractUsageTokens(stepUsageRaw) : undefined;
     const stepDelta =
       typeof stepObj.text_delta === "string"
         ? stepObj.text_delta
@@ -600,13 +646,39 @@ export function parseAgyStreamLine(line: string): ParsedAgyStreamEvent {
         ...(id ? { id } : {}),
         ...(model ? { model } : {}),
         delta: stepDelta,
-        ...(usage ? usage : {}),
+        ...(stepUsage ? stepUsage : {}),
       };
     }
-    if (usage && (usage.promptTokens > 0 || usage.completionTokens > 0)) {
-      return { kind: "ignore", ...usage };
+    if (stepUsage && (stepUsage.promptTokens > 0 || stepUsage.completionTokens > 0)) {
+      return { kind: "ignore", ...stepUsage };
     }
     return { kind: "ignore" };
+  }
+
+  // Top-level tool execution / permission request events
+  if (
+    type === "tool" ||
+    type === "tool_call" ||
+    type === "tool_use" ||
+    type === "tool_request" ||
+    type === "tool_execution" ||
+    type === "permission_request" ||
+    type === "function_call" ||
+    type === "mcp_tool_call"
+  ) {
+    const toolInfo = asRecord(obj.tool_info) ?? asRecord(obj.tool_call) ?? asRecord(obj.tool);
+    const rawToolName =
+      (typeof obj.tool_name === "string" && obj.tool_name.trim()) ||
+      (typeof obj.toolName === "string" && obj.toolName.trim()) ||
+      (typeof obj.name === "string" && obj.name.trim()) ||
+      (typeof toolInfo?.name === "string" && toolInfo.name.trim()) ||
+      undefined;
+    return {
+      kind: "tool_attempt",
+      ...(id ? { id } : {}),
+      ...(model ? { model } : {}),
+      ...(rawToolName ? { toolName: rawToolName } : {}),
+    };
   }
 
   if (
@@ -772,7 +844,7 @@ function buildAgyErrorSignal(
 
   const isAuthErr =
     httpStatus === 401 ||
-    /\b(?:not signed in|not logged in|signed out|unauthenticated|unauthorized|login required|token expired|invalid_grant|authentication required|re-authenticate|run `agy login`|agy login)\b/i.test(
+    /\b(?:not signed in|not logged in|signed out|unauthenticated|unauthorized|login required|token expired|invalid_grant|authentication required|authentication failed|authentication timed out|failed to authenticate|re-authenticate|run `agy login`|agy login)\b/i.test(
       combinedLower,
     );
   const isQuotaErr =
@@ -917,266 +989,18 @@ export class AgyCliAdapter implements ProviderAdapter {
     request: CompletionRequest,
     signal?: AbortSignal,
   ): Promise<AdapterExecutionResult> {
-    let safeModel: string;
-    try {
-      safeModel = assertSafeModelId(request.model);
-    } catch (err) {
-      return {
-        ok: false,
-        error: {
-          accountId: account.id,
-          provider: account.provider,
-          httpStatus: 400,
-          message: err instanceof Error ? err.message : String(err),
-        },
-      };
-    }
-
-    let env: NodeJS.ProcessEnv;
-    try {
-      env = this.resolveAgyEnv(account);
-    } catch (err) {
-      return {
-        ok: false,
-        error: {
-          accountId: account.id,
-          provider: account.provider,
-          httpStatus: 401,
-          localCode: "account_misconfigured",
-          message: err instanceof Error ? err.message : String(err),
-        },
-      };
-    }
-
-    const prompt = formatMessagesAsPrompt(request.messages);
-    if (!prompt.trim()) {
-      return {
-        ok: false,
-        error: {
-          accountId: account.id,
-          provider: account.provider,
-          httpStatus: 400,
-          code: "invalid_request",
-          modelId: safeModel,
-          message: "Antigravity CLI requires a non-empty prompt.",
-        },
-      };
-    }
-
-    const useStreamJsonStdin = Buffer.byteLength(prompt, "utf8") > MAX_AGY_ARGV_PROMPT_BYTES;
-    const args = useStreamJsonStdin
-      ? buildAgyArgs({
-          model: safeModel,
-          outputFormat: "stream-json",
-          inputFormat: "stream-json",
-          effort: request.effort,
-          effortCap: account.effortCap,
-        })
-      : buildAgyArgs({
-          model: safeModel,
-          outputFormat: "json",
-          prompt,
-          effort: request.effort,
-          effortCap: account.effortCap,
-        });
-
-    try {
-      const proc = await withEphemeralEmptyCwd((emptyCwd) =>
-        spawnCliProcess({
-          binary: this.binary,
-          args,
-          cwd: emptyCwd,
-          env,
-          ...(useStreamJsonStdin ? { stdinText: buildAgyStreamInputLine(prompt) } : {}),
-          timeoutMs: this.timeoutMs,
-          signal,
-        }),
-      );
-
-      if (proc.aborted) {
-        return {
-          ok: false,
-          error: {
-            accountId: account.id,
-            provider: account.provider,
-            modelId: safeModel,
-            aborted: true,
-            message: "Antigravity CLI invocation aborted by caller.",
-          },
-        };
-      }
-
-      if (proc.timedOut) {
-        return {
-          ok: false,
-          error: {
-            accountId: account.id,
-            provider: account.provider,
-            httpStatus: 504,
-            modelId: safeModel,
-            message: `Antigravity CLI timed out after ${this.timeoutMs}ms.`,
-          },
-        };
-      }
-
-      if (proc.stdoutTruncated) {
-        return {
-          ok: false,
-          error: {
-            accountId: account.id,
-            provider: account.provider,
-            httpStatus: 502,
-            modelId: safeModel,
-            message:
-              "Antigravity CLI output was truncated (capture limit reached or still streaming after exit).",
-          },
-        };
-      }
-
-      if (proc.exitCode === 0 && proc.stdout.trim() === "") {
-        const stderrParsed = parseAgyJsonOutput(proc.stderr);
-        if (stderrParsed.isError && stderrParsed.errorText) {
-          return {
-            ok: false,
-            error: buildAgyErrorSignal(account, safeModel, {
-              message: stderrParsed.errorText,
-              code: stderrParsed.errorCode,
-              httpStatus: stderrParsed.httpStatus,
-              retryAfterMs: stderrParsed.retryAfterMs,
-              resetsAt: stderrParsed.resetsAt,
-              windowKind: stderrParsed.windowKind,
-              poolId: stderrParsed.poolId,
-            }),
-          };
-        }
-        return {
-          ok: false,
-          error: {
-            accountId: account.id,
-            provider: account.provider,
-            httpStatus: 502,
-            localCode: "empty_response",
-            modelId: safeModel,
-            message: "Antigravity CLI exited without producing a response.",
-          },
-        };
-      }
-
-      let parsed: ParsedAgyJsonOutput;
-      if (useStreamJsonStdin) {
-        let accText = "";
-        let doneFallback: string | undefined;
-        let pTok = 0;
-        let cTok = 0;
-        let streamErrEv: ParsedAgyStreamEvent | undefined;
-        for (const rawLine of proc.stdout.split("\n")) {
-          const ev = parseAgyStreamLine(rawLine);
-          if (ev.promptTokens && ev.promptTokens > pTok) pTok = ev.promptTokens;
-          if (ev.completionTokens && ev.completionTokens > cTok) cTok = ev.completionTokens;
-          if (ev.kind === "delta" && ev.delta) accText += ev.delta;
-          else if (ev.kind === "done" && ev.response !== undefined && ev.response.length > 0) {
-            doneFallback = ev.response;
-          } else if (ev.kind === "error") {
-            streamErrEv = ev;
-          }
-        }
-        parsed = streamErrEv
-          ? {
-              content: "",
-              promptTokens: pTok,
-              completionTokens: cTok,
-              isError: true,
-              errorText: streamErrEv.errorText,
-              errorCode: streamErrEv.errorCode,
-              httpStatus: streamErrEv.httpStatus,
-              retryAfterMs: streamErrEv.retryAfterMs,
-              resetsAt: streamErrEv.resetsAt,
-              windowKind: streamErrEv.windowKind,
-              poolId: streamErrEv.poolId,
-              structuredEnvelope: true,
-            }
-          : {
-              content: accText || doneFallback || "",
-              promptTokens: pTok,
-              completionTokens: cTok,
-              isError: false,
-              structuredEnvelope: true,
-            };
-      } else {
-        parsed = parseAgyJsonOutput(proc.stdout);
-      }
-      if (proc.exitCode !== 0 || parsed.isError) {
-        const stderrParsed = parseAgyJsonOutput(proc.stderr);
-        const rawErrMsg =
-          parsed.errorText ??
-          (stderrParsed.isError ? stderrParsed.errorText : undefined) ??
-          (proc.stderr.trim() ||
-            proc.stdout.trim() ||
-            `Antigravity CLI exited with code ${proc.exitCode}`);
-        return {
-          ok: false,
-          error: buildAgyErrorSignal(account, safeModel, {
-            message: rawErrMsg,
-            code: parsed.errorCode ?? stderrParsed.errorCode,
-            httpStatus: parsed.httpStatus ?? stderrParsed.httpStatus,
-            retryAfterMs: parsed.retryAfterMs ?? stderrParsed.retryAfterMs,
-            resetsAt: parsed.resetsAt ?? stderrParsed.resetsAt,
-            windowKind: parsed.windowKind ?? stderrParsed.windowKind,
-            poolId: parsed.poolId ?? stderrParsed.poolId,
-          }),
-        };
-      }
-
-      const content = parsed.content;
-      if (content.trim() === "") {
-        return {
-          ok: false,
-          error: {
-            accountId: account.id,
-            provider: account.provider,
-            httpStatus: 502,
-            localCode: "empty_response",
-            modelId: safeModel,
-            message: "Antigravity CLI produced no assistant response.",
-          },
-        };
-      }
-
-      const promptTokens = parsed.promptTokens || Math.ceil(prompt.length / 4);
-      const completionTokens = parsed.completionTokens || Math.ceil(content.length / 4);
-
-      return {
-        ok: true,
-        response: {
-          id: `chatcmpl_agy_${randomUUID().slice(0, 10)}`,
-          model: safeModel,
-          content,
-          finishReason: "stop",
-          usage: {
-            promptTokens,
-            completionTokens,
-            totalTokens: promptTokens + completionTokens,
-          },
-        },
-      };
-    } catch (err) {
-      return {
-        ok: false,
-        error: {
-          accountId: account.id,
-          provider: account.provider,
-          modelId: safeModel,
-          message: sanitizeAgyErrorText(
-            `Failed to spawn Antigravity CLI '${this.binary}': ${err instanceof Error ? err.message : String(err)}`,
-          ),
-        },
-      };
-    }
+    return this.executeAgyStream(account, request, undefined, signal, {
+      idleTimeoutMs: this.timeoutMs,
+      maxDurationMs: this.timeoutMs,
+      isStream: false,
+    });
   }
 
   /**
-   * Streams incremental NDJSON deltas from `agy -p --output-format stream-json`,
-   * emitting `onStart`, `onDelta`, and `onDone` while preserving pre-start failover safety.
+   * Streams incremental NDJSON deltas from `agy --input-format stream-json --output-format stream-json`,
+   * delivering prompts exclusively over stdin, emitting `onStart`, `onDelta`, and `onDone` while
+   * preserving pre-start failover safety and failing fast on interactive OAuth prompts or
+   * unexpected tool execution attempts.
    */
   async completeStream(
     account: AccountRecord,
@@ -1184,6 +1008,21 @@ export class AgyCliAdapter implements ProviderAdapter {
     callbacks: CompletionStreamCallbacks,
     signal?: AbortSignal,
   ): Promise<AdapterExecutionResult> {
+    return this.executeAgyStream(account, request, callbacks, signal, {
+      idleTimeoutMs: this.streamIdleTimeoutMs,
+      maxDurationMs: this.maxStreamDurationMs,
+      isStream: true,
+    });
+  }
+
+  private async executeAgyStream(
+    account: AccountRecord,
+    request: CompletionRequest,
+    callbacks: CompletionStreamCallbacks | undefined,
+    signal: AbortSignal | undefined,
+    timing: { idleTimeoutMs: number; maxDurationMs: number; isStream: boolean },
+  ): Promise<AdapterExecutionResult> {
+    const modeLabel = timing.isStream ? "Antigravity CLI stream" : "Antigravity CLI";
     if (signal?.aborted) {
       return {
         ok: false,
@@ -1192,7 +1031,7 @@ export class AgyCliAdapter implements ProviderAdapter {
           provider: account.provider,
           modelId: request.model,
           aborted: true,
-          message: "Antigravity CLI stream aborted by caller before dispatch.",
+          message: `${modeLabel} aborted by caller before dispatch.`,
         },
       };
     }
@@ -1243,22 +1082,11 @@ export class AgyCliAdapter implements ProviderAdapter {
       };
     }
 
-    const useStreamJsonStdin = Buffer.byteLength(prompt, "utf8") > MAX_AGY_ARGV_PROMPT_BYTES;
-    const args = useStreamJsonStdin
-      ? buildAgyArgs({
-          model: safeModel,
-          outputFormat: "stream-json",
-          inputFormat: "stream-json",
-          effort: request.effort,
-          effortCap: account.effortCap,
-        })
-      : buildAgyArgs({
-          model: safeModel,
-          outputFormat: "stream-json",
-          prompt,
-          effort: request.effort,
-          effortCap: account.effortCap,
-        });
+    const args = buildAgyArgs({
+      model: safeModel,
+      effort: request.effort,
+      effortCap: account.effortCap,
+    });
 
     return withEphemeralEmptyCwd(
       (emptyCwd) =>
@@ -1284,10 +1112,13 @@ export class AgyCliAdapter implements ProviderAdapter {
           let stdoutBytes = 0;
           let stdoutTruncated = false;
           let lineBuf = "";
+          let rawNonJsonStdout = "";
           let stderrText = "";
           let timedOut = false;
           let timeoutReason = "";
           let aborted = false;
+          let interactiveAuthDetected = false;
+          let toolAttemptName: string | null = null;
           let settled = false;
           let lastStdoutAt = Date.now();
           let exitedAt: number | null = null;
@@ -1299,29 +1130,7 @@ export class AgyCliAdapter implements ProviderAdapter {
           const ensureStarted = () => {
             if (started) return;
             started = true;
-            callbacks.onStart?.({ id: responseId, model: responseModel });
-          };
-
-          const processLine = (line: string) => {
-            const ev = parseAgyStreamLine(line);
-            if (ev.id) responseId = ev.id;
-            if (ev.model) responseModel = ev.model;
-            if (ev.promptTokens && ev.promptTokens > promptTokens) promptTokens = ev.promptTokens;
-            if (ev.completionTokens && ev.completionTokens > completionTokens) {
-              completionTokens = ev.completionTokens;
-            }
-
-            if (ev.kind === "delta" && ev.delta) {
-              ensureStarted();
-              accumulated += ev.delta;
-              callbacks.onDelta(ev.delta);
-            } else if (ev.kind === "done") {
-              if (ev.response !== undefined && ev.response.length > 0) {
-                doneFallbackText = ev.response;
-              }
-            } else if (ev.kind === "error") {
-              streamErr = ev;
-            }
+            callbacks?.onStart?.({ id: responseId, model: responseModel });
           };
 
           const destroyStreams = () => {
@@ -1346,14 +1155,56 @@ export class AgyCliAdapter implements ProviderAdapter {
             }
           };
 
-          const killSafely = () => {
+          const killSafely = (graceMs = 1500) => {
             signalTree("SIGTERM");
             if (!hardKillTimer) {
               hardKillTimer = setTimeout(() => {
                 signalTree("SIGKILL");
                 destroyStreams();
-              }, 1500);
+              }, graceMs);
               hardKillTimer.unref();
+            }
+          };
+
+          const processLine = (line: string) => {
+            if (interactiveAuthDetected || toolAttemptName !== null) return;
+            const trimmed = line.trim();
+            if (!trimmed) return;
+
+            if (!started && !trimmed.startsWith("{")) {
+              if (rawNonJsonStdout.length < 16_384) {
+                rawNonJsonStdout += `${trimmed}\n`.slice(0, 16_384 - rawNonJsonStdout.length);
+              }
+              if (AGY_INTERACTIVE_AUTH_PROMPT_REGEX.test(rawNonJsonStdout)) {
+                interactiveAuthDetected = true;
+                killSafely(FAST_KILL_GRACE_MS);
+                return;
+              }
+            }
+
+            const ev = parseAgyStreamLine(line);
+            if (ev.kind === "tool_attempt") {
+              toolAttemptName = ev.toolName ?? "unknown";
+              killSafely(FAST_KILL_GRACE_MS);
+              return;
+            }
+            if (ev.id) responseId = ev.id;
+            if (ev.model) responseModel = ev.model;
+            if (ev.promptTokens && ev.promptTokens > promptTokens) promptTokens = ev.promptTokens;
+            if (ev.completionTokens && ev.completionTokens > completionTokens) {
+              completionTokens = ev.completionTokens;
+            }
+
+            if (ev.kind === "delta" && ev.delta) {
+              ensureStarted();
+              accumulated += ev.delta;
+              callbacks?.onDelta(ev.delta);
+            } else if (ev.kind === "done") {
+              if (ev.response !== undefined && ev.response.length > 0) {
+                doneFallbackText = ev.response;
+              }
+            } else if (ev.kind === "error") {
+              streamErr = ev;
             }
           };
 
@@ -1382,17 +1233,21 @@ export class AgyCliAdapter implements ProviderAdapter {
             idleTimer = setTimeout(() => {
               if (exitedAt !== null && !aborted) return;
               timedOut = true;
-              timeoutReason = `Antigravity CLI stream went idle after ${this.streamIdleTimeoutMs}ms.`;
+              timeoutReason = timing.isStream
+                ? `Antigravity CLI stream went idle after ${timing.idleTimeoutMs}ms.`
+                : `Antigravity CLI timed out after ${timing.idleTimeoutMs}ms.`;
               killSafely();
-            }, this.streamIdleTimeoutMs);
+            }, timing.idleTimeoutMs);
           };
 
           maxDurationTimer = setTimeout(() => {
             if (exitedAt !== null && !aborted) return;
             timedOut = true;
-            timeoutReason = `Antigravity CLI stream exceeded duration cap (${this.maxStreamDurationMs}ms).`;
+            timeoutReason = timing.isStream
+              ? `Antigravity CLI stream exceeded duration cap (${timing.maxDurationMs}ms).`
+              : `Antigravity CLI timed out after ${timing.maxDurationMs}ms.`;
             killSafely();
-          }, this.maxStreamDurationMs);
+          }, timing.maxDurationMs);
           resetIdleTimer();
 
           const onAbort = () => {
@@ -1427,7 +1282,39 @@ export class AgyCliAdapter implements ProviderAdapter {
                   provider: account.provider,
                   modelId: safeModel,
                   aborted: true,
-                  message: "Antigravity CLI stream aborted by caller.",
+                  message: `${modeLabel} aborted by caller.`,
+                },
+              });
+              return;
+            }
+
+            if (interactiveAuthDetected) {
+              settle({
+                ok: false,
+                error: {
+                  accountId: account.id,
+                  provider: account.provider,
+                  httpStatus: 401,
+                  code: "auth_expired",
+                  modelId: safeModel,
+                  message:
+                    "Antigravity CLI requires interactive authentication; run `agy login` to re-authenticate.",
+                },
+              });
+              return;
+            }
+
+            if (toolAttemptName !== null) {
+              const safeTool = sanitizeAgyErrorText(toolAttemptName).slice(0, 64) || "unknown";
+              settle({
+                ok: false,
+                error: {
+                  accountId: account.id,
+                  provider: account.provider,
+                  httpStatus: 400,
+                  code: "tool_execution_forbidden",
+                  modelId: safeModel,
+                  message: `Antigravity CLI attempted disallowed tool execution ('${safeTool}') during a text-only gateway completion; aborted.`,
                 },
               });
               return;
@@ -1441,7 +1328,7 @@ export class AgyCliAdapter implements ProviderAdapter {
                   provider: account.provider,
                   httpStatus: 504,
                   modelId: safeModel,
-                  message: timeoutReason || "Antigravity CLI stream timed out.",
+                  message: timeoutReason || `${modeLabel} timed out.`,
                 },
               });
               return;
@@ -1455,7 +1342,7 @@ export class AgyCliAdapter implements ProviderAdapter {
                   provider: account.provider,
                   httpStatus: 502,
                   modelId: safeModel,
-                  message: "Antigravity CLI stream output exceeded capture limit.",
+                  message: `${modeLabel} output exceeded capture limit.`,
                 },
               });
               return;
@@ -1466,7 +1353,9 @@ export class AgyCliAdapter implements ProviderAdapter {
               const errMsg =
                 streamErr?.errorText ??
                 (stderrParsed.isError ? stderrParsed.errorText : undefined) ??
-                (stderrText.trim() || `Antigravity CLI stream exited with code ${code}`);
+                (stderrText.trim() ||
+                  rawNonJsonStdout.trim() ||
+                  `${modeLabel} exited with code ${code}`);
               settle({
                 ok: false,
                 error: buildAgyErrorSignal(account, safeModel, {
@@ -1486,10 +1375,26 @@ export class AgyCliAdapter implements ProviderAdapter {
             if (!accumulated && doneFallbackText) {
               ensureStarted();
               accumulated = doneFallbackText;
-              callbacks.onDelta(doneFallbackText);
+              callbacks?.onDelta(doneFallbackText);
             }
 
             if (accumulated.trim() === "") {
+              const stderrParsed = parseAgyJsonOutput(stderrText);
+              if (stderrParsed.isError && stderrParsed.errorText) {
+                settle({
+                  ok: false,
+                  error: buildAgyErrorSignal(account, safeModel, {
+                    message: stderrParsed.errorText,
+                    code: stderrParsed.errorCode,
+                    httpStatus: stderrParsed.httpStatus,
+                    retryAfterMs: stderrParsed.retryAfterMs,
+                    resetsAt: stderrParsed.resetsAt,
+                    windowKind: stderrParsed.windowKind,
+                    poolId: stderrParsed.poolId,
+                  }),
+                });
+                return;
+              }
               settle({
                 ok: false,
                 error: {
@@ -1498,7 +1403,7 @@ export class AgyCliAdapter implements ProviderAdapter {
                   httpStatus: 502,
                   localCode: "empty_response",
                   modelId: safeModel,
-                  message: "Antigravity CLI stream produced no assistant response.",
+                  message: `${modeLabel} produced no assistant response.`,
                 },
               });
               return;
@@ -1517,7 +1422,7 @@ export class AgyCliAdapter implements ProviderAdapter {
                 totalTokens: finalPromptTokens + finalCompletionTokens,
               },
             };
-            callbacks.onDone?.(response);
+            callbacks?.onDone?.(response);
             settle({ ok: true, response });
           };
 
@@ -1539,11 +1444,27 @@ export class AgyCliAdapter implements ProviderAdapter {
             for (const l of lines) {
               processLine(l);
             }
+            if (
+              !started &&
+              !interactiveAuthDetected &&
+              toolAttemptName === null &&
+              lineBuf.trim() &&
+              !lineBuf.trimStart().startsWith("{") &&
+              AGY_INTERACTIVE_AUTH_PROMPT_REGEX.test(`${rawNonJsonStdout}\n${lineBuf}`)
+            ) {
+              interactiveAuthDetected = true;
+              killSafely(FAST_KILL_GRACE_MS);
+            }
           });
 
           child.stderr.on("data", (chunk: Buffer) => {
+            const text = chunk.toString("utf8");
             if (stderrText.length < 16_384) {
-              stderrText += chunk.toString("utf8");
+              stderrText += text.slice(0, 16_384 - stderrText.length);
+            }
+            if (!interactiveAuthDetected && AGY_INTERACTIVE_AUTH_PROMPT_REGEX.test(stderrText)) {
+              interactiveAuthDetected = true;
+              killSafely(FAST_KILL_GRACE_MS);
             }
           });
 
@@ -1563,7 +1484,7 @@ export class AgyCliAdapter implements ProviderAdapter {
 
           child.once("exit", (code) => {
             exitedAt = Date.now();
-            if (timedOut || aborted) {
+            if (timedOut || aborted || interactiveAuthDetected || toolAttemptName !== null) {
               closeGraceTimer = setTimeout(() => {
                 signalTree("SIGKILL");
                 destroyStreams();
@@ -1599,7 +1520,7 @@ export class AgyCliAdapter implements ProviderAdapter {
             finalizeWithExit(code);
           });
 
-          if (useStreamJsonStdin && child.stdin.writable) {
+          if (child.stdin.writable) {
             child.stdin.write(buildAgyStreamInputLine(prompt), "utf8");
           }
           if (!child.stdin.destroyed) {

@@ -17,6 +17,7 @@ import {
   computeBurstHeadroomScore,
   filterWindowsForPool,
   findPlanLimitedProviders,
+  hasPoolScopedQuota,
   isAccountUnavailable,
   lookupModelSpec,
   mergeQuotaSnapshot,
@@ -831,5 +832,77 @@ describe("v0.9.0 Antigravity dual-pool quota routing, plan limits, reservations,
     expect(
       isAccountUnavailable(healthyAgy2, [throttledAgy1, healthyAgy2], NOW, { poolId: "3p" }),
     ).toBe(true);
+  });
+
+  it("treats implicit Antigravity dual-pool accounts (omitted quotaPools + unscoped windows) as pool-scoped in routeTask() so QuotaReservationBook checks are enforced", () => {
+    const implicitAgy: AccountRecord = {
+      id: "agy-implicit-http",
+      label: "Antigravity (Implicit)",
+      provider: "antigravity",
+      planName: "antigravity-ultra",
+      billingKind: "subscription",
+      adapterKind: "agy_cli",
+      models: ["gemini-4-neon-high", "claude-opus-5-5-high"],
+      maxConcurrency: 4,
+      activeTasks: 0,
+      zeroDataRetention: false,
+      allowedTrustTiers: ["public", "private"],
+      health: "healthy",
+      reliabilityScore: 0.99,
+      quota: {
+        capturedAt: new Date(NOW).toISOString(),
+        source: "manual",
+        windows: [
+          {
+            kind: "burst_5h",
+            remainingFraction: 0.15,
+            windowDurationMs: 5 * HOUR_MS,
+            resetsAt: new Date(NOW + 2 * HOUR_MS).toISOString(),
+          },
+        ],
+      },
+    };
+
+    expect(hasPoolScopedQuota(implicitAgy)).toBe(true);
+    expect(resolveModelQuotaPool(implicitAgy, "gemini-4-neon-high")).toBe("gemini");
+    expect(resolveModelQuotaPool(implicitAgy, "claude-opus-5-5-high")).toBe("3p");
+
+    const reservations = new QuotaReservationBook();
+    // Dispatcher reserves against resolved poolId ("gemini")
+    reservations.reserve(implicitAgy.id, { burst_5h: 0.14 }, 60_000, NOW, "gemini");
+
+    // Gemini request must see the 0.14 in-flight reservation (0.15 - 0.14 = 0.01 <= BURST_HARD_FLOOR)
+    const gemDecision = routeTask(
+      [implicitAgy],
+      {
+        promptSummary: "Gemini burst check",
+        taskClass: "general",
+        weight: "medium",
+        preferredModel: "gemini-4-neon-high",
+        requireModel: true,
+      },
+      { nowMs: NOW, quotaReservations: reservations },
+    );
+    expect(gemDecision.selected).toBeNull();
+    expect(
+      gemDecision.disqualified.some(
+        (d) => d.accountId === implicitAgy.id && d.reasonCode === "burst_exhausted",
+      ),
+    ).toBe(true);
+
+    // 3p request remains isolated from gemini reservation and still routes cleanly
+    const tpDecision = routeTask(
+      [implicitAgy],
+      {
+        promptSummary: "3p pool isolation check",
+        taskClass: "general",
+        weight: "medium",
+        preferredModel: "claude-opus-5-5-high",
+        requireModel: true,
+      },
+      { nowMs: NOW, quotaReservations: reservations },
+    );
+    expect(tpDecision.selected?.accountId).toBe(implicitAgy.id);
+    expect(tpDecision.selected?.modelId).toBe("claude-opus-5-5-high");
   });
 });

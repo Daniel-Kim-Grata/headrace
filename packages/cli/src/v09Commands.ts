@@ -714,26 +714,14 @@ export async function runUsageCommand(params: {
       seenAccountIds.add(p.accountId);
       const hydrated = hydratedById.get(p.accountId);
       const cooldownUntilMs = hydrated?.cooldownUntil ? Date.parse(hydrated.cooldownUntil) : 0;
-      let cooldownRemainingMs =
+      const accountCooldownRemainingMs =
         Number.isFinite(cooldownUntilMs) && cooldownUntilMs > nowMs
           ? cooldownUntilMs - nowMs
           : undefined;
-      let cooldownReason: string | undefined =
+      const accountThrottledReason: string | undefined =
         hydrated?.health === "throttled_burst" || hydrated?.health === "throttled_weekly"
           ? hydrated.health
           : undefined;
-
-      // Detect Claude 429 cooldowns from telemetry windows or advisories / stalled sessions.
-      const zeroBurst = p.windows.find(
-        (w) => w.kind === "burst_5h" && w.remainingFraction <= 0.001,
-      );
-      if (zeroBurst && cooldownRemainingMs === undefined) {
-        const resetMs = Date.parse(zeroBurst.resetsAt);
-        if (Number.isFinite(resetMs) && resetMs > nowMs) {
-          cooldownRemainingMs = resetMs - nowMs;
-          cooldownReason = "429_rate_limit";
-        }
-      }
 
       if (p.adapterKind === "ollama") {
         quotaPools.push({
@@ -764,8 +752,31 @@ export async function runUsageCommand(params: {
           ...poolIds.filter((id) => id !== "gemini" && id !== "3p"),
         ];
         for (const poolId of ordered) {
-          const wins = p.windows.filter((w) => w.poolId === poolId).map(mapWindow);
+          const rawPoolWins = p.windows.filter((w) => w.poolId === poolId);
+          const wins = rawPoolWins.map(mapWindow);
           const poolLabel = p.quotaPools?.[poolId]?.label ?? poolId;
+
+          let poolCooldownRemainingMs: number | undefined;
+          let poolCooldownReason: string | undefined;
+          const poolZeroBurst = rawPoolWins.find(
+            (w) => w.kind === "burst_5h" && w.remainingFraction <= 0.001,
+          );
+          if (poolZeroBurst) {
+            const resetMs = Date.parse(poolZeroBurst.resetsAt);
+            if (Number.isFinite(resetMs) && resetMs > nowMs) {
+              poolCooldownRemainingMs = resetMs - nowMs;
+              poolCooldownReason = "429_rate_limit";
+            }
+          }
+          if (
+            poolCooldownRemainingMs === undefined &&
+            accountCooldownRemainingMs !== undefined &&
+            accountThrottledReason !== undefined
+          ) {
+            poolCooldownRemainingMs = accountCooldownRemainingMs;
+            poolCooldownReason = accountThrottledReason;
+          }
+
           quotaPools.push({
             accountId: p.accountId,
             label: formatDualPoolDisplayName(p.label, poolId, poolLabel),
@@ -775,11 +786,25 @@ export async function runUsageCommand(params: {
             poolLabel,
             authenticated: p.authenticated,
             health: hydrated?.health ?? (p.authenticated ? "healthy" : "auth_expired"),
-            ...(cooldownRemainingMs !== undefined ? { cooldownRemainingMs, cooldownReason } : {}),
+            ...(poolCooldownRemainingMs !== undefined
+              ? { cooldownRemainingMs: poolCooldownRemainingMs, cooldownReason: poolCooldownReason }
+              : {}),
             windows: wins,
           });
         }
       } else {
+        let cooldownRemainingMs = accountCooldownRemainingMs;
+        let cooldownReason = accountThrottledReason;
+        const zeroBurst = p.windows.find(
+          (w) => w.kind === "burst_5h" && w.remainingFraction <= 0.001,
+        );
+        if (zeroBurst && cooldownRemainingMs === undefined) {
+          const resetMs = Date.parse(zeroBurst.resetsAt);
+          if (Number.isFinite(resetMs) && resetMs > nowMs) {
+            cooldownRemainingMs = resetMs - nowMs;
+            cooldownReason = "429_rate_limit";
+          }
+        }
         quotaPools.push({
           accountId: p.accountId,
           label: p.label,

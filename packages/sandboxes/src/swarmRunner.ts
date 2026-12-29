@@ -1551,6 +1551,7 @@ export async function executeSwarm(
       trajectories: trajectoryTracker.forecastPool(options.accounts, startMs),
       providerHealthMultipliers: authBroker.getProviderHealthMultipliers(startMs),
       respectPlanLimits: options.respectPlanLimits,
+      ...(options.allowedModels ? { allowedModels: options.allowedModels } : {}),
     };
 
     runStatus = "running";
@@ -2413,6 +2414,7 @@ export async function executeSwarm(
       let result: AdapterExecutionResult | null = null;
       let skippedAfterWake = false;
       let pacingAborted = false;
+      let workerTimedOut = false;
       let dispatchStartedMs = 0;
 
       const attemptAbort = new AbortController();
@@ -2426,6 +2428,7 @@ export async function executeSwarm(
       if (worker.timeoutSec && Number.isFinite(worker.timeoutSec) && worker.timeoutSec > 0) {
         const timeoutMs = Math.min(Math.floor(worker.timeoutSec * 1000), 2_147_483_647);
         workerTimeoutTimer = setTimeout(() => {
+          workerTimedOut = true;
           attemptAbort.abort(
             new Error(`Worker '${worker.id}' timed out after ${worker.timeoutSec}s.`),
           );
@@ -2453,6 +2456,10 @@ export async function executeSwarm(
             pacingAborted = true;
           } else {
             skippedAfterWake = true;
+            if (workerTimedOut) {
+              if (!poolId) excludedAccountIds.push(account.id);
+              else excludedAccountPools.add(`${account.id}:${poolId}`);
+            }
           }
         }
 
@@ -2544,8 +2551,13 @@ export async function executeSwarm(
                     accountId: account.id,
                     provider: account.provider,
                     modelId: selected.modelId,
-                    aborted: isCancelled() || attemptAbort.signal.aborted,
-                    message: err instanceof Error ? err.message : String(err),
+                    aborted: isCancelled() || (attemptAbort.signal.aborted && !workerTimedOut),
+                    ...(workerTimedOut ? { httpStatus: 504 } : {}),
+                    message: workerTimedOut
+                      ? `Worker '${worker.id}' timed out after ${worker.timeoutSec}s.`
+                      : err instanceof Error
+                        ? err.message
+                        : String(err),
                   },
                 };
               }
@@ -2728,12 +2740,21 @@ export async function executeSwarm(
         });
       }
 
+      const effectiveError = workerTimedOut
+        ? {
+            ...result.error,
+            aborted: false,
+            httpStatus: 504,
+            message: `Worker '${worker.id}' timed out after ${worker.timeoutSec}s.`,
+          }
+        : result.error;
+
       const stillActive = isAccountActive(account);
       const { failover, failedPoolId, poolScopedOnly } = stillActive
         ? recordFailoverWithDualPoolAwareness({
             authBroker,
             account,
-            error: result.error,
+            error: effectiveError,
             modelId: selected.modelId,
             weight,
             nowMs: completedNow,

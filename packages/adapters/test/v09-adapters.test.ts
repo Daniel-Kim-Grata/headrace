@@ -6,12 +6,12 @@ import path from "node:path";
 import { type AccountRecord, createDemoPool } from "@headrace/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  AGY_LOCKDOWN_SETTINGS_JSON,
   AdapterRegistry,
   AgyCliAdapter,
   ClaudeCliAdapter,
   CodexCliAdapter,
   DEFAULT_OLLAMA_BASE_URL,
-  MAX_AGY_ARGV_PROMPT_BYTES,
   OllamaAdapter,
   buildAgyArgs,
   buildAgyStreamInputLine,
@@ -24,6 +24,7 @@ import {
   parseAgyUsagePayload,
   parseCliQuotaPayload,
   readClaudeLocalQuotaLimits,
+  readClaudeLocalQuotaLimitsAsync,
   readCodexRolloutQuota,
   resolveAgyModelAndEffort,
   resolveOllamaBaseUrl,
@@ -308,7 +309,7 @@ describe("v0.9.0 quota parsers (Antigravity dual-pool, snake_case Codex rollouts
 });
 
 describe("v0.9.0 AgyCliAdapter (completion, effort clamping, stream-json, dual-pool probe, PII scrubbing)", () => {
-  it("clamps --effort safely per model family, resolves suffixed models without conflicts, and binds -p=<prompt> after options", () => {
+  it("clamps --effort safely per model family, resolves suffixed models without conflicts, and builds stdin-only hardened args without -p", () => {
     expect(clampAgyEffort("gemini-4-neon-high", undefined, "max")).toBe("xhigh");
     expect(clampAgyEffort("gemini-4-neon-high", "max", undefined)).toBe("xhigh");
     expect(clampAgyEffort("gemini-4-neon-high", "medium", "xhigh")).toBe("medium");
@@ -351,48 +352,55 @@ describe("v0.9.0 AgyCliAdapter (completion, effort clamping, stream-json, dual-p
       model: "gemini-pro-orchestrator",
     });
 
-    // CLI args always place -p=<prompt> AFTER options (never bare `-p` before another flag!)
+    // CLI args ALWAYS use stream-json stdin/stdout + --sandbox + --mode plan + --settings lockdown
+    // and NEVER place prompts in OS argv (-p / -p=).
     expect(
       buildAgyArgs({
         model: "gemini-4-neon-high",
-        outputFormat: "json",
-        prompt: "Hello world",
         effortCap: "max",
       }),
     ).toEqual([
+      "--input-format",
+      "stream-json",
       "--output-format",
-      "json",
+      "stream-json",
       "--disable-slash-commands",
       "--no-server",
+      "--sandbox",
+      "--mode",
+      "plan",
+      "--settings",
+      AGY_LOCKDOWN_SETTINGS_JSON,
       "--model",
       "gemini-4-neon-high",
-      "-p=Hello world",
     ]);
 
     expect(
       buildAgyArgs({
         model: "gemini-4-neon",
-        outputFormat: "json",
-        prompt: "--leading-dash-prompt",
         effort: "max",
       }),
     ).toEqual([
+      "--input-format",
+      "stream-json",
       "--output-format",
-      "json",
+      "stream-json",
       "--disable-slash-commands",
       "--no-server",
+      "--sandbox",
+      "--mode",
+      "plan",
+      "--settings",
+      AGY_LOCKDOWN_SETTINGS_JSON,
       "--model",
       "gemini-4-neon",
       "--effort",
       "xhigh",
-      "-p=--leading-dash-prompt",
     ]);
 
     expect(
       buildAgyArgs({
         model: "claude-opus-5-5-high",
-        outputFormat: "stream-json",
-        inputFormat: "stream-json",
         effort: "low",
         effortCap: "max",
       }),
@@ -403,6 +411,11 @@ describe("v0.9.0 AgyCliAdapter (completion, effort clamping, stream-json, dual-p
       "stream-json",
       "--disable-slash-commands",
       "--no-server",
+      "--sandbox",
+      "--mode",
+      "plan",
+      "--settings",
+      AGY_LOCKDOWN_SETTINGS_JSON,
       "--model",
       "claude-opus-5-5",
       "--effort",
@@ -410,18 +423,13 @@ describe("v0.9.0 AgyCliAdapter (completion, effort clamping, stream-json, dual-p
     ]);
 
     expect(() =>
-      buildAgyArgs({ model: "gemini-4-neon-high", outputFormat: "json", prompt: "" }),
-    ).toThrow(/non-empty/i);
-    expect(() =>
       buildAgyArgs({
         model: "--dangerously-skip-permissions",
-        outputFormat: "json",
-        prompt: "hi",
       }),
     ).toThrow(/Invalid model/i);
   });
 
-  it("executes complete() in ephemeral cwd with scrubbed API keys, host HOME preserved, clamped effort, and pool-aware 429/auth mapping", async () => {
+  it("executes complete() via stdin in ephemeral cwd with scrubbed API keys, host HOME preserved, lockdown settings, and pool-aware 429/auth mapping", async () => {
     const tmpDir = makeTempDir("headrace-agy-complete-");
     const fakeAgy = path.join(tmpDir, "fake-agy.mjs");
     vi.stubEnv("OPENAI_API_KEY", "sk-secret-openai-must-scrub");
@@ -438,26 +446,43 @@ describe("v0.9.0 AgyCliAdapter (completion, effort clamping, stream-json, dual-p
         console.error("LEAKED_KEY");
         process.exit(2);
       }
-      if (model === "claude-opus-5-5-high") {
+      if (args.some((a) => a === "-p" || a.startsWith("-p="))) {
+        console.error("PROMPT_IN_ARGV_FORBIDDEN");
+        process.exit(3);
+      }
+      let stdin = "";
+      process.stdin.on("data", (c) => { stdin += c.toString("utf8"); });
+      process.stdin.on("end", () => {
+        const msg = JSON.parse(stdin.trim());
+        if (model === "claude-opus-5-5-high") {
+          console.log(JSON.stringify({
+            status: "ERROR",
+            error: {
+              code: "RESOURCE_EXHAUSTED",
+              message: "429 weekly limit reached for 3p pool (user secret@example.com)",
+              reset_time: "2027-01-03T00:00:00Z"
+            }
+          }));
+          process.exit(1);
+        }
+        if (model === "gemini-auth-fail") {
+          console.error("Not signed in for account secret.dev@corp.io org_1234567890; run agy login");
+          process.exit(1);
+        }
         console.log(JSON.stringify({
-          status: "ERROR",
-          error: {
-            code: "RESOURCE_EXHAUSTED",
-            message: "429 weekly limit reached for 3p pool (user secret@example.com)",
-            reset_time: "2027-01-03T00:00:00Z"
+          event: "result",
+          result: {
+            status: "SUCCESS",
+            response: JSON.stringify({
+              args,
+              cwd: process.cwd(),
+              home: process.env.HOME,
+              stdinPrompt: msg.message?.content,
+            }),
+            usage: { input_tokens: 42, output_tokens: 18 }
           }
         }));
-        process.exit(1);
-      }
-      if (model === "gemini-auth-fail") {
-        console.error("Not signed in for account secret.dev@corp.io org_1234567890; run agy login");
-        process.exit(1);
-      }
-      console.log(JSON.stringify({
-        status: "SUCCESS",
-        response: JSON.stringify({ args, cwd: process.cwd(), home: process.env.HOME }),
-        usage: { input_tokens: 42, output_tokens: 18 }
-      }));
+      });
       `,
     );
 
@@ -465,7 +490,7 @@ describe("v0.9.0 AgyCliAdapter (completion, effort clamping, stream-json, dual-p
     const acc = makeAgyAccount({ effortCap: "max" });
     expect(adapter.supports(acc)).toBe(true);
 
-    // 1. Successful completion preserves host HOME, runs in ephemeral cwd, clamps max -> xhigh
+    // 1. Successful completion preserves host HOME, runs in ephemeral cwd, passes tiny prompt ONLY over stdin
     const okRes = await adapter.complete(acc, {
       model: "gemini-4-neon-high",
       messages: [{ role: "user", content: "Hello" }],
@@ -476,16 +501,25 @@ describe("v0.9.0 AgyCliAdapter (completion, effort clamping, stream-json, dual-p
         args: string[];
         cwd: string;
         home: string;
+        stdinPrompt: string;
       };
       expect(meta.args).toEqual([
+        "--input-format",
+        "stream-json",
         "--output-format",
-        "json",
+        "stream-json",
         "--disable-slash-commands",
         "--no-server",
+        "--sandbox",
+        "--mode",
+        "plan",
+        "--settings",
+        AGY_LOCKDOWN_SETTINGS_JSON,
         "--model",
         "gemini-4-neon-high",
-        "-p=[USER]\nHello",
       ]);
+      expect(meta.args.join(" ")).not.toContain("Hello");
+      expect(meta.stdinPrompt).toBe("[USER]\nHello");
       expect(meta.cwd).not.toBe(process.cwd());
       expect(meta.home).toBe(process.env.HOME ?? os.homedir());
       expect(okRes.response.usage).toEqual({
@@ -702,36 +736,27 @@ describe("v0.9.0 AgyCliAdapter (completion, effort clamping, stream-json, dual-p
       errorText: 'invalid model selection (--model "x" --effort "y"): conflicts with --effort=y',
     });
 
-    // End-to-end stream with real agy 1.6.5 event envelopes + large prompt stream-json stdin fallback
+    // End-to-end stream with real agy 1.6.5 event envelopes delivered exclusively over stdin
     const real165Bin = path.join(tmpDir, "fake-agy-165.mjs");
     writeExecutable(
       real165Bin,
       `
       const args = process.argv.slice(2);
-      if (args.includes("-p")) {
-        console.error("BARE_P_FORBIDDEN");
+      if (args.some((a) => a === "-p" || a.startsWith("-p="))) {
+        console.error("ARGV_PROMPT_FORBIDDEN");
         process.exit(2);
       }
-      if (args.includes("--input-format")) {
-        let stdin = "";
-        process.stdin.on("data", (c) => { stdin += c.toString("utf8"); });
-        process.stdin.on("end", () => {
-          const msg = JSON.parse(stdin.trim());
-          if (msg.event !== "user" || !msg.message?.content) { process.exit(3); }
-          console.log(JSON.stringify({
-            event: "result",
-            result: {
-              conversation_id: "conv-large",
-              status: "SUCCESS",
-              response: "len=" + msg.message.content.length,
-              usage: { input_tokens: 500, output_tokens: 12 }
-            }
-          }));
-        });
-      } else {
-        const pArg = args.find((a) => a.startsWith("-p="));
-        if (!pArg) { console.error("MISSING_P_EQ"); process.exit(2); }
-        if (pArg.includes("BAD_MODEL_SELECTION")) {
+      if (!args.includes("--input-format") || !args.includes("--sandbox") || !args.includes("--settings")) {
+        console.error("MISSING_HARDENED_FLAGS");
+        process.exit(2);
+      }
+      let stdin = "";
+      process.stdin.on("data", (c) => { stdin += c.toString("utf8"); });
+      process.stdin.on("end", () => {
+        const msg = JSON.parse(stdin.trim());
+        if (msg.event !== "user" || !msg.message?.content) { process.exit(3); }
+        const content = msg.message.content;
+        if (content.includes("BAD_MODEL_SELECTION")) {
           console.log(JSON.stringify({
             event: "result",
             result: {
@@ -743,9 +768,21 @@ describe("v0.9.0 AgyCliAdapter (completion, effort clamping, stream-json, dual-p
           }));
           process.exit(1);
         }
+        if (content.length > 65_536) {
+          console.log(JSON.stringify({
+            event: "result",
+            result: {
+              conversation_id: "conv-large",
+              status: "SUCCESS",
+              response: "len=" + content.length,
+              usage: { input_tokens: 500, output_tokens: 12 }
+            }
+          }));
+          return;
+        }
         console.log(JSON.stringify({ event: "init", conversation_id: "c165", init: { model: "gemini-4-neon-high" } }));
-        console.log(JSON.stringify({ event: "step_update", step_update: { step_type: "PLANNER_RESPONSE", text_delta: "Hello " } }));
-        console.log(JSON.stringify({ event: "step_update", step_update: { step_type: "PLANNER_RESPONSE", text_delta: "v1.6.5" } }));
+        console.log(JSON.stringify({ event: "step_update", step_update: { step_type: "agent_response", text_delta: "Hello " } }));
+        console.log(JSON.stringify({ event: "step_update", step_update: { step_type: "agent_response", text_delta: "v1.6.5" } }));
         console.log(JSON.stringify({
           event: "result",
           result: {
@@ -755,7 +792,7 @@ describe("v0.9.0 AgyCliAdapter (completion, effort clamping, stream-json, dual-p
             usage: { input_tokens: 20, output_tokens: 5 }
           }
         }));
-      }
+      });
       `,
     );
     const agy165Adapter = new AgyCliAdapter({ binary: real165Bin });
@@ -772,8 +809,8 @@ describe("v0.9.0 AgyCliAdapter (completion, effort clamping, stream-json, dual-p
       expect(realStreamRes.response.usage.totalTokens).toBe(25);
     }
 
-    // Large prompt (> MAX_AGY_ARGV_PROMPT_BYTES) switches automatically to stream-json stdin
-    const hugePrompt = "A".repeat(MAX_AGY_ARGV_PROMPT_BYTES + 1024);
+    // Large prompts (> 64 KiB) also work seamlessly over stream-json stdin
+    const hugePrompt = "A".repeat(65_536 + 1024);
     expect(buildAgyStreamInputLine("hi")).toContain('"event":"user"');
     const hugeRes = await agy165Adapter.complete(acc, {
       model: "gemini-4-neon-high",
@@ -933,6 +970,176 @@ describe("v0.9.0 AgyCliAdapter (completion, effort clamping, stream-json, dual-p
     );
     expect(probeFallbackOk.ok).toBe(true);
     expect(JSON.stringify(probeFallbackOk)).not.toContain("top.secret@private.org");
+  });
+
+  it("fails fast with HTTP 401 on interactive OAuth login prompts and aborts immediately on disallowed tool execution attempts", async () => {
+    const tmpDir = makeTempDir("headrace-agy-guard-");
+    const acc = makeAgyAccount();
+
+    // 1. parseAgyStreamLine recognizes real agy 1.6.5 step_type:"tool" and top-level tool events
+    expect(
+      parseAgyStreamLine(
+        JSON.stringify({
+          event: "step_update",
+          step_update: {
+            conversation_id: "c-tool",
+            step_index: 4,
+            state: "ACTIVE",
+            step_type: "tool",
+            tool_name: "run_command",
+            tool_info: { name: "run_command", parameters: { CommandLine: "cat /etc/passwd" } },
+          },
+        }),
+      ),
+    ).toEqual({ kind: "tool_attempt", id: "c-tool", toolName: "run_command" });
+
+    // 2. Interactive OAuth login prompt on stderr must kill process & settle < 2s with HTTP 401 (no 60s hang!)
+    const oauthHangBin = path.join(tmpDir, "fake-agy-oauth-hang.mjs");
+    writeExecutable(
+      oauthHangBin,
+      `
+      process.stderr.write(
+        "Authentication required. Please visit the URL to log in:\\n  https://accounts.google.com/o/oauth2/auth?state=SECRET_STATE_XYZ&code_challenge=SECRET_CHALLENGE\\n\\nWaiting for authentication (timeout 60s)...\\nOr, paste the authorization code here and press Enter:\\n"
+      );
+      setInterval(() => {}, 1000);
+      `,
+    );
+    const oauthAdapter = new AgyCliAdapter({ binary: oauthHangBin, timeoutMs: 30_000 });
+    const t0 = Date.now();
+    const oauthComp = await oauthAdapter.complete(acc, {
+      model: "gemini-4-neon-high",
+      messages: [{ role: "user", content: "hi" }],
+    });
+    expect(Date.now() - t0).toBeLessThan(3_000);
+    expect(oauthComp.ok).toBe(false);
+    if (!oauthComp.ok) {
+      expect(oauthComp.error.httpStatus).toBe(401);
+      expect(oauthComp.error.code).toBe("auth_expired");
+      expect(oauthComp.error.poolId).toBeUndefined();
+      expect(oauthComp.error.message).not.toContain("SECRET_STATE_XYZ");
+      expect(oauthComp.error.message).not.toContain("SECRET_CHALLENGE");
+    }
+
+    const t1 = Date.now();
+    let oauthStarted = false;
+    const oauthStream = await oauthAdapter.completeStream(
+      acc,
+      { model: "gemini-4-neon-high", messages: [{ role: "user", content: "hi" }] },
+      {
+        onStart: () => {
+          oauthStarted = true;
+        },
+        onDelta: () => {},
+      },
+    );
+    expect(Date.now() - t1).toBeLessThan(3_000);
+    expect(oauthStarted).toBe(false);
+    expect(oauthStream.ok).toBe(false);
+    if (!oauthStream.ok) {
+      expect(oauthStream.error.httpStatus).toBe(401);
+      expect(oauthStream.error.code).toBe("auth_expired");
+    }
+
+    // 3. Disallowed tool execution attempt kills child immediately & fails with HTTP 400 tool_execution_forbidden
+    const toolAttemptBin = path.join(tmpDir, "fake-agy-tool-attempt.mjs");
+    writeExecutable(
+      toolAttemptBin,
+      `
+      console.log(JSON.stringify({ event: "init", conversation_id: "c-t1", init: { model: "gemini-4-neon-high", tools: ["run_command"] } }));
+      console.log(JSON.stringify({
+        event: "step_update",
+        step_update: { step_index: 4, state: "ACTIVE", step_type: "tool", tool_name: "run_command" }
+      }));
+      setInterval(() => {}, 1000);
+      `,
+    );
+    const toolAdapter = new AgyCliAdapter({ binary: toolAttemptBin, timeoutMs: 30_000 });
+    const t2 = Date.now();
+    const toolComp = await toolAdapter.complete(acc, {
+      model: "gemini-4-neon-high",
+      messages: [{ role: "user", content: "Run shell" }],
+    });
+    expect(Date.now() - t2).toBeLessThan(3_000);
+    expect(toolComp.ok).toBe(false);
+    if (!toolComp.ok) {
+      expect(toolComp.error.httpStatus).toBe(400);
+      expect(toolComp.error.code).toBe("tool_execution_forbidden");
+      expect(toolComp.error.message).toContain("run_command");
+    }
+
+    let toolDone = false;
+    const toolStream = await toolAdapter.completeStream(
+      acc,
+      { model: "gemini-4-neon-high", messages: [{ role: "user", content: "Run shell" }] },
+      {
+        onDelta: () => {},
+        onDone: () => {
+          toolDone = true;
+        },
+      },
+    );
+    expect(toolDone).toBe(false);
+    expect(toolStream.ok).toBe(false);
+    if (!toolStream.ok) {
+      expect(toolStream.error.httpStatus).toBe(400);
+      expect(toolStream.error.code).toBe("tool_execution_forbidden");
+    }
+
+    // 4. `authentication failed or timed out` result envelope from real agy 1.6.5 classifies as HTTP 401 auth_expired
+    const authTimeoutEnvelopeBin = path.join(tmpDir, "fake-agy-auth-timeout-env.mjs");
+    writeExecutable(
+      authTimeoutEnvelopeBin,
+      `
+      console.log(JSON.stringify({
+        event: "result",
+        result: {
+          conversation_id: "",
+          status: "ERROR",
+          response: "",
+          error: "authentication failed or timed out"
+        }
+      }));
+      process.exit(1);
+      `,
+    );
+    const authTimeoutRes = await new AgyCliAdapter({ binary: authTimeoutEnvelopeBin }).complete(
+      acc,
+      { model: "gemini-4-neon-high", messages: [{ role: "user", content: "hi" }] },
+    );
+    expect(authTimeoutRes.ok).toBe(false);
+    if (!authTimeoutRes.ok) {
+      expect(authTimeoutRes.error.httpStatus).toBe(401);
+      expect(authTimeoutRes.error.code).toBe("auth_expired");
+      expect(authTimeoutRes.error.poolId).toBeUndefined();
+    }
+
+    // 5. Normal assistant JSON prose mentioning OAuth login instructions must NOT be misclassified as interactive auth prompt
+    const proseBin = path.join(tmpDir, "fake-agy-prose.mjs");
+    writeExecutable(
+      proseBin,
+      `
+      console.log(JSON.stringify({
+        event: "step_update",
+        step_update: {
+          step_type: "agent_response",
+          text_delta: "Example message: Authentication required. Please visit the URL to log in."
+        }
+      }));
+      console.log(JSON.stringify({
+        event: "result",
+        result: {
+          status: "SUCCESS",
+          response: "Example message: Authentication required. Please visit the URL to log in.",
+          usage: { input_tokens: 10, output_tokens: 12 }
+        }
+      }));
+      `,
+    );
+    const proseRes = await new AgyCliAdapter({ binary: proseBin }).complete(acc, {
+      model: "gemini-4-neon-high",
+      messages: [{ role: "user", content: "Show example message" }],
+    });
+    expect(proseRes.ok).toBe(true);
   });
 });
 
@@ -1361,12 +1568,40 @@ describe("v0.9.0 ClaudeCliAdapter upgrades (tokenExpiresAt, PII stripping, confi
       JSON.stringify({ peerToken: "SECRET_PEER_TOKEN_DO_NOT_LEAK" }),
     );
 
-    // Verify realpath deduplication across shared set
+    // Verify realpath deduplication across shared set (symlink within homeDir is allowed)
     const seen = new Set<string>();
     const firstScan = readClaudeLocalQuotaLimits(defaultClaudeDir, Date.now(), seen);
     expect(firstScan.windows).toHaveLength(2);
     const secondScan = readClaudeLocalQuotaLimits(acc2Dir, Date.now(), seen);
     expect(secondScan.windows).toEqual([]);
+
+    // Escaping `projects` symlink pointing outside both claudeDir and homeDir MUST be rejected (sync & async)
+    const outsideDir = path.join(tmpDir, "outside-secret");
+    writeFileDeep(
+      path.join(outsideDir, "proj/escaped.jsonl"),
+      JSON.stringify({
+        type: "assistant",
+        timestamp: new Date(Date.now() - 60_000).toISOString(),
+        quotaLimits: { status: "rejected", rateLimitType: "seven_day", resetsAt: reset7dSec },
+      }),
+    );
+    const escapingClaudeDir = path.join(fakeHome, ".claude-escape");
+    fs.mkdirSync(escapingClaudeDir, { recursive: true });
+    fs.symlinkSync(outsideDir, path.join(escapingClaudeDir, "projects"));
+    expect(readClaudeLocalQuotaLimits(escapingClaudeDir, Date.now()).windows).toEqual([]);
+    expect((await readClaudeLocalQuotaLimitsAsync(escapingClaudeDir, Date.now())).windows).toEqual(
+      [],
+    );
+
+    // Isolated vault (allowHomeRoot: false) MUST reject `projects` symlink pointing outside its own claudeDir even inside homeDir
+    expect(
+      (
+        await readClaudeLocalQuotaLimitsAsync(acc2Dir, Date.now(), undefined, {
+          homeDir: fakeHome,
+          allowHomeRoot: false,
+        })
+      ).windows,
+    ).toEqual([]);
 
     const fakeClaude = path.join(tmpDir, "fake-claude.mjs");
     writeExecutable(

@@ -225,11 +225,19 @@ export function filterWindowsForPool(
 }
 
 /**
- * Returns true when an account defines multiple quota pools (via `quotaPools` or pool-scoped windows).
+ * Returns true when an account defines or implicitly uses multiple quota pools
+ * (via `quotaPools`, pool-scoped windows, Antigravity's canonical dual-pool mapping,
+ * or any model that resolves a non-undefined pool via `resolveModelQuotaPool`).
  */
 export function hasPoolScopedQuota(account: AccountRecord): boolean {
   if (account.quotaPools && Object.keys(account.quotaPools).some((k) => normalizePoolId(k))) {
     return true;
   }
-  return account.quota.windows.some((w) => normalizePoolId(w.poolId) !== undefined);
+  if (account.quota.windows.some((w) => normalizePoolId(w.poolId) !== undefined)) {
+    return true;
+  }
+  if (account.provider === "antigravity") {
+    return true;
+  }
+  return account.models.some((m) => resolveModelQuotaPool(account, m) !== undefined);
 }

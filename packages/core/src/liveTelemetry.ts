@@ -50,6 +50,7 @@ const MAX_TRANSCRIPT_TAIL_BYTES = 512 * 1024;
 const MAX_MODELS_CACHE_BYTES = 2 * 1024 * 1024;
 const MAX_SESSION_JSON_BYTES = 64 * 1024;
 const MAX_GEMINI_CHAT_BYTES = 512 * 1024;
+const MAX_OLLAMA_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MiB streaming cap matching OllamaAdapter
 
 const MAX_BRAIN_FILES = 150;
 const MAX_CLAUDE_FILES = 80;
@@ -84,13 +85,18 @@ export type ExecFileFn = (
 export interface FetchLikeResponse {
   ok: boolean;
   status: number;
+  body?: ReadableStream<Uint8Array> | null;
   json(): Promise<unknown>;
   text?(): Promise<string>;
 }
 
 export type FetchFn = (
   url: string,
-  init?: { signal?: AbortSignal; headers?: Record<string, string> },
+  init?: {
+    signal?: AbortSignal;
+    headers?: Record<string, string>;
+    redirect?: "error" | "follow" | "manual";
+  },
 ) => Promise<FetchLikeResponse>;
 
 export interface ClaudeProfileCandidate {
@@ -133,6 +139,7 @@ export interface SyncLocalTelemetryResult {
   syncedAt: string;
   addedAccountIds: string[];
   updatedAccountIds: string[];
+  authenticatedAccountIds: string[];
   skippedAccountIds: string[];
   totalPoolAccounts: number;
   accounts: AccountRecord[];
@@ -160,13 +167,52 @@ const defaultExecFile: ExecFileFn = async (command, args, options) => {
   };
 };
 
+async function readBoundedResponseText(
+  res: Pick<FetchLikeResponse, "body" | "text">,
+  maxBytes: number,
+): Promise<string> {
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          total += value.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel();
+            throw new Error(`Response exceeded ${maxBytes} byte limit.`);
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(
+      chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength)),
+    ).toString("utf8");
+  }
+  if (typeof res.text === "function") {
+    const text = await res.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) {
+      throw new Error(`Response exceeded ${maxBytes} byte limit.`);
+    }
+    return text;
+  }
+  throw new Error("Response stream unavailable.");
+}
+
 const defaultFetch: FetchFn = async (url, init) => {
-  const res = await globalThis.fetch(url, init);
+  const res = await globalThis.fetch(url, { ...init, redirect: "error" });
   return {
     ok: res.ok,
     status: res.status,
-    json: () => res.json(),
-    text: () => res.text(),
+    body: res.body,
+    json: async () => JSON.parse(await readBoundedResponseText(res, MAX_OLLAMA_RESPONSE_BYTES)),
+    text: () => readBoundedResponseText(res, MAX_OLLAMA_RESPONSE_BYTES),
   };
 };
 
@@ -597,6 +643,9 @@ function validateOllamaBaseUrl(
   } catch {
     return { ok: false, error: "Invalid Ollama base URL." };
   }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: "Ollama base URL must not contain embedded credentials." };
+  }
   if (parsed.protocol === "https:") {
     return { ok: true, baseUrl: parsed.origin };
   }
@@ -775,20 +824,41 @@ async function scanAntigravityBrains(
   windowHours: number,
 ): Promise<{ usage: LocalUsageBreakdown[]; activeSessions: ActiveSessionRecord[] }> {
   const windowMs = windowHours * HOUR_MS;
-  const brainRoots = [
-    path.join(homeDir, ".gemini", "antigravity", "brain"),
-    path.join(homeDir, ".gemini", "antigravity-cli", "brain"),
+  const realHome = await safeRealpathAsync(homeDir);
+  if (!realHome) return { usage: [], activeSessions: [] };
+
+  const geminiDir = path.join(homeDir, ".gemini");
+  if (!(await isNonSymlinkDirAsync(geminiDir))) {
+    return { usage: [], activeSessions: [] };
+  }
+  const realGemini = await safeRealpathAsync(geminiDir);
+  if (!realGemini || !isPathWithinRoot(realGemini, realHome)) {
+    return { usage: [], activeSessions: [] };
+  }
+
+  const brainRootSpecs = [
+    {
+      parent: path.join(geminiDir, "antigravity"),
+      brainRoot: path.join(geminiDir, "antigravity", "brain"),
+    },
+    {
+      parent: path.join(geminiDir, "antigravity-cli"),
+      brainRoot: path.join(geminiDir, "antigravity-cli", "brain"),
+    },
   ];
 
   const seenConvIds = new Set<string>();
   const seenRealPaths = new Set<string>();
   const candidates: Array<{ convId: string; filePath: string; mtimeMs: number }> = [];
 
-  for (const brainRoot of brainRoots) {
+  for (const { parent, brainRoot } of brainRootSpecs) {
+    if (!(await isNonSymlinkDirAsync(parent))) continue;
+    if (!(await isNonSymlinkDirAsync(brainRoot))) continue;
+    const realBrainRoot = await safeRealpathAsync(brainRoot);
+    if (!realBrainRoot || !isPathWithinRoot(realBrainRoot, realHome)) continue;
+
     let entries: fs.Dirent[];
     try {
-      const rootStat = await fsp.lstat(brainRoot);
-      if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) continue;
       entries = await fsp.readdir(brainRoot, { withFileTypes: true });
     } catch {
       continue;
@@ -820,6 +890,7 @@ async function scanAntigravityBrains(
       if (!fstat || !chosenPath) return null;
       if (!isFilePotentiallyRecent(fstat.mtimeMs, nowMs, windowMs)) return null;
       const realPath = await safeRealpathAsync(chosenPath);
+      if (!realPath || !isPathWithinRoot(realPath, realHome)) return null;
       return { convId, filePath: chosenPath, mtimeMs: fstat.mtimeMs, realPath };
     });
 
@@ -1691,17 +1762,22 @@ function mapCodexWindowKind(windowMinutes: number): QuotaWindowKind {
   return "monthly";
 }
 
-function parseCodexRateLimitBucket(rawBucket: unknown, capturedAtIso: string): QuotaWindow | null {
+function parseCodexRateLimitBucket(
+  rawBucket: unknown,
+  capturedAtIso: string,
+  nowMs: number,
+): QuotaWindow | null {
   if (!rawBucket || typeof rawBucket !== "object" || Array.isArray(rawBucket)) return null;
   const b = rawBucket as Record<string, unknown>;
   const usedPercent = typeof b.used_percent === "number" ? b.used_percent : Number.NaN;
   const windowMinutes = typeof b.window_minutes === "number" ? b.window_minutes : Number.NaN;
-  const resetsAtIso = parseTimestampIso(b.resets_at);
+  const resetMs = parseTimestampMs(b.resets_at);
   if (
     !Number.isFinite(usedPercent) ||
     !Number.isFinite(windowMinutes) ||
     windowMinutes <= 0 ||
-    !resetsAtIso
+    resetMs === undefined ||
+    resetMs <= nowMs
   ) {
     return null;
   }
@@ -1710,7 +1786,7 @@ function parseCodexRateLimitBucket(rawBucket: unknown, capturedAtIso: string): Q
     kind,
     remainingFraction: round4(clamp01(1 - usedPercent / 100)),
     windowDurationMs: Math.round(windowMinutes * MINUTE_MS),
-    resetsAt: resetsAtIso,
+    resetsAt: new Date(resetMs).toISOString(),
     capturedAt: capturedAtIso,
   };
 }
@@ -1844,7 +1920,21 @@ async function collectCodexTelemetry(
 
   let newestRateLimitMs = Number.NEGATIVE_INFINITY;
   let planTier: string | undefined;
-  const bestWindowByKind = new Map<QuotaWindowKind, { tsMs: number; window: QuotaWindow }>();
+  type CodexRank = { tsMs: number; order: number };
+  const isRankNewerOrEqual = (a: CodexRank, b: CodexRank): boolean =>
+    a.tsMs > b.tsMs || (a.tsMs === b.tsMs && a.order >= b.order);
+  let newestSecondaryNullRank: CodexRank = {
+    tsMs: Number.NEGATIVE_INFINITY,
+    order: Number.NEGATIVE_INFINITY,
+  };
+  let newestSecondaryWinRank: CodexRank = {
+    tsMs: Number.NEGATIVE_INFINITY,
+    order: Number.NEGATIVE_INFINITY,
+  };
+  const bestWindowByKind = new Map<
+    QuotaWindowKind,
+    { tsMs: number; order: number; window: QuotaWindow; fromSecondary: boolean }
+  >();
   const usageMap = new Map<string, UsageAccumulator>();
   const activeSessions: ActiveSessionRecord[] = [];
   const defaultCodexModel = cachedModels[0] ?? "gpt-5.3-codex";
@@ -1905,8 +1995,9 @@ async function collectCodexTelemetry(
     const tokenUsageRecordTurns: CodexTurnSample[] = [];
     const tokenCountTurns: CodexTurnSample[] = [];
 
-    for (const line of lines) {
-      if (!line.trim()) continue;
+    for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
+      const line = lines[lineIdx];
+      if (!line || !line.trim()) continue;
       let obj: Record<string, unknown>;
       try {
         const parsed = JSON.parse(line);
@@ -1936,6 +2027,7 @@ async function collectCodexTelemetry(
       if (obj.type === "event_msg" && payload?.type === "token_count") {
         const effectiveTsMs = rowTsMs ?? file.mtimeMs;
         const effectiveTsIso = new Date(effectiveTsMs).toISOString();
+        const curRank: CodexRank = { tsMs: effectiveTsMs, order: -idx * 1_000_000 + lineIdx };
 
         const rateLimits =
           payload.rate_limits &&
@@ -1949,12 +2041,35 @@ async function collectCodexTelemetry(
             const pt = sanitizeShortLabel(rateLimits.plan_type);
             if (pt) planTier = pt;
           }
-          for (const bucketKey of ["primary", "secondary"] as const) {
-            const win = parseCodexRateLimitBucket(rateLimits[bucketKey], effectiveTsIso);
+          const primaryWin = parseCodexRateLimitBucket(rateLimits.primary, effectiveTsIso, nowMs);
+          const secondaryWin = parseCodexRateLimitBucket(
+            rateLimits.secondary,
+            effectiveTsIso,
+            nowMs,
+          );
+          if (
+            primaryWin &&
+            rateLimits.secondary === null &&
+            isRankNewerOrEqual(curRank, newestSecondaryNullRank)
+          ) {
+            newestSecondaryNullRank = curRank;
+          }
+          if (secondaryWin && isRankNewerOrEqual(curRank, newestSecondaryWinRank)) {
+            newestSecondaryWinRank = curRank;
+          }
+          for (const [win, fromSecondary] of [
+            [primaryWin, false],
+            [secondaryWin, true],
+          ] as const) {
             if (!win) continue;
             const prev = bestWindowByKind.get(win.kind);
-            if (!prev || effectiveTsMs >= prev.tsMs) {
-              bestWindowByKind.set(win.kind, { tsMs: effectiveTsMs, window: win });
+            if (!prev || isRankNewerOrEqual(curRank, prev)) {
+              bestWindowByKind.set(win.kind, {
+                tsMs: effectiveTsMs,
+                order: curRank.order,
+                window: win,
+                fromSecondary,
+              });
             }
           }
         }
@@ -2082,7 +2197,18 @@ async function collectCodexTelemetry(
   const authFileExists = codexDirSafe
     ? (await statRegularFileNoFollowAsync(path.join(codexDir, "auth.json"))) !== null
     : false;
-  const windows = [...bestWindowByKind.values()].map((v) => v.window);
+  // When the newest active snapshot explicitly reports `secondary === null` (e.g. Codex ProMax),
+  // avoid resurrecting a legacy secondary window from strictly older rollouts.
+  const suppressOlderSecondary =
+    Number.isFinite(newestSecondaryNullRank.tsMs) &&
+    isRankNewerOrEqual(newestSecondaryNullRank, newestSecondaryWinRank);
+  const windows = [...bestWindowByKind.values()]
+    .filter(
+      (v) =>
+        !suppressOlderSecondary ||
+        (!v.fromSecondary && isRankNewerOrEqual(v, newestSecondaryNullRank)),
+    )
+    .map((v) => v.window);
   const authenticated = authFileExists || windows.length > 0 || cachedModels.length > 0;
   const models =
     cachedModels.length > 0
@@ -2279,11 +2405,14 @@ async function fetchJsonWithTimeout(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetchFn(url, { signal: controller.signal });
+    const res = await fetchFn(url, { signal: controller.signal, redirect: "error" });
     if (!res.ok) {
       return { ok: false, error: `HTTP ${res.status}` };
     }
-    const data = await res.json();
+    const data =
+      res.body || typeof res.text === "function"
+        ? (JSON.parse(await readBoundedResponseText(res, MAX_OLLAMA_RESPONSE_BYTES)) as unknown)
+        : await res.json();
     return { ok: true, data };
   } catch (err) {
     return {
@@ -2748,25 +2877,36 @@ export async function syncLocalTelemetryToPool(
   // Phase 2: After releasing `pool-state`, merge telemetry quota snapshots and auth recovery
   // into `auth-state.json` using an isolated scratch broker & trajectory tracker so live
   // in-memory AuthBroker counters, dirty sets, and trajectory rings are never overwritten.
+  const effectiveSnapshotMs = Number.isFinite(parsedCapMs) ? parsedCapMs : safeNowMs;
   const scratchBroker = new AuthBroker({ lockDir: store.locksDir });
   const scratchTracker = new QuotaTrajectoryTracker();
   const hydratedPool = structuredClone(cleanDiskPool);
   scratchBroker.loadFromStore(store, hydratedPool, scratchTracker, safeNowMs);
 
+  const authenticatedAccountIds: string[] = [];
   for (const acc of hydratedPool) {
     const syncInfo = syncedTelemetryByAccountId.get(acc.id);
     if (!syncInfo) continue;
+    if (syncInfo.authenticated) {
+      authenticatedAccountIds.push(acc.id);
+    }
     if (syncInfo.quota && syncInfo.quota.windows.length > 0) {
       acc.quota = mergeQuotaSnapshot(acc.quota, syncInfo.quota);
       scratchTracker.recordSnapshot(acc.id, acc.quota, safeNowMs);
       // Additively record onto caller's live trajectoryTracker without wiping existing samples.
       options.trajectoryTracker?.recordSnapshot(acc.id, acc.quota, safeNowMs);
     }
-    // Preserve operator `disabled` unconditionally; only recover persisted `auth_expired`.
-    if (acc.health === "auth_expired" && syncInfo.authenticated) {
+    // Preserve operator `disabled` unconditionally; only recover persisted `auth_expired`
+    // when no strictly newer auth failure was recorded after the telemetry snapshot was captured.
+    if (
+      acc.health === "auth_expired" &&
+      syncInfo.authenticated &&
+      scratchBroker.getAccountStateUpdatedAtMs(acc.id) <= effectiveSnapshotMs
+    ) {
       acc.health = "healthy";
+      acc.cooldownUntil = undefined;
       acc.lastHealthMessage = "Recovered via live local telemetry probe.";
-      scratchBroker.markAccountMutated(acc.id, safeNowMs);
+      scratchBroker.markAccountMutated(acc.id, effectiveSnapshotMs);
     }
   }
 
@@ -2776,6 +2916,7 @@ export async function syncLocalTelemetryToPool(
     syncedAt: new Date(safeNowMs).toISOString(),
     addedAccountIds,
     updatedAccountIds,
+    authenticatedAccountIds,
     skippedAccountIds,
     totalPoolAccounts: hydratedPool.length,
     accounts: hydratedPool,

@@ -54,6 +54,7 @@ import {
   lookupModelSpec,
   parseVirtualModelAlias,
   projectSafeInfraHealth,
+  redactLocalPathsInTelemetryText,
   routeTask,
   scrubSensitiveTelemetryText,
   summarizePoolSpillover,
@@ -763,7 +764,7 @@ export function projectSafeLocalTelemetry(
           ...u,
           accountLabel: scrubSensitiveTelemetryText(u.accountLabel) || p.accountId,
         })),
-        advisories: p.advisories.map((a) => scrubSensitiveTelemetryText(a)),
+        advisories: p.advisories.map((a) => redactLocalPathsInTelemetryText(a)),
       };
     }),
     activeSessions: snapshot.activeSessions.map((s) => ({
@@ -774,7 +775,7 @@ export function projectSafeLocalTelemetry(
     stalledSessions: snapshot.stalledSessions.map((s) => ({
       ...s,
       ...(s.cwd ? { cwd: path.basename(s.cwd) } : {}),
-      detail: scrubSensitiveTelemetryText(s.detail),
+      detail: redactLocalPathsInTelemetryText(s.detail),
     })),
     usageByModel: snapshot.usageByModel.map((u) => ({
       ...u,
@@ -783,7 +784,7 @@ export function projectSafeLocalTelemetry(
     totalEstimatedCostUsd: snapshot.totalEstimatedCostUsd,
     ollamaModels: snapshot.ollamaModels,
     ollamaLoadedModels: snapshot.ollamaLoadedModels,
-    advisories: snapshot.advisories.map((a) => scrubSensitiveTelemetryText(a)),
+    advisories: snapshot.advisories.map((a) => redactLocalPathsInTelemetryText(a)),
   };
 }
 

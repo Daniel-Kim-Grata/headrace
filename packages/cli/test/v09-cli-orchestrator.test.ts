@@ -2036,5 +2036,85 @@ describe("v0.9.0 CLI: upgraded doctor", () => {
     expect(usageJsonRes.code).toBe(0);
     expect(usageJsonRes.out).not.toContain("dev@private.io");
     expect(usageJsonRes.out).not.toContain("org_999888777");
+
+    // 4. `headrace usage` attaches 429 cooldown badge ONLY to the exhausted pool on dual-pool accounts
+    const dualPoolUsageRes = await execCli(["usage", "--home", home, "--json"], {
+      deps: {
+        nowMs: () => Date.parse("2026-12-29T18:00:00.000Z"),
+        collectLocalTelemetry: async () => ({
+          capturedAt: "2026-12-29T18:00:00.000Z",
+          providers: [
+            {
+              provider: "antigravity",
+              adapterKind: "agy_cli",
+              accountId: "antigravity-host",
+              label: "Antigravity (Host)",
+              installed: true,
+              authenticated: true,
+              models: ["gemini-4-neon-xhigh", "claude-opus-5-5-high"],
+              quotaPools: {
+                gemini: { label: "Gemini Models", modelPatterns: ["gemini-*"] },
+                "3p": { label: "Claude and GPT models", modelPatterns: ["claude-*", "gpt-*"] },
+              },
+              windows: [
+                {
+                  kind: "burst_5h",
+                  poolId: "gemini",
+                  remainingFraction: 0,
+                  windowDurationMs: 5 * 3_600_000,
+                  resetsAt: "2026-12-29T20:00:00.000Z",
+                },
+                {
+                  kind: "weekly",
+                  poolId: "gemini",
+                  remainingFraction: 0.7,
+                  windowDurationMs: 7 * 24 * 3_600_000,
+                  resetsAt: "2027-01-03T18:00:00.000Z",
+                },
+                {
+                  kind: "burst_5h",
+                  poolId: "3p",
+                  remainingFraction: 1,
+                  windowDurationMs: 5 * 3_600_000,
+                  resetsAt: "2026-12-29T23:00:00.000Z",
+                },
+                {
+                  kind: "weekly",
+                  poolId: "3p",
+                  remainingFraction: 0.95,
+                  windowDurationMs: 7 * 24 * 3_600_000,
+                  resetsAt: "2027-01-03T18:00:00.000Z",
+                },
+              ],
+              activeSessions: [],
+              usage: [],
+              useHostHome: true,
+              advisories: [],
+            },
+          ],
+          activeSessions: [],
+          stalledSessions: [],
+          usageByModel: [],
+          totalEstimatedCostUsd: 0,
+          ollamaModels: [],
+          ollamaLoadedModels: [],
+          advisories: [],
+        }),
+      },
+    });
+    expect(dualPoolUsageRes.code).toBe(0);
+    const dualUsageJson = JSON.parse(dualPoolUsageRes.out) as {
+      quotaPools: Array<{
+        poolId?: string;
+        cooldownRemainingMs?: number;
+        cooldownReason?: string;
+      }>;
+    };
+    const geminiRow = dualUsageJson.quotaPools.find((r) => r.poolId === "gemini");
+    const threePRow = dualUsageJson.quotaPools.find((r) => r.poolId === "3p");
+    expect(geminiRow?.cooldownReason).toBe("429_rate_limit");
+    expect(geminiRow?.cooldownRemainingMs).toBeGreaterThan(0);
+    expect(threePRow?.cooldownReason).toBeUndefined();
+    expect(threePRow?.cooldownRemainingMs).toBeUndefined();
   });
 });

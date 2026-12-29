@@ -18,7 +18,7 @@ import {
   createDemoPool,
 } from "@headrace/core";
 import { afterEach, describe, expect, it } from "vitest";
-import { renderDashboardHtml, startGateway } from "../src/index.js";
+import { projectSafeLocalTelemetry, renderDashboardHtml, startGateway } from "../src/index.js";
 
 const NOW = Date.parse("2026-12-29T18:00:00.000Z");
 const tempDirs: string[] = [];
@@ -2089,5 +2089,214 @@ describe("v0.9.0 Gateway Telemetry, Dual-Pool CRUD, Usage, Infra, Multi-Model Sw
     } finally {
       await gw.close();
     }
+  });
+
+  it("prevents stale POST /api/telemetry/sync from clobbering newer live 401s on disk or recovering unauthenticated matched accounts, and strips local paths in projectSafeLocalTelemetry", async () => {
+    const home = makeTempHome("headrace-v09-sync-race-");
+    const store = new HeadraceStore(home);
+    const base = createDemoPool(NOW)[2];
+    if (!base) throw new Error("missing demo account");
+
+    const agyAcc: AccountRecord = {
+      ...base,
+      id: "antigravity-host",
+      label: "Antigravity (Host)",
+      provider: "antigravity",
+      adapterKind: "agy_cli",
+      useHostHome: true,
+      models: ["gemini-4-neon-high"],
+      health: "healthy",
+    };
+    const claudeCfgDir = path.join(home, "claude-prof");
+    fs.mkdirSync(claudeCfgDir, { recursive: true });
+    const claudeCustomAcc: AccountRecord = {
+      ...base,
+      id: "claude-custom-matched",
+      label: "Claude Custom",
+      provider: "anthropic",
+      adapterKind: "claude_cli",
+      configDir: claudeCfgDir,
+      useHostHome: false,
+      models: ["claude-sonnet-4-6"],
+      health: "auth_expired",
+    };
+    store.savePool([agyAcc, claudeCustomAcc]);
+
+    let clockMs = NOW;
+    let releaseTelemetry!: () => void;
+    const telemetryGate = new Promise<void>((r) => {
+      releaseTelemetry = r;
+    });
+    let telemetryStarted!: () => void;
+    const telemetryStartedPromise = new Promise<void>((r) => {
+      telemetryStarted = r;
+    });
+
+    const failing401Adapter: ProviderAdapter = {
+      name: "fail-401",
+      supports: () => true,
+      async complete(account, req) {
+        return {
+          ok: false,
+          error: {
+            accountId: account.id,
+            provider: account.provider,
+            modelId: req.model,
+            httpStatus: 401,
+            code: "auth_expired",
+            message: "OAuth token revoked",
+          },
+        };
+      },
+      async probeQuota() {
+        return {
+          ok: true,
+          quota: { capturedAt: new Date(clockMs).toISOString(), source: "mock", windows: [] },
+        };
+      },
+    };
+
+    const gw = await startGateway({
+      host: "127.0.0.1",
+      port: 0,
+      headraceHome: home,
+      adapters: new AdapterRegistry([failing401Adapter]),
+      nowMs: () => clockMs,
+      collectLocalTelemetryFn: async () => {
+        const capturedAt = new Date(clockMs).toISOString(); // T1
+        telemetryStarted();
+        await telemetryGate;
+        return {
+          capturedAt,
+          providers: [
+            {
+              provider: "antigravity",
+              adapterKind: "agy_cli",
+              accountId: "antigravity-host",
+              label: "Antigravity (Host)",
+              installed: true,
+              authenticated: true,
+              models: ["gemini-4-neon-high"],
+              windows: [],
+              activeSessions: [],
+              usage: [],
+              useHostHome: true,
+              advisories: [],
+            },
+            {
+              // Matches `claude-custom-matched` by (provider, adapterKind, configDir) with authenticated: false
+              provider: "anthropic",
+              adapterKind: "claude_cli",
+              accountId: "claude-host",
+              label: "Claude Code",
+              installed: true,
+              authenticated: false,
+              models: ["claude-sonnet-4-6"],
+              windows: [],
+              activeSessions: [],
+              usage: [],
+              configDir: claudeCfgDir,
+              useHostHome: false,
+              advisories: [],
+            },
+          ],
+          activeSessions: [],
+          stalledSessions: [],
+          usageByModel: [],
+          totalEstimatedCostUsd: 0,
+          ollamaModels: [],
+          ollamaLoadedModels: [],
+          advisories: [],
+        };
+      },
+    });
+
+    try {
+      // T1: Start POST /api/telemetry/sync (captures snapshot at T1, then waits before withPoolMutation)
+      const syncPromise = fetch(`${gw.url}/api/telemetry/sync`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ discoverNewAccounts: false }),
+      });
+      await telemetryStartedPromise;
+
+      // T2 > T1: Live request hits 401 on antigravity-host -> marks auth_expired at T2
+      clockMs = NOW + 5_000;
+      const failChat = await fetch(`${gw.url}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "gemini-4-neon-high",
+          messages: [{ role: "user", content: "trigger 401" }],
+        }),
+      });
+      expect(failChat.status).toBeGreaterThanOrEqual(400);
+
+      // T3 > T2: Telemetry sync resumes with stale T1 snapshot
+      clockMs = NOW + 10_000;
+      releaseTelemetry();
+      const syncResp = await syncPromise;
+      expect(syncResp.status).toBe(200);
+
+      // BOTH live memory AND auth-state.json on disk must stay `auth_expired` (T2 > T1)!
+      const statusJson = (await (await fetch(`${gw.url}/api/pool/status`)).json()) as {
+        accounts: Array<{ account: { id: string; health: string } }>;
+      };
+      expect(
+        statusJson.accounts.find((a) => a.account.id === "antigravity-host")?.account.health,
+      ).toBe("auth_expired");
+      expect(
+        statusJson.accounts.find((a) => a.account.id === "claude-custom-matched")?.account.health,
+      ).toBe("auth_expired");
+
+      const persisted = store.loadAuthState();
+      expect(persisted?.accounts["antigravity-host"]?.health).toBe("auth_expired");
+      expect(persisted?.accounts["antigravity-host"]?.stateUpdatedAtMs).toBe(NOW + 5_000);
+    } finally {
+      await gw.close();
+    }
+
+    // projectSafeLocalTelemetry strips /Users/<user> and /home/<user> paths from advisories and stalledSessions[].detail
+    const safeSnap = projectSafeLocalTelemetry({
+      capturedAt: new Date(NOW).toISOString(),
+      providers: [
+        {
+          provider: "antigravity",
+          adapterKind: "agy_cli",
+          accountId: "antigravity-host",
+          label: "Antigravity",
+          installed: true,
+          authenticated: false,
+          models: [],
+          windows: [],
+          activeSessions: [],
+          usage: [],
+          advisories: ["agy failed reading /Users/alice/secret/config.json"],
+        },
+      ],
+      activeSessions: [],
+      stalledSessions: [
+        {
+          tool: "claude",
+          sessionId: "s-1",
+          cwd: "/Users/alice/work/repo",
+          lastActivityAt: new Date(NOW).toISOString(),
+          stopReason: "rate_limit",
+          detail: "Rate limited in /home/bob/private/app.ts for bob@corp.io",
+        },
+      ],
+      usageByModel: [],
+      totalEstimatedCostUsd: 0,
+      ollamaModels: [],
+      ollamaLoadedModels: [],
+      advisories: ["CLI error under /Users/alice/project/vault"],
+    });
+    const safeText = JSON.stringify(safeSnap);
+    expect(safeText).not.toContain("/Users/alice");
+    expect(safeText).not.toContain("/home/bob");
+    expect(safeText).not.toContain("bob@corp.io");
+    expect(safeSnap.providers[0]?.advisories[0]).toContain("~/secret/config.json");
+    expect(safeSnap.stalledSessions[0]?.detail).toContain("~/private/app.ts");
+    expect(safeSnap.advisories[0]).toContain("~/project/vault");
   });
 });

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -71,6 +72,31 @@ function safeRealpath(targetPath: string): string | null {
   }
 }
 
+async function safeRealpathAsync(targetPath: string): Promise<string | null> {
+  try {
+    return await fsp.realpath(targetPath);
+  } catch {
+    return null;
+  }
+}
+
+function isPathWithinRoot(targetReal: string, rootReal: string | null): boolean {
+  if (!rootReal) return false;
+  const rel = path.relative(rootReal, targetReal);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function isClaudeProjectsRealpathAllowed(
+  realProjects: string,
+  realClaudeDir: string | null,
+  realHome: string | null,
+  allowHomeRoot: boolean,
+): boolean {
+  if (isPathWithinRoot(realProjects, realClaudeDir)) return true;
+  if (allowHomeRoot && isPathWithinRoot(realProjects, realHome)) return true;
+  return false;
+}
+
 function statRegularFileNoFollow(filePath: string): fs.Stats | null {
   try {
     const st = fs.lstatSync(filePath);
@@ -78,6 +104,96 @@ function statRegularFileNoFollow(filePath: string): fs.Stats | null {
     return st;
   } catch {
     return null;
+  }
+}
+
+async function statRegularFileNoFollowAsync(filePath: string): Promise<fs.Stats | null> {
+  try {
+    const st = await fsp.lstat(filePath);
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+    return st;
+  } catch {
+    return null;
+  }
+}
+
+async function readBoundedTailUtf8Async(
+  filePath: string,
+  maxBytes: number,
+): Promise<{ text: string; mtimeMs: number } | null> {
+  const flags =
+    fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+  let handle: fsp.FileHandle;
+  try {
+    handle = await fsp.open(filePath, flags);
+  } catch {
+    return null;
+  }
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile()) return null;
+    if (stat.size === 0) return { text: "", mtimeMs: stat.mtimeMs };
+    const bytesToRead = Math.min(stat.size, maxBytes);
+    const offset = stat.size - bytesToRead;
+    const buf = Buffer.alloc(bytesToRead);
+    const { bytesRead } = await handle.read(buf, 0, bytesToRead, offset);
+    let text = buf.subarray(0, bytesRead).toString("utf8");
+    if (offset > 0) {
+      const nl = text.indexOf("\n");
+      text = nl >= 0 ? text.slice(nl + 1) : "";
+    }
+    return { text, mtimeMs: stat.mtimeMs };
+  } catch {
+    return null;
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
+function parseClaudeQuotaLimitsFromTail(
+  tailText: string,
+  fileMtimeMs: number,
+  nowMs: number,
+  bestByKind: Map<QuotaWindowKind, { capturedMs: number; window: QuotaWindow }>,
+  latestLimit: { ms: number; value?: string },
+): void {
+  for (const line of tailText.split("\n")) {
+    if (!line.includes("quotaLimits")) continue;
+    let obj: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(line);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+      obj = parsed as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+
+    const qlSource =
+      obj.quotaLimits ??
+      (obj.data && typeof obj.data === "object" && !Array.isArray(obj.data)
+        ? (obj.data as Record<string, unknown>).quotaLimits
+        : undefined) ??
+      (obj.error && typeof obj.error === "object" && !Array.isArray(obj.error)
+        ? (obj.error as Record<string, unknown>).quotaLimits
+        : undefined);
+    if (!qlSource || typeof qlSource !== "object" || Array.isArray(qlSource)) continue;
+
+    const rowTsMs = parseTimestampMsSafe(obj.timestamp ?? obj.startTime) ?? fileMtimeMs;
+    const rowTsIso = new Date(rowTsMs).toISOString();
+    const parsedQuota = parseCliQuotaPayload("anthropic", { quotaLimits: qlSource }, nowMs);
+    for (const win of parsedQuota.windows) {
+      const resetMs = Date.parse(win.resetsAt);
+      if (!Number.isFinite(resetMs) || resetMs <= nowMs) continue;
+      const tagged: QuotaWindow = { ...win, capturedAt: rowTsIso };
+      const prev = bestByKind.get(win.kind);
+      if (!prev || rowTsMs >= prev.capturedMs) {
+        bestByKind.set(win.kind, { capturedMs: rowTsMs, window: tagged });
+      }
+    }
+    if (parsedQuota.limitReached && rowTsMs >= latestLimit.ms) {
+      latestLimit.ms = rowTsMs;
+      latestLimit.value = parsedQuota.limitReached;
+    }
   }
 }
 
@@ -120,7 +236,8 @@ function readBoundedTailUtf8(
 }
 
 /**
- * Scans `<claudeDir>/projects` (deduplicated via `fs.realpathSync`, skipping symlinks
+ * Scans `<claudeDir>/projects` (confined via `isPathWithinRoot` against `realpath(claudeDir)`
+ * and, for host profiles, `realpath(homeDir)`, deduplicated via `realpath`, skipping symlinks
  * and bounding tail reads to 512 KiB) for active unexpired Claude Code 429 `quotaLimits`
  * windows. Never reads credential/session `.key` files or stores any PII.
  */
@@ -128,10 +245,31 @@ export function readClaudeLocalQuotaLimits(
   claudeDir: string,
   nowMs = Date.now(),
   seenProjectRealPaths?: Set<string>,
+  options?: { homeDir?: string; allowHomeRoot?: boolean },
 ): { windows: QuotaWindow[]; limitReached?: string } {
+  const realClaudeDir = safeRealpath(claudeDir);
+  if (!realClaudeDir) return { windows: [] };
+  const hostHome = options?.homeDir ?? process.env.HOME ?? os.homedir();
+  const realHome = safeRealpath(hostHome);
+  const allowHomeRoot = options?.allowHomeRoot ?? isPathWithinRoot(realClaudeDir, realHome);
+
+  try {
+    const claudeStat = fs.lstatSync(claudeDir);
+    if (claudeStat.isSymbolicLink() && !isPathWithinRoot(realClaudeDir, realHome)) {
+      return { windows: [] };
+    }
+  } catch {
+    return { windows: [] };
+  }
+
   const projectsDir = path.join(claudeDir, "projects");
   const realProjects = safeRealpath(projectsDir);
-  if (!realProjects) return { windows: [] };
+  if (
+    !realProjects ||
+    !isClaudeProjectsRealpathAllowed(realProjects, realClaudeDir, realHome, allowHomeRoot)
+  ) {
+    return { windows: [] };
+  }
   if (seenProjectRealPaths) {
     if (seenProjectRealPaths.has(realProjects)) return { windows: [] };
     seenProjectRealPaths.add(realProjects);
@@ -169,10 +307,9 @@ export function readClaudeLocalQuotaLimits(
         const ageVsWall = Date.now() - fstat.mtimeMs;
         if (ageVsNow > maxAgeMs && ageVsWall > maxAgeMs) continue;
         const realFile = safeRealpath(fullPath);
-        if (realFile) {
-          if (seenFileRealPaths.has(realFile)) continue;
-          seenFileRealPaths.add(realFile);
-        }
+        if (!realFile || !isPathWithinRoot(realFile, realProjects)) continue;
+        if (seenFileRealPaths.has(realFile)) continue;
+        seenFileRealPaths.add(realFile);
         files.push({ filePath: fullPath, mtimeMs: fstat.mtimeMs });
       }
     }
@@ -180,56 +317,129 @@ export function readClaudeLocalQuotaLimits(
 
   files.sort((a, b) => b.mtimeMs - a.mtimeMs);
   const bestByKind = new Map<QuotaWindowKind, { capturedMs: number; window: QuotaWindow }>();
-  let latestLimitReached: string | undefined;
-  let latestLimitMs = Number.NEGATIVE_INFINITY;
+  const latestLimit: { ms: number; value?: string } = { ms: Number.NEGATIVE_INFINITY };
 
   for (const file of files.slice(0, MAX_CLAUDE_JSONL_FILES)) {
     const tail = readBoundedTailUtf8(file.filePath, MAX_CLAUDE_JSONL_TAIL_BYTES);
     if (!tail || !tail.text) continue;
-
-    for (const line of tail.text.split("\n")) {
-      if (!line.includes("quotaLimits")) continue;
-      let obj: Record<string, unknown>;
-      try {
-        const parsed = JSON.parse(line);
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
-        obj = parsed as Record<string, unknown>;
-      } catch {
-        continue;
-      }
-
-      const qlSource =
-        obj.quotaLimits ??
-        (obj.data && typeof obj.data === "object" && !Array.isArray(obj.data)
-          ? (obj.data as Record<string, unknown>).quotaLimits
-          : undefined) ??
-        (obj.error && typeof obj.error === "object" && !Array.isArray(obj.error)
-          ? (obj.error as Record<string, unknown>).quotaLimits
-          : undefined);
-      if (!qlSource || typeof qlSource !== "object" || Array.isArray(qlSource)) continue;
-
-      const rowTsMs = parseTimestampMsSafe(obj.timestamp ?? obj.startTime) ?? file.mtimeMs;
-      const rowTsIso = new Date(rowTsMs).toISOString();
-      const parsedQuota = parseCliQuotaPayload("anthropic", { quotaLimits: qlSource }, nowMs);
-      for (const win of parsedQuota.windows) {
-        const resetMs = Date.parse(win.resetsAt);
-        if (!Number.isFinite(resetMs) || resetMs <= nowMs) continue;
-        const tagged: QuotaWindow = { ...win, capturedAt: rowTsIso };
-        const prev = bestByKind.get(win.kind);
-        if (!prev || rowTsMs >= prev.capturedMs) {
-          bestByKind.set(win.kind, { capturedMs: rowTsMs, window: tagged });
-        }
-        if (parsedQuota.limitReached && rowTsMs >= latestLimitMs) {
-          latestLimitMs = rowTsMs;
-          latestLimitReached = parsedQuota.limitReached;
-        }
-      }
-    }
+    parseClaudeQuotaLimitsFromTail(tail.text, file.mtimeMs, nowMs, bestByKind, latestLimit);
   }
 
   return {
     windows: [...bestByKind.values()].map((v) => v.window),
-    ...(latestLimitReached ? { limitReached: latestLimitReached } : {}),
+    ...(latestLimit.value ? { limitReached: latestLimit.value } : {}),
+  };
+}
+
+/**
+ * Non-blocking async variant of `readClaudeLocalQuotaLimits` used inside `probeQuota()`
+ * with identical symlink confinement (`isPathWithinRoot`) and 512 KiB tail bounds.
+ */
+export async function readClaudeLocalQuotaLimitsAsync(
+  claudeDir: string,
+  nowMs = Date.now(),
+  seenProjectRealPaths?: Set<string>,
+  options?: { homeDir?: string; allowHomeRoot?: boolean },
+): Promise<{ windows: QuotaWindow[]; limitReached?: string }> {
+  const realClaudeDir = await safeRealpathAsync(claudeDir);
+  if (!realClaudeDir) return { windows: [] };
+  const hostHome = options?.homeDir ?? process.env.HOME ?? os.homedir();
+  const realHome = await safeRealpathAsync(hostHome);
+  const allowHomeRoot = options?.allowHomeRoot ?? isPathWithinRoot(realClaudeDir, realHome);
+
+  try {
+    const claudeStat = await fsp.lstat(claudeDir);
+    if (claudeStat.isSymbolicLink() && !isPathWithinRoot(realClaudeDir, realHome)) {
+      return { windows: [] };
+    }
+  } catch {
+    return { windows: [] };
+  }
+
+  const projectsDir = path.join(claudeDir, "projects");
+  const realProjects = await safeRealpathAsync(projectsDir);
+  if (
+    !realProjects ||
+    !isClaudeProjectsRealpathAllowed(realProjects, realClaudeDir, realHome, allowHomeRoot)
+  ) {
+    return { windows: [] };
+  }
+  if (seenProjectRealPaths) {
+    if (seenProjectRealPaths.has(realProjects)) return { windows: [] };
+    seenProjectRealPaths.add(realProjects);
+  }
+
+  const maxAgeMs = 7 * DAY_MS;
+  const files: Array<{ filePath: string; mtimeMs: number }> = [];
+  const seenFileRealPaths = new Set<string>();
+  const stack: Array<{ dir: string; depth: number }> = [{ dir: realProjects, depth: 0 }];
+  let visitedDirs = 0;
+
+  while (stack.length > 0 && visitedDirs < MAX_CLAUDE_JSONL_DIRS) {
+    const next = stack.pop();
+    if (!next || next.depth > 6) continue;
+    visitedDirs += 1;
+
+    let entries: fs.Dirent[];
+    try {
+      entries = await fsp.readdir(next.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const fullPath = path.join(next.dir, entry.name);
+      if (entry.isDirectory()) {
+        if (next.depth + 1 <= 6) {
+          stack.push({ dir: fullPath, depth: next.depth + 1 });
+        }
+      } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+        const fstat = await statRegularFileNoFollowAsync(fullPath);
+        if (!fstat) continue;
+        const ageVsNow = nowMs - fstat.mtimeMs;
+        const ageVsWall = Date.now() - fstat.mtimeMs;
+        if (ageVsNow > maxAgeMs && ageVsWall > maxAgeMs) continue;
+        const realFile = await safeRealpathAsync(fullPath);
+        if (!realFile || !isPathWithinRoot(realFile, realProjects)) continue;
+        if (seenFileRealPaths.has(realFile)) continue;
+        seenFileRealPaths.add(realFile);
+        files.push({ filePath: fullPath, mtimeMs: fstat.mtimeMs });
+      }
+    }
+  }
+
+  files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const topFiles = files.slice(0, MAX_CLAUDE_JSONL_FILES);
+  const bestByKind = new Map<QuotaWindowKind, { capturedMs: number; window: QuotaWindow }>();
+  const latestLimit: { ms: number; value?: string } = { ms: Number.NEGATIVE_INFINITY };
+
+  const concurrency = 8;
+  let cursor = 0;
+  const tails = new Array<{ text: string; mtimeMs: number } | null>(topFiles.length).fill(null);
+  const worker = async (): Promise<void> => {
+    while (cursor < topFiles.length) {
+      const idx = cursor;
+      cursor += 1;
+      const file = topFiles[idx];
+      if (!file) break;
+      tails[idx] = await readBoundedTailUtf8Async(file.filePath, MAX_CLAUDE_JSONL_TAIL_BYTES);
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, Math.max(1, topFiles.length)) }, () => worker()),
+  );
+
+  for (let i = 0; i < topFiles.length; i += 1) {
+    const file = topFiles[i];
+    const tail = tails[i];
+    if (!file || !tail || !tail.text) continue;
+    parseClaudeQuotaLimitsFromTail(tail.text, file.mtimeMs, nowMs, bestByKind, latestLimit);
+  }
+
+  return {
+    windows: [...bestByKind.values()].map((v) => v.window),
+    ...(latestLimit.value ? { limitReached: latestLimit.value } : {}),
   };
 }
 
@@ -592,7 +802,9 @@ export class ClaudeCliAdapter implements ProviderAdapter {
       // STRICT WHITELIST ONLY — extract token expiry & quota fields; NEVER store PII/tokens!
       const tokenExpiresAt = parseTimestampIsoSafe(parsed.loginExpiresAt);
       const authQuota = parseCliQuotaPayload("anthropic", parsed);
-      const localLimits = readClaudeLocalQuotaLimits(configDir);
+      const localLimits = await readClaudeLocalQuotaLimitsAsync(configDir, Date.now(), undefined, {
+        allowHomeRoot: account.useHostHome === true || Boolean(account.configDir),
+      });
 
       const mergedWindows: QuotaWindow[] = [...authQuota.windows];
       const existingKinds = new Set(mergedWindows.map((w) => w.kind));

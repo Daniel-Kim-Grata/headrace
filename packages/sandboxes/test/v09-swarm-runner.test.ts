@@ -1572,4 +1572,89 @@ describe("v0.9.0 Multi-Model Swarm Orchestrator (executeSwarm)", () => {
     expect(toctouRes.record.status).toBe("completed");
     expect(dispatchedIds).toEqual([secondAccId]);
   });
+
+  it("honors options.allowedModels during dryRun planning and fails over on per-worker timeoutSec instead of treating timeout as caller abort", async () => {
+    const pool = makeFourFamilyPool();
+
+    // 1. dryRun: true MUST enforce options.allowedModels
+    const dryRes = await executeSwarm(
+      { goal: "Plan with strict model allowlist", topology: "fanout" },
+      {
+        accounts: pool,
+        adapters: new AdapterRegistry([new MockProviderAdapter()]),
+        dryRun: true,
+        fanoutCount: 2,
+        allowedModels: ["claude-sonnet-4-6"],
+        runSynthesizer: false,
+        nowMs: () => NOW,
+      },
+    );
+    expect(dryRes.dryRunPlan).toBeDefined();
+    expect(dryRes.dryRunPlan?.workers.length).toBe(2);
+    for (const planned of dryRes.dryRunPlan?.workers ?? []) {
+      expect(planned.modelId).toBe("claude-sonnet-4-6");
+    }
+
+    // 2. Per-worker timeoutSec abort triggers failover (HTTP 504) instead of caller-abort fail-fast
+    const twoAccounts = pool.slice(0, 2);
+    const slowAccId = twoAccounts[0]?.id ?? "";
+    const fastAccId = twoAccounts[1]?.id ?? "";
+    const attemptedAccountIds: string[] = [];
+    const timeoutAdapter = new ProgrammableSwarmAdapter(async (acc, req, _cb, signal) => {
+      attemptedAccountIds.push(acc.id);
+      if (acc.id === slowAccId) {
+        await new Promise<void>((resolve) => {
+          if (signal?.aborted) {
+            resolve();
+            return;
+          }
+          signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return {
+          ok: false,
+          error: {
+            accountId: acc.id,
+            provider: acc.provider,
+            modelId: req.model,
+            aborted: true,
+            message: "Aborted by signal",
+          },
+        };
+      }
+      return okResponse(req.model, `recovered on ${acc.id}`);
+    });
+
+    const events: SwarmEvent[] = [];
+    const timeoutRes = await executeSwarm(
+      {
+        goal: "Fail over on per-worker timeout",
+        topology: "fanout",
+        workers: [
+          {
+            id: "w-timeout",
+            role: "researcher",
+            title: "Timeout test worker",
+            prompt: "Do work quickly",
+            preferredAccountId: slowAccId,
+            timeoutSec: 0.08,
+          },
+        ],
+      },
+      {
+        accounts: twoAccounts,
+        adapters: new AdapterRegistry([timeoutAdapter]),
+        runSynthesizer: false,
+        onEvent: (ev) => events.push(ev),
+        nowMs: () => NOW,
+      },
+    );
+
+    expect(timeoutRes.record.status).toBe("completed");
+    expect(attemptedAccountIds).toEqual([slowAccId, fastAccId]);
+    expect(timeoutRes.record.results[0]?.status).toBe("completed");
+    expect(timeoutRes.record.results[0]?.accountId).toBe(fastAccId);
+    expect(events.some((e) => e.kind === "worker_failover" && e.workerId === "w-timeout")).toBe(
+      true,
+    );
+  });
 });
