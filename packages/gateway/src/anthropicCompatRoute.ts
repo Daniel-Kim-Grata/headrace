@@ -17,9 +17,12 @@ import {
 } from "@headrace/core";
 import { parseAnthropicMessagesBody } from "./completionProtocols.js";
 
+const HTTP_HEADER_NAME_REGEX = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
 function sanitizeHeaderValue(raw: string): string {
   return raw
-    .replace(/[\r\n\0]+/g, " ")
+    .replace(/[^\x20-\x7e]+/g, " ")
+    .replace(/\s+/g, " ")
     .trim()
     .slice(0, 240);
 }
@@ -46,8 +49,11 @@ export function buildAnthropicResponseHeaders(
   options: BuildAnthropicResponseHeadersOptions = {},
 ): Record<string, string> {
   const rawReqId = options.requestId?.trim();
-  const safeReqId = rawReqId
-    ? sanitizeHeaderValue(rawReqId.startsWith("req_") ? rawReqId : `req_headrace_${rawReqId}`)
+  const cleanedReqId = rawReqId ? sanitizeHeaderValue(rawReqId) : "";
+  const safeReqId = cleanedReqId
+    ? cleanedReqId.startsWith("req_")
+      ? cleanedReqId
+      : sanitizeHeaderValue(`req_headrace_${cleanedReqId}`)
     : `req_headrace_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
 
   const headers: Record<string, string> = {
@@ -84,7 +90,9 @@ export function buildAnthropicResponseHeaders(
   if (options.extraHeaders) {
     for (const [key, value] of Object.entries(options.extraHeaders)) {
       const cleanKey = key.trim().toLowerCase();
-      if (!cleanKey || cleanKey === "request-id") continue;
+      if (!cleanKey || cleanKey === "request-id" || !HTTP_HEADER_NAME_REGEX.test(cleanKey)) {
+        continue;
+      }
       headers[cleanKey] = sanitizeHeaderValue(value);
     }
   }
@@ -101,7 +109,8 @@ export interface AnthropicCountTokensResponse {
 /**
  * Zero-burn local handler for `POST /v1/messages/count_tokens`.
  * Validates the Anthropic Messages payload (messages, system, tools, thinking,
- * document/image/tool_result blocks) and returns a deterministic `{ input_tokens }`.
+ * image/tool_result blocks, and the same text/content-only document subset
+ * enforced by `/v1/messages`) and returns a deterministic `{ input_tokens }`.
  */
 export function handleAnthropicCountTokensRequest(
   rawBody: Record<string, unknown>,

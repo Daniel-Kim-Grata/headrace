@@ -82,6 +82,8 @@ export function renderArenaScriptJs(): string {
   return `(function () {
       let arenaRunSeq = 0;
       let arenaListSeq = 0;
+      let activeArenaRunAbort = null;
+      let activeArenaListAbort = null;
 
       function arenaEl(tag, className, text) {
         const node = document.createElement(tag);
@@ -116,33 +118,43 @@ export function renderArenaScriptJs(): string {
         return parts.length > 0 ? parts : undefined;
       }
 
-      async function arenaApiRequest(url, init, includeAdmin) {
+      async function arenaApiRequest(url, init, includeAdmin, isCurrent) {
+        let result;
         if (typeof fetchJsonSafe === "function") {
-          return fetchJsonSafe(url, init, includeAdmin === true);
-        }
-        try {
-          const opts = Object.assign({}, init || {});
-          if (typeof authHeaders === "function") {
-            opts.headers = authHeaders(opts.headers, includeAdmin === true);
+          result = await fetchJsonSafe(url, init, includeAdmin === true);
+        } else {
+          try {
+            const opts = Object.assign({}, init || {});
+            if (typeof authHeaders === "function") {
+              opts.headers = authHeaders(opts.headers, includeAdmin === true);
+            }
+            const res = await fetch(url, opts);
+            const data = await res.json().catch(() => null);
+            if (!res.ok) {
+              const errMsg =
+                data && typeof data === "object" && typeof data.error === "string"
+                  ? data.error
+                  : "Request failed (HTTP " + res.status + ")";
+              result = { ok: false, status: res.status, data, error: errMsg };
+            } else {
+              result = { ok: true, status: res.status, data, error: null };
+            }
+          } catch (err) {
+            result = {
+              ok: false,
+              status: 0,
+              data: null,
+              error: "Network error: " + (err && err.message ? err.message : String(err)),
+            };
           }
-          const res = await fetch(url, opts);
-          const data = await res.json().catch(() => null);
-          if (!res.ok) {
-            const errMsg =
-              data && typeof data === "object" && typeof data.error === "string"
-                ? data.error
-                : "Request failed (HTTP " + res.status + ")";
-            return { ok: false, status: res.status, data, error: errMsg };
-          }
-          return { ok: true, status: res.status, data, error: null };
-        } catch (err) {
-          return {
-            ok: false,
-            status: 0,
-            data: null,
-            error: "Network error: " + (err && err.message ? err.message : String(err)),
-          };
         }
+        if (typeof isCurrent === "function" && !isCurrent()) {
+          return result;
+        }
+        if (!result.ok && result.status === 401 && typeof handleAuthExpired === "function") {
+          handleAuthExpired("Gateway session expired (HTTP 401).");
+        }
+        return result;
       }
 
       function setArenaStatus(text, cls) {
@@ -167,8 +179,21 @@ export function renderArenaScriptJs(): string {
       function clearArenaView() {
         arenaRunSeq += 1;
         arenaListSeq += 1;
+        if (activeArenaRunAbort) {
+          try { activeArenaRunAbort.abort(); } catch {}
+          activeArenaRunAbort = null;
+        }
+        if (activeArenaListAbort) {
+          try { activeArenaListAbort.abort(); } catch {}
+          activeArenaListAbort = null;
+        }
         setArenaStatus("idle", "family");
         showArenaMessage("");
+        const qaOut = document.getElementById("qa-arena-output");
+        if (qaOut) {
+          qaOut.textContent = "";
+          qaOut.style.display = "none";
+        }
         const recent = document.getElementById("arena-recent-strip");
         if (recent) {
           if (typeof recent.replaceChildren === "function") recent.replaceChildren();
@@ -389,87 +414,145 @@ export function renderArenaScriptJs(): string {
       }
 
       async function loadArenaById(arenaId) {
-        const res = await arenaApiRequest("/api/arena/" + encodeURIComponent(arenaId), { method: "GET" }, false);
-        if (!res.ok) {
-          showArenaMessage(res.error || "Failed to load arena run.");
-          return;
+        const seq = (arenaRunSeq += 1);
+        if (activeArenaRunAbort) {
+          try { activeArenaRunAbort.abort(); } catch {}
+          activeArenaRunAbort = null;
         }
-        showArenaMessage("");
-        renderArenaResult(res.data);
+        const controller = typeof AbortController === "function" ? new AbortController() : null;
+        activeArenaRunAbort = controller;
+        try {
+          const res = await arenaApiRequest(
+            "/api/arena/" + encodeURIComponent(arenaId),
+            {
+              method: "GET",
+              ...(controller ? { signal: controller.signal } : {}),
+            },
+            false,
+            () => seq === arenaRunSeq,
+          );
+          if (seq !== arenaRunSeq) return;
+          if (!res.ok) {
+            showArenaMessage(res.error || "Failed to load arena run.");
+            return;
+          }
+          showArenaMessage("");
+          renderArenaResult(res.data);
+        } finally {
+          if (activeArenaRunAbort === controller) {
+            activeArenaRunAbort = null;
+          }
+        }
       }
 
       async function loadRecentArenas() {
         const seq = (arenaListSeq += 1);
-        const res = await arenaApiRequest("/api/arena?limit=10", { method: "GET" }, false);
-        if (seq !== arenaListSeq) return;
-        if (!res.ok || !res.data || !Array.isArray(res.data.runs)) {
-          return;
+        if (activeArenaListAbort) {
+          try { activeArenaListAbort.abort(); } catch {}
+          activeArenaListAbort = null;
         }
-        const strip = document.getElementById("arena-recent-strip");
-        if (!strip) return;
-        if (typeof strip.replaceChildren === "function") strip.replaceChildren();
-        if (res.data.runs.length === 0) {
-          strip.style.display = "none";
-          return;
-        }
-        strip.append(arenaEl("span", "acc-sub", "Recent Arenas:"));
-        for (const run of res.data.runs.slice(0, 6)) {
-          const btn = arenaEl(
-            "button",
-            "chip-btn",
-            String(run.arenaId || "") + " (" + String(run.status || "") + ")",
+        const controller = typeof AbortController === "function" ? new AbortController() : null;
+        activeArenaListAbort = controller;
+        try {
+          const res = await arenaApiRequest(
+            "/api/arena?limit=10",
+            {
+              method: "GET",
+              ...(controller ? { signal: controller.signal } : {}),
+            },
+            false,
+            () => seq === arenaListSeq,
           );
-          arenaOn(btn, "click", () => {
-            void loadArenaById(String(run.arenaId || ""));
-          });
-          strip.append(btn);
+          if (seq !== arenaListSeq) return;
+          if (!res.ok || !res.data || !Array.isArray(res.data.runs)) {
+            return;
+          }
+          const strip = document.getElementById("arena-recent-strip");
+          if (!strip) return;
+          if (typeof strip.replaceChildren === "function") strip.replaceChildren();
+          if (res.data.runs.length === 0) {
+            strip.style.display = "none";
+            return;
+          }
+          strip.append(arenaEl("span", "acc-sub", "Recent Arenas:"));
+          for (const run of res.data.runs.slice(0, 6)) {
+            const btn = arenaEl(
+              "button",
+              "chip-btn",
+              String(run.arenaId || "") + " (" + String(run.status || "") + ")",
+            );
+            arenaOn(btn, "click", () => {
+              void loadArenaById(String(run.arenaId || ""));
+            });
+            strip.append(btn);
+          }
+          strip.style.display = "flex";
+        } finally {
+          if (activeArenaListAbort === controller) {
+            activeArenaListAbort = null;
+          }
         }
-        strip.style.display = "flex";
       }
 
       async function runArenaRequest(payload, outputNode) {
         const seq = (arenaRunSeq += 1);
+        if (activeArenaRunAbort) {
+          try { activeArenaRunAbort.abort(); } catch {}
+          activeArenaRunAbort = null;
+        }
+        const controller = typeof AbortController === "function" ? new AbortController() : null;
+        activeArenaRunAbort = controller;
         setArenaStatus("running...", "family");
         showArenaMessage("Running cross-model Arena...");
         const includeAdmin = payload.dryRun !== true;
-        const res = await arenaApiRequest(
-          "/api/arena",
-          {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify(payload),
-          },
-          includeAdmin,
-        );
-        if (seq !== arenaRunSeq) return;
-        if (!res.ok) {
-          setArenaStatus("error", "throttled");
-          const msg = res.error || "Arena request failed.";
-          showArenaMessage(msg);
+        try {
+          const res = await arenaApiRequest(
+            "/api/arena",
+            {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify(payload),
+              ...(controller ? { signal: controller.signal } : {}),
+            },
+            includeAdmin,
+            () => seq === arenaRunSeq,
+          );
+          if (seq !== arenaRunSeq) return;
+          if (!res.ok) {
+            setArenaStatus("error", "throttled");
+            const msg = res.error || "Arena request failed.";
+            showArenaMessage(msg);
+            if (outputNode) {
+              outputNode.textContent = msg;
+              outputNode.style.display = "block";
+            }
+            return;
+          }
+          showArenaMessage("");
+          renderArenaResult(res.data);
           if (outputNode) {
-            outputNode.textContent = msg;
+            const w = res.data && res.data.winners ? res.data.winners : {};
+            const qual = w.highestQuality || w.bestQuality;
+            const val = w.bestValue || w.bestQuotaValue;
+            const summary =
+              "Arena " +
+              String(res.data.arenaId || "") +
+              " [" +
+              String(res.data.status || "") +
+              "]" +
+              (w.fastest ? " | Fastest: " + w.fastest.modelId : "") +
+              (qual ? " | Best Quality: " + qual.modelId : "") +
+              (val ? " | Best Value: " + val.modelId : "");
+            outputNode.textContent = summary;
             outputNode.style.display = "block";
           }
-          return;
-        }
-        showArenaMessage("");
-        renderArenaResult(res.data);
-        if (outputNode) {
-          const w = res.data && res.data.winners ? res.data.winners : {};
-          const summary =
-            "Arena " +
-            String(res.data.arenaId || "") +
-            " [" +
-            String(res.data.status || "") +
-            "]" +
-            (w.fastest ? " | Fastest: " + w.fastest.modelId : "") +
-            (w.bestQuality ? " | Best Quality: " + w.bestQuality.modelId : "") +
-            (w.bestQuotaValue ? " | Best Value: " + w.bestQuotaValue.modelId : "");
-          outputNode.textContent = summary;
-          outputNode.style.display = "block";
-        }
-        if (payload.dryRun !== true) {
-          void loadRecentArenas();
+          if (payload.dryRun !== true) {
+            void loadRecentArenas();
+          }
+        } finally {
+          if (activeArenaRunAbort === controller) {
+            activeArenaRunAbort = null;
+          }
         }
       }
 
@@ -568,6 +651,7 @@ export function renderArenaScriptJs(): string {
       if (typeof globalThis !== "undefined") {
         globalThis.__headraceArenaUi = {
           loadRecentArenas,
+          loadArenaById,
           renderArenaResult,
           clearArenaView,
           runArenaFromCard,

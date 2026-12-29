@@ -430,15 +430,21 @@ export class GeminiCliAdapter implements ProviderAdapter {
         };
       }
 
-      const geminiCliHome =
-        path.basename(resolvedConfigDir) === ".gemini"
-          ? path.dirname(resolvedConfigDir)
-          : resolvedConfigDir;
-      const extra: Record<string, string> =
-        path.resolve(geminiCliHome) === hostHome ? {} : { GEMINI_CLI_HOME: geminiCliHome };
+      const isDotGeminiLeaf = path.basename(resolvedConfigDir) === ".gemini";
+      const geminiCliHome = isDotGeminiLeaf ? path.dirname(resolvedConfigDir) : resolvedConfigDir;
+      const resolvedGeminiCliHome = path.resolve(geminiCliHome);
+      if (resolvedGeminiCliHome === hostHome) {
+        return {
+          policyDir,
+          env: buildScrubbedCliEnv({}),
+        };
+      }
+      const safeGeminiCliHome = isDotGeminiLeaf
+        ? assertSafeConfigDir(geminiCliHome, hostHome)
+        : resolvedGeminiCliHome;
       return {
         policyDir,
-        env: buildScrubbedCliEnv(extra),
+        env: buildScrubbedCliEnv({ GEMINI_CLI_HOME: safeGeminiCliHome }),
       };
     }
 

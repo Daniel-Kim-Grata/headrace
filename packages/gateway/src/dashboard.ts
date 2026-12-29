@@ -1562,24 +1562,10 @@ export function renderDashboardHtml(): string {
           qaArenaOut.textContent = "";
           qaArenaOut.style.display = "none";
         }
-        if (typeof disconnectAlertsStream === "function") {
+        if (typeof clearAlertsView === "function") {
+          clearAlertsView();
+        } else if (typeof disconnectAlertsStream === "function") {
           disconnectAlertsStream();
-        }
-        const alertsBanner = document.getElementById("alerts-banner");
-        if (alertsBanner) alertsBanner.style.display = "none";
-        const alertsList = document.getElementById("alerts-list");
-        if (alertsList) alertsList.replaceChildren();
-        const alertsSummary = document.getElementById("alerts-summary-strip");
-        if (alertsSummary) alertsSummary.replaceChildren();
-        const alertsActOut = document.getElementById("alerts-action-out");
-        if (alertsActOut) {
-          alertsActOut.textContent = "";
-          alertsActOut.style.display = "none";
-        }
-        const alertsCount = document.getElementById("alerts-count-badge");
-        if (alertsCount) {
-          alertsCount.className = "badge family";
-          alertsCount.textContent = "locked";
         }
         if (typeof globalThis !== "undefined" && globalThis.__headraceArenaUi) {
           globalThis.__headraceArenaUi.clearArenaView();

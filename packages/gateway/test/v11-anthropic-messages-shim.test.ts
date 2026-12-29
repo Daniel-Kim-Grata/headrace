@@ -729,4 +729,151 @@ describe("3-hop Claude Max #1 -> Claude Max #2 -> Antigravity 3p SSE failover & 
       Reflect.deleteProperty(process.env, "TEST_ANTH_GW_KEY_2");
     }
   });
+
+  it("sanitizes Unicode (em-dash, middot, emojis) and control chars in body.model, account.label, and extraHeaders without ERR_INVALID_CHAR", async () => {
+    // 1. Direct unit check on buildAnthropicResponseHeaders + Node HTTP header validators
+    const headers = buildAnthropicResponseHeaders({
+      requestId: "req_abc—·🚀\x07\x7f\r\n",
+      accountId: "acc—1·🚀\x07",
+      modelId: "claude-opus-4-6—preview·🚀\x07\x7f",
+      resolvedFromModel: "claude-opus-4-6—raw·🔥\x07\x7f",
+      reason: "Selected Claude Max — Primary · 🚀\x07\x7f (score 99)",
+      extraHeaders: {
+        "X-Valid-Header": "ok—value·🎉\x07\x7f",
+        "Bad Header Name": "dropped",
+        "x-evil\r\nname": "dropped",
+        "x-unicode—key": "dropped",
+      },
+    });
+    for (const [k, v] of Object.entries(headers)) {
+      expect(() => http.validateHeaderName(k)).not.toThrow();
+      expect(() => http.validateHeaderValue(k, v)).not.toThrow();
+      expect(v).toMatch(/^[\x20-\x7e]*$/);
+    }
+    expect(headers["x-valid-header"]).toBe("ok value");
+    expect(headers["bad header name"]).toBeUndefined();
+    expect(headers["x-evil\r\nname"]).toBeUndefined();
+    expect(headers["x-unicode—key"]).toBeUndefined();
+
+    // 2. Live gateway HTTP check across POST /v1/messages/count_tokens and POST /v1/messages (sync + SSE)
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-anth-header-san-"));
+    upstream = http.createServer(async (req, res) => {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      const body = JSON.parse(raw) as { stream?: boolean };
+      if (body.stream) {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(
+          `event: message_start\ndata: ${JSON.stringify({
+            type: "message_start",
+            message: {
+              id: "msg_uni_stream",
+              model: "claude-opus-4-6",
+              usage: { input_tokens: 10, output_tokens: 0 },
+            },
+          })}\n\n`,
+        );
+        res.write(
+          `event: content_block_start\ndata: ${JSON.stringify({
+            type: "content_block_start",
+            index: 0,
+            content_block: { type: "text", text: "" },
+          })}\n\n`,
+        );
+        res.write(
+          `event: content_block_delta\ndata: ${JSON.stringify({
+            type: "content_block_delta",
+            index: 0,
+            delta: { type: "text_delta", text: "Clean OK" },
+          })}\n\n`,
+        );
+        res.write(
+          `event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: 0 })}\n\n`,
+        );
+        res.write(
+          `event: message_delta\ndata: ${JSON.stringify({
+            type: "message_delta",
+            delta: { stop_reason: "end_turn", stop_sequence: null },
+            usage: { output_tokens: 4 },
+          })}\n\n`,
+        );
+        res.write(`event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "msg_uni_sync",
+          type: "message",
+          role: "assistant",
+          model: "claude-opus-4-6",
+          content: [{ type: "text", text: "Clean OK" }],
+          stop_reason: "end_turn",
+          stop_sequence: null,
+          usage: { input_tokens: 12, output_tokens: 4 },
+        }),
+      );
+    });
+    await new Promise<void>((resolve) => upstream?.listen(0, "127.0.0.1", resolve));
+    const port = (upstream.address() as AddressInfo).port;
+
+    const unicodeModel = "claude-opus-4-6—preview·🚀\x07\x7f";
+    const acc = makeClaudeSub("anth-unicode-label", {
+      label: "Claude Max — Primary · 🚀\x07\x7f",
+      adapterKind: "anthropic_compat",
+      billingKind: "local_free",
+      baseUrl: `http://127.0.0.1:${port}`,
+      models: ["claude-opus-4-6"],
+      minPacingMs: 0,
+    });
+
+    gw = await startGateway({
+      port: 0,
+      headraceHome: tmpDir,
+      accounts: [acc],
+      nowMs: () => NOW,
+    });
+
+    // POST /v1/messages/count_tokens must return HTTP 200 (not 500 ERR_INVALID_CHAR)
+    const countRes = await fetch(`${gw.url}/v1/messages/count_tokens`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: unicodeModel,
+        messages: [{ role: "user", content: "Count tokens safely" }],
+      }),
+    });
+    expect(countRes.status).toBe(200);
+    expect(countRes.headers.get("x-headrace-model")).toMatch(/^[\x20-\x7e]+$/);
+
+    // POST /v1/messages (sync) must return HTTP 200 with sanitized headers
+    const syncRes = await fetch(`${gw.url}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: unicodeModel,
+        max_tokens: 128,
+        messages: [{ role: "user", content: "Hello safely" }],
+      }),
+    });
+    expect(syncRes.status).toBe(200);
+    expect(syncRes.headers.get("x-headrace-reason")).toMatch(/^[\x20-\x7e]+$/);
+    expect(syncRes.headers.get("x-headrace-requested-model") ?? "").toMatch(/^[\x20-\x7e]*$/);
+
+    // POST /v1/messages (stream: true) must return HTTP 200 with sanitized headers
+    const streamRes = await fetch(`${gw.url}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: unicodeModel,
+        max_tokens: 128,
+        stream: true,
+        messages: [{ role: "user", content: "Stream safely" }],
+      }),
+    });
+    expect(streamRes.status).toBe(200);
+    expect(streamRes.headers.get("x-headrace-reason")).toMatch(/^[\x20-\x7e]+$/);
+    expect(await streamRes.text()).toContain("Clean OK");
+  });
 });

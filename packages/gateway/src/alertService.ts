@@ -1,4 +1,6 @@
 import { execFile } from "node:child_process";
+import type { LookupAddress } from "node:dns";
+import { lookup as dnsLookup } from "node:dns/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { validateUpstreamBaseUrl } from "@headrace/adapters";
 import {
@@ -64,6 +66,11 @@ export interface AlertSseEventRecord {
   previousKind?: QuotaAlertRecord["kind"];
 }
 
+export type DnsLookupAllLike = (
+  hostname: string,
+  options: { all: true; verbatim: true },
+) => Promise<readonly LookupAddress[]>;
+
 export interface AlertServiceDeps {
   store: HeadraceStore;
   getRunwayReport?: (nowMs?: number) => Promise<PoolRunwayReport> | PoolRunwayReport;
@@ -75,6 +82,7 @@ export interface AlertServiceDeps {
   webhookUrl?: string;
   execFileImpl?: ExecFileLike;
   fetchImpl?: typeof fetch;
+  lookupImpl?: DnsLookupAllLike;
   platform?: NodeJS.Platform;
   maxSseSubscribers?: number;
   maxSseBufferBytes?: number;
@@ -220,14 +228,25 @@ function extractMappedIpv4FromIpv6(
 }
 
 function isBlockedPrivateOrMetadataIpv6(hostNoBrackets: string): boolean {
-  const lower = hostNoBrackets.toLowerCase();
-  if (lower === "::1") return false;
+  const lower = (hostNoBrackets.toLowerCase().split("%")[0] ?? "").trim();
+  if (lower === "::1" || lower === "0:0:0:0:0:0:0:1") return false;
   if (lower === "::" || lower === "0:0:0:0:0:0:0:0") return true;
   const mappedV4 = extractMappedIpv4FromIpv6(lower);
   if (mappedV4) {
     // Reject all IPv4-mapped IPv6 literals to eliminate dual-stack SSRF parser ambiguity.
     return true;
   }
+  // IPv4-translated (::ffff:0:0/96, RFC 2765)
+  if (lower.startsWith("::ffff:0:") || lower.startsWith("0:0:0:0:ffff:0:")) return true;
+  // IPv4-compatible IPv6 literals (::a.b.c.d or ::xxxx:yyyy)
+  if (/^::\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(lower)) return true;
+  if (/^::[0-9a-f]{1,4}:[0-9a-f]{1,4}$/.test(lower)) return true;
+  // NAT64 well-known & local-use prefixes (64:ff9b::/96, 64:ff9b:1::/48)
+  if (/^(?:00)?64:ff9b:/.test(lower)) return true;
+  // 6to4 transition prefix (2002::/16)
+  if (lower.startsWith("2002:")) return true;
+  // Discard-only prefix (100::/64, RFC 6666)
+  if (/^(?:0)?100:(?::|0:0:0:)/.test(lower)) return true;
   // Unique local addresses fc00::/7 (includes AWS IPv6 IMDS fd00:ec2::254)
   if (/^f[cd][0-9a-f]{2}:/.test(lower)) return true;
   // Link-local fe80::/10
@@ -237,17 +256,48 @@ function isBlockedPrivateOrMetadataIpv6(hostNoBrackets: string): boolean {
   return false;
 }
 
+function isBlockedResolvedIp(rawAddress: string): boolean {
+  const addr = rawAddress
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "");
+  if (!addr) return true;
+  const v4 = parseIpv4Octets(addr);
+  if (v4) {
+    if (v4[0] === 127) return true;
+    return isBlockedPrivateOrMetadataIpv4(v4);
+  }
+  if (addr.includes(":")) {
+    const noZone = addr.split("%")[0] ?? "";
+    if (noZone === "::1" || noZone === "0:0:0:0:0:0:0:1") return true;
+    return isBlockedPrivateOrMetadataIpv6(noZone);
+  }
+  return true;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
 /**
  * Validates an alert webhook URL against SSRF, credential embedding, insecure non-loopback HTTP,
- * cloud metadata hosts, and RFC1918/link-local/ULA private IP ranges.
+ * cloud metadata hosts, and RFC1918/link-local/ULA/transition private IP ranges.
  */
 export function validateAlertWebhookUrl(rawUrl: string): URL {
   const parsed = validateUpstreamBaseUrl(rawUrl.trim());
   const hostLower = parsed.hostname.toLowerCase();
-  const bareHost =
+  const rawBare =
     hostLower.startsWith("[") && hostLower.endsWith("]") ? hostLower.slice(1, -1) : hostLower;
+  const bareHost = rawBare.replace(/\.+$/, "");
 
-  if (METADATA_HOSTNAMES.has(bareHost) || bareHost.endsWith(".internal")) {
+  if (
+    !bareHost ||
+    METADATA_HOSTNAMES.has(bareHost) ||
+    bareHost.endsWith(".internal") ||
+    bareHost.endsWith(".local")
+  ) {
     throw new Error(`Refusing alert webhook to blocked metadata/internal host '${bareHost}'.`);
   }
 
@@ -305,6 +355,9 @@ export function createAlertService(deps: AlertServiceDeps): AlertService {
         );
       }));
   const fetchFn = deps.fetchImpl ?? fetch;
+  const usingRealFetch = deps.fetchImpl === undefined || deps.fetchImpl === fetch;
+  const lookupFn: DnsLookupAllLike | null =
+    deps.lookupImpl ?? (usingRealFetch ? (host, opts) => dnsLookup(host, opts) : null);
   const homeDir = deps.homeDir ?? deps.store.homeDir;
 
   const maxSubscribers = deps.maxSseSubscribers ?? MAX_ALERT_SSE_SUBSCRIBERS;
@@ -410,7 +463,23 @@ export function createAlertService(deps: AlertServiceDeps): AlertService {
   };
 
   const reportNotifierError = (channel: "macos" | "webhook", err: unknown): void => {
-    const rawMsg = err instanceof Error ? err.message : String(err);
+    let rawMsg = err instanceof Error ? err.message : String(err);
+    if (validatedWebhookUrl) {
+      const fullUrl = validatedWebhookUrl.toString();
+      const pathAndQuery = `${validatedWebhookUrl.pathname}${validatedWebhookUrl.search}`;
+      if (fullUrl) {
+        rawMsg = rawMsg.split(fullUrl).join("[REDACTED_WEBHOOK_URL]");
+      }
+      if (pathAndQuery && pathAndQuery !== "/") {
+        rawMsg = rawMsg.split(pathAndQuery).join("[REDACTED_WEBHOOK_PATH]");
+      }
+      if (validatedWebhookUrl.pathname && validatedWebhookUrl.pathname !== "/") {
+        rawMsg = rawMsg.split(validatedWebhookUrl.pathname).join("[REDACTED_WEBHOOK_PATH]");
+      }
+      if (validatedWebhookUrl.search && validatedWebhookUrl.search.length > 1) {
+        rawMsg = rawMsg.split(validatedWebhookUrl.search).join("[REDACTED_WEBHOOK_QUERY]");
+      }
+    }
     const safeMsg = scrubSensitiveTelemetryText(
       redactPotentialSecrets(redactLocalPathsInTelemetryText(rawMsg, homeDir)),
     );
@@ -490,6 +559,40 @@ export function createAlertService(deps: AlertServiceDeps): AlertService {
         `Alert webhook rate-limited (${ALERT_WEBHOOK_RATE_LIMIT_MAX}/min ceiling reached).`,
       );
       return;
+    }
+
+    const hostLower = validatedWebhookUrl.hostname.toLowerCase();
+    const rawBare =
+      hostLower.startsWith("[") && hostLower.endsWith("]") ? hostLower.slice(1, -1) : hostLower;
+    const bareHost = rawBare.replace(/\.+$/, "");
+    const isLoopback = LOOPBACK_HOSTS.has(hostLower) || bareHost === "::1";
+    const isIpLiteral = parseIpv4Octets(bareHost) !== null || bareHost.includes(":");
+
+    if (lookupFn && !isLoopback && !isIpLiteral) {
+      let resolved: readonly LookupAddress[];
+      try {
+        resolved = await lookupFn(bareHost, { all: true, verbatim: true });
+      } catch (err) {
+        reportNotifierError("webhook", err);
+        return;
+      }
+      if (closing) return;
+      if (!Array.isArray(resolved) || resolved.length === 0) {
+        reportNotifierError(
+          "webhook",
+          `Refusing alert webhook: DNS lookup returned no addresses for '${bareHost}'.`,
+        );
+        return;
+      }
+      for (const entry of resolved) {
+        if (!entry || typeof entry.address !== "string" || isBlockedResolvedIp(entry.address)) {
+          reportNotifierError(
+            "webhook",
+            `Refusing alert webhook to '${bareHost}': hostname resolved to blocked private, loopback, link-local, or metadata IP.`,
+          );
+          return;
+        }
+      }
     }
 
     const safeAlert = projectSafeAlertRecord(transition.alert, homeDir);
@@ -833,16 +936,38 @@ export async function handleAlertsHttpRequest(
     let thresholdOverrides: QuotaAlertThresholdOverrides | undefined;
     if (helpers.readJsonBody) {
       const body = await helpers.readJsonBody(req);
-      if (
-        body &&
-        typeof body === "object" &&
-        body.thresholds &&
-        typeof body.thresholds === "object"
-      ) {
+      if (body && typeof body === "object" && body.thresholds !== undefined) {
+        if (!isPlainObject(body.thresholds)) {
+          throw httpError(400, "Field 'thresholds' must be a JSON object.");
+        }
+        const rawThresholds = body.thresholds as QuotaAlertThresholdOverrides;
+        for (const [key, val] of Object.entries(rawThresholds)) {
+          if (val !== undefined && (typeof val !== "number" || !Number.isFinite(val))) {
+            throw httpError(400, `Alert threshold '${key}' must be a finite number.`);
+          }
+        }
+        const mergedThresholds: QuotaAlertThresholdOverrides = {
+          ...service.getThresholds(),
+          ...rawThresholds,
+          ...(rawThresholds.warnRemainingPercent === undefined &&
+          rawThresholds.warnPercent !== undefined
+            ? { warnRemainingPercent: rawThresholds.warnPercent }
+            : {}),
+          ...(rawThresholds.criticalRemainingPercent === undefined &&
+          rawThresholds.criticalPercent !== undefined
+            ? { criticalRemainingPercent: rawThresholds.criticalPercent }
+            : {}),
+          ...(rawThresholds.surplusHoursThreshold === undefined &&
+          rawThresholds.surplusHours !== undefined
+            ? { surplusHoursThreshold: rawThresholds.surplusHours }
+            : {}),
+          ...(rawThresholds.surplusMinRemainingPercent === undefined &&
+          rawThresholds.surplusMinPercent !== undefined
+            ? { surplusMinRemainingPercent: rawThresholds.surplusMinPercent }
+            : {}),
+        };
         try {
-          thresholdOverrides = resolveAlertThresholds(
-            body.thresholds as QuotaAlertThresholdOverrides,
-          );
+          thresholdOverrides = resolveAlertThresholds(mergedThresholds);
         } catch (err) {
           throw httpError(400, err instanceof Error ? err.message : "Invalid alert thresholds.");
         }

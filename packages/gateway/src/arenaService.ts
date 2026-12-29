@@ -247,7 +247,7 @@ function cloneQuotaSnapshot(snapshot: QuotaSnapshot): QuotaSnapshot {
 }
 
 function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
-  if (res.headersSent || res.writableEnded) return;
+  if (res.headersSent || res.writableEnded || res.destroyed) return;
   const payload = JSON.stringify(body);
   res.writeHead(statusCode, {
     "content-type": "application/json; charset=utf-8",
@@ -594,6 +594,7 @@ export function createArenaService(deps: ArenaServiceDeps): ArenaService {
 
   const persistRun = async (safeRecord: ArenaRunRecord, completedMs: number): Promise<void> => {
     const task = persistChain.then(() => {
+      if (closed) return;
       const existing = readPersistedArenas(arenasPath, deps.store.homeDir);
       const deduped = existing.filter((r) => r.arenaId !== safeRecord.arenaId);
       const next = [safeRecord, ...deduped].slice(0, maxPersistedRuns);
@@ -637,7 +638,7 @@ export function createArenaService(deps: ArenaServiceDeps): ArenaService {
     let timedOut = false;
 
     const onParentAbort = () => controller.abort();
-    if (parentSignal?.aborted) {
+    if (closed || parentSignal?.aborted) {
       controller.abort();
     } else if (parentSignal) {
       parentSignal.addEventListener("abort", onParentAbort, { once: true });
@@ -658,9 +659,27 @@ export function createArenaService(deps: ArenaServiceDeps): ArenaService {
     let streamingNative = false;
 
     try {
+      if (closed || controller.signal.aborted) {
+        controller.abort();
+        throw new Error(
+          timedOut
+            ? `Contestant timed out after ${Math.round(timeoutMs / 1000)}s.`
+            : "Arena run aborted.",
+        );
+      }
+
       const queueStartPerf = performance.now();
       const waited = await deps.pacer.waitForSlot(account, controller.signal);
       queueWaitMs = Math.max(waited, Math.round(performance.now() - queueStartPerf));
+
+      if (closed || controller.signal.aborted) {
+        controller.abort();
+        throw new Error(
+          timedOut
+            ? `Contestant timed out after ${Math.round(timeoutMs / 1000)}s.`
+            : "Arena run aborted.",
+        );
+      }
 
       const execWallStart = nowFn();
       const execPerfStart = performance.now();
@@ -873,6 +892,9 @@ export function createArenaService(deps: ArenaServiceDeps): ArenaService {
   const runArena: ArenaService["runArena"] = async (rawInput, options) => {
     if (closed) {
       throw httpError(503, "Arena service is shutting down.");
+    }
+    if (options?.signal?.aborted) {
+      throw httpError(499, "Arena run aborted.");
     }
     const input = validateArenaRequestPayload(rawInput as unknown as Record<string, unknown>, {
       rejectHostPaths: false,
@@ -1194,7 +1216,17 @@ export function createArenaService(deps: ArenaServiceDeps): ArenaService {
       // Optional blind 3rd-family rubric judge when >= 2 contestants succeeded
       let judgeResult: ArenaJudgeResult | undefined;
       if (judgeEnabled) {
-        if (completedContestants.length < ARENA_MIN_CONTESTANTS) {
+        if (closed || options?.signal?.aborted) {
+          judgeResult = {
+            status: "skipped",
+            judgeCrossFamily: false,
+            blindOrder: [],
+            scores: [],
+            verdictSummary: closed
+              ? "Blind judge skipped: Arena service is shutting down."
+              : "Blind judge skipped: Arena run aborted.",
+          };
+        } else if (completedContestants.length < ARENA_MIN_CONTESTANTS) {
           judgeResult = {
             status: "skipped",
             judgeCrossFamily: false,
@@ -1359,7 +1391,9 @@ export function createArenaService(deps: ArenaServiceDeps): ArenaService {
       };
 
       const safeRecord = projectSafeArenaRecord(rawRecord);
-      await persistRun(safeRecord, completedMs);
+      if (!closed && !options?.signal?.aborted) {
+        await persistRun(safeRecord, completedMs);
+      }
       return safeRecord;
     } finally {
       activeArenas = Math.max(0, activeArenas - 1);
@@ -1448,10 +1482,25 @@ export async function handleArenaHttpRequest(
       const readBody = options.readJsonBody ?? readBoundedJsonBody;
       const body = await readBody(req);
       const input = validateArenaRequestPayload(body, { rejectHostPaths: true });
-      const record = await service.runArena(input, {
-        assertAuthorizedLive: () => options.assertPoolAdminAuthorized(req),
-      });
-      sendJson(res, 200, record);
+      const controller = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) {
+          controller.abort();
+        }
+      };
+      res.once("close", onClose);
+      if (res.destroyed && !res.writableEnded) {
+        controller.abort();
+      }
+      try {
+        const record = await service.runArena(input, {
+          signal: controller.signal,
+          assertAuthorizedLive: () => options.assertPoolAdminAuthorized(req),
+        });
+        sendJson(res, 200, record);
+      } finally {
+        res.off("close", onClose);
+      }
       return true;
     }
 

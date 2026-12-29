@@ -668,19 +668,21 @@ describe("Isolated-vault Codex, Claude, and Gemini CLI adapters", () => {
         expect(meta.geminiCliHome).toBe(customFlatGeminiDir);
       }
 
-      // 4. Traversal configDir fails closed with account_misconfigured.
-      const badConfigAcc: AccountRecord = {
-        ...hostAccount,
-        configDir: "../../etc",
-      };
-      const badRes = await adapter.complete(badConfigAcc, {
-        model: "gemini-2.5-pro",
-        messages: [{ role: "user", content: "ping" }],
-      });
-      expect(badRes.ok).toBe(false);
-      if (!badRes.ok) {
-        expect(badRes.error.httpStatus).toBe(401);
-        expect(badRes.error.localCode).toBe("account_misconfigured");
+      // 4. Traversal configDir and root `/.gemini` (whose parent is `/`) fail closed with account_misconfigured.
+      for (const badConfigDir of ["../../etc", "/.gemini"]) {
+        const badConfigAcc: AccountRecord = {
+          ...hostAccount,
+          configDir: badConfigDir,
+        };
+        const badRes = await adapter.complete(badConfigAcc, {
+          model: "gemini-2.5-pro",
+          messages: [{ role: "user", content: "ping" }],
+        });
+        expect(badRes.ok).toBe(false);
+        if (!badRes.ok) {
+          expect(badRes.error.httpStatus).toBe(401);
+          expect(badRes.error.localCode).toBe("account_misconfigured");
+        }
       }
 
       // 5. Vault-backed account preserves strict isolated GEMINI_CLI_HOME & XDG_CONFIG_HOME.

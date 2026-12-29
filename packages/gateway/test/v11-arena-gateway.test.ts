@@ -891,4 +891,206 @@ describe("v1.1.0 Arena Gateway Service, HTTP, MCP & Dashboard", () => {
     expect(getEl("arena-judge-out").textContent).toContain("Clean winner.");
     expect(getEl("arena-responses-grid").children).toHaveLength(1);
   });
+
+  it("aborts live contestants, skips blind judge & persistence, and releases slots on HTTP client disconnect", async () => {
+    const homeDir = makeTempHome();
+    const store = new HeadraceStore(homeDir);
+    const pool = makePool();
+    const authBroker = new AuthBroker({ lockDir: store.locksDir });
+    const quotaReservations = new QuotaReservationBook();
+    const pacer = new RequestPacer();
+
+    let startedContestants = 0;
+    let abortedContestants = 0;
+    let judgeCalls = 0;
+    let notifyBothStarted: (() => void) | null = null;
+    const bothStarted = new Promise<void>((resolve) => {
+      notifyBothStarted = resolve;
+    });
+
+    const service = createArenaService({
+      accounts: pool,
+      store,
+      authBroker,
+      pacer,
+      quotaReservations,
+      executeCompletion: async ({ request, signal }) => {
+        const isJudge = request.messages.some(
+          (m) => m.role === "system" && m.content.includes("impartial blind rubric evaluator"),
+        );
+        if (isJudge) {
+          judgeCalls += 1;
+          return {
+            ok: true,
+            response: {
+              id: "unexpected-judge",
+              model: request.model,
+              content: "{}",
+              finishReason: "stop",
+              usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+            },
+          };
+        }
+
+        startedContestants += 1;
+        if (startedContestants === 2) {
+          notifyBothStarted?.();
+        }
+        return await new Promise((resolve) => {
+          const onAbort = () => {
+            abortedContestants += 1;
+            resolve({
+              ok: false,
+              error: {
+                accountId: "aborted",
+                provider: "openai",
+                aborted: true,
+                message: "Client disconnected.",
+              },
+            });
+          };
+          if (signal.aborted) {
+            onAbort();
+          } else {
+            signal.addEventListener("abort", onAbort, { once: true });
+          }
+        });
+      },
+    });
+
+    const server = http.createServer(async (req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      const handled = await handleArenaHttpRequest(req, res, url, service, {
+        assertPoolAdminAuthorized: () => {},
+      });
+      if (!handled) {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const addr = server.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+
+    try {
+      const clientCtrl = new AbortController();
+      const fetchPromise = fetch(`http://127.0.0.1:${port}/api/arena`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          prompt: "Abort on disconnect test",
+          models: ["gemini-4-neon-high", "claude-opus-4-6"],
+          judge: true,
+        }),
+        signal: clientCtrl.signal,
+      }).catch(() => null);
+
+      await bothStarted;
+      expect(service.getActiveCount()).toBe(1);
+      expect(quotaReservations.activeCount()).toBe(2);
+
+      // Disconnect the HTTP client while contestants are still executing
+      clientCtrl.abort();
+      await fetchPromise;
+
+      const deadline = Date.now() + 3_000;
+      while (Date.now() < deadline && (service.getActiveCount() > 0 || abortedContestants < 2)) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      expect(abortedContestants).toBe(2);
+      expect(judgeCalls).toBe(0);
+      expect(service.getActiveCount()).toBe(0);
+      expect(quotaReservations.activeCount()).toBe(0);
+      for (const acc of pool) {
+        expect(acc.activeTasks).toBe(0);
+      }
+      expect(fs.existsSync(service.arenasPath)).toBe(false);
+    } finally {
+      server.close();
+      service.close();
+    }
+  });
+
+  it("skips blind judge and arenas.json persistence when service.close() fires during the judge transition", async () => {
+    const homeDir = makeTempHome();
+    const store = new HeadraceStore(homeDir);
+    const pool = makePool();
+    const authBroker = new AuthBroker({ lockDir: store.locksDir });
+    const quotaReservations = new QuotaReservationBook();
+    const pacer = new RequestPacer();
+
+    let completedCount = 0;
+    let judgeCalls = 0;
+    let serviceRef: ReturnType<typeof createArenaService> | null = null;
+
+    const service = createArenaService({
+      accounts: pool,
+      store,
+      authBroker,
+      pacer,
+      quotaReservations,
+      executeCompletion: async ({ account, request, callbacks }) => {
+        const isJudge = request.messages.some(
+          (m) => m.role === "system" && m.content.includes("impartial blind rubric evaluator"),
+        );
+        if (isJudge) {
+          judgeCalls += 1;
+          return {
+            ok: true,
+            response: {
+              id: "unexpected-judge",
+              model: request.model,
+              content: "{}",
+              finishReason: "stop",
+              usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+            },
+          };
+        }
+
+        callbacks.onDelta(`Response from ${account.id}`);
+        completedCount += 1;
+        if (completedCount === 2) {
+          // Trigger shutdown right as the 2nd contestant completes, immediately prior to blind judge launch
+          serviceRef?.close();
+        }
+        return {
+          ok: true,
+          streamingNative: true,
+          response: {
+            id: `resp-${account.id}`,
+            model: request.model,
+            content: `Response from ${account.id}`,
+            finishReason: "stop",
+            usage: { promptTokens: 30, completionTokens: 20, totalTokens: 50 },
+          },
+        };
+      },
+    });
+    serviceRef = service;
+
+    const record = await service.runArena({
+      prompt: "Shutdown race before blind judge",
+      models: ["gemini-4-neon-high", "claude-opus-4-6"],
+      judge: true,
+    });
+
+    expect(judgeCalls).toBe(0);
+    expect(record.judge?.status).toBe("skipped");
+    expect(record.judge?.verdictSummary).toMatch(/shutting down/i);
+    expect(fs.existsSync(service.arenasPath)).toBe(false);
+    expect(service.getActiveCount()).toBe(0);
+    expect(quotaReservations.activeCount()).toBe(0);
+    for (const acc of pool) {
+      expect(acc.activeTasks).toBe(0);
+    }
+
+    await expect(
+      service.runArena({
+        prompt: "After close",
+        models: ["gemini-4-neon-high", "claude-opus-4-6"],
+      }),
+    ).rejects.toThrow(/shutting down/i);
+  });
 });

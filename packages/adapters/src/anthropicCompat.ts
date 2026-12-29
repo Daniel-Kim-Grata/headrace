@@ -366,7 +366,8 @@ function buildAnthropicMessagesPayload(messages: CompletionMessage[]): {
 function buildAnthropicRequestBody(request: CompletionRequest, stream: boolean): JsonObject {
   const { system, messages } = buildAnthropicMessagesPayload(request.messages);
 
-  const thinkingEnabled = request.thinking?.type === "enabled";
+  const thinkingActive =
+    request.thinking?.type === "enabled" || request.thinking?.type === "adaptive";
   let maxTokens = request.maxTokens ?? DEFAULT_ANTHROPIC_MAX_TOKENS;
   if (
     request.thinking?.type === "enabled" &&
@@ -384,10 +385,10 @@ function buildAnthropicRequestBody(request: CompletionRequest, stream: boolean):
     ...(system !== undefined ? { system } : {}),
   };
 
-  if (request.temperature !== undefined && !thinkingEnabled) {
+  if (request.temperature !== undefined && !thinkingActive) {
     body.temperature = request.temperature;
   }
-  if (request.topP !== undefined && !thinkingEnabled) {
+  if (request.topP !== undefined && !thinkingActive) {
     body.top_p = request.topP;
   }
   if (request.stopSequences && request.stopSequences.length > 0) {

@@ -1174,4 +1174,410 @@ console.log(JSON.stringify({
     expect(getEl("qa-panel-arena").style.display).toBe("");
     expect(getEl("qa-panel-ask").style.display).toBe("none");
   });
+
+  it("cancels and suppresses in-flight Alerts & Arena fetches on Lock Session and clears all residual state", async () => {
+    const html = renderDashboardHtml();
+    const inlineScript = html.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? "";
+    expect(inlineScript).toBeTruthy();
+
+    interface MockEl {
+      id: string;
+      tag: string;
+      tagName: string;
+      className: string;
+      title: string;
+      value: string;
+      checked: boolean;
+      disabled: boolean;
+      textContent: string;
+      style: Record<string, string>;
+      options: MockEl[];
+      children: MockEl[];
+      listeners: Record<string, Array<(ev: unknown) => void>>;
+      append: (...nodes: MockEl[]) => void;
+      replaceChildren: () => void;
+      addEventListener: (ev: string, fn: (e: unknown) => void) => void;
+      scrollIntoView: () => void;
+      focus: () => void;
+    }
+
+    const elements = new Map<string, MockEl>();
+    const makeEl = (tag = "div", id = ""): MockEl => {
+      const node: MockEl = {
+        id,
+        tag,
+        tagName: tag.toUpperCase(),
+        className: "",
+        title: "",
+        value: "",
+        checked: false,
+        disabled: false,
+        textContent: "",
+        style: {},
+        options: [],
+        children: [],
+        listeners: {},
+        append(...nodes: MockEl[]) {
+          this.children.push(...nodes);
+          this.options.push(...nodes);
+        },
+        replaceChildren() {
+          this.children.length = 0;
+          this.options.length = 0;
+        },
+        addEventListener(ev: string, fn: (e: unknown) => void) {
+          this.listeners[ev] ??= [];
+          this.listeners[ev].push(fn);
+        },
+        scrollIntoView() {},
+        focus() {},
+      };
+      if (id) elements.set(id, node);
+      return node;
+    };
+    const getEl = (id: string): MockEl => elements.get(id) ?? makeEl("div", id);
+    getEl("connect-target").value = "mcp";
+    getEl("alerts-status-filter").value = "open";
+    getEl("alerts-severity-filter").value = "";
+
+    const sampleAlertPayload = {
+      capturedAt: new Date(NOW).toISOString(),
+      thresholds: {
+        warnRemainingPercent: 20,
+        criticalRemainingPercent: 5,
+        surplusHoursThreshold: 18,
+      },
+      alerts: [
+        {
+          id: "alrt_sensitive_1",
+          kind: "low_quota_critical",
+          severity: "critical",
+          status: "active",
+          accountId: "claude-max-1",
+          accountLabel: "Claude Max #1",
+          windowKind: "burst_5h",
+          remainingPercent: 3,
+          hoursUntilReset: 1.5,
+          title: "Critical quota: Claude Max #1",
+          message: "Sensitive active alert payload.",
+        },
+      ],
+      summary: {
+        totalActive: 1,
+        unacknowledged: 1,
+        critical: 1,
+        warning: 0,
+        info: 0,
+        acknowledged: 0,
+        resolvedHistory: 0,
+      },
+    };
+
+    const sampleArenaRecord = {
+      arenaId: "arena_lock_race_1",
+      status: "completed",
+      dryRun: false,
+      contestants: [
+        {
+          slotIndex: 0,
+          accountId: "claude-max-1",
+          modelId: "claude-opus-4-6",
+          family: "anthropic",
+          status: "completed",
+          ttftMs: 90,
+          durationMs: 250,
+          tokensPerSec: 80,
+          usage: { promptTokens: 20, completionTokens: 40, totalTokens: 60 },
+          estimatedApiEquivalentUsd: 0.002,
+          output: "SENSITIVE ARENA SECRET OUTPUT",
+          quotaImpact: { billingKind: "subscription", afterRemainingPercent: 60 },
+        },
+      ],
+      winners: {
+        fastest: { modelId: "claude-opus-4-6", metric: "250ms" },
+      },
+      judge: {
+        status: "completed",
+        judgeModelId: "gpt-5.3-codex",
+        judgeFamily: "openai",
+        judgeCrossFamily: true,
+        verdictSummary: "SENSITIVE JUDGE VERDICT",
+        scores: [],
+      },
+    };
+
+    let holdNextRequests = false;
+    let return401OnArena = false;
+    const heldResponses: Array<{
+      url: string;
+      signal?: AbortSignal;
+      resolve: () => void;
+    }> = [];
+    const sseRequests: Array<{ headers: Record<string, string>; signal?: AbortSignal }> = [];
+
+    const mockFetch = (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      const hdrs = (init?.headers ?? {}) as Record<string, string>;
+
+      if (url.startsWith("/api/alerts/events")) {
+        sseRequests.push({ headers: { ...hdrs }, signal: init?.signal ?? undefined });
+        const encoder = new TextEncoder();
+        let sent = false;
+        const body = {
+          getReader() {
+            return {
+              async read() {
+                if (!sent) {
+                  sent = true;
+                  return {
+                    done: false,
+                    value: encoder.encode("id: 42\nevent: keepalive\ndata: {}\n\n"),
+                  };
+                }
+                return await new Promise<{ done: true; value: undefined }>((resolve) => {
+                  const sig = init?.signal;
+                  if (sig?.aborted) {
+                    resolve({ done: true, value: undefined });
+                  } else {
+                    sig?.addEventListener(
+                      "abort",
+                      () => resolve({ done: true, value: undefined }),
+                      { once: true },
+                    );
+                  }
+                });
+              },
+            };
+          },
+        };
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "text/event-stream" }),
+          body,
+        });
+      }
+
+      if (return401OnArena && url.startsWith("/api/arena")) {
+        return Promise.resolve({
+          ok: false,
+          status: 401,
+          headers: new Headers(),
+          json: async () => ({ error: "Unauthorized" }),
+        });
+      }
+
+      if (holdNextRequests && (url.startsWith("/api/alerts") || url.startsWith("/api/arena"))) {
+        return new Promise((resolveFetch) => {
+          const payload = url.startsWith("/api/alerts/evaluate")
+            ? { transitionsCount: 1, summary: sampleAlertPayload.summary }
+            : url.startsWith("/api/alerts")
+              ? sampleAlertPayload
+              : url.startsWith("/api/arena?")
+                ? { runs: [sampleArenaRecord] }
+                : sampleArenaRecord;
+          heldResponses.push({
+            url: `${method} ${url}`,
+            signal: init?.signal ?? undefined,
+            resolve: () =>
+              resolveFetch({
+                ok: true,
+                status: 200,
+                headers: new Headers(),
+                json: async () => payload,
+              }),
+          });
+        });
+      }
+
+      if (url === "/api/pool/status") {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: async () => ({
+            summary: {
+              totalAccounts: 0,
+              healthyAccounts: 0,
+              throttledAccounts: 0,
+              authExpiredAccounts: 0,
+              urgentDrainAccounts: [],
+            },
+            authDiagnostics: [],
+            accounts: [],
+            hive: { activeBlackboardCount: 0, activeMemoryCount: 0, workspaces: [] },
+            authRequired: true,
+            poolAdminMode: "open_loopback",
+          }),
+        });
+      }
+      if (url.startsWith("/api/alerts")) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: async () => sampleAlertPayload,
+        });
+      }
+      if (url.startsWith("/api/arena?")) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: async () => ({ runs: [sampleArenaRecord] }),
+        });
+      }
+      if (url === "/api/route/explain") {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: async () => ({ explanation: "ok", rankedCandidates: [], disqualified: [] }),
+        });
+      }
+      if (url === "/api/compose") {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: async () => ({
+            packName: "Backend",
+            packId: "backend-cicd",
+            inventory: { hasCrossFamilyDiversity: true },
+            nodes: [],
+          }),
+        });
+      }
+      if (url.startsWith("/api/arena/")) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: async () => sampleArenaRecord,
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: async () => ({
+          checks: [],
+          providers: [],
+          runs: [],
+          records: [],
+          entries: [],
+          usageByModel: [],
+          activeSessions: [],
+          stalledSessions: [],
+        }),
+      });
+    };
+
+    const ctx = vm.createContext({
+      document: {
+        getElementById: getEl,
+        createElement: (tag: string) => makeEl(tag),
+        body: makeEl("body", "body"),
+        addEventListener() {},
+      },
+      window: { location: { origin: "http://127.0.0.1:7842" } },
+      navigator: {},
+      fetch: mockFetch,
+      AbortController,
+      TextDecoder,
+      URL,
+      URLSearchParams,
+      Headers,
+      Map,
+      Set,
+      setTimeout,
+      clearTimeout,
+      console,
+    });
+
+    vm.runInContext(inlineScript, ctx);
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Verify initial authenticated load populated Alerts banner/list, SSE stream, and Arena recent runs
+    expect(getEl("alerts-banner").style.display).toBe("flex");
+    expect(getEl("alerts-banner-msg").textContent).toContain("Critical quota: Claude Max #1");
+    expect(getEl("alerts-list").children.length).toBeGreaterThan(0);
+    expect(getEl("arena-recent-strip").children.length).toBeGreaterThan(1);
+    expect(sseRequests).toHaveLength(1);
+
+    // Start in-flight Alerts (GET + POST evaluate) AND Arena (POST /api/arena + GET /api/arena/:id) fetches
+    holdNextRequests = true;
+    getEl("alerts-refresh-btn").listeners.click?.[0]?.({});
+    getEl("alerts-evaluate-btn").listeners.click?.[0]?.({});
+
+    const arenaUi = (
+      ctx as {
+        __headraceArenaUi: {
+          loadArenaById: (id: string) => Promise<void>;
+          runArenaFromCard: () => void;
+        };
+      }
+    ).__headraceArenaUi;
+    getEl("arena-prompt").value = "Sensitive prompt";
+    arenaUi.runArenaFromCard();
+    void arenaUi.loadArenaById("arena_lock_race_1");
+    await new Promise((r) => setTimeout(r, 15));
+
+    expect(heldResponses.some((h) => h.url.startsWith("GET /api/alerts?"))).toBe(true);
+    expect(heldResponses.some((h) => h.url.startsWith("POST /api/alerts/evaluate"))).toBe(true);
+    expect(heldResponses.some((h) => h.url === "POST /api/arena")).toBe(true);
+    expect(heldResponses.some((h) => h.url === "GET /api/arena/arena_lock_race_1")).toBe(true);
+
+    // Click Lock Session while all 4 requests + SSE stream are still in flight!
+    getEl("lock-gateway-btn").listeners.click?.[0]?.({});
+
+    // Every in-flight AbortSignal (Alerts, Arena, and SSE) MUST be aborted immediately
+    expect(sseRequests[0]?.signal?.aborted).toBe(true);
+    for (const held of heldResponses) {
+      expect(held.signal?.aborted, `expected abort on ${held.url}`).toBe(true);
+    }
+
+    // All residual UI state cleared immediately
+    expect(getEl("alerts-banner").style.display).toBe("none");
+    expect(getEl("alerts-banner-msg").textContent).toBe("");
+    expect(getEl("alerts-banner-badge").textContent).toBe("0 Alerts");
+    expect(getEl("alerts-list").children).toHaveLength(0);
+    expect(getEl("alerts-count-badge").textContent).toBe("locked");
+    expect(getEl("arena-status-pill").textContent).toBe("idle");
+    expect(getEl("arena-table-wrap").children).toHaveLength(0);
+    expect(getEl("arena-responses-grid").children).toHaveLength(0);
+    expect(getEl("arena-judge-out").textContent).toBe("");
+
+    // Now resolve ALL stale in-flight promises with sensitive payloads -> NONE may paint onto locked UI
+    for (const held of heldResponses) {
+      held.resolve();
+    }
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(getEl("alerts-banner").style.display).toBe("none");
+    expect(getEl("alerts-banner-msg").textContent).toBe("");
+    expect(getEl("alerts-list").children).toHaveLength(0);
+    expect(getEl("alerts-action-out").textContent).toBe("");
+    expect(getEl("arena-status-pill").textContent).toBe("idle");
+    expect(getEl("arena-table-wrap").children).toHaveLength(0);
+    expect(getEl("arena-responses-grid").children).toHaveLength(0);
+    expect(getEl("arena-judge-out").textContent).toBe("");
+
+    // Unlocking again reconnects SSE WITHOUT leaking pre-lock Last-Event-ID ("42")
+    holdNextRequests = false;
+    getEl("auth-token-input").value = "fresh-session-token";
+    getEl("auth-unlock-btn").listeners.click?.[0]?.({});
+    await new Promise((r) => setTimeout(r, 40));
+    expect(sseRequests).toHaveLength(2);
+    expect(sseRequests[1]?.headers["last-event-id"]).toBeUndefined();
+
+    // HTTP 401 on an Arena request invokes handleAuthExpired and locks the dashboard
+    return401OnArena = true;
+    await arenaUi.loadArenaById("arena_lock_race_1");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(getEl("auth-banner").style.display).toBe("block");
+    expect(getEl("alerts-banner").style.display).toBe("none");
+    expect(getEl("arena-table-wrap").children).toHaveLength(0);
+  });
 });

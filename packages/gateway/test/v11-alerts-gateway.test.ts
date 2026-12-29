@@ -857,5 +857,322 @@ describe("v1.1.0 Pillar 2 — Gateway Alert Service, SSE, Notifiers, MCP & Cockp
     ackBtn?.listeners.click?.[0]?.();
     await new Promise((r) => setTimeout(r, 20));
     expect(ackedUrls).toContain("/api/alerts/alrt_vm123456/ack");
+
+    // P3 regression: filtering Alerts card to status=resolved while active unacked alerts exist
+    // must keep showing the active unacked alert (never a resolved historical alert) in #alerts-banner
+    const fullApi = (
+      ctx as {
+        __testApi: {
+          renderAlertsPayload: (payload: unknown, meta?: unknown) => void;
+        };
+      }
+    ).__testApi;
+    fullApi.renderAlertsPayload(
+      {
+        capturedAt: new Date(BASE_NOW).toISOString(),
+        alerts: [
+          {
+            id: "alrt_resolved_old",
+            kind: "reset_recovered",
+            severity: "info",
+            status: "resolved",
+            accountId: "codex-1",
+            accountLabel: "Codex #1",
+            windowKind: "weekly",
+            title: "RESOLVED HISTORICAL ALERT SHOULD NOT APPEAR IN BANNER",
+            message: "Old resolved message.",
+          },
+        ],
+        summary: {
+          totalActive: 1,
+          unacknowledged: 1,
+          critical: 1,
+          warning: 0,
+          info: 0,
+          acknowledged: 0,
+          resolvedHistory: 1,
+        },
+      },
+      { status: "resolved", severity: "" },
+    );
+    expect(elements.get("alerts-banner")?.style.display).toBe("flex");
+    expect(elements.get("alerts-banner-msg")?.textContent).toContain("Quota exhausted: Claude #1");
+    expect(elements.get("alerts-banner-msg")?.textContent).not.toContain(
+      "RESOLVED HISTORICAL ALERT",
+    );
+  });
+
+  it("blocks trailing-dot metadata/local hostnames, extended IPv6 transition literals, DNS-resolved private IPs, and scrubs webhook tokens from error logs", async () => {
+    // 1. Trailing-dot metadata/.internal/.local + IPv6 NAT64/6to4/IPv4-translated/IPv4-compatible/discard
+    for (const bad of [
+      "https://metadata.google.internal./computeMetadata/v1/",
+      "https://metadata.goog./hook",
+      "https://custom.internal./hook",
+      "https://nas.local/hook",
+      "https://nas.local./hook",
+      "https://[::ffff:0:169.254.169.254]/v4-translated",
+      "https://[::ffff:0:a9fe:a9fe]/v4-translated-hex",
+      "https://[::169.254.169.254]/v4-compat",
+      "https://[::a9fe:a9fe]/v4-compat-hex",
+      "https://[64:ff9b::169.254.169.254]/nat64",
+      "https://[64:ff9b:1::10.0.0.1]/nat64-local",
+      "https://[2002:a9fe:a9fe::1]/6to4",
+      "https://[100::1]/discard",
+    ]) {
+      expect(() => validateAlertWebhookUrl(bad), `expected SSRF block for ${bad}`).toThrow();
+    }
+
+    // 2. DNS-resolved private / loopback / metadata IP refusal (and public IP allowance)
+    const blockedCases: Array<{
+      name: string;
+      resolved: Array<{ address: string; family: number }>;
+    }> = [
+      { name: "IMDSv1 IPv4", resolved: [{ address: "169.254.169.254", family: 4 }] },
+      { name: "loopback IPv4", resolved: [{ address: "127.0.0.1", family: 4 }] },
+      {
+        name: "mixed public + RFC1918",
+        resolved: [
+          { address: "93.184.216.34", family: 4 },
+          { address: "10.0.0.5", family: 4 },
+        ],
+      },
+      { name: "loopback IPv6", resolved: [{ address: "::1", family: 6 }] },
+      { name: "AWS IMDS IPv6 ULA", resolved: [{ address: "fd00:ec2::254", family: 6 }] },
+      { name: "NAT64 IPv6", resolved: [{ address: "64:ff9b::a9fe:a9fe", family: 6 }] },
+    ];
+
+    for (const tc of blockedCases) {
+      const store = makeTempStore();
+      let fetchCalled = 0;
+      const errors: string[] = [];
+      const svc = createAlertService({
+        store,
+        webhookUrl: "https://rebind.example.com/services/T1/B2/secret-path-token",
+        fetchImpl: async () => {
+          fetchCalled += 1;
+          return { ok: true, status: 200 } as Response;
+        },
+        lookupImpl: async () => tc.resolved,
+        nowMs: () => BASE_NOW,
+        onNotifierError: (_ch, msg) => errors.push(msg),
+      });
+      openServices.push(svc);
+      await svc.evaluateNow(
+        makeRunway([{ accountId: "c1", label: "Claude", remainingFraction: 0.04 }]),
+      );
+      await svc.flushNotifications();
+      expect(fetchCalled, `expected fetch blocked for ${tc.name}`).toBe(0);
+      expect(errors.some((m) => m.includes("blocked private, loopback"))).toBe(true);
+    }
+
+    // 3. Public DNS resolution succeeds & webhook URL/path/query tokens are scrubbed from fetch error logs
+    const storePublic = makeTempStore();
+    const secretUrl =
+      "https://hooks.slack.com/services/T000111/B000222/VerySecretWebhookToken999?sig=QuerySecret888";
+    const scrubbedErrors: string[] = [];
+    let attempt = 0;
+    const svcScrub = createAlertService({
+      store: storePublic,
+      webhookUrl: secretUrl,
+      lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+      fetchImpl: async () => {
+        attempt += 1;
+        if (attempt === 1) {
+          throw new Error(`request to ${secretUrl} failed: ECONNREFUSED`);
+        }
+        throw new Error(
+          "socket closed on /services/T000111/B000222/VerySecretWebhookToken999?sig=QuerySecret888",
+        );
+      },
+      nowMs: () => BASE_NOW,
+      onNotifierError: (_ch, msg) => scrubbedErrors.push(msg),
+    });
+    openServices.push(svcScrub);
+    await svcScrub.evaluateNow(
+      makeRunway([
+        { accountId: "c1", label: "Claude #1", remainingFraction: 0.04 },
+        { accountId: "c2", label: "Claude #2", remainingFraction: 0.1 },
+      ]),
+    );
+    await svcScrub.flushNotifications();
+    expect(attempt).toBe(2);
+    expect(scrubbedErrors).toHaveLength(2);
+    for (const msg of scrubbedErrors) {
+      expect(msg).not.toContain("VerySecretWebhookToken999");
+      expect(msg).not.toContain("QuerySecret888");
+      expect(msg).not.toContain("T000111/B000222");
+    }
+  });
+
+  it("merges partial threshold overrides onto custom service thresholds and rejects array/non-object thresholds with HTTP 400", async () => {
+    const store = makeTempStore();
+    const service = createAlertService({
+      store,
+      thresholds: {
+        warnRemainingPercent: 35,
+        criticalRemainingPercent: 10,
+        surplusHoursThreshold: 24,
+      },
+      getRunwayReport: () =>
+        makeRunway([{ accountId: "claude-1", label: "Claude #1", remainingFraction: 0.22 }]),
+      nowMs: () => BASE_NOW,
+      env: {},
+    });
+    openServices.push(service);
+    const { baseUrl } = await startAlertsHttpServer(service, "admin-tok");
+    const headers = {
+      "content-type": "application/json",
+      "x-headrace-admin-token": "admin-tok",
+    };
+
+    // Rejects array, null, primitive, and non-numeric threshold fields with HTTP 400
+    for (const badBody of [
+      { thresholds: [] },
+      { thresholds: [20, 5] },
+      { thresholds: null },
+      { thresholds: "bad" },
+      { thresholds: { criticalRemainingPercent: null } },
+      { thresholds: { criticalRemainingPercent: 40 } }, // >= custom warnRemainingPercent (35)
+    ]) {
+      const badRes = await fetch(`${baseUrl}/api/alerts/evaluate`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(badBody),
+      });
+      expect(badRes.status, `expected 400 for ${JSON.stringify(badBody)}`).toBe(400);
+    }
+
+    // Valid partial override criticalRemainingPercent: 25 (< custom warn 35) succeeds and preserves custom warn=35 & surplus=24
+    const partialRes = await fetch(`${baseUrl}/api/alerts/evaluate`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ thresholds: { criticalRemainingPercent: 25 } }),
+    });
+    expect(partialRes.status).toBe(200);
+    const partialJson = (await partialRes.json()) as {
+      thresholds: {
+        warnRemainingPercent: number;
+        criticalRemainingPercent: number;
+        surplusHoursThreshold: number;
+      };
+      alerts: Array<{ kind: string }>;
+    };
+    expect(partialJson.thresholds.warnRemainingPercent).toBe(35);
+    expect(partialJson.thresholds.criticalRemainingPercent).toBe(25);
+    expect(partialJson.thresholds.surplusHoursThreshold).toBe(24);
+    expect(partialJson.alerts[0]?.kind).toBe("low_quota_critical");
+
+    // Partial short-alias override (warnPercent) overrides custom warnRemainingPercent cleanly
+    const aliasRes = await fetch(`${baseUrl}/api/alerts/evaluate`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ thresholds: { warnPercent: 40 } }),
+    });
+    expect(aliasRes.status).toBe(200);
+    const aliasJson = (await aliasRes.json()) as {
+      thresholds: {
+        warnRemainingPercent: number;
+        criticalRemainingPercent: number;
+        surplusHoursThreshold: number;
+      };
+    };
+    expect(aliasJson.thresholds.warnRemainingPercent).toBe(40);
+    expect(aliasJson.thresholds.criticalRemainingPercent).toBe(10);
+    expect(aliasJson.thresholds.surplusHoursThreshold).toBe(24);
+  });
+
+  it("emits non-notifying SSE refresh on critical -> warning de-escalation so subscribers get the new alert ID without notifier spam", async () => {
+    const store = makeTempStore();
+    let webhookCount = 0;
+    let macOsCount = 0;
+
+    const service = createAlertService({
+      store,
+      nowMs: () => BASE_NOW,
+      env: {},
+      platform: "darwin",
+      enableMacOsNotifications: true,
+      execFileImpl: (_f, _a, _o, cb) => {
+        macOsCount += 1;
+        cb(null);
+      },
+      webhookUrl: "https://hooks.example.com/deescalation",
+      fetchImpl: async () => {
+        webhookCount += 1;
+        return { ok: true, status: 200 } as Response;
+      },
+      sseHeartbeatMs: 60_000,
+    });
+    openServices.push(service);
+    const { baseUrl } = await startAlertsHttpServer(service, "admin-tok");
+
+    const sseCtrl = new AbortController();
+    const sseRes = await fetch(`${baseUrl}/api/alerts/events`, { signal: sseCtrl.signal });
+    expect(sseRes.status).toBe(200);
+    const reader = sseRes.body?.getReader();
+    expect(reader).toBeDefined();
+    if (!reader) return;
+
+    try {
+      await readSseChunk(reader, (s) => s.includes("event: alert_snapshot"));
+
+      // Step 1: trigger low_quota_critical (3% remaining)
+      const sameReset = new Date(BASE_NOW + 12 * HOUR_MS).toISOString();
+      const firstEval = await service.evaluateNow(
+        makeRunway([
+          {
+            accountId: "claude-deesc",
+            label: "Claude DeEsc",
+            remainingFraction: 0.03,
+            resetsAt: sameReset,
+          },
+        ]),
+      );
+      await service.flushNotifications();
+      const critId = firstEval.activeAlerts[0]?.id ?? "";
+      expect(firstEval.activeAlerts[0]?.kind).toBe("low_quota_critical");
+      expect(webhookCount).toBe(1);
+      expect(macOsCount).toBe(1);
+
+      const firstChunk = await readSseChunk(reader, (s) => s.includes(critId));
+      expect(firstChunk).toContain("event: alert_triggered");
+
+      // Step 2: de-escalate from low_quota_critical -> low_quota_warning (12% remaining, same window)
+      const secondEval = await service.evaluateNow(
+        makeRunway([
+          {
+            accountId: "claude-deesc",
+            label: "Claude DeEsc",
+            remainingFraction: 0.12,
+            resetsAt: sameReset,
+          },
+        ]),
+        undefined,
+        { nowMs: BASE_NOW + 60_000 },
+      );
+      await service.flushNotifications();
+      const warnId = secondEval.activeAlerts[0]?.id ?? "";
+      expect(secondEval.activeAlerts[0]?.kind).toBe("low_quota_warning");
+      expect(warnId).not.toBe(critId);
+
+      // SSE must deliver the refresh event(s) with the new warning alert ID
+      const deescChunk = await readSseChunk(reader, (s) => s.includes(warnId));
+      expect(deescChunk).toContain(warnId);
+      expect(deescChunk).toMatch(/event: alert_(?:resolved|triggered)/);
+
+      // Zero extra webhook or macOS notifications on partial de-escalation
+      expect(webhookCount).toBe(1);
+      expect(macOsCount).toBe(1);
+
+      // Acking the new downgraded warning alert ID succeeds with HTTP 200
+      const ackRes = await fetch(`${baseUrl}/api/alerts/${encodeURIComponent(warnId)}/ack`, {
+        method: "POST",
+        headers: { "x-headrace-admin-token": "admin-tok" },
+      });
+      expect(ackRes.status).toBe(200);
+    } finally {
+      sseCtrl.abort();
+      await reader.cancel().catch(() => {});
+    }
   });
 });

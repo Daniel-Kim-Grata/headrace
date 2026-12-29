@@ -1053,11 +1053,18 @@ export class ClaudeCliAdapter implements ProviderAdapter {
 
     // Standard isolated-vault mode: strictly enforces vaultDir traversal & symlink guards.
     const configDir = ensureIsolatedAccountHome(account, "claude", this.headraceHome);
+    const username = resolveSafeUsername();
     return {
       configDir,
       env: buildScrubbedCliEnv({
         ...isolatedXdgEnv(configDir),
         CLAUDE_CONFIG_DIR: configDir,
+        ...(username
+          ? {
+              USER: username,
+              LOGNAME: process.env.LOGNAME?.trim() || username,
+            }
+          : {}),
       }),
     };
   }
@@ -1352,6 +1359,7 @@ export class ClaudeCliAdapter implements ProviderAdapter {
           let streamErr: ParsedClaudeStreamEvent | undefined;
           let stdoutBytes = 0;
           let stdoutTruncated = false;
+          const stdoutDecoder = new TextDecoder("utf8");
           let lineBuf = "";
           let stderrText = "";
           let timedOut = false;
@@ -1494,6 +1502,7 @@ export class ClaudeCliAdapter implements ProviderAdapter {
 
           const finalizeWithExit = (code: number | null) => {
             if (settled) return;
+            lineBuf += stdoutDecoder.decode();
             if (lineBuf.trim()) {
               processLine(lineBuf);
               lineBuf = "";
@@ -1611,7 +1620,7 @@ export class ClaudeCliAdapter implements ProviderAdapter {
             if (allowed < chunk.length) {
               stdoutTruncated = true;
             }
-            lineBuf += chunk.subarray(0, allowed).toString("utf8");
+            lineBuf += stdoutDecoder.decode(chunk.subarray(0, allowed), { stream: true });
             const lines = lineBuf.split("\n");
             lineBuf = lines.pop() ?? "";
             for (const l of lines) {

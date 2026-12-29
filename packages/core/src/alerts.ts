@@ -1257,7 +1257,9 @@ export function evaluateRunwayAlerts(
             shouldNotify: true,
           });
         } else {
-          // Partial de-escalation (still in shortage): update without spamming a new notification.
+          // Partial de-escalation (still in shortage): update without spamming a new notification,
+          // while emitting non-notifying transitions so SSE subscribers refresh immediately and
+          // never stay stuck on a superseded (404) alert ID.
           const downgraded = buildAlertRecord(
             desiredShortage,
             target,
@@ -1269,8 +1271,27 @@ export function evaluateRunwayAlerts(
             downgraded.status = "acknowledged";
             downgraded.acknowledgedAt = prevShortage.acknowledgedAt;
           }
-          nextHistory.push(resolveAlertRecord(prevShortage, nowIso, downgraded.id));
+          const resolvedPrev = resolveAlertRecord(prevShortage, nowIso, downgraded.id);
+          nextHistory.push(resolvedPrev);
           nextAlerts.push(downgraded);
+          transitions.push(
+            {
+              type: "alert_resolved",
+              timestamp: nowIso,
+              alert: resolvedPrev,
+              previousAlertId: prevShortage.id,
+              previousKind: prevShortage.kind,
+              shouldNotify: false,
+            },
+            {
+              type: "alert_triggered",
+              timestamp: nowIso,
+              alert: downgraded,
+              previousAlertId: prevShortage.id,
+              previousKind: prevShortage.kind,
+              shouldNotify: false,
+            },
+          );
         }
       }
     }

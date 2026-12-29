@@ -1,4 +1,3 @@
-import { validateUpstreamBaseUrl } from "@headrace/adapters";
 import {
   type AlertListFilter,
   AuthBroker,
@@ -16,7 +15,7 @@ import {
   resolveAlertThresholds,
   scrubSensitiveTelemetryText,
 } from "@headrace/core";
-import { readGatewayTokenFile } from "./daemon.js";
+import { resolveLocalGatewayBridgeTarget } from "./mcpStdio.js";
 import type { CliCommandHelpers, CliCommandIo, CliRuntimeDeps } from "./v09Commands.js";
 
 const MAX_GATEWAY_JSON_BYTES = 4 * 1024 * 1024;
@@ -72,75 +71,6 @@ function parseStrictIntFlagDefault(
     };
   }
   return { ok: true, value: parsed };
-}
-
-function resolveAlertsGatewayConn(
-  rawGatewayUrl: string,
-  flags: Record<string, string | boolean>,
-  helpers?: Partial<CliCommandHelpers>,
-):
-  | {
-      ok: true;
-      baseUrl: string;
-      bearerToken?: string;
-      adminToken?: string;
-      scrub: (text: string) => string;
-    }
-  | { ok: false; error: string } {
-  let baseUrl: string;
-  try {
-    const parsedUrl = validateUpstreamBaseUrl(rawGatewayUrl.trim());
-    baseUrl = `${parsedUrl.origin}${parsedUrl.pathname.replace(/\/+$/, "")}`;
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : "Invalid '--gateway' URL." };
-  }
-
-  const readToken = helpers?.readGatewayTokenFile ?? readGatewayTokenFile;
-
-  let bearerToken: string | undefined;
-  if (flags["auth-token-file"] !== undefined) {
-    if (typeof flags["auth-token-file"] !== "string" || !flags["auth-token-file"].trim()) {
-      return { ok: false, error: "Flag '--auth-token-file' requires a non-empty file path." };
-    }
-    try {
-      bearerToken = readToken(flags["auth-token-file"]);
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) };
-    }
-  } else if (process.env.HEADRACE_GATEWAY_TOKEN?.trim()) {
-    bearerToken = process.env.HEADRACE_GATEWAY_TOKEN.trim();
-  }
-
-  if (bearerToken && !/^[\x21-\x7e]+$/.test(bearerToken)) {
-    return { ok: false, error: "Gateway auth token contains invalid header characters." };
-  }
-
-  let adminToken: string | undefined;
-  if (flags["admin-token-file"] !== undefined) {
-    if (typeof flags["admin-token-file"] !== "string" || !flags["admin-token-file"].trim()) {
-      return { ok: false, error: "Flag '--admin-token-file' requires a non-empty file path." };
-    }
-    try {
-      adminToken = readToken(flags["admin-token-file"]);
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) };
-    }
-  } else if (process.env.HEADRACE_ADMIN_TOKEN?.trim()) {
-    adminToken = process.env.HEADRACE_ADMIN_TOKEN.trim();
-  }
-
-  if (adminToken && !/^[\x21-\x7e]+$/.test(adminToken)) {
-    return { ok: false, error: "Gateway admin token contains invalid header characters." };
-  }
-
-  const scrub = (text: string): string => {
-    let out = text;
-    if (bearerToken) out = out.split(bearerToken).join("[REDACTED]");
-    if (adminToken) out = out.split(adminToken).join("[REDACTED]");
-    return scrubSensitiveTelemetryText(redactPotentialSecrets(out));
-  };
-
-  return { ok: true, baseUrl, bearerToken, adminToken, scrub };
 }
 
 function renderAlertsSummaryLine(payload: SafeAlertsPayload): string {
@@ -259,14 +189,14 @@ export async function runAlertsCommand(
     hasThresholdOverride = true;
   }
 
-  let resolvedThresholds: ReturnType<typeof resolveAlertThresholds>;
-  try {
-    resolvedThresholds = resolveAlertThresholds(
-      hasThresholdOverride ? thresholdOverrides : undefined,
-      process.env,
+  if (
+    thresholdOverrides.warnRemainingPercent !== undefined &&
+    thresholdOverrides.criticalRemainingPercent !== undefined &&
+    thresholdOverrides.criticalRemainingPercent >= thresholdOverrides.warnRemainingPercent
+  ) {
+    io.stderr(
+      `Alert threshold 'criticalRemainingPercent' (${thresholdOverrides.criticalRemainingPercent}) must be strictly less than 'warnRemainingPercent' (${thresholdOverrides.warnRemainingPercent}).`,
     );
-  } catch (err) {
-    io.stderr(err instanceof Error ? err.message : "Invalid alert threshold configuration.");
     return 1;
   }
 
@@ -282,16 +212,63 @@ export async function runAlertsCommand(
       io.stderr("Flag '--gateway' requires a valid URL.");
       return 1;
     }
-    const conn = resolveAlertsGatewayConn(flags.gateway, flags, helpers);
-    if (!conn.ok) {
-      io.stderr(conn.error);
+
+    let authTokenFile: string | undefined;
+    if (flags["auth-token-file"] !== undefined) {
+      if (typeof flags["auth-token-file"] !== "string" || !flags["auth-token-file"].trim()) {
+        io.stderr("Flag '--auth-token-file' requires a non-empty file path.");
+        return 1;
+      }
+      authTokenFile = flags["auth-token-file"].trim();
+    }
+
+    let adminTokenFile: string | undefined;
+    if (flags["admin-token-file"] !== undefined) {
+      if (typeof flags["admin-token-file"] !== "string" || !flags["admin-token-file"].trim()) {
+        io.stderr("Flag '--admin-token-file' requires a non-empty file path.");
+        return 1;
+      }
+      adminTokenFile = flags["admin-token-file"].trim();
+    }
+
+    const plistDir =
+      typeof flags["plist-dir"] === "string" && flags["plist-dir"].trim()
+        ? flags["plist-dir"].trim()
+        : undefined;
+
+    let target: ReturnType<typeof resolveLocalGatewayBridgeTarget>;
+    try {
+      target = resolveLocalGatewayBridgeTarget({
+        gatewayUrl: flags.gateway.trim(),
+        authTokenFile,
+        adminTokenFile,
+        allowAdmin: Boolean(ackId || hasAckAll || hasEvaluate),
+        headraceHome: store.homeDir,
+        plistDir,
+        env: deps?.watchEnv,
+        readTokenFile: helpers?.readGatewayTokenFile,
+      });
+    } catch (err) {
+      io.stderr(
+        scrubSensitiveTelemetryText(
+          redactPotentialSecrets(err instanceof Error ? err.message : String(err)),
+        ),
+      );
       return 1;
     }
+
+    const scrub = (text: string): string => {
+      let out = text;
+      if (target.authToken) out = out.split(target.authToken).join("[REDACTED]");
+      if (target.adminToken) out = out.split(target.adminToken).join("[REDACTED]");
+      return scrubSensitiveTelemetryText(redactPotentialSecrets(out));
+    };
+
     const fetchFn = deps?.fetch ?? fetch;
     const makeHeaders = (includeAdmin: boolean, jsonBody = false): Record<string, string> => {
       const headers: Record<string, string> = {};
-      if (conn.bearerToken) headers.authorization = `Bearer ${conn.bearerToken}`;
-      if (includeAdmin && conn.adminToken) headers["x-headrace-admin-token"] = conn.adminToken;
+      if (target.authToken) headers.authorization = `Bearer ${target.authToken}`;
+      if (includeAdmin && target.adminToken) headers["x-headrace-admin-token"] = target.adminToken;
       if (jsonBody) headers["content-type"] = "application/json";
       return headers;
     };
@@ -306,7 +283,7 @@ export async function runAlertsCommand(
       const timer = setTimeout(() => controller.abort(), GATEWAY_REQUEST_TIMEOUT_MS);
       timer.unref();
       try {
-        const res = await fetchFn(`${conn.baseUrl}${endpointPath}`, {
+        const res = await fetchFn(`${target.url}${endpointPath}`, {
           method,
           headers: makeHeaders(includeAdmin, body !== undefined),
           ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
@@ -370,7 +347,7 @@ export async function runAlertsCommand(
           "POST",
           "/api/alerts/evaluate",
           true,
-          hasThresholdOverride ? { thresholds: resolvedThresholds } : {},
+          hasThresholdOverride ? { thresholds: thresholdOverrides } : {},
         );
       }
 
@@ -406,12 +383,23 @@ export async function runAlertsCommand(
       }
       return 0;
     } catch (err) {
-      io.stderr(conn.scrub(err instanceof Error ? err.message : String(err)));
+      io.stderr(scrub(err instanceof Error ? err.message : String(err)));
       return 1;
     }
   }
 
-  // Local store mode
+  // Local store mode: merge & validate partial threshold overrides against local env/defaults
+  let resolvedThresholds: ReturnType<typeof resolveAlertThresholds>;
+  try {
+    resolvedThresholds = resolveAlertThresholds(
+      hasThresholdOverride ? thresholdOverrides : undefined,
+      process.env,
+    );
+  } catch (err) {
+    io.stderr(err instanceof Error ? err.message : "Invalid alert threshold configuration.");
+    return 1;
+  }
+
   try {
     const engine = new QuotaAlertEngine({
       store,

@@ -401,4 +401,246 @@ describe("v1.1.0 Pillar 2 — CLI `headrace alerts` Command", () => {
     expect(errText).not.toContain(wrongAdminToken);
     expect(errText).toContain("[REDACTED]");
   });
+
+  it("refuses sending local vault tokens to non-loopback --gateway URLs and restricts vault auto-discovery to loopback", async () => {
+    const home = makeTempHome();
+    const store = new HeadraceStore(home);
+    store.initDirs();
+
+    const vaultDir = path.join(home, "vault");
+    fs.mkdirSync(vaultDir, { recursive: true, mode: 0o700 });
+    const vaultAuthToken = "vault_auth_secret_999999";
+    const vaultAdminToken = "vault_admin_secret_888888";
+    const vaultAuthFile = path.join(vaultDir, "gateway-auth.token");
+    const vaultAdminFile = path.join(vaultDir, "gateway-admin.token");
+    fs.writeFileSync(vaultAuthFile, `${vaultAuthToken}\n`, { mode: 0o600 });
+    fs.writeFileSync(vaultAdminFile, `${vaultAdminToken}\n`, { mode: 0o600 });
+
+    const seenCalls: Array<{ url: string; method: string; headers: Record<string, string> }> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      seenCalls.push({
+        url: String(input),
+        method: init?.method ?? "GET",
+        headers,
+      });
+      if (String(input).includes("/ack-all")) {
+        return new Response(JSON.stringify({ acknowledgedCount: 0 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          capturedAt: new Date(BASE_NOW).toISOString(),
+          thresholds: {
+            warnRemainingPercent: 20,
+            criticalRemainingPercent: 5,
+            surplusHoursThreshold: 18,
+            surplusMinRemainingPercent: 25,
+            reemitCooldownMs: 3_600_000,
+          },
+          alerts: [],
+          summary: {
+            totalActive: 0,
+            unacknowledged: 0,
+            critical: 0,
+            warning: 0,
+            info: 0,
+            acknowledged: 0,
+            resolvedHistory: 0,
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    // 1. Non-loopback + vault --auth-token-file -> refused before any fetch
+    const authRefuseIo = makeIo();
+    const authRefuseCode = await runAlertsCommand(
+      {
+        gateway: "https://remote.example.com",
+        "auth-token-file": vaultAuthFile,
+      },
+      [],
+      store,
+      authRefuseIo.io,
+      { fetch: mockFetch, watchEnv: {} },
+    );
+    expect(authRefuseCode).toBe(1);
+    expect(seenCalls).toHaveLength(0);
+    expect(authRefuseIo.err.join("\n")).toMatch(/non-loopback/i);
+    expect(authRefuseIo.err.join("\n")).not.toContain(vaultAuthToken);
+
+    // 2. Non-loopback + vault --admin-token-file -> refused before any fetch
+    const adminRefuseIo = makeIo();
+    const adminRefuseCode = await runAlertsCommand(
+      {
+        gateway: "https://remote.example.com",
+        "admin-token-file": vaultAdminFile,
+        evaluate: true,
+      },
+      [],
+      store,
+      adminRefuseIo.io,
+      { fetch: mockFetch, watchEnv: {} },
+    );
+    expect(adminRefuseCode).toBe(1);
+    expect(seenCalls).toHaveLength(0);
+    expect(adminRefuseIo.err.join("\n")).toMatch(/non-loopback/i);
+    expect(adminRefuseIo.err.join("\n")).not.toContain(vaultAdminToken);
+
+    // 3. Non-loopback without explicit token flags NEVER auto-discovers vault tokens
+    const remoteIo = makeIo();
+    const remoteCode = await runAlertsCommand(
+      { gateway: "https://remote.example.com", json: true },
+      [],
+      store,
+      remoteIo.io,
+      { fetch: mockFetch, watchEnv: {} },
+    );
+    expect(remoteCode).toBe(0);
+    expect(seenCalls).toHaveLength(1);
+    expect(seenCalls[0]?.headers.authorization).toBeUndefined();
+    expect(seenCalls[0]?.headers["x-headrace-admin-token"]).toBeUndefined();
+
+    // 4. Loopback auto-discovers auth token for read-only GET (no admin token) and attaches admin token only on mutating POST
+    seenCalls.length = 0;
+    const loopbackReadIo = makeIo();
+    expect(
+      await runAlertsCommand(
+        { gateway: "http://127.0.0.1:7842", json: true },
+        [],
+        store,
+        loopbackReadIo.io,
+        { fetch: mockFetch, watchEnv: {} },
+      ),
+    ).toBe(0);
+    expect(seenCalls).toHaveLength(1);
+    expect(seenCalls[0]?.headers.authorization).toBe(`Bearer ${vaultAuthToken}`);
+    expect(seenCalls[0]?.headers["x-headrace-admin-token"]).toBeUndefined();
+
+    seenCalls.length = 0;
+    const loopbackAckAllIo = makeIo();
+    expect(
+      await runAlertsCommand(
+        { gateway: "http://127.0.0.1:7842", "ack-all": true, json: true },
+        [],
+        store,
+        loopbackAckAllIo.io,
+        { fetch: mockFetch, watchEnv: {} },
+      ),
+    ).toBe(0);
+    expect(seenCalls).toHaveLength(1);
+    expect(seenCalls[0]?.headers.authorization).toBe(`Bearer ${vaultAuthToken}`);
+    expect(seenCalls[0]?.headers["x-headrace-admin-token"]).toBe(vaultAdminToken);
+  });
+
+  it("forwards partial --critical, --warn, and --surplus-hours overrides directly to --gateway without merging or rejecting against local defaults", async () => {
+    const home = makeTempHome();
+    const store = new HeadraceStore(home);
+    store.initDirs();
+
+    const evalBodies: Array<Record<string, unknown>> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const urlStr = String(input);
+      if (urlStr.endsWith("/api/alerts/evaluate")) {
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        evalBodies.push(body);
+        return new Response(
+          JSON.stringify({
+            evaluatedAt: new Date(BASE_NOW).toISOString(),
+            transitionsCount: 0,
+            transitions: [],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          capturedAt: new Date(BASE_NOW).toISOString(),
+          thresholds: {
+            warnRemainingPercent: 35,
+            criticalRemainingPercent: 25,
+            surplusHoursThreshold: 12,
+            surplusMinRemainingPercent: 25,
+            reemitCooldownMs: 3_600_000,
+          },
+          alerts: [],
+          summary: {
+            totalActive: 0,
+            unacknowledged: 0,
+            critical: 0,
+            warning: 0,
+            info: 0,
+            acknowledged: 0,
+            resolvedHistory: 0,
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    // 1. Partial --critical 25 (> default warn 20) must NOT fail locally and must send only criticalRemainingPercent
+    const critIo = makeIo();
+    const critCode = await runAlertsCommand(
+      {
+        gateway: "http://127.0.0.1:7842",
+        evaluate: true,
+        critical: "25",
+        json: true,
+      },
+      [],
+      store,
+      critIo.io,
+      { fetch: mockFetch, watchEnv: {} },
+    );
+    expect(critCode).toBe(0);
+    expect(evalBodies[0]).toEqual({ thresholds: { criticalRemainingPercent: 25 } });
+
+    // 2. Partial --warn 3 (< default critical 5) must NOT fail locally and must send only warnRemainingPercent
+    const warnIo = makeIo();
+    const warnCode = await runAlertsCommand(
+      {
+        gateway: "http://127.0.0.1:7842",
+        evaluate: true,
+        warn: "3",
+        json: true,
+      },
+      [],
+      store,
+      warnIo.io,
+      { fetch: mockFetch, watchEnv: {} },
+    );
+    expect(warnCode).toBe(0);
+    expect(evalBodies[1]).toEqual({ thresholds: { warnRemainingPercent: 3 } });
+
+    // 3. Partial --surplus-hours 12 sends only surplusHoursThreshold
+    const surplusIo = makeIo();
+    const surplusCode = await runAlertsCommand(
+      {
+        gateway: "http://127.0.0.1:7842",
+        evaluate: true,
+        "surplus-hours": "12",
+        json: true,
+      },
+      [],
+      store,
+      surplusIo.io,
+      { fetch: mockFetch, watchEnv: {} },
+    );
+    expect(surplusCode).toBe(0);
+    expect(evalBodies[2]).toEqual({ thresholds: { surplusHoursThreshold: 12 } });
+
+    // 4. Local mode (without --gateway) still validates partial --critical 25 against local defaults (warn=20)
+    const localFailIo = makeIo();
+    const localFailCode = await runAlertsCommand(
+      { evaluate: true, critical: "25" },
+      [],
+      store,
+      localFailIo.io,
+    );
+    expect(localFailCode).toBe(1);
+    expect(localFailIo.err.join("\n")).toMatch(/strictly less/i);
+  });
 });

@@ -459,6 +459,69 @@ describe("AnthropicCompatAdapter & AdapterRegistry integration", () => {
       expect(crlfRes.error.message).not.toContain("sk-ant-bad");
     }
   });
+
+  it("omits temperature and top_p when adaptive thinking is active while forwarding them when thinking is disabled", async () => {
+    const seenBodies: Array<Record<string, unknown>> = [];
+
+    server = http.createServer(async (req, res) => {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      seenBodies.push(JSON.parse(raw) as Record<string, unknown>);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "msg_adaptive_1",
+          type: "message",
+          role: "assistant",
+          model: "claude-opus-4-6",
+          content: [{ type: "text", text: "ok" }],
+          stop_reason: "end_turn",
+          usage: { input_tokens: 10, output_tokens: 2 },
+        }),
+      );
+    });
+    await new Promise<void>((resolve) => server?.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as AddressInfo).port;
+
+    const adapter = new AnthropicCompatAdapter();
+    const account = makeBaseClaudeAccount({
+      id: "anth-adaptive",
+      adapterKind: "anthropic_compat",
+      billingKind: "local_free",
+      baseUrl: `http://127.0.0.1:${port}`,
+    });
+
+    const adaptiveRes = await adapter.complete(account, {
+      model: "claude-opus-4-6",
+      temperature: 0.4,
+      topP: 0.9,
+      thinking: { type: "adaptive" },
+      messages: [{ role: "user", content: "think adaptively" }],
+    });
+    expect(adaptiveRes.ok).toBe(true);
+    expect(seenBodies[0]).toMatchObject({
+      model: "claude-opus-4-6",
+      max_tokens: 4096,
+      thinking: { type: "adaptive" },
+    });
+    expect(seenBodies[0]?.temperature).toBeUndefined();
+    expect(seenBodies[0]?.top_p).toBeUndefined();
+
+    const disabledRes = await adapter.complete(account, {
+      model: "claude-opus-4-6",
+      temperature: 0.4,
+      topP: 0.9,
+      thinking: { type: "disabled" },
+      messages: [{ role: "user", content: "no thinking" }],
+    });
+    expect(disabledRes.ok).toBe(true);
+    expect(seenBodies[1]).toMatchObject({
+      model: "claude-opus-4-6",
+      temperature: 0.4,
+      top_p: 0.9,
+      thinking: { type: "disabled" },
+    });
+  });
 });
 
 describe("ClaudeCliAdapter v1.1 streaming, --effort clamping, and claude-code-account2 auth fix", () => {
@@ -575,6 +638,7 @@ describe("ClaudeCliAdapter v1.1 streaming, --effort clamping, and claude-code-ac
 
     setEnv("HOME", fakeHome);
     setEnv("USER", undefined); // Simulate macOS LaunchAgent missing USER env var
+    setEnv("LOGNAME", undefined);
     setEnv("ANTHROPIC_API_KEY", "sk-ant-host-leak-must-be-scrubbed");
     setEnv("ANTHROPIC_BASE_URL", "http://127.0.0.1:7842");
     setEnv("CLAUDE_CONFIG_DIR", path.join(fakeHome, ".claude-wrong-parent"));
@@ -599,6 +663,7 @@ describe("ClaudeCliAdapter v1.1 streaming, --effort clamping, and claude-code-ac
           args,
           home: process.env.HOME ?? null,
           user: process.env.USER ?? null,
+          logname: process.env.LOGNAME ?? null,
           claudeConfigDir: process.env.CLAUDE_CONFIG_DIR ?? null,
           xdgConfigHome: process.env.XDG_CONFIG_HOME ?? null,
           apiKey: process.env.ANTHROPIC_API_KEY ?? null,
@@ -682,9 +747,13 @@ describe("ClaudeCliAdapter v1.1 streaming, --effort clamping, and claude-code-ac
     expect(resVault.ok).toBe(true);
     if (resVault.ok) {
       const meta = JSON.parse(resVault.response.content) as {
+        user: string | null;
+        logname: string | null;
         claudeConfigDir: string | null;
         xdgConfigHome: string | null;
       };
+      expect(meta.user).toBeTruthy();
+      expect(meta.logname).toBeTruthy();
       expect(meta.claudeConfigDir).toContain(
         path.join("vault", "accounts", "claude-vault-iso", "claude"),
       );
@@ -854,6 +923,83 @@ describe("ClaudeCliAdapter v1.1 streaming, --effort clamping, and claude-code-ac
         }
         expect(alive).toBe(false);
       }
+    }
+  });
+
+  it("decodes multi-byte UTF-8 characters split across stdout data chunks without U+FFFD corruption in completeStream()", async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-claude-utf8-"));
+    const headraceHome = path.join(tmpDir, "home");
+
+    const fakeUtf8 = path.join(tmpDir, "fake-claude-utf8.mjs");
+    writeExecutable(
+      fakeUtf8,
+      `
+      const line1 = Buffer.from(
+        JSON.stringify({
+          type: "stream_event",
+          event: { type: "content_block_delta", delta: { type: "text_delta", text: "Dash — rocket 🚀" } },
+        }) + "\\n",
+        "utf8",
+      );
+      const line2 = Buffer.from(
+        JSON.stringify({
+          type: "stream_event",
+          event: { type: "content_block_delta", delta: { type: "text_delta", text: " 日本語" } },
+        }),
+        "utf8",
+      );
+
+      // Split right inside the 3-byte em-dash (0xE2 0x80 0x94) and 4-byte rocket (0xF0 0x9F 0x9A 0x80)
+      const emDashIdx = line1.indexOf(Buffer.from("—", "utf8"));
+      const rocketIdx = line1.indexOf(Buffer.from("🚀", "utf8"));
+      const cjkIdx = line2.indexOf(Buffer.from("本", "utf8"));
+
+      const chunks = [
+        line1.subarray(0, emDashIdx + 1),
+        line1.subarray(emDashIdx + 1, rocketIdx + 2),
+        line1.subarray(rocketIdx + 2),
+        line2.subarray(0, cjkIdx + 1),
+        line2.subarray(cjkIdx + 1),
+      ];
+
+      let i = 0;
+      const sendNext = () => {
+        if (i >= chunks.length) {
+          process.exit(0);
+          return;
+        }
+        process.stdout.write(chunks[i]);
+        i += 1;
+        setTimeout(sendNext, 15);
+      };
+      sendNext();
+      `,
+    );
+
+    const acc = makeBaseClaudeAccount({
+      id: "claude-utf8-1",
+      adapterKind: "claude_cli",
+      vaultDir: "claude-utf8-1",
+      useHostHome: false,
+      configDir: undefined,
+    });
+
+    const adapter = new ClaudeCliAdapter({ binary: fakeUtf8, headraceHome });
+    const deltas: string[] = [];
+    const res = await adapter.completeStream(
+      acc,
+      { model: "claude-opus-4-6", messages: [{ role: "user", content: "utf8" }] },
+      {
+        onDelta: (d) => deltas.push(d),
+      },
+    );
+
+    expect(res.ok).toBe(true);
+    expect(deltas).toEqual(["Dash — rocket 🚀", " 日本語"]);
+    expect(deltas.join("")).not.toContain("\uFFFD");
+    if (res.ok) {
+      expect(res.response.content).toBe("Dash — rocket 🚀 日本語");
+      expect(res.response.content).not.toContain("\uFFFD");
     }
   });
 });

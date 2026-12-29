@@ -144,8 +144,24 @@ export function renderAlertsScriptJs(): string {
       let alertsLoadSeq = 0;
       let alertsStreamSeq = 0;
       let activeAlertsStreamAbort = null;
+      let activeAlertsLoadAbort = null;
+      const activeAlertsFetchAborts = new Set();
       let latestAlertsPayload = null;
+      let latestOpenBannerAlert = null;
       let alertsLastEventId = "";
+
+      function createAlertsFetchAbort() {
+        if (typeof AbortController !== "function") return null;
+        const ctrl = new AbortController();
+        activeAlertsFetchAborts.add(ctrl);
+        return ctrl;
+      }
+
+      function releaseAlertsFetchAbort(ctrl) {
+        if (ctrl) {
+          activeAlertsFetchAborts.delete(ctrl);
+        }
+      }
 
       function alertsMakeEl(tag, className, text) {
         const node = document.createElement(tag);
@@ -199,7 +215,7 @@ export function renderAlertsScriptJs(): string {
         return "healthy";
       }
 
-      function renderAlertsBanner(payload) {
+      function renderAlertsBanner(payload, filterMeta) {
         const banner = document.getElementById("alerts-banner");
         const badge = document.getElementById("alerts-banner-badge");
         const msgEl = document.getElementById("alerts-banner-msg");
@@ -214,18 +230,38 @@ export function renderAlertsScriptJs(): string {
           : unacked.length;
 
         if (unackedCount <= 0) {
+          latestOpenBannerAlert = null;
+          banner.className = "alerts-banner";
           banner.style.display = "none";
+          badge.className = "badge critical";
+          badge.textContent = "0 Alerts";
           msgEl.textContent = "";
           return;
         }
 
-        const topAlert = unacked[0] || alerts[0] || null;
-        const hasCritical =
-          (summary && summary.critical > 0 && unacked.some((a) => a.severity === "critical")) ||
-          (topAlert && topAlert.severity === "critical");
-        const hasWarning =
-          unacked.some((a) => a.severity === "warning") ||
-          (topAlert && topAlert.severity === "warning");
+        const isUnfilteredOpen = Boolean(
+          filterMeta &&
+            (filterMeta.status === "open" || filterMeta.status === "active" || filterMeta.status === "all") &&
+            !filterMeta.severity,
+        );
+        if (unacked.length > 0 && (isUnfilteredOpen || !latestOpenBannerAlert)) {
+          latestOpenBannerAlert = unacked[0];
+        }
+
+        const topAlert = isUnfilteredOpen && unacked.length > 0
+          ? unacked[0]
+          : latestOpenBannerAlert || (unacked.length > 0 ? unacked[0] : null);
+
+        const hasCritical = unacked.length > 0
+          ? unacked.some((a) => a.severity === "critical")
+          : topAlert
+            ? topAlert.severity === "critical"
+            : Boolean(summary && summary.critical > 0);
+        const hasWarning = unacked.length > 0
+          ? unacked.some((a) => a.severity === "warning")
+          : topAlert
+            ? topAlert.severity === "warning"
+            : Boolean(summary && summary.warning > 0);
 
         banner.className = hasCritical
           ? "alerts-banner critical"
@@ -236,14 +272,15 @@ export function renderAlertsScriptJs(): string {
         badge.textContent = String(unackedCount) + (unackedCount === 1 ? " Alert" : " Alerts");
         msgEl.textContent = topAlert
           ? (topAlert.title || topAlert.kind) + " — " + (topAlert.message || "")
-          : String(unackedCount) + " unacknowledged quota alerts.";
+          : String(unackedCount) +
+            (unackedCount === 1 ? " unacknowledged quota alert." : " unacknowledged quota alerts.");
         if (ackAllBtn) {
           ackAllBtn.style.display = alertsCanAdmin() ? "" : "none";
         }
         banner.style.display = "flex";
       }
 
-      function renderAlertsPayload(payload) {
+      function renderAlertsPayload(payload, filterMeta) {
         latestAlertsPayload = payload || null;
         const listEl = document.getElementById("alerts-list");
         const summaryEl = document.getElementById("alerts-summary-strip");
@@ -311,7 +348,7 @@ export function renderAlertsScriptJs(): string {
           }
         }
 
-        renderAlertsBanner(payload);
+        renderAlertsBanner(payload, filterMeta || { status: "open", severity: "" });
 
         if (!listEl) return;
         listEl.replaceChildren();
@@ -369,6 +406,13 @@ export function renderAlertsScriptJs(): string {
 
       async function loadAlerts() {
         const reqSeq = (alertsLoadSeq += 1);
+        if (activeAlertsLoadAbort) {
+          try { activeAlertsLoadAbort.abort(); } catch {}
+          activeAlertsFetchAborts.delete(activeAlertsLoadAbort);
+          activeAlertsLoadAbort = null;
+        }
+        const controller = createAlertsFetchAbort();
+        activeAlertsLoadAbort = controller;
         const statusSel = document.getElementById("alerts-status-filter");
         const sevSel = document.getElementById("alerts-severity-filter");
         const status = statusSel && statusSel.value ? statusSel.value : "open";
@@ -381,6 +425,7 @@ export function renderAlertsScriptJs(): string {
         try {
           const res = await fetch("/api/alerts?" + params.toString(), {
             headers: alertsHeaders({}),
+            ...(controller ? { signal: controller.signal } : {}),
           });
           if (reqSeq !== alertsLoadSeq) return false;
           if (res.status === 401) {
@@ -396,22 +441,32 @@ export function renderAlertsScriptJs(): string {
           const data = await res.json();
           if (reqSeq !== alertsLoadSeq) return false;
           alertsSetActionOut("");
-          renderAlertsPayload(data);
+          renderAlertsPayload(data, { status, severity });
           return true;
         } catch (err) {
           if (reqSeq !== alertsLoadSeq) return false;
+          if (err && err.name === "AbortError") return false;
           alertsSetActionOut("Alerts fetch failed: " + String(err && err.message ? err.message : err));
           return false;
+        } finally {
+          releaseAlertsFetchAbort(controller);
+          if (activeAlertsLoadAbort === controller) {
+            activeAlertsLoadAbort = null;
+          }
         }
       }
 
       async function ackAlertById(alertId) {
         if (!alertId) return false;
+        const reqSeq = alertsLoadSeq;
+        const controller = createAlertsFetchAbort();
         try {
           const res = await fetch("/api/alerts/" + encodeURIComponent(String(alertId)) + "/ack", {
             method: "POST",
             headers: alertsHeaders({}, true),
+            ...(controller ? { signal: controller.signal } : {}),
           });
+          if (reqSeq !== alertsLoadSeq) return false;
           if (res.status === 401) {
             if (typeof handleAuthExpired === "function") {
               handleAuthExpired("Gateway session expired (HTTP 401).");
@@ -420,24 +475,34 @@ export function renderAlertsScriptJs(): string {
           }
           if (!res.ok) {
             const errData = await res.json().catch(() => ({}));
+            if (reqSeq !== alertsLoadSeq) return false;
             alertsSetActionOut("Ack failed: " + String(errData.error || "HTTP " + res.status));
             return false;
           }
+          if (reqSeq !== alertsLoadSeq) return false;
           alertsSetActionOut("Acknowledged alert " + String(alertId) + ".");
           await loadAlerts();
           return true;
         } catch (err) {
+          if (reqSeq !== alertsLoadSeq) return false;
+          if (err && err.name === "AbortError") return false;
           alertsSetActionOut("Ack failed: " + String(err && err.message ? err.message : err));
           return false;
+        } finally {
+          releaseAlertsFetchAbort(controller);
         }
       }
 
       async function ackAllAlertsUi() {
+        const reqSeq = alertsLoadSeq;
+        const controller = createAlertsFetchAbort();
         try {
           const res = await fetch("/api/alerts/ack-all", {
             method: "POST",
             headers: alertsHeaders({}, true),
+            ...(controller ? { signal: controller.signal } : {}),
           });
+          if (reqSeq !== alertsLoadSeq) return false;
           if (res.status === 401) {
             if (typeof handleAuthExpired === "function") {
               handleAuthExpired("Gateway session expired (HTTP 401).");
@@ -446,26 +511,36 @@ export function renderAlertsScriptJs(): string {
           }
           if (!res.ok) {
             const errData = await res.json().catch(() => ({}));
+            if (reqSeq !== alertsLoadSeq) return false;
             alertsSetActionOut("Ack-all failed: " + String(errData.error || "HTTP " + res.status));
             return false;
           }
           const data = await res.json();
+          if (reqSeq !== alertsLoadSeq) return false;
           alertsSetActionOut("Acknowledged " + String(data.acknowledgedCount || 0) + " alert(s).");
           await loadAlerts();
           return true;
         } catch (err) {
+          if (reqSeq !== alertsLoadSeq) return false;
+          if (err && err.name === "AbortError") return false;
           alertsSetActionOut("Ack-all failed: " + String(err && err.message ? err.message : err));
           return false;
+        } finally {
+          releaseAlertsFetchAbort(controller);
         }
       }
 
       async function evaluateAlertsUi() {
+        const reqSeq = alertsLoadSeq;
+        const controller = createAlertsFetchAbort();
         try {
           const res = await fetch("/api/alerts/evaluate", {
             method: "POST",
             headers: alertsHeaders({ "content-type": "application/json" }, true),
             body: "{}",
+            ...(controller ? { signal: controller.signal } : {}),
           });
+          if (reqSeq !== alertsLoadSeq) return false;
           if (res.status === 401) {
             if (typeof handleAuthExpired === "function") {
               handleAuthExpired("Gateway session expired (HTTP 401).");
@@ -474,10 +549,12 @@ export function renderAlertsScriptJs(): string {
           }
           if (!res.ok) {
             const errData = await res.json().catch(() => ({}));
+            if (reqSeq !== alertsLoadSeq) return false;
             alertsSetActionOut("Evaluate failed: " + String(errData.error || "HTTP " + res.status));
             return false;
           }
           const data = await res.json();
+          if (reqSeq !== alertsLoadSeq) return false;
           alertsSetActionOut(
             "Evaluated quota runway: " +
               String(data.transitionsCount || 0) +
@@ -488,8 +565,12 @@ export function renderAlertsScriptJs(): string {
           await loadAlerts();
           return true;
         } catch (err) {
+          if (reqSeq !== alertsLoadSeq) return false;
+          if (err && err.name === "AbortError") return false;
           alertsSetActionOut("Evaluate failed: " + String(err && err.message ? err.message : err));
           return false;
+        } finally {
+          releaseAlertsFetchAbort(controller);
         }
       }
 
@@ -500,6 +581,54 @@ export function renderAlertsScriptJs(): string {
           activeAlertsStreamAbort = null;
         }
         alertsSetSsePill("SSE: idle", "family");
+      }
+
+      function clearAlertsView() {
+        alertsLoadSeq += 1;
+        disconnectAlertsStream();
+        if (activeAlertsLoadAbort) {
+          try { activeAlertsLoadAbort.abort(); } catch {}
+          activeAlertsLoadAbort = null;
+        }
+        for (const ctrl of [...activeAlertsFetchAborts]) {
+          try { ctrl.abort(); } catch {}
+        }
+        activeAlertsFetchAborts.clear();
+        latestAlertsPayload = null;
+        latestOpenBannerAlert = null;
+        alertsLastEventId = "";
+        const banner = document.getElementById("alerts-banner");
+        if (banner) {
+          banner.className = "alerts-banner";
+          banner.style.display = "none";
+        }
+        const bannerBadge = document.getElementById("alerts-banner-badge");
+        if (bannerBadge) {
+          bannerBadge.className = "badge critical";
+          bannerBadge.textContent = "0 Alerts";
+        }
+        const bannerMsg = document.getElementById("alerts-banner-msg");
+        if (bannerMsg) {
+          bannerMsg.textContent = "";
+        }
+        const alertsList = document.getElementById("alerts-list");
+        if (alertsList && typeof alertsList.replaceChildren === "function") {
+          alertsList.replaceChildren();
+        }
+        const alertsSummary = document.getElementById("alerts-summary-strip");
+        if (alertsSummary && typeof alertsSummary.replaceChildren === "function") {
+          alertsSummary.replaceChildren();
+        }
+        const alertsActOut = document.getElementById("alerts-action-out");
+        if (alertsActOut) {
+          alertsActOut.textContent = "";
+          alertsActOut.style.display = "none";
+        }
+        const alertsCount = document.getElementById("alerts-count-badge");
+        if (alertsCount) {
+          alertsCount.className = "badge family";
+          alertsCount.textContent = "locked";
+        }
       }
 
       async function connectAlertsStream() {
@@ -559,7 +688,7 @@ export function renderAlertsScriptJs(): string {
               return;
             }
             if (currentEvent === "alert_snapshot") {
-              renderAlertsPayload(parsed);
+              renderAlertsPayload(parsed, { status: "open", severity: "" });
               return;
             }
             if (

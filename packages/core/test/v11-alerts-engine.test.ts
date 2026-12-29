@@ -512,6 +512,180 @@ describe("v1.1.0 Pillar 2 — Core Quota Alerting & Threshold Engine", () => {
     expect(r5.notifyTransitions[0]?.previousKind).toBe("low_quota_critical");
   });
 
+  it("emits non-notifying transition events on partial shortage de-escalation (critical -> warning and exhausted -> warning)", () => {
+    const resetsAt = new Date(BASE_NOW + 24 * HOUR_MS).toISOString();
+
+    // 1. Trigger low_quota_critical via burning_fast (<2h runway) at 12% remaining
+    const critReport = makeReport(
+      [
+        makeEntry({
+          accountId: "claude-deesc",
+          label: "Claude De-escalate",
+          provider: "anthropic",
+          health: "healthy",
+          windows: [
+            makeWindow({
+              kind: "weekly",
+              remainingFraction: 0.12,
+              resetsAt,
+              hoursUntilReset: 24,
+              projectedHoursToExhaustion: 1.2,
+              paceStatus: "burning_fast",
+            }),
+          ],
+        }),
+      ],
+      BASE_NOW,
+    );
+    const rCrit = evaluateRunwayAlerts(critReport, null, DEFAULT_ALERT_THRESHOLDS, BASE_NOW);
+    expect(rCrit.activeAlerts).toHaveLength(1);
+    const critId = rCrit.activeAlerts[0]?.id ?? "";
+    expect(rCrit.activeAlerts[0]?.kind).toBe("low_quota_critical");
+    expect(rCrit.notifyTransitions).toHaveLength(1);
+
+    // 2. Burn rate slows down -> partial de-escalation to low_quota_warning at 12% remaining
+    const warnTime = BASE_NOW + 10 * 60_000;
+    const warnReport = makeReport(
+      [
+        makeEntry({
+          accountId: "claude-deesc",
+          label: "Claude De-escalate",
+          provider: "anthropic",
+          health: "healthy",
+          windows: [
+            makeWindow(
+              {
+                kind: "weekly",
+                remainingFraction: 0.12,
+                resetsAt,
+                hoursUntilReset: 23.8,
+                projectedHoursToExhaustion: 12,
+                paceStatus: "on_pace",
+              },
+              warnTime,
+            ),
+          ],
+        }),
+      ],
+      warnTime,
+    );
+    const rWarn = evaluateRunwayAlerts(warnReport, rCrit.state, DEFAULT_ALERT_THRESHOLDS, warnTime);
+    expect(rWarn.activeAlerts).toHaveLength(1);
+    const downgradedWarn = rWarn.activeAlerts[0];
+    expect(downgradedWarn?.kind).toBe("low_quota_warning");
+    expect(downgradedWarn?.status).toBe("active");
+    expect(downgradedWarn?.id).not.toBe(critId);
+    expect(rWarn.notifyTransitions).toHaveLength(0);
+    expect(rWarn.transitions).toHaveLength(2);
+    expect(rWarn.transitions[0]).toMatchObject({
+      type: "alert_resolved",
+      previousAlertId: critId,
+      previousKind: "low_quota_critical",
+      shouldNotify: false,
+    });
+    expect(rWarn.transitions[0]?.alert.id).toBe(critId);
+    expect(rWarn.transitions[0]?.alert.status).toBe("resolved");
+    expect(rWarn.transitions[0]?.alert.supersededById).toBe(downgradedWarn?.id);
+    expect(rWarn.transitions[1]).toMatchObject({
+      type: "alert_triggered",
+      previousAlertId: critId,
+      previousKind: "low_quota_critical",
+      shouldNotify: false,
+    });
+    expect(rWarn.transitions[1]?.alert.id).toBe(downgradedWarn?.id);
+    expect(rWarn.state.history.find((h) => h.id === critId)?.supersededById).toBe(
+      downgradedWarn?.id,
+    );
+    // Stale critical ID cannot be acked, while the newly emitted warning ID can
+    expect(acknowledgeAlertInState(rWarn.state, critId, warnTime + 1000).found).toBe(false);
+    expect(
+      acknowledgeAlertInState(rWarn.state, downgradedWarn?.id ?? "", warnTime + 1000).changed,
+    ).toBe(true);
+
+    // 3. quota_exhausted -> low_quota_warning (preserving prior acknowledgment within same window)
+    const exhTime = BASE_NOW + 20 * 60_000;
+    const exhReport = makeReport(
+      [
+        makeEntry({
+          accountId: "claude-deesc",
+          label: "Claude De-escalate",
+          provider: "anthropic",
+          health: "throttled_weekly",
+          windows: [
+            makeWindow(
+              {
+                kind: "weekly",
+                remainingFraction: 0.01,
+                resetsAt,
+                hoursUntilReset: 23.6,
+                paceStatus: "exhausted",
+              },
+              exhTime,
+            ),
+          ],
+        }),
+      ],
+      exhTime,
+    );
+    const rExh = evaluateRunwayAlerts(exhReport, rWarn.state, DEFAULT_ALERT_THRESHOLDS, exhTime);
+    const exhId = rExh.activeAlerts[0]?.id ?? "";
+    expect(rExh.activeAlerts[0]?.kind).toBe("quota_exhausted");
+    const ackedExh = acknowledgeAlertInState(rExh.state, exhId, exhTime + 60_000);
+    expect(ackedExh.changed).toBe(true);
+
+    const deescExhTime = BASE_NOW + 30 * 60_000;
+    const deescExhReport = makeReport(
+      [
+        makeEntry({
+          accountId: "claude-deesc",
+          label: "Claude De-escalate",
+          provider: "anthropic",
+          health: "healthy",
+          windows: [
+            makeWindow(
+              {
+                kind: "weekly",
+                remainingFraction: 0.14,
+                resetsAt,
+                hoursUntilReset: 23.5,
+                paceStatus: "on_pace",
+              },
+              deescExhTime,
+            ),
+          ],
+        }),
+      ],
+      deescExhTime,
+    );
+    const rDeescExh = evaluateRunwayAlerts(
+      deescExhReport,
+      ackedExh.state,
+      DEFAULT_ALERT_THRESHOLDS,
+      deescExhTime,
+    );
+    expect(rDeescExh.activeAlerts).toHaveLength(1);
+    const warnFromExh = rDeescExh.activeAlerts[0];
+    expect(warnFromExh?.kind).toBe("low_quota_warning");
+    expect(warnFromExh?.id).not.toBe(exhId);
+    expect(warnFromExh?.status).toBe("acknowledged");
+    expect(warnFromExh?.acknowledgedAt).toBe(ackedExh.alert?.acknowledgedAt);
+    expect(rDeescExh.notifyTransitions).toHaveLength(0);
+    expect(rDeescExh.transitions).toHaveLength(2);
+    expect(rDeescExh.transitions[0]).toMatchObject({
+      type: "alert_resolved",
+      previousAlertId: exhId,
+      previousKind: "quota_exhausted",
+      shouldNotify: false,
+    });
+    expect(rDeescExh.transitions[1]).toMatchObject({
+      type: "alert_triggered",
+      previousAlertId: exhId,
+      previousKind: "quota_exhausted",
+      shouldNotify: false,
+    });
+    expect(rDeescExh.transitions[1]?.alert.id).toBe(warnFromExh?.id);
+  });
+
   it("fires surplus_expiring once per resetsAt window and re-fires on the next rolled-over window", () => {
     const firstReset = new Date(BASE_NOW + 12 * HOUR_MS).toISOString();
     const secondReset = new Date(BASE_NOW + 180 * HOUR_MS).toISOString();
