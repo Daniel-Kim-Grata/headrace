@@ -21,12 +21,14 @@ import type {
 } from "./hiveTypes.js";
 import { buildSpilloverLedgerEntry } from "./ledger.js";
 import type { QuotaReservationBook } from "./quotaReservation.js";
+import { resolveModelQuotaPool } from "./quotaWindow.js";
 import {
   UNAVAILABLE_HEALTH_STATES,
   computeAccountSpilloverUrgency,
   computeBurstHeadroomScore,
   effectiveHealthState,
   findPlanLimitedProviders,
+  resolvePlanGroupScope,
 } from "./router.js";
 import { type HeadraceStore, ensurePrivateDir } from "./store.js";
 import type { AccountRecord, ModelFamily, TrustTier } from "./types.js";
@@ -124,7 +126,8 @@ function rankExpiringSpilloverAccounts(
   for (const account of accounts) {
     const health = effectiveHealthState(account, nowMs);
     if (UNAVAILABLE_HEALTH_STATES.has(health)) continue;
-    if (account.billingKind === "subscription" && planLimited.has(account.provider)) continue;
+    const planScope = resolvePlanGroupScope(account);
+    if (account.billingKind === "subscription" && planLimited.has(planScope)) continue;
     if (account.activeTasks >= account.maxConcurrency) continue;
     if (!allowPayg && account.billingKind === "api_payg") continue;
     if (requireZdr && !account.zeroDataRetention) continue;
@@ -147,7 +150,14 @@ function rankExpiringSpilloverAccounts(
       (allowPayg && account.billingKind === "api_payg");
     if (!eligibleBySpillover) continue;
 
-    const usableModels = account.models.filter((m) => !account.unsupportedModels?.includes(m));
+    const usableModels = account.models.filter((m) => {
+      if (account.unsupportedModels?.includes(m)) return false;
+      if (account.billingKind === "subscription") {
+        const poolId = resolveModelQuotaPool(account, m);
+        if (poolId && planLimited.has(`${planScope}:${poolId}`)) return false;
+      }
+      return true;
+    });
     const modelId = usableModels[0];
     if (!modelId) continue;
 

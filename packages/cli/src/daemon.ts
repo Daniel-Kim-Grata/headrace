@@ -103,6 +103,7 @@ export interface DaemonStatusResult {
   serviceState?: string;
   host: string;
   port: number;
+  cockpitUrl: string;
   healthUrl: string;
   healthReachable: boolean;
   healthStatus?: number;
@@ -112,6 +113,8 @@ export interface DaemonStatusResult {
   healthError?: string;
   logPath: string;
   requireAuth: boolean;
+  authTokenPath?: string;
+  adminTokenPath?: string;
 }
 
 export interface DaemonInstallResult {
@@ -562,7 +565,9 @@ export function generateLaunchAgentPlist(options: LaunchAgentPlistOptions): stri
     "      <false/>",
     "    </dict>",
     "    <key>ProcessType</key>",
-    "    <string>Background</string>",
+    "    <string>Interactive</string>",
+    "    <key>LimitLoadToSessionType</key>",
+    "    <string>Aqua</string>",
     "    <key>ThrottleInterval</key>",
     "    <integer>5</integer>",
     "  </dict>",
@@ -621,6 +626,7 @@ interface ParsedPlistMeta {
   host?: string;
   port?: number;
   authTokenFile?: string;
+  adminTokenFile?: string;
   logPath?: string;
 }
 
@@ -664,6 +670,8 @@ function readPlistMetaIfExists(plistPath: string): { exists: boolean; meta: Pars
         meta.host = next;
       } else if (tok === "--auth-token-file" && next) {
         meta.authTokenFile = next;
+      } else if (tok === "--admin-token-file" && next) {
+        meta.adminTokenFile = next;
       }
     }
     const logMatch = /<key>StandardOutPath<\/key>\s*<string>([\s\S]*?)<\/string>/i.exec(xml);
@@ -1063,18 +1071,45 @@ export async function getDaemonStatus(
     );
   }
 
+  const cockpitUrl = healthUrl.replace(/\/health$/, "/");
+
+  const safePlistAuthTokenFile =
+    meta.authTokenFile && isTokenPathInsideVault(meta.authTokenFile, headraceHome)
+      ? meta.authTokenFile
+      : undefined;
+  const safePlistAdminTokenFile =
+    meta.adminTokenFile && isTokenPathInsideVault(meta.adminTokenFile, headraceHome)
+      ? meta.adminTokenFile
+      : undefined;
+
+  const defaultAuthTokenPath = path.join(headraceHome, "vault", "gateway-auth.token");
+  const legacyGatewayTokenPath = path.join(headraceHome, "vault", "gateway.token");
+  const defaultAdminTokenPath = path.join(headraceHome, "vault", "gateway-admin.token");
+
+  const useDefaultVaultFallback = requireAuth || !plistInstalled;
+  const authTokenPath =
+    safePlistAuthTokenFile ??
+    (useDefaultVaultFallback
+      ? isTokenPathInsideVault(defaultAuthTokenPath, headraceHome)
+        ? defaultAuthTokenPath
+        : isTokenPathInsideVault(legacyGatewayTokenPath, headraceHome)
+          ? legacyGatewayTokenPath
+          : undefined
+      : undefined);
+  const adminTokenPath =
+    safePlistAdminTokenFile ??
+    (useDefaultVaultFallback && isTokenPathInsideVault(defaultAdminTokenPath, headraceHome)
+      ? defaultAdminTokenPath
+      : undefined);
+
   let bearerToken: string | undefined;
   // NEVER send private Bearer tokens over plaintext HTTP to non-loopback hosts, and restrict
   // plist-supplied authTokenFile auto-reads strictly to `$HEADRACE_HOME/vault/`.
   if (probeIsLoopback) {
-    const safePlistTokenFile =
-      meta.authTokenFile && isTokenPathInsideVault(meta.authTokenFile, headraceHome)
-        ? meta.authTokenFile
-        : undefined;
     const tokenCandidates = [
-      safePlistTokenFile,
-      path.join(headraceHome, "vault", "gateway-auth.token"),
-      path.join(headraceHome, "vault", "gateway.token"),
+      safePlistAuthTokenFile,
+      defaultAuthTokenPath,
+      legacyGatewayTokenPath,
     ].filter((p): p is string => Boolean(p));
 
     for (const candidate of tokenCandidates) {
@@ -1149,6 +1184,7 @@ export async function getDaemonStatus(
     ...(serviceState ? { serviceState } : {}),
     host,
     port,
+    cockpitUrl,
     healthUrl,
     healthReachable,
     ...(healthStatus !== undefined ? { healthStatus } : {}),
@@ -1158,6 +1194,8 @@ export async function getDaemonStatus(
     ...(healthError ? { healthError } : {}),
     logPath,
     requireAuth,
+    ...(authTokenPath ? { authTokenPath } : {}),
+    ...(adminTokenPath ? { adminTokenPath } : {}),
   };
 }
 

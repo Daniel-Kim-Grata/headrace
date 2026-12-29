@@ -528,5 +528,44 @@ describe("v0.8.0 core pool lifecycle ops, virtual model aliases, and client snip
     expect(parsedMcp.mcpServers.headrace.headers?.Authorization).toContain(
       "HEADRACE_GATEWAY_TOKEN",
     );
+
+    // Auto-detects $HEADRACE_HOME/vault/gateway-auth.token when present (without reading its value!)
+    const authHome = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-connect-auth-"));
+    try {
+      const tokenPath = path.join(authHome, "vault", "gateway-auth.token");
+      fs.mkdirSync(path.dirname(tokenPath), { recursive: true });
+      const rawSecret = "secret_token_must_never_appear_in_connect_snippet_123456";
+      fs.writeFileSync(tokenPath, `${rawSecret}\n`, { mode: 0o600 });
+
+      const autoMcp = buildClientConnectSnippets({
+        gatewayUrl: "http://127.0.0.1:7842",
+        target: "mcp",
+        headraceHome: authHome,
+      });
+      expect(autoMcp).toHaveLength(1);
+      expect(autoMcp[0]?.requireAuth).toBe(true);
+      const autoParsed = JSON.parse(autoMcp[0]?.snippet ?? "{}") as {
+        mcpServers: { headrace: { url: string; headers?: { Authorization: string } } };
+      };
+      expect(autoParsed.mcpServers.headrace.headers?.Authorization).toBe(
+        "Bearer ${HEADRACE_GATEWAY_TOKEN}",
+      );
+      expect(autoMcp[0]?.notes).toContain(tokenPath);
+      expect(JSON.stringify(autoMcp)).not.toContain(rawSecret);
+
+      // Explicit requireAuth: false overrides auto-detection cleanly
+      const explicitOpen = buildClientConnectSnippets({
+        gatewayUrl: "http://127.0.0.1:7842",
+        target: "mcp",
+        headraceHome: authHome,
+        requireAuth: false,
+      });
+      expect(explicitOpen[0]?.requireAuth).toBe(false);
+      expect(JSON.parse(explicitOpen[0]?.snippet ?? "{}").mcpServers.headrace.headers).toBe(
+        undefined,
+      );
+    } finally {
+      fs.rmSync(authHome, { recursive: true, force: true });
+    }
   });
 });

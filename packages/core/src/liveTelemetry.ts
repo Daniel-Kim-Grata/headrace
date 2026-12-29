@@ -1,4 +1,5 @@
 import { execFile as nodeExecFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
@@ -7,7 +8,7 @@ import { promisify } from "node:util";
 import { AuthBroker, mergeQuotaSnapshot } from "./authBroker.js";
 import { lookupModelSpec } from "./benchmarks.js";
 import { redactPotentialSecrets } from "./hiveMemory.js";
-import { assertSafeAccountId, assertSafeConfigDir } from "./poolOps.js";
+import { assertSafeAccountId, assertSafeConfigDir, normalizePlanGroup } from "./poolOps.js";
 import { scanStalledSessionsAsync } from "./sessionRadar.js";
 import type { HeadraceStore } from "./store.js";
 import { QuotaTrajectoryTracker } from "./trajectory.js";
@@ -39,8 +40,8 @@ const DAY_MS = 24 * HOUR_MS;
 
 const DEFAULT_WINDOW_HOURS = 24;
 const ACTIVE_SESSION_RECENCY_MS = 10 * MINUTE_MS;
-const AGY_TIMEOUT_MS = 8_000;
-const CLAUDE_AUTH_TIMEOUT_MS = 6_000;
+const AGY_TIMEOUT_MS = 15_000;
+const CLAUDE_AUTH_TIMEOUT_MS = 12_000;
 const CLI_VERSION_TIMEOUT_MS = 3_500;
 const OLLAMA_TIMEOUT_MS = 1_500;
 
@@ -252,6 +253,31 @@ export function scrubSensitiveTelemetryText(raw: string): string {
     .replace(UUID_REGEX, "[redacted-uuid]")
     .replace(/[\r\n\t]+/g, " ")
     .trim();
+}
+
+type ExecErrorLike = NodeJS.ErrnoException & {
+  stdout?: string;
+  stderr?: string;
+  killed?: boolean;
+  signal?: NodeJS.Signals | string | null;
+};
+
+function formatProbeErrorAdvisory(err: ExecErrorLike | undefined, maxBaseLen?: number): string {
+  const scrubbed = scrubSensitiveTelemetryText(err?.message ?? "unknown error") || "unknown error";
+  const base = maxBaseLen !== undefined ? scrubbed.slice(0, maxBaseLen).trim() : scrubbed;
+  const timedOut = err?.killed === true || err?.signal === "SIGTERM";
+  if (timedOut && !base.toLowerCase().includes("timed out")) {
+    return `${base} (timed out)`;
+  }
+  return base;
+}
+
+function computeSubscriptionPlanGroup(provider: ProviderKind, rawGroupId: string): string {
+  const digest = createHash("sha256")
+    .update(`headrace-plan-group-v1:${rawGroupId}`)
+    .digest("hex")
+    .slice(0, 12);
+  return `${provider}:sub-${digest}`;
 }
 
 function sanitizeShortLabel(raw: unknown, maxLen = 64): string | undefined {
@@ -991,27 +1017,23 @@ async function collectAntigravityTelemetry(
   const label = "Antigravity (Host)";
   const advisories: string[] = [];
 
-  const [usageRes, modelsRes, loginRes] = await Promise.all([
+  // Run `agy usage --json` + `agy models` first and ONLY spawn `agy login --status` when
+  // `usageOk` is false (saving a full ~314 MB Go binary spawn on every healthy telemetry poll).
+  const [usageRes, modelsRes] = await Promise.all([
     execFile("agy", ["usage", "--json"], { timeout: AGY_TIMEOUT_MS }).catch((err) => ({
-      error: err as NodeJS.ErrnoException,
+      error: err as ExecErrorLike,
     })),
     execFile("agy", ["models"], { timeout: AGY_TIMEOUT_MS }).catch((err) => ({
-      error: err as NodeJS.ErrnoException,
-    })),
-    execFile("agy", ["login", "--status"], { timeout: AGY_TIMEOUT_MS }).catch((err) => ({
-      error: err as NodeJS.ErrnoException,
+      error: err as ExecErrorLike,
     })),
   ]);
 
-  const notInstalled =
+  const bothEnoent =
     "error" in usageRes &&
     usageRes.error?.code === "ENOENT" &&
     "error" in modelsRes &&
-    modelsRes.error?.code === "ENOENT" &&
-    "error" in loginRes &&
-    loginRes.error?.code === "ENOENT";
+    modelsRes.error?.code === "ENOENT";
 
-  const installed = !notInstalled;
   let windows: QuotaWindow[] = [];
   let quotaPools: Record<string, AccountQuotaPoolConfig> = {
     gemini: { ...ANTIGRAVITY_DEFAULT_QUOTA_POOLS.gemini },
@@ -1024,10 +1046,6 @@ async function collectAntigravityTelemetry(
     windows = parsed.windows;
     quotaPools = parsed.quotaPools;
     usageOk = parsed.ok;
-  } else if (installed) {
-    advisories.push(
-      `agy usage probe failed: ${scrubSensitiveTelemetryText(usageRes.error?.message ?? "unknown error")}`,
-    );
   }
 
   let models: string[] = [];
@@ -1035,16 +1053,35 @@ async function collectAntigravityTelemetry(
     models = parseAgyModelsOutput(modelsRes.stdout);
   }
 
-  let authenticated = false;
-  if (!("error" in loginRes)) {
-    const status = parseAgyLoginStatus(`${loginRes.stdout}\n${loginRes.stderr}`);
-    if (status !== null) {
-      authenticated = status;
-    } else {
-      authenticated = usageOk;
+  const installed = !bothEnoent;
+  let authenticated = usageOk;
+
+  if (!usageOk && !bothEnoent) {
+    const loginRes = await execFile("agy", ["login", "--status"], {
+      timeout: AGY_TIMEOUT_MS,
+    }).catch((err) => ({
+      error: err as ExecErrorLike,
+    }));
+    if (!("error" in loginRes)) {
+      const status = parseAgyLoginStatus(`${loginRes.stdout}\n${loginRes.stderr}`);
+      if (status !== null) {
+        authenticated = status;
+      }
+    } else if (installed && !("error" in usageRes)) {
+      const errOut = `${typeof loginRes.error?.stdout === "string" ? loginRes.error.stdout : ""}\n${typeof loginRes.error?.stderr === "string" ? loginRes.error.stderr : ""}`;
+      const status = parseAgyLoginStatus(errOut);
+      if (status !== null) {
+        authenticated = status;
+      } else {
+        advisories.push(
+          `agy login status probe failed: ${formatProbeErrorAdvisory(loginRes.error)}`,
+        );
+      }
     }
-  } else {
-    authenticated = usageOk;
+  }
+
+  if ("error" in usageRes && installed) {
+    advisories.push(`agy usage probe failed: ${formatProbeErrorAdvisory(usageRes.error)}`);
   }
 
   const brain = await scanAntigravityBrains(homeDir, label, nowMs, windowHours);
@@ -1646,7 +1683,7 @@ async function collectClaudeCodeTelemetry(
       return execFile("claude", ["auth", "status", "--json"], {
         timeout: CLAUDE_AUTH_TIMEOUT_MS,
         env,
-      }).catch((err) => ({ error: err as NodeJS.ErrnoException & { stdout?: string } }));
+      }).catch((err) => ({ error: err as ExecErrorLike }));
     }),
   );
 
@@ -1660,17 +1697,33 @@ async function collectClaudeCodeTelemetry(
     let authenticated = false;
     let subscriptionType: string | undefined;
     let planTier: string | undefined;
+    let planGroup: string | undefined;
     let loginExpiresAt: string | undefined;
 
     const parseAuthStdout = (rawStdout: string): boolean => {
       try {
         const parsed = JSON.parse(rawStdout) as Record<string, unknown>;
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          // STRICT WHITELIST ONLY — never read/store email, orgId, orgName, accountUuid, tokens!
+          // STRICT WHITELIST ONLY — never store/emit raw email, orgId, orgName, accountUuid, tokens!
           authenticated = parsed.loggedIn === true;
           subscriptionType = sanitizeShortLabel(parsed.subscriptionType);
           planTier = sanitizeShortLabel(parsed.planTier);
           loginExpiresAt = parseTimestampIso(parsed.loginExpiresAt);
+          if (authenticated) {
+            const rawOrgCandidates = [
+              parsed.orgId,
+              parsed.orgUuid,
+              parsed.organizationUuid,
+              parsed.storedLoginOrganizationUuid,
+              parsed.accountUuid,
+            ];
+            const rawOrgId = rawOrgCandidates
+              .find((v): v is string => typeof v === "string" && v.trim().length > 0)
+              ?.trim();
+            if (rawOrgId) {
+              planGroup = computeSubscriptionPlanGroup("anthropic", rawOrgId);
+            }
+          }
           return true;
         }
       } catch {
@@ -1687,9 +1740,7 @@ async function collectClaudeCodeTelemetry(
         const errStdout =
           typeof authRes.error?.stdout === "string" ? authRes.error.stdout.trim() : "";
         if (!errStdout || !parseAuthStdout(errStdout)) {
-          advisories.push(
-            `claude auth status failed: ${scrubSensitiveTelemetryText(authRes.error?.message ?? "unknown error")}`,
-          );
+          advisories.push(`claude auth status failed: ${formatProbeErrorAdvisory(authRes.error)}`);
         }
       }
     } else if (!parseAuthStdout(authRes.stdout)) {
@@ -1737,6 +1788,7 @@ async function collectClaudeCodeTelemetry(
       authenticated,
       ...(planTier ? { planTier } : {}),
       ...(subscriptionType ? { subscriptionType } : {}),
+      ...(planGroup ? { planGroup } : {}),
       ...(loginExpiresAt ? { loginExpiresAt } : {}),
       models,
       windows,
@@ -2759,6 +2811,8 @@ export async function syncLocalTelemetryToPool(
             })()
           : undefined;
 
+        const safePlanGroup = normalizePlanGroup(telemetry.planGroup);
+
         const existing = pool.find(
           (a) =>
             a.id === safeId ||
@@ -2803,6 +2857,9 @@ export async function syncLocalTelemetryToPool(
             (!existing.planName || existing.planName === "local-subscription")
           ) {
             existing.planName = telemetry.planTier;
+          }
+          if (safePlanGroup) {
+            existing.planGroup = safePlanGroup;
           }
           if (telemetry.loginExpiresAt) {
             const newExp = Date.parse(telemetry.loginExpiresAt);
@@ -2851,6 +2908,7 @@ export async function syncLocalTelemetryToPool(
             telemetry.planTier ??
             telemetry.subscriptionType ??
             (isLocalOllama ? "ollama-local" : "local-subscription"),
+          ...(safePlanGroup ? { planGroup: safePlanGroup } : {}),
           billingKind: isLocalOllama ? "local_free" : "subscription",
           adapterKind: telemetry.adapterKind,
           ...(isLocalOllama ? { baseUrl: ollamaUrl } : {}),
@@ -2986,7 +3044,18 @@ async function collectDefaultHostHeadroom(
   let diskAvailableGb: number | undefined;
   let diskUsedPercent: number | undefined;
 
-  const dfRes = await execFile("df", ["-Pk", "/"], { timeout: 3_000 }).catch(() => null);
+  // On macOS APFS, `df -Pk /` measures the read-only system snapshot (~14%) while real
+  // user storage lives on `/System/Volumes/Data`. Prefer Data volume and compute used %
+  // directly from (total - available) / total to reflect true available capacity.
+  let dfRes: { stdout: string; stderr: string } | null = null;
+  if (platform === "darwin") {
+    dfRes = await execFile("df", ["-Pk", "/System/Volumes/Data"], { timeout: 3_000 }).catch(
+      () => null,
+    );
+  }
+  if (!dfRes?.stdout) {
+    dfRes = await execFile("df", ["-Pk", "/"], { timeout: 3_000 }).catch(() => null);
+  }
   if (dfRes?.stdout) {
     const lines = dfRes.stdout.trim().split("\n");
     const dataLine = lines[lines.length - 1]?.trim();
@@ -3002,7 +3071,9 @@ async function collectDefaultHostHeadroom(
       if (Number.isFinite(availKb) && availKb >= 0) {
         diskAvailableGb = round4(availKb / (1024 * 1024));
       }
-      if (Number.isFinite(pct) && pct >= 0) {
+      if (Number.isFinite(totalKb) && totalKb > 0 && Number.isFinite(availKb) && availKb >= 0) {
+        diskUsedPercent = round4(Math.max(0, Math.min(100, ((totalKb - availKb) / totalKb) * 100)));
+      } else if (Number.isFinite(pct) && pct >= 0) {
         diskUsedPercent = pct;
       }
     }
@@ -3079,7 +3150,7 @@ export async function collectHostInfraHealth(
               summary: `${cli} available (${firstLine || "installed"})`,
             };
           } catch (err) {
-            const e = err as NodeJS.ErrnoException;
+            const e = err as ExecErrorLike;
             if (e?.code === "ENOENT") {
               return {
                 name: `cli:${cli}`,
@@ -3092,7 +3163,7 @@ export async function collectHostInfraHealth(
               name: `cli:${cli}`,
               category: "cli",
               status: "warn",
-              summary: `${cli} check failed: ${scrubSensitiveTelemetryText(e?.message ?? "error").slice(0, 80)}`,
+              summary: `${cli} check failed: ${formatProbeErrorAdvisory(e, 80)}`,
             };
           }
         }),
@@ -3323,6 +3394,37 @@ export async function collectHostInfraHealth(
         : collectDefaultHostHeadroom(execFile, platform),
     ]);
 
+  const swapUsedPct =
+    hostHeadroom.swapTotalMb !== undefined &&
+    hostHeadroom.swapTotalMb > 0 &&
+    hostHeadroom.swapUsedMb !== undefined
+      ? round4(
+          Math.max(0, Math.min(100, (hostHeadroom.swapUsedMb / hostHeadroom.swapTotalMb) * 100)),
+        )
+      : undefined;
+  const diskFreePct =
+    hostHeadroom.diskTotalGb !== undefined &&
+    hostHeadroom.diskTotalGb > 0 &&
+    hostHeadroom.diskAvailableGb !== undefined
+      ? round4(
+          Math.max(
+            0,
+            Math.min(100, (hostHeadroom.diskAvailableGb / hostHeadroom.diskTotalGb) * 100),
+          ),
+        )
+      : hostHeadroom.diskUsedPercent !== undefined
+        ? round4(Math.max(0, Math.min(100, 100 - hostHeadroom.diskUsedPercent)))
+        : undefined;
+  const memFreePct =
+    hostHeadroom.totalMemoryMb > 0
+      ? round4(
+          Math.max(
+            0,
+            Math.min(100, (hostHeadroom.freeMemoryMb / hostHeadroom.totalMemoryMb) * 100),
+          ),
+        )
+      : round4(Math.max(0, Math.min(100, 100 - hostHeadroom.usedMemoryPercent)));
+
   let resourceStatus: HostInfraCheck["status"] = "ok";
   if (
     (hostHeadroom.diskUsedPercent !== undefined && hostHeadroom.diskUsedPercent >= 95) ||
@@ -3331,18 +3433,21 @@ export async function collectHostInfraHealth(
     resourceStatus = "error";
   } else if (
     (hostHeadroom.diskUsedPercent !== undefined && hostHeadroom.diskUsedPercent >= 85) ||
-    hostHeadroom.usedMemoryPercent >= 90
+    (diskFreePct !== undefined && diskFreePct <= 10) ||
+    memFreePct <= 15 ||
+    hostHeadroom.usedMemoryPercent >= 85 ||
+    (swapUsedPct !== undefined && swapUsedPct >= 85)
   ) {
     resourceStatus = "warn";
   }
 
   const diskNote =
     hostHeadroom.diskAvailableGb !== undefined && hostHeadroom.diskUsedPercent !== undefined
-      ? `, disk ${hostHeadroom.diskAvailableGb.toFixed(1)} GB free (${hostHeadroom.diskUsedPercent}% used)`
+      ? `, disk ${hostHeadroom.diskAvailableGb.toFixed(1)} GB free (${hostHeadroom.diskUsedPercent.toFixed(1)}% used)`
       : "";
   const swapNote =
     hostHeadroom.swapUsedMb !== undefined && hostHeadroom.swapTotalMb !== undefined
-      ? `, swap ${hostHeadroom.swapUsedMb}/${hostHeadroom.swapTotalMb} MB`
+      ? `, swap ${hostHeadroom.swapUsedMb}/${hostHeadroom.swapTotalMb} MB${swapUsedPct !== undefined ? ` (${swapUsedPct.toFixed(1)}% used)` : ""}`
       : "";
   const resourceCheck: HostInfraCheck = {
     name: "host-headroom",

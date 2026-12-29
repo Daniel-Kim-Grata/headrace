@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -1915,5 +1916,330 @@ describe("v0.9.0 live local telemetry extractors, PII scrubbing, pool sync, and 
     expect(asyncTieRadar.stalledSessions.map((s) => `${s.tool}:${s.sessionId}`)).toEqual(
       expectedTieOrder,
     );
+  });
+
+  it("derives opaque SHA-256 planGroup per Claude org, syncs to pool, optimizes agy to 2 calls with raised timeouts & (timed out) advisories, and fixes APFS disk % + swap/disk/mem warn thresholds", async () => {
+    const baseTmp = makeTempDir("headrace-v091-telemetry-");
+    const fakeHome = path.join(baseTmp, "home");
+    fs.mkdirSync(path.join(fakeHome, ".claude"), { recursive: true });
+    fs.mkdirSync(path.join(fakeHome, ".claude-account2"), { recursive: true });
+    fs.mkdirSync(path.join(fakeHome, ".claude-account1"), { recursive: true });
+
+    const agyCalls: Array<{ args: readonly string[]; timeout?: number }> = [];
+    const claudeTimeouts: number[] = [];
+
+    const orgPersonal = "org_PERSONAL_PRIVATE_111111";
+    const orgGrata = "org_GRATA_WORK_222222";
+    const expectedPersonalGroup = `anthropic:sub-${createHash("sha256")
+      .update(`headrace-plan-group-v1:${orgPersonal}`)
+      .digest("hex")
+      .slice(0, 12)}`;
+    const expectedGrataGroup = `anthropic:sub-${createHash("sha256")
+      .update(`headrace-plan-group-v1:${orgGrata}`)
+      .digest("hex")
+      .slice(0, 12)}`;
+
+    const healthyExecFile: ExecFileFn = async (cmd, args, opts) => {
+      if (cmd === "agy") {
+        agyCalls.push({ args, timeout: opts?.timeout });
+        if (args[0] === "usage") {
+          return {
+            stdout: JSON.stringify({
+              status: "SUCCESS",
+              command: {
+                data: {
+                  groups: [
+                    {
+                      name: "Gemini Models",
+                      buckets: [{ id: "gemini-5h", window: "5h", remaining_fraction: 0.9 }],
+                    },
+                  ],
+                },
+              },
+            }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "models") {
+          return { stdout: "gemini-4-neon-xhigh\tGemini Neon\n", stderr: "" };
+        }
+        if (args[0] === "login") {
+          throw new Error("agy login --status must NOT be spawned when usage succeeds!");
+        }
+      }
+      if (cmd === "claude" && args[0] === "auth") {
+        claudeTimeouts.push(opts?.timeout ?? 0);
+        const cfg = opts?.env?.CLAUDE_CONFIG_DIR;
+        if (cfg?.endsWith(".claude-account2")) {
+          return {
+            stdout: JSON.stringify({
+              loggedIn: true,
+              subscriptionType: "max",
+              planTier: "max_20x",
+              organizationUuid: orgGrata,
+              email: "work@grata.invalid",
+            }),
+            stderr: "",
+          };
+        }
+        if (cfg?.endsWith(".claude-account1")) {
+          // Shares same personal org -> must produce identical planGroup!
+          return {
+            stdout: JSON.stringify({
+              loggedIn: true,
+              subscriptionType: "max",
+              planTier: "max_20x",
+              orgId: orgPersonal,
+            }),
+            stderr: "",
+          };
+        }
+        return {
+          stdout: JSON.stringify({
+            loggedIn: true,
+            subscriptionType: "max",
+            planTier: "max_20x",
+            orgId: orgPersonal,
+            email: "personal@example.invalid",
+          }),
+          stderr: "",
+        };
+      }
+      const err = new Error(`ENOENT ${cmd}`) as NodeJS.ErrnoException;
+      err.code = "ENOENT";
+      throw err;
+    };
+
+    const snap = await collectLocalTelemetry({
+      homeDir: fakeHome,
+      nowMs: NOW,
+      execFile: healthyExecFile,
+      fetch: async () => ({ ok: false, status: 503, json: async () => ({}) }),
+    });
+
+    // 1. agy 2-call optimization + raised 15s / 12s timeouts!
+    expect(agyCalls.map((c) => c.args[0])).toEqual(["usage", "models"]);
+    expect(agyCalls.every((c) => c.timeout === 15_000)).toBe(true);
+    expect(claudeTimeouts.every((t) => t === 12_000)).toBe(true);
+    const agyProv = snap.providers.find((p) => p.provider === "antigravity");
+    expect(agyProv?.authenticated).toBe(true);
+    expect(agyProv?.installed).toBe(true);
+
+    // 2. Distinct Claude orgs get distinct SHA-256 planGroups; same org shares planGroup; zero PII leak!
+    const primary = snap.providers.find((p) => p.accountId === "claude-code-primary");
+    const acc2 = snap.providers.find((p) => p.accountId === "claude-code-account2");
+    const acc1 = snap.providers.find((p) => p.accountId === "claude-code-account1");
+    expect(primary?.planGroup).toBe(expectedPersonalGroup);
+    expect(acc1?.planGroup).toBe(expectedPersonalGroup);
+    expect(acc2?.planGroup).toBe(expectedGrataGroup);
+    expect(primary?.planGroup).not.toBe(acc2?.planGroup);
+    const serialized = JSON.stringify(snap);
+    expect(serialized).not.toContain(orgPersonal);
+    expect(serialized).not.toContain(orgGrata);
+    expect(serialized).not.toContain("work@grata.invalid");
+    expect(serialized).not.toContain("personal@example.invalid");
+
+    // 3. syncLocalTelemetryToPool propagates planGroup onto persisted AccountRecords
+    const store = new HeadraceStore(path.join(baseTmp, "hr-home"));
+    await syncLocalTelemetryToPool(store, snap, { nowMs: NOW });
+    const savedPool = store.loadPool();
+    expect(savedPool.find((a) => a.id === "claude-code-primary")?.planGroup).toBe(
+      expectedPersonalGroup,
+    );
+    expect(savedPool.find((a) => a.id === "claude-code-account2")?.planGroup).toBe(
+      expectedGrataGroup,
+    );
+
+    // 4. Fallback `agy login --status` IS invoked when `agy usage` times out, and advisories include `(timed out)`
+    let loginFallbackCalled = false;
+    const timeoutSnap = await collectLocalTelemetry({
+      homeDir: fakeHome,
+      nowMs: NOW,
+      execFile: async (cmd, args) => {
+        if (cmd === "agy" && args[0] === "usage") {
+          const err = new Error("Command failed: agy usage --json") as NodeJS.ErrnoException & {
+            killed?: boolean;
+            signal?: string;
+          };
+          err.killed = true;
+          err.signal = "SIGTERM";
+          throw err;
+        }
+        if (cmd === "agy" && args[0] === "models") {
+          return { stdout: "gemini-4-neon-xhigh\tGemini Neon\n", stderr: "" };
+        }
+        if (cmd === "agy" && args[0] === "login") {
+          loginFallbackCalled = true;
+          return { stdout: "Signed in via Google OAuth\n", stderr: "" };
+        }
+        if (cmd === "claude" && args[0] === "auth") {
+          const err = new Error(
+            "Command failed: claude auth status --json",
+          ) as NodeJS.ErrnoException & { killed?: boolean; signal?: string };
+          err.killed = true;
+          err.signal = "SIGTERM";
+          throw err;
+        }
+        const err = new Error("ENOENT") as NodeJS.ErrnoException;
+        err.code = "ENOENT";
+        throw err;
+      },
+      fetch: async () => ({ ok: false, status: 503, json: async () => ({}) }),
+    });
+    expect(loginFallbackCalled).toBe(true);
+    const agyTimeout = timeoutSnap.providers.find((p) => p.provider === "antigravity");
+    expect(agyTimeout?.authenticated).toBe(true);
+    expect(agyTimeout?.advisories[0]).toContain("(timed out)");
+    const claudeTimeout = timeoutSnap.providers.find((p) => p.accountId === "claude-code-primary");
+    expect(claudeTimeout?.advisories[0]).toContain("(timed out)");
+
+    // 5. APFS `/System/Volumes/Data` disk % calculation & fallback + swap/disk/mem warn thresholds
+    const dfTargets: string[] = [];
+    const apfsHealth = await collectHostInfraHealth({
+      platform: "darwin",
+      nowMs: NOW,
+      execFile: async (cmd, args) => {
+        if (args[0] === "--version") return { stdout: `${cmd} 1.0.0\n`, stderr: "" };
+        if (cmd === "agswitch") return { stdout: "personal\n", stderr: "" };
+        if (cmd === "work-radar") return { stdout: "[]", stderr: "" };
+        if (cmd === "agent-sync") return { stdout: "[OK] healthy\n", stderr: "" };
+        if (cmd === "launchctl") return { stdout: '{ "PID" = 123; }', stderr: "" };
+        if (cmd === "vm_stat") {
+          const totalPages = Math.round(os.totalmem() / 16384);
+          const availPages = Math.floor(totalPages * 0.5);
+          return {
+            stdout: `Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: ${availPages}.\n`,
+            stderr: "",
+          };
+        }
+        if (cmd === "df") {
+          dfTargets.push(args[args.length - 1] ?? "");
+          if (args.includes("/System/Volumes/Data")) {
+            // Real APFS Data volume: 926.3 GB total, 76.4 GB free -> 91.75% used!
+            return {
+              stdout:
+                "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3s5 971298980 832902460 80111206 92% /System/Volumes/Data\n",
+              stderr: "",
+            };
+          }
+          // Read-only APFS root snapshot would misleadingly report 14% Capacity
+          return {
+            stdout:
+              "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3s1s1 971298980 12348288 80111206 14% /\n",
+            stderr: "",
+          };
+        }
+        if (cmd === "sysctl") {
+          return { stdout: "total = 4096.00M  used = 512.00M  free = 3584.00M\n", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+    });
+    expect(dfTargets).toEqual(["/System/Volumes/Data"]);
+    expect(apfsHealth.hostHeadroom?.diskUsedPercent).toBeCloseTo(91.75, 1);
+    expect(apfsHealth.checks.find((c) => c.name === "host-headroom")?.status).toBe("warn");
+    expect(apfsHealth.checks.find((c) => c.name === "host-headroom")?.summary).toContain(
+      "91.8% used",
+    );
+
+    // Fallback to `/` on darwin when `/System/Volumes/Data` fails still computes real (total - avail)/total %
+    const fallbackTargets: string[] = [];
+    const fallbackHealth = await collectHostInfraHealth({
+      platform: "darwin",
+      nowMs: NOW,
+      execFile: async (cmd, args) => {
+        if (args[0] === "--version") return { stdout: `${cmd} 1.0.0\n`, stderr: "" };
+        if (cmd === "agswitch") return { stdout: "personal\n", stderr: "" };
+        if (cmd === "work-radar") return { stdout: "[]", stderr: "" };
+        if (cmd === "agent-sync") return { stdout: "[OK] healthy\n", stderr: "" };
+        if (cmd === "launchctl") return { stdout: '{ "PID" = 123; }', stderr: "" };
+        if (cmd === "vm_stat") {
+          const totalPages = Math.round(os.totalmem() / 16384);
+          const availPages = Math.floor(totalPages * 0.5);
+          return {
+            stdout: `Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: ${availPages}.\n`,
+            stderr: "",
+          };
+        }
+        if (cmd === "df") {
+          fallbackTargets.push(args[args.length - 1] ?? "");
+          if (args.includes("/System/Volumes/Data")) {
+            throw new Error("df: /System/Volumes/Data: No such file or directory");
+          }
+          return {
+            stdout:
+              "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3s1s1 971298980 12348288 80111206 14% /\n",
+            stderr: "",
+          };
+        }
+        if (cmd === "sysctl") {
+          return { stdout: "total = 4096.00M  used = 256.00M  free = 3840.00M\n", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+    });
+    expect(fallbackTargets).toEqual(["/System/Volumes/Data", "/"]);
+    expect(fallbackHealth.hostHeadroom?.diskUsedPercent).toBeCloseTo(91.75, 1);
+
+    // High swap (>= 85%, e.g. 94.85%) warns even when RAM and disk are healthy!
+    const swapWarnHealth = await collectHostInfraHealth({
+      platform: "darwin",
+      nowMs: NOW,
+      execFile: async (cmd, args) => {
+        if (args[0] === "--version") return { stdout: `${cmd} 1.0.0\n`, stderr: "" };
+        if (cmd === "agswitch") return { stdout: "personal\n", stderr: "" };
+        if (cmd === "work-radar") return { stdout: "[]", stderr: "" };
+        if (cmd === "agent-sync") return { stdout: "[OK] healthy\n", stderr: "" };
+        if (cmd === "launchctl") return { stdout: '{ "PID" = 123; }', stderr: "" };
+        return { stdout: "", stderr: "" };
+      },
+      getHostHeadroom: async () => ({
+        platform: "darwin",
+        arch: "arm64",
+        cpuCount: 12,
+        loadAvg1m: 2.1,
+        totalMemoryMb: 36_864,
+        freeMemoryMb: 18_432,
+        usedMemoryPercent: 50,
+        diskTotalGb: 926.3,
+        diskAvailableGb: 450,
+        diskUsedPercent: 51.4,
+        swapUsedMb: 9_713,
+        swapTotalMb: 10_240, // 94.85% swap used!
+      }),
+    });
+    expect(swapWarnHealth.checks.find((c) => c.name === "host-headroom")?.status).toBe("warn");
+    expect(swapWarnHealth.checks.find((c) => c.name === "host-headroom")?.summary).toContain(
+      "94.9% used",
+    );
+
+    // Low free RAM (<= 15% free) warns even when disk and swap are healthy!
+    const memWarnHealth = await collectHostInfraHealth({
+      platform: "darwin",
+      nowMs: NOW,
+      execFile: async (cmd, args) => {
+        if (args[0] === "--version") return { stdout: `${cmd} 1.0.0\n`, stderr: "" };
+        if (cmd === "agswitch") return { stdout: "personal\n", stderr: "" };
+        if (cmd === "work-radar") return { stdout: "[]", stderr: "" };
+        if (cmd === "agent-sync") return { stdout: "[OK] healthy\n", stderr: "" };
+        if (cmd === "launchctl") return { stdout: '{ "PID" = 123; }', stderr: "" };
+        return { stdout: "", stderr: "" };
+      },
+      getHostHeadroom: async () => ({
+        platform: "darwin",
+        arch: "arm64",
+        cpuCount: 12,
+        loadAvg1m: 2.1,
+        totalMemoryMb: 36_864,
+        freeMemoryMb: 4_800, // ~13.0% free <= 15%
+        usedMemoryPercent: 86.98,
+        diskTotalGb: 926.3,
+        diskAvailableGb: 450,
+        diskUsedPercent: 51.4,
+        swapUsedMb: 512,
+        swapTotalMb: 4_096,
+      }),
+    });
+    expect(memWarnHealth.checks.find((c) => c.name === "host-headroom")?.status).toBe("warn");
   });
 });

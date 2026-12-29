@@ -1452,14 +1452,15 @@ describe("v0.9.0 CodexCliAdapter upgrades (app-server --stdio, rateLimitsByLimit
   it("reads bounded reverse-tail Codex rollout JSONL quota (zero-spawn on useHostHome and fallback on app-server failure) while keeping path guards intact", async () => {
     const tmpDir = makeTempDir("headrace-codex-rollout-");
     const codexDir = path.join(tmpDir, ".codex");
-    const resetWeeklySec = Math.floor((NOW + 4 * DAY_MS) / 1000);
-    const reset5hSec = Math.floor((NOW + 2 * HOUR_MS) / 1000);
+    const liveNow = Date.now();
+    const resetWeeklySec = Math.floor((liveNow + 4 * DAY_MS) / 1000);
+    const reset5hSec = Math.floor((liveNow + 2 * HOUR_MS) / 1000);
 
     // >300 KiB rollout file to prove bounded 256 KiB tail reads the end cleanly
     const padLine = JSON.stringify({ type: "pad", data: "x".repeat(4000) });
     const padding = Array.from({ length: 80 }, () => padLine).join("\n");
     const tokenCountLine = JSON.stringify({
-      timestamp: new Date(NOW - 60_000).toISOString(),
+      timestamp: new Date(liveNow - 60_000).toISOString(),
       type: "event_msg",
       payload: {
         type: "token_count",
@@ -1470,7 +1471,7 @@ describe("v0.9.0 CodexCliAdapter upgrades (app-server --stdio, rateLimitsByLimit
       },
     });
     const nullHeartbeat = JSON.stringify({
-      timestamp: new Date(NOW - 30_000).toISOString(),
+      timestamp: new Date(liveNow - 30_000).toISOString(),
       type: "event_msg",
       payload: { type: "token_count", rate_limits: null },
     });
@@ -1481,13 +1482,13 @@ describe("v0.9.0 CodexCliAdapter upgrades (app-server --stdio, rateLimitsByLimit
     );
 
     // Direct helper check
-    const direct = readCodexRolloutQuota(codexDir, NOW);
+    const direct = readCodexRolloutQuota(codexDir, liveNow);
     expect(direct).not.toBeNull();
     expect(direct?.source).toBe("local_telemetry");
     expect(direct?.windows.find((w) => w.kind === "weekly")?.remainingFraction).toBe(0.77);
     expect(direct?.windows.find((w) => w.kind === "burst_5h")?.remainingFraction).toBe(0.6);
 
-    const base = createDemoPool(NOW)[0];
+    const base = createDemoPool(liveNow)[0];
     if (!base) throw new Error("missing demo account");
 
     // 1. useHostHome: true uses zero-spawn rollout read without spawning binary!

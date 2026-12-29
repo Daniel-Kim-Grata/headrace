@@ -95,6 +95,7 @@ import {
   listWorkflowPacks,
   lookupModelSpec,
   mergeQuotaSnapshot,
+  normalizePlanGroup,
   normalizePoolId,
   parseVirtualModelAlias,
   probeHostCapabilities,
@@ -279,6 +280,7 @@ const FORBIDDEN_HTTP_POOL_PRIVILEGED_FIELDS = new Set([
   "vaultDir",
   "configDir",
   "useHostHome",
+  "planGroup",
 ]);
 
 export type PoolAdminMode = "open_loopback" | "admin_token" | "cli_only";
@@ -1202,11 +1204,13 @@ function sanitizeHeaderValue(value: string): string {
 }
 
 function projectSafeAccount(account: AccountRecord) {
+  const safePlanGroup = normalizePlanGroup(account.planGroup);
   return {
     id: account.id,
     label: account.label,
     provider: account.provider,
     planName: account.planName,
+    ...(safePlanGroup ? { planGroup: safePlanGroup } : {}),
     billingKind: account.billingKind,
     adapterKind: account.adapterKind,
     ...(account.useHostHome !== undefined ? { useHostHome: account.useHostHome } : {}),
@@ -4232,6 +4236,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
               }
               if (synced.planName && (!live.planName || live.planName === "local-subscription")) {
                 live.planName = synced.planName;
+              }
+              const safeSyncedPlanGroup = normalizePlanGroup(synced.planGroup);
+              if (safeSyncedPlanGroup) {
+                live.planGroup = safeSyncedPlanGroup;
               }
               if (synced.tokenExpiresAt) {
                 const newExp = Date.parse(synced.tokenExpiresAt);

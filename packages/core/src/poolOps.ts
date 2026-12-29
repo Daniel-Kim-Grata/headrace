@@ -18,6 +18,7 @@ const MAX_DURATION_MS = 365 * DAY_MS;
 
 const SAFE_ACCOUNT_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
 const UNSAFE_ACCOUNT_IDS = new Set(["__proto__", "constructor", "prototype"]);
+const SAFE_PLAN_GROUP_REGEX = /^[a-z0-9._:-]{1,64}$/i;
 const SAFE_ENV_VAR_REGEX = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const BLOCKED_API_KEY_ENV_PREFIXES = ["HEADRACE_", "AWS_"];
 const BLOCKED_API_KEY_ENV_NAMES = new Set([
@@ -126,6 +127,39 @@ export function assertSafeAccountId(raw: string): string {
     throw new Error(
       "Account ID must start with an alphanumeric character, be 1-80 chars matching [a-zA-Z0-9._-], and not be a reserved prototype key.",
     );
+  }
+  return trimmed;
+}
+
+/**
+ * Validates an opaque non-PII subscription `planGroup` identifier (e.g. `anthropic:sub-a1b2c3d4e5f6`).
+ */
+export function assertSafePlanGroup(raw: string): string {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (
+    !trimmed ||
+    UNSAFE_ACCOUNT_IDS.has(trimmed.toLowerCase()) ||
+    !SAFE_PLAN_GROUP_REGEX.test(trimmed)
+  ) {
+    throw new Error(
+      "Plan group must be 1-64 chars matching /^[a-z0-9._:-]{1,64}$/i and not a reserved prototype key.",
+    );
+  }
+  return trimmed;
+}
+
+/**
+ * Normalizes an optional `planGroup` value, returning `undefined` when absent or invalid.
+ */
+export function normalizePlanGroup(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    UNSAFE_ACCOUNT_IDS.has(trimmed.toLowerCase()) ||
+    !SAFE_PLAN_GROUP_REGEX.test(trimmed)
+  ) {
+    return undefined;
   }
   return trimmed;
 }
@@ -593,6 +627,15 @@ function escapeSingleQuotedShell(value: string): string {
   return value.replace(/'/g, "'\\''");
 }
 
+function isRegularNonSymlinkFile(filePath: string): boolean {
+  try {
+    const st = fs.lstatSync(filePath);
+    return !st.isSymbolicLink() && st.isFile();
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Builds copy-pasteable, secret-free client integration snippets for connecting
  * OpenAI/Anthropic SDKs, Claude Code, Codex, Cursor, and MCP clients to a local
@@ -603,13 +646,36 @@ export function buildClientConnectSnippets(options: {
   target?: ClientConnectTarget;
   requireAuth?: boolean;
   tokenFilePath?: string;
+  headraceHome?: string;
 }): ClientConnectSnippet[] {
   const base = options.gatewayUrl.replace(/\/+$/, "");
-  const requireAuth = options.requireAuth === true;
   const trimmedTokenPath =
     typeof options.tokenFilePath === "string" ? options.tokenFilePath.trim() : "";
-  const hasExplicitTokenPath = trimmedTokenPath.length > 0;
-  const tokenPath = hasExplicitTokenPath ? trimmedTokenPath : "$HOME/.headrace/vault/gateway.token";
+  let detectedTokenPath: string | undefined;
+  if (typeof options.headraceHome === "string" && options.headraceHome.trim()) {
+    const resolvedHome = path.resolve(options.headraceHome.trim());
+    const daemonAuthPath = path.join(resolvedHome, "vault", "gateway-auth.token");
+    const legacyAuthPath = path.join(resolvedHome, "vault", "gateway.token");
+    if (isRegularNonSymlinkFile(daemonAuthPath)) {
+      detectedTokenPath = daemonAuthPath;
+    } else if (isRegularNonSymlinkFile(legacyAuthPath)) {
+      detectedTokenPath = legacyAuthPath;
+    }
+  }
+  if (!detectedTokenPath && trimmedTokenPath && isRegularNonSymlinkFile(trimmedTokenPath)) {
+    detectedTokenPath = trimmedTokenPath;
+  }
+
+  const requireAuth =
+    options.requireAuth === true ||
+    (options.requireAuth !== false && detectedTokenPath !== undefined);
+
+  const effectiveExplicitTokenPath = trimmedTokenPath || detectedTokenPath || "";
+  const hasExplicitTokenPath = effectiveExplicitTokenPath.length > 0;
+  const tokenPath = hasExplicitTokenPath
+    ? effectiveExplicitTokenPath
+    : "$HOME/.headrace/vault/gateway.token";
+  const tokenFileName = path.basename(tokenPath) || "gateway.token";
   const shellTokenExpr = requireAuth
     ? hasExplicitTokenPath
       ? `$(cat '${escapeSingleQuotedShell(tokenPath)}')`
@@ -639,9 +705,9 @@ export function buildClientConnectSnippets(options: {
       requireAuth,
       env: {
         OPENAI_BASE_URL: `${base}/v1`,
-        OPENAI_API_KEY: requireAuth ? "<from gateway.token>" : "headrace-local",
+        OPENAI_API_KEY: requireAuth ? `<from ${tokenFileName}>` : "headrace-local",
         ANTHROPIC_BASE_URL: base,
-        ANTHROPIC_AUTH_TOKEN: requireAuth ? "<from gateway.token>" : "headrace-local",
+        ANTHROPIC_AUTH_TOKEN: requireAuth ? `<from ${tokenFileName}>` : "headrace-local",
       },
       snippet: [
         `export OPENAI_BASE_URL='${escapeSingleQuotedShell(`${base}/v1`)}'`,
@@ -663,7 +729,7 @@ export function buildClientConnectSnippets(options: {
         "const client = new OpenAI({",
         `  baseURL: ${JSON.stringify(`${base}/v1`)},`,
         requireAuth
-          ? "  apiKey: process.env.HEADRACE_GATEWAY_TOKEN, // load from gateway.token"
+          ? `  apiKey: process.env.HEADRACE_GATEWAY_TOKEN, // load from ${tokenFileName}`
           : '  apiKey: "headrace-local",',
         "});",
         "const res = await client.chat.completions.create({",
@@ -685,7 +751,7 @@ export function buildClientConnectSnippets(options: {
         "const client = new Anthropic({",
         `  baseURL: ${JSON.stringify(base)},`,
         requireAuth
-          ? "  apiKey: process.env.HEADRACE_GATEWAY_TOKEN,"
+          ? `  apiKey: process.env.HEADRACE_GATEWAY_TOKEN, // load from ${tokenFileName}`
           : '  apiKey: "headrace-local",',
         "});",
         "const msg = await client.messages.create({",
@@ -742,8 +808,9 @@ export function buildClientConnectSnippets(options: {
       gatewayUrl: `${base}/mcp`,
       requireAuth,
       snippet: mcpConfigJson,
-      notes:
-        "Exposes all 21 Headrace MCP tools (pool status, live local telemetry, host infra health, multi-model swarm orchestration, routing simulation, Auto-Composer, Hive blackboard/memory/leases/signals, savings audit, and host headroom).",
+      notes: requireAuth
+        ? `Exposes all 21 Headrace MCP tools (pool status, live local telemetry, host infra health, multi-model swarm orchestration, routing simulation, Auto-Composer, Hive blackboard/memory/leases/signals, savings audit, and host headroom). Export HEADRACE_GATEWAY_TOKEN from ${tokenPath} before launching your MCP client: export HEADRACE_GATEWAY_TOKEN="${shellTokenExpr}"`
+        : "Exposes all 21 Headrace MCP tools (pool status, live local telemetry, host infra health, multi-model swarm orchestration, routing simulation, Auto-Composer, Hive blackboard/memory/leases/signals, savings audit, and host headroom).",
     },
   ];
 

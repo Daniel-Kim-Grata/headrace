@@ -71,6 +71,7 @@ import {
   mergeQuotaSnapshot,
   parseVirtualModelAlias,
   removeAccountQuotaWindow,
+  resolveHeadraceHome,
   resolveWorkspaceId,
   routeTask,
   saveVaultSecret,
@@ -1719,17 +1720,22 @@ export async function runCli(
       io.stderr(err instanceof Error ? err.message : "Invalid '--url'.");
       return 1;
     }
-    const requireAuth = flags["require-auth"] === true;
+    const explicitRequireAuth =
+      flags["require-auth"] === true ? true : flags["require-auth"] === false ? false : undefined;
+    const effectiveHome = resolveHeadraceHome(homeOverride);
     const explicitHome = homeOverride ?? process.env.HEADRACE_HOME;
-    const tokenFilePath = explicitHome
-      ? path.join(path.resolve(explicitHome), "vault", "gateway.token")
-      : undefined;
     const snippets = buildClientConnectSnippets({
       gatewayUrl: safeUrl,
       target: rawTarget as ClientConnectTarget,
-      requireAuth,
-      tokenFilePath,
+      requireAuth: explicitRequireAuth,
+      headraceHome: effectiveHome,
+      ...(explicitHome &&
+      !fs.existsSync(path.join(path.resolve(explicitHome), "vault", "gateway-auth.token")) &&
+      !fs.existsSync(path.join(path.resolve(explicitHome), "vault", "gateway.token"))
+        ? { tokenFilePath: path.join(path.resolve(explicitHome), "vault", "gateway.token") }
+        : {}),
     });
+    const requireAuth = snippets[0]?.requireAuth ?? explicitRequireAuth === true;
     if (asJson) {
       io.stdout(JSON.stringify({ gatewayUrl: safeUrl, requireAuth, snippets }, null, 2));
       return 0;

@@ -1484,7 +1484,8 @@ describe("v0.9.0 CLI: daemon LaunchAgent lifecycle (isolated --plist-dir, never 
       expect(plistXml).toContain(path.join(path.resolve(home), "logs", "gateway.log"));
       expect(plistXml).toContain("<key>RunAtLoad</key>\n    <true/>");
       expect(plistXml).toContain("<key>SuccessfulExit</key>\n      <false/>");
-      expect(plistXml).toContain("<key>ProcessType</key>\n    <string>Background</string>");
+      expect(plistXml).toContain("<key>ProcessType</key>\n    <string>Interactive</string>");
+      expect(plistXml).toContain("<key>LimitLoadToSessionType</key>\n    <string>Aqua</string>");
       expect(plistXml).toContain("<string>--auth-token-file</string>");
       expect(plistXml).toContain("<string>--admin-token-file</string>");
       // NEVER embed raw secrets inside plist or CLI output!
@@ -1546,19 +1547,47 @@ describe("v0.9.0 CLI: daemon LaunchAgent lifecycle (isolated --plist-dir, never 
         running: boolean;
         pid: number;
         port: number;
+        cockpitUrl: string;
         healthReachable: boolean;
         gatewayVersion: string;
         requireAuth: boolean;
+        authTokenPath?: string;
+        adminTokenPath?: string;
       };
       expect(statusJson.plistInstalled).toBe(true);
       expect(statusJson.loaded).toBe(true);
       expect(statusJson.running).toBe(true);
       expect(statusJson.pid).toBe(77889);
       expect(statusJson.port).toBe(port);
+      expect(statusJson.cockpitUrl).toBe(`http://127.0.0.1:${port}/`);
       expect(statusJson.healthReachable).toBe(true);
       expect(statusJson.gatewayVersion).toBe("0.9.0");
       expect(statusJson.requireAuth).toBe(true);
+      expect(statusJson.authTokenPath).toBe(installJson.authTokenPath);
+      expect(statusJson.adminTokenPath).toBe(installJson.adminTokenPath);
+      expect(statusRes.out).not.toContain(authSecret);
+      expect(statusRes.out).not.toContain(adminSecret);
       expect(seenAuthHeader).toBe(`Bearer ${authSecret}`);
+
+      // Human `daemon status` surfaces Cockpit URL and token file paths without ever printing raw token values
+      const statusHuman = await execCli(
+        ["daemon", "status", "--home", home, "--plist-dir", plistDir],
+        { deps },
+      );
+      expect(statusHuman.code).toBe(0);
+      expect(statusHuman.out).toContain(`Cockpit:  http://127.0.0.1:${port}/`);
+      expect(statusHuman.out).toContain(installJson.authTokenPath);
+      expect(statusHuman.out).toContain(installJson.adminTokenPath);
+      expect(statusHuman.out).not.toContain(authSecret);
+      expect(statusHuman.out).not.toContain(adminSecret);
+
+      // `headrace connect mcp --home <home>` auto-detects vault/gateway-auth.token without --require-auth
+      const connectMcp = await execCli(["connect", "mcp", "--home", home], { deps });
+      expect(connectMcp.code).toBe(0);
+      expect(connectMcp.out).toContain('"Authorization": "Bearer ${HEADRACE_GATEWAY_TOKEN}"');
+      expect(connectMcp.out).toContain(installJson.authTokenPath);
+      expect(connectMcp.out).not.toContain(authSecret);
+      expect(connectMcp.out).not.toContain(adminSecret);
 
       // 3. Restart, stop, start lifecycle
       expect(
@@ -2245,5 +2274,78 @@ describe("v0.9.0 CLI: upgraded doctor", () => {
     expect(throttledGemini?.cooldownRemainingMs).toBe(90 * 60_000);
     expect(throttled3p?.cooldownReason).toBe("throttled_weekly");
     expect(throttled3p?.cooldownRemainingMs).toBe(90 * 60_000);
+  });
+
+  it("renders wide ACCOUNT (24) in discover and wide MODEL (34) in usage without truncating long IDs or slugs", async () => {
+    const home = makeTempDir("headrace-v091-wide-cols-");
+    const nowMs = Date.parse("2026-12-29T18:00:00.000Z");
+    const wideSnapshot: LocalTelemetrySnapshot = {
+      capturedAt: new Date(nowMs).toISOString(),
+      providers: [
+        {
+          provider: "anthropic",
+          adapterKind: "claude_cli",
+          accountId: "claude-code-account2",
+          label: "Claude Code (Account 2)",
+          installed: true,
+          authenticated: true,
+          planTier: "max_20x",
+          planGroup: "anthropic:sub-222222222222",
+          models: ["claude-opus-4-6"],
+          windows: [],
+          activeSessions: [],
+          usage: [],
+          useHostHome: false,
+          advisories: [],
+        },
+        {
+          provider: "anthropic",
+          adapterKind: "claude_cli",
+          accountId: "claude-code-account1",
+          label: "Claude Code (Account 1)",
+          installed: true,
+          authenticated: true,
+          planTier: "max_20x",
+          planGroup: "anthropic:sub-111111111111",
+          models: ["claude-opus-4-6"],
+          windows: [],
+          activeSessions: [],
+          usage: [],
+          useHostHome: false,
+          advisories: [],
+        },
+      ],
+      activeSessions: [],
+      stalledSessions: [],
+      usageByModel: [
+        {
+          provider: "antigravity",
+          accountLabel: "Antigravity (Host)",
+          model: "gemini-4-hydrogen-tiered-high",
+          inputTokens: 50_000,
+          outputTokens: 6_000,
+          estimatedCostUsd: 0.42,
+          turns: 7,
+          windowHours: 24,
+        },
+      ],
+      totalEstimatedCostUsd: 0.42,
+      ollamaModels: [],
+      ollamaLoadedModels: [],
+      advisories: [],
+    };
+    const deps: CliRuntimeDeps = {
+      nowMs: () => nowMs,
+      collectLocalTelemetry: async () => wideSnapshot,
+    };
+
+    const discoverRes = await execCli(["discover", "--home", home], { deps });
+    expect(discoverRes.code).toBe(0);
+    expect(discoverRes.out).toContain("claude-code-account2    ");
+    expect(discoverRes.out).toContain("claude-code-account1    ");
+
+    const usageRes = await execCli(["usage", "--home", home], { deps });
+    expect(usageRes.code).toBe(0);
+    expect(usageRes.out).toContain("gemini-4-hydrogen-tiered-high     ");
   });
 });

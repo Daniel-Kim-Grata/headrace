@@ -94,6 +94,8 @@ export interface AccountRecord {
   label: string;
   provider: ProviderKind;
   planName: string;
+  /** Optional opaque non-PII grouping key identifying which accounts share a single vendor subscription plan. */
+  planGroup?: string;
   billingKind: AccountBillingKind;
   /** Optional explicit runtime adapter kind. */
   adapterKind?: AdapterKind;
@@ -908,6 +910,8 @@ export interface LocalProviderTelemetry {
   authenticated: boolean;
   planTier?: string;
   subscriptionType?: string;
+  /** Optional opaque non-PII grouping key identifying which accounts share a single vendor subscription plan. */
+  planGroup?: string;
   loginExpiresAt?: string;
   models: string[];
   quotaPools?: Record<string, AccountQuotaPoolConfig>;

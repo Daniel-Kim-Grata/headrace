@@ -386,7 +386,7 @@ export function renderDashboardHtml(): string {
     <div class="banner" id="auth-banner">
       <div id="auth-banner-msg"></div>
       <div class="auth-unlock-row" id="auth-unlock-row">
-        <input type="password" id="auth-token-input" autocomplete="off" placeholder="Paste Bearer token from $HEADRACE_HOME/vault/gateway.token (held in memory only)" aria-label="Gateway Bearer Token" />
+        <input type="password" id="auth-token-input" autocomplete="off" placeholder="Paste Bearer token from $HEADRACE_HOME/vault/gateway-auth.token or gateway.token (held in memory only)" aria-label="Gateway Bearer Token" />
         <button class="small" id="auth-unlock-btn">Unlock Dashboard</button>
       </div>
     </div>
@@ -1057,7 +1057,7 @@ export function renderDashboardHtml(): string {
       function renderConnectSnippet() {
         const target = document.getElementById("connect-target").value;
         const origin = window.location.origin;
-        const tokenExpr = authRequiredMode ? '$(cat "$HOME/.headrace/vault/gateway.token")' : "headrace-local";
+        const tokenExpr = authRequiredMode ? '$(cat "$HOME/.headrace/vault/gateway-auth.token")' : "headrace-local";
         const keyHint = authRequiredMode ? "process.env.HEADRACE_GATEWAY_TOKEN" : '"headrace-local"';
         const snippets = {
           env: [
@@ -1101,7 +1101,7 @@ export function renderDashboardHtml(): string {
           ].join("\\n"),
           cursor: [
             "Override OpenAI Base URL: " + origin + "/v1",
-            "API Key: " + (authRequiredMode ? "(token from $HEADRACE_HOME/vault/gateway.token)" : "headrace-local"),
+            "API Key: " + (authRequiredMode ? "(token from $HEADRACE_HOME/vault/gateway-auth.token)" : "headrace-local"),
             "Custom Models: auto, headrace/balanced, headrace/drain_first, headrace/quality_first, headrace/conserve_cost",
           ].join("\\n"),
           mcp: JSON.stringify(
@@ -1142,7 +1142,7 @@ export function renderDashboardHtml(): string {
         if (any401) {
           handleAuthExpired(
             hadTokenAtStart
-              ? "Invalid gateway Bearer token (HTTP 401). Enter a valid token from vault/gateway.token."
+              ? "Invalid gateway Bearer token (HTTP 401). Enter a valid token from vault/gateway-auth.token (or vault/gateway.token)."
               : "Gateway authentication is enabled. Paste your Bearer token below to unlock the local dashboard (held in page memory only)."
           );
           return false;
@@ -3091,7 +3091,7 @@ export function renderDashboardHtml(): string {
         const input = document.getElementById("auth-token-input");
         const supplied = input.value.trim();
         if (!supplied) {
-          showAuthBanner("Paste a non-empty Bearer token from $HEADRACE_HOME/vault/gateway.token.", true);
+          showAuthBanner("Paste a non-empty Bearer token from $HEADRACE_HOME/vault/gateway-auth.token (or vault/gateway.token).", true);
           return;
         }
         gatewayAuthToken = supplied;

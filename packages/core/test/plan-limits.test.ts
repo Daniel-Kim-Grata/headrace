@@ -3,11 +3,17 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  type AccountRecord,
   AuthBroker,
   HeadraceStore,
+  HiveMemoryStore,
+  assertSafePlanGroup,
   classifyProviderError,
+  consolidateHiveMemory,
   createDemoPool,
+  findPlanLimitedProviders,
   isAccountUnavailable,
+  normalizePlanGroup,
   parseLimitRetryAfterMs,
   routeTask,
   summarizePoolSpillover,
@@ -240,5 +246,292 @@ describe("messages from the Claude and Codex command lines", () => {
     const at = (hours: number) => routeTask(pool, REQUEST, { nowMs: NOW + hours * HOUR_MS });
     expect(at(56).selected?.billingKind).toBe("api_payg");
     expect(at(58).selected?.billingKind).toBe("subscription");
+  });
+});
+
+describe("multi-subscription planGroup isolation (v0.9.1)", () => {
+  beforeEach(() => {
+    vi.stubEnv("HEADRACE_RESPECT_PLAN_LIMITS", undefined);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  function makeClaudeMaxAccount(
+    id: string,
+    opts: {
+      label?: string;
+      planGroup?: string;
+      weeklyRemaining?: number;
+      burstRemaining?: number;
+      weeklyResetHours?: number;
+      health?: AccountRecord["health"];
+      cooldownUntil?: string;
+    } = {},
+  ): AccountRecord {
+    const iso = (deltaMs: number) => new Date(NOW + deltaMs).toISOString();
+    return {
+      id,
+      label: opts.label ?? id,
+      provider: "anthropic",
+      planName: "max_20x",
+      ...(opts.planGroup !== undefined ? { planGroup: opts.planGroup } : {}),
+      billingKind: "subscription",
+      adapterKind: "claude_cli",
+      models: ["claude-opus-4-6", "claude-sonnet-4-6"],
+      maxConcurrency: 2,
+      activeTasks: 0,
+      zeroDataRetention: false,
+      allowedTrustTiers: ["public", "private"],
+      health: opts.health ?? "healthy",
+      cooldownUntil: opts.cooldownUntil,
+      reliabilityScore: 0.99,
+      quota: {
+        capturedAt: iso(0),
+        source: "local_telemetry",
+        windows: [
+          {
+            kind: "burst_5h",
+            remainingFraction: opts.burstRemaining ?? 0.9,
+            windowDurationMs: 5 * HOUR_MS,
+            resetsAt: iso(3 * HOUR_MS),
+          },
+          {
+            kind: "weekly",
+            remainingFraction: opts.weeklyRemaining ?? 0.9,
+            windowDurationMs: 7 * 24 * HOUR_MS,
+            resetsAt: iso((opts.weeklyResetHours ?? 36) * HOUR_MS),
+          },
+        ],
+      },
+    };
+  }
+
+  it("allows automatic spillover to a second subscription with a distinct planGroup when primary hits wk 0%", () => {
+    const primary = makeClaudeMaxAccount("claude-code-primary", {
+      label: "Claude Max Personal",
+      planGroup: "anthropic:sub-111111111111",
+      weeklyRemaining: 0,
+      burstRemaining: 0.5,
+    });
+    const secondary = makeClaudeMaxAccount("claude-code-account2", {
+      label: "Claude Max Grata",
+      planGroup: "anthropic:sub-222222222222",
+      weeklyRemaining: 0.92,
+      weeklyResetHours: 24,
+      burstRemaining: 0.95,
+    });
+    const pool = [primary, secondary];
+
+    const limited = findPlanLimitedProviders(pool, NOW);
+    expect(limited.has("anthropic:sub-111111111111")).toBe(true);
+    expect(limited.has("anthropic:sub-222222222222")).toBe(false);
+    expect(limited.has("anthropic")).toBe(false);
+
+    expect(isAccountUnavailable(primary, pool, NOW)).toBe(true);
+    expect(isAccountUnavailable(secondary, pool, NOW)).toBe(false);
+
+    const decision = routeTask(pool, REQUEST, { nowMs: NOW });
+    expect(decision.selected?.accountId).toBe("claude-code-account2");
+    expect(decision.disqualified).toContainEqual(
+      expect.objectContaining({
+        accountId: "claude-code-primary",
+        reasonCode: "burst_exhausted",
+      }),
+    );
+    expect(decision.disqualified.some((d) => d.accountId === "claude-code-account2")).toBe(false);
+
+    const spillover = summarizePoolSpillover(pool, NOW);
+    expect(spillover.urgentDrainAccounts.map((a) => a.accountId)).toContain("claude-code-account2");
+  });
+
+  it("still blocks sibling directories that share the SAME planGroup", () => {
+    const dirA = makeClaudeMaxAccount("claude-code-primary", {
+      label: "Claude Dir A",
+      planGroup: "anthropic:sub-aaaaaaaaaaaa",
+      weeklyRemaining: 0,
+    });
+    const dirB = makeClaudeMaxAccount("claude-code-mirror", {
+      label: "Claude Dir B (Same Org)",
+      planGroup: "anthropic:sub-aaaaaaaaaaaa",
+      weeklyRemaining: 0.85,
+      weeklyResetHours: 24,
+    });
+    const pool = [dirA, dirB];
+
+    expect(isAccountUnavailable(dirB, pool, NOW)).toBe(true);
+    const decision = routeTask(pool, REQUEST, { nowMs: NOW });
+    expect(decision.selected).toBeNull();
+    expect(decision.disqualified).toContainEqual(
+      expect.objectContaining({
+        accountId: "claude-code-mirror",
+        reasonCode: "plan_limit_reached",
+      }),
+    );
+    expect(decision.explanation).toContain("The anthropic subscriptions are at a plan limit until");
+    expect(decision.explanation).not.toContain("anthropic:sub-aaaaaaaaaaaa");
+    expect(
+      summarizePoolSpillover(pool, NOW).urgentDrainAccounts.map((a) => a.accountId),
+    ).not.toContain("claude-code-mirror");
+  });
+
+  it("combines planGroup with poolId cleanly on dual-pool accounts and preserves provider fallback when planGroup is omitted", () => {
+    const iso = (deltaMs: number) => new Date(NOW + deltaMs).toISOString();
+    const makeAgy = (id: string, planGroup: string, threeP5h: number): AccountRecord => ({
+      id,
+      label: id,
+      provider: "antigravity",
+      planName: "ultra",
+      planGroup,
+      billingKind: "subscription",
+      adapterKind: "agy_cli",
+      quotaPools: {
+        gemini: { label: "Gemini", modelPatterns: ["gemini-*"] },
+        "3p": { label: "3P", modelPatterns: ["claude-*"] },
+      },
+      models: ["gemini-4-neon-xhigh", "claude-opus-5-5-high"],
+      maxConcurrency: 2,
+      activeTasks: 0,
+      zeroDataRetention: false,
+      allowedTrustTiers: ["public", "private"],
+      health: "healthy",
+      reliabilityScore: 0.99,
+      quota: {
+        capturedAt: iso(0),
+        source: "local_telemetry",
+        windows: [
+          {
+            kind: "burst_5h",
+            poolId: "gemini",
+            remainingFraction: 0.9,
+            windowDurationMs: 5 * HOUR_MS,
+            resetsAt: iso(4 * HOUR_MS),
+          },
+          {
+            kind: "burst_5h",
+            poolId: "3p",
+            remainingFraction: threeP5h,
+            windowDurationMs: 5 * HOUR_MS,
+            resetsAt: iso(2 * HOUR_MS),
+          },
+        ],
+      },
+    });
+
+    const agyOrg1A = makeAgy("agy-org1-a", "antigravity:sub-111111111111", 0);
+    const agyOrg1B = makeAgy("agy-org1-b", "antigravity:sub-111111111111", 0.9);
+    const agyOrg2 = makeAgy("agy-org2", "antigravity:sub-222222222222", 0.9);
+    const pool = [agyOrg1A, agyOrg1B, agyOrg2];
+
+    const limited = findPlanLimitedProviders(pool, NOW);
+    expect(limited.has("antigravity:sub-111111111111:3p")).toBe(true);
+    expect(limited.has("antigravity:sub-222222222222:3p")).toBe(false);
+
+    // Same org: 3p blocked, gemini still eligible
+    expect(isAccountUnavailable(agyOrg1B, pool, NOW, { poolId: "3p" })).toBe(true);
+    expect(isAccountUnavailable(agyOrg1B, pool, NOW, { poolId: "gemini" })).toBe(false);
+    // Distinct org: BOTH 3p and gemini stay eligible!
+    expect(isAccountUnavailable(agyOrg2, pool, NOW, { poolId: "3p" })).toBe(false);
+    expect(isAccountUnavailable(agyOrg2, pool, NOW, { poolId: "gemini" })).toBe(false);
+
+    // Accounts without planGroup preserve legacy provider-wide fallback
+    const legacy1 = makeClaudeMaxAccount("legacy-1", { weeklyRemaining: 0 });
+    const legacy2 = makeClaudeMaxAccount("legacy-2", { weeklyRemaining: 0.9 });
+    expect(isAccountUnavailable(legacy2, [legacy1, legacy2], NOW)).toBe(true);
+
+    // Strict planGroup slug validation
+    expect(assertSafePlanGroup("anthropic:sub-a1b2c3d4e5f6")).toBe("anthropic:sub-a1b2c3d4e5f6");
+    expect(normalizePlanGroup("  openai:org_1.2-3  ")).toBe("openai:org_1.2-3");
+    expect(normalizePlanGroup("has spaces")).toBeUndefined();
+    expect(normalizePlanGroup("__proto__")).toBeUndefined();
+    expect(normalizePlanGroup("a".repeat(65))).toBeUndefined();
+    expect(() => assertSafePlanGroup("bad/slash")).toThrow(/Plan group/i);
+  });
+
+  it("enforces same-org planGroup limits and allows distinct-org spillover in consolidateHiveMemory", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-consol-plan-"));
+    try {
+      const store = new HeadraceStore(tmpDir);
+      const hiveStore = new HiveMemoryStore(store);
+      await hiveStore.post(
+        {
+          workspaceId: "ws-plan",
+          kind: "fact",
+          title: "Keep token budgets isolated per org",
+          summary: "Use SHA-256 planGroup fingerprints for multi-subscription failover.",
+          trustTier: "public",
+          provenance: { origin: "agent" },
+        },
+        NOW - 2_000,
+      );
+      await hiveStore.post(
+        {
+          workspaceId: "ws-plan",
+          kind: "fact",
+          title: "Verify spillover honors org boundaries",
+          summary: "Exhausted org A must block org A siblings while permitting org B failover.",
+          trustTier: "public",
+          provenance: { origin: "agent" },
+        },
+        NOW - 1_000,
+      );
+
+      const exhaustedPrimary = makeClaudeMaxAccount("claude-org1-a", {
+        planGroup: "anthropic:sub-aaaaaaaaaaaa",
+        weeklyRemaining: 0,
+        weeklyResetHours: 12,
+      });
+      const sameOrgSibling = makeClaudeMaxAccount("claude-org1-b", {
+        planGroup: "anthropic:sub-aaaaaaaaaaaa",
+        weeklyRemaining: 0.9,
+        weeklyResetHours: 12,
+      });
+      const distinctOrg = makeClaudeMaxAccount("claude-org2", {
+        planGroup: "anthropic:sub-bbbbbbbbbbbb",
+        weeklyRemaining: 0.9,
+        weeklyResetHours: 12,
+      });
+
+      const seenAccounts: string[] = [];
+      const completer = async (accountId: string) => {
+        seenAccounts.push(accountId);
+        return {
+          ok: true,
+          promptTokens: 120,
+          completionTokens: 40,
+          content: JSON.stringify({ memories: [] }),
+        };
+      };
+
+      // Same-org sibling MUST be skipped when primary hits wk 0%
+      const blockedReport = await consolidateHiveMemory({
+        workspaceId: "ws-plan",
+        hiveStore,
+        store,
+        mode: "spillover",
+        accounts: [exhaustedPrimary, sameOrgSibling],
+        completer,
+        nowMs: NOW,
+      });
+      expect(seenAccounts).toEqual([]);
+      expect(blockedReport.llmConsolidationRan).toBe(false);
+
+      // Distinct-org subscription MUST be eligible for spillover consolidation
+      const allowedReport = await consolidateHiveMemory({
+        workspaceId: "ws-plan",
+        hiveStore,
+        store,
+        mode: "spillover",
+        accounts: [exhaustedPrimary, sameOrgSibling, distinctOrg],
+        completer,
+        nowMs: NOW,
+      });
+      expect(seenAccounts).toEqual(["claude-org2"]);
+      expect(allowedReport.llmConsolidationRan).toBe(true);
+      expect(allowedReport.spilloverAccountId).toBe("claude-org2");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

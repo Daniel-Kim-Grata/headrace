@@ -2299,4 +2299,103 @@ describe("v0.9.0 Gateway Telemetry, Dual-Pool CRUD, Usage, Infra, Multi-Model Sw
     expect(safeSnap.stalledSessions[0]?.detail).toContain("~/private/app.ts");
     expect(safeSnap.advisories[0]).toContain("~/project/vault");
   });
+
+  it("blocks HTTP pool CRUD planGroup spoofing while propagating server-derived planGroup on /api/telemetry/sync", async () => {
+    const tmpHome = makeTempHome("headrace-v091-plangroup-gw-");
+    const store = new HeadraceStore(tmpHome);
+    store.initDirs();
+    const gw = await startGateway({
+      host: "127.0.0.1",
+      port: 0,
+      headraceHome: tmpHome,
+      adapters: new AdapterRegistry([new MockProviderAdapter({ allowAll: true })]),
+      collectLocalTelemetryFn: async () => ({
+        capturedAt: new Date(NOW).toISOString(),
+        providers: [
+          {
+            provider: "anthropic",
+            adapterKind: "claude_cli",
+            accountId: "claude-code-primary",
+            label: "Claude Code (Default)",
+            installed: true,
+            authenticated: true,
+            planTier: "max_20x",
+            planGroup: "anthropic:sub-111111111111",
+            models: ["claude-opus-4-6"],
+            windows: [],
+            activeSessions: [],
+            usage: [],
+            useHostHome: true,
+            advisories: [],
+          },
+          {
+            provider: "anthropic",
+            adapterKind: "claude_cli",
+            accountId: "claude-code-account2",
+            label: "Claude Code (Account 2)",
+            installed: true,
+            authenticated: true,
+            planTier: "max_20x",
+            planGroup: "anthropic:sub-222222222222",
+            models: ["claude-opus-4-6"],
+            windows: [],
+            activeSessions: [],
+            usage: [],
+            useHostHome: false,
+            advisories: [],
+          },
+        ],
+        activeSessions: [],
+        stalledSessions: [],
+        usageByModel: [],
+        totalEstimatedCostUsd: 0,
+        ollamaModels: [],
+        ollamaLoadedModels: [],
+        advisories: [],
+      }),
+    });
+
+    try {
+      // HTTP POST /api/pool/accounts MUST reject planGroup spoofing with 403
+      const postSpoof = await fetch(`${gw.url}/api/pool/accounts`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          id: "spoofed-claude",
+          provider: "anthropic",
+          adapterKind: "claude_cli",
+          planGroup: "anthropic:sub-spoofed",
+          models: ["claude-opus-4-6"],
+        }),
+      });
+      expect(postSpoof.status).toBe(403);
+
+      // Sync derives and propagates distinct opaque planGroups onto live accounts & /api/pool/status
+      const syncRes = await fetch(`${gw.url}/api/telemetry/sync`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      expect(syncRes.status).toBe(200);
+      const syncBody = (await syncRes.json()) as {
+        accounts: Array<{ id: string; planGroup?: string }>;
+      };
+      expect(syncBody.accounts.find((a) => a.id === "claude-code-primary")?.planGroup).toBe(
+        "anthropic:sub-111111111111",
+      );
+      expect(syncBody.accounts.find((a) => a.id === "claude-code-account2")?.planGroup).toBe(
+        "anthropic:sub-222222222222",
+      );
+
+      // HTTP PATCH /api/pool/accounts/:id MUST also reject planGroup spoofing with 403
+      const patchSpoof = await fetch(`${gw.url}/api/pool/accounts/claude-code-primary`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ planGroup: "anthropic:sub-bypass" }),
+      });
+      expect(patchSpoof.status).toBe(403);
+    } finally {
+      await gw.close();
+    }
+  });
 });

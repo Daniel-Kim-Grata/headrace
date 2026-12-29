@@ -1,4 +1,5 @@
 import { computeEvalScore, lookupModelSpec } from "./benchmarks.js";
+import { normalizePlanGroup } from "./poolOps.js";
 import type { QuotaReservationBook } from "./quotaReservation.js";
 import {
   filterWindowsForPool,
@@ -434,8 +435,21 @@ export function respectPlanLimitsByDefault(): boolean {
   return !["false", "0", "off", "no"].includes(setting);
 }
 
-/** Scope key for plan-limited providers: provider-wide (`ProviderKind`) or pool-scoped (`"${ProviderKind}:${poolId}"`). */
-export type PlanLimitScopeKey = ProviderKind | `${ProviderKind}:${string}`;
+/**
+ * Scope key for plan-limited subscriptions:
+ * - plan-group / provider wide: `account.planGroup ?? account.provider` (e.g. `"anthropic:sub-a1b2c3d4e5f6"` or `"openai"`)
+ * - dual-pool scoped: `"${baseScope}:${poolId}"` (e.g. `"antigravity:3p"` or `"antigravity:sub-a1b2c3d4e5f6:3p"`)
+ */
+export type PlanLimitScopeKey = string;
+
+/**
+ * Resolves the subscription plan-limit grouping key for an account.
+ * Accounts sharing an explicit opaque `planGroup` share plan limits; accounts without
+ * `planGroup` fall back to `account.provider` for full backwards compatibility.
+ */
+export function resolvePlanGroupScope(account: AccountRecord): string {
+  return normalizePlanGroup(account.planGroup) ?? account.provider;
+}
 
 function collectAccountPoolIds(account: AccountRecord): string[] {
   const ids = new Set<string>();
@@ -457,12 +471,18 @@ function collectAccountPoolIds(account: AccountRecord): string[] {
 }
 
 /**
- * Providers (or `(provider, poolId)` scopes for dual-pool providers such as Antigravity)
- * where a subscription is at its limit right now, by reported cooldown or by a quota
- * window that has run out, mapped to that account. Empty when plan limits are not respected.
+ * Subscription plan scopes (`planGroup ?? provider`, or `(${planGroup ?? provider}, poolId)` for
+ * dual-pool providers such as Antigravity) where a subscription is at its limit right now, by
+ * reported cooldown or by a quota window that has run out, mapped to that account. Empty when
+ * plan limits are not respected.
+ *
+ * Distinct subscription orgs carrying different `planGroup` hashes stay isolated so spillover
+ * routing can move cleanly to an independent subscription, while multiple directories sharing
+ * the same `planGroup` (or legacy accounts without `planGroup` on the same provider) continue
+ * to respect shared plan limits.
  *
  * Crucially, exhausting a pool-scoped window (e.g. `antigravity:3p`) records only that
- * `(provider, poolId)` scope so sibling pools (e.g. `antigravity:gemini`) remain eligible.
+ * `(scope, poolId)` key so sibling pools (e.g. `antigravity:gemini`) remain eligible.
  */
 export function findPlanLimitedProviders(
   pool: readonly AccountRecord[],
@@ -473,11 +493,13 @@ export function findPlanLimitedProviders(
   if (!respectPlanLimits) return limited;
   for (const account of pool) {
     if (account.billingKind !== "subscription") continue;
-    // "custom" is not one provider: two such accounts can belong to unrelated services.
-    if (account.provider === "custom") continue;
+    const explicitPlanGroup = normalizePlanGroup(account.planGroup);
+    // "custom" is not one provider: two such accounts without an explicit planGroup can belong to unrelated services.
+    if (account.provider === "custom" && !explicitPlanGroup) continue;
     const health = effectiveHealthState(account, nowMs);
     if (health === "disabled") continue;
 
+    const baseScope = explicitPlanGroup ?? account.provider;
     const accountWideThrottled = health === "throttled_burst" || health === "throttled_weekly";
     const unscopedSpent = account.quota.windows.some(
       (w) =>
@@ -486,8 +508,8 @@ export function findPlanLimitedProviders(
         w.remainingFraction <= BURST_HARD_FLOOR,
     );
     if (accountWideThrottled || unscopedSpent) {
-      if (!limited.has(account.provider)) {
-        limited.set(account.provider, account);
+      if (!limited.has(baseScope)) {
+        limited.set(baseScope, account);
       }
       continue;
     }
@@ -496,7 +518,7 @@ export function findPlanLimitedProviders(
       const pid = normalizePoolId(w.poolId);
       if (!pid) continue;
       if (Date.parse(w.resetsAt) > nowMs && w.remainingFraction <= BURST_HARD_FLOOR) {
-        const scopeKey: PlanLimitScopeKey = `${account.provider}:${pid}`;
+        const scopeKey: PlanLimitScopeKey = `${baseScope}:${pid}`;
         if (!limited.has(scopeKey)) {
           limited.set(scopeKey, account);
         }
@@ -506,16 +528,16 @@ export function findPlanLimitedProviders(
   return limited;
 }
 
-/** When the last plan limit at a provider (or `(provider, poolId)`) ends, if known. */
+/** When the last plan limit in a plan scope (or `(scope, poolId)`) ends, if known. */
 function planLimitEndsAt(
   pool: readonly AccountRecord[],
-  provider: ProviderKind,
+  baseScope: string,
   nowMs: number,
   poolId?: string,
 ): string | undefined {
   const safePool = normalizePoolId(poolId);
   const ends = pool
-    .filter((a) => a.provider === provider && a.billingKind === "subscription")
+    .filter((a) => resolvePlanGroupScope(a) === baseScope && a.billingKind === "subscription")
     .filter((a) => a.health !== "disabled")
     .flatMap((a) => [
       ...a.quota.windows
@@ -545,8 +567,8 @@ export interface AccountAvailabilityOptions {
 
 /**
  * True when an account (or a specific `(account, poolId / modelId)` scope on a dual-pool account)
- * must not be used: its own health changed, or another subscription at its provider (and pool)
- * reached the plan limit in the meantime.
+ * must not be used: its own health changed, or another subscription sharing its plan group
+ * (and pool) reached the plan limit in the meantime.
  */
 export function isAccountUnavailable(
   account: AccountRecord,
@@ -557,20 +579,21 @@ export function isAccountUnavailable(
   if (UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, nowMs))) return true;
   if (account.billingKind !== "subscription") return false;
   const planLimited = findPlanLimitedProviders(pool, nowMs, options?.respectPlanLimits);
-  if (planLimited.has(account.provider)) return true;
+  const baseScope = resolvePlanGroupScope(account);
+  if (planLimited.has(baseScope)) return true;
 
   const targetPool =
     normalizePoolId(options?.poolId) ??
     (options?.modelId ? resolveModelQuotaPool(account, options.modelId) : undefined);
   if (targetPool) {
-    return planLimited.has(`${account.provider}:${targetPool}`);
+    return planLimited.has(`${baseScope}:${targetPool}`);
   }
 
   const poolIds = collectAccountPoolIds(account);
   if (poolIds.length === 0) return false;
   const hasUnscopedModel = account.models.some((m) => !resolveModelQuotaPool(account, m));
   if (hasUnscopedModel) return false;
-  return poolIds.every((pid) => planLimited.has(`${account.provider}:${pid}`));
+  return poolIds.every((pid) => planLimited.has(`${baseScope}:${pid}`));
 }
 
 function computeMarginalCostPenalty(account: AccountRecord, model: ModelSpec): number {
@@ -660,15 +683,16 @@ export function routeTask(
       continue;
     }
 
+    const accountPlanScope = resolvePlanGroupScope(account);
     const limitedBy =
-      account.billingKind === "subscription" ? planLimited.get(account.provider) : undefined;
+      account.billingKind === "subscription" ? planLimited.get(accountPlanScope) : undefined;
     // The account that ran out is reported as `burst_exhausted` below, not as its own sibling.
     if (limitedBy && limitedBy !== account) {
       disqualified.push({
         accountId: account.id,
         accountLabel: account.label,
         reasonCode: "plan_limit_reached",
-        detail: `${limitedBy.label} reached its ${account.provider} plan limit, so no other ${account.provider} subscription is used until it resets.`,
+        detail: `${limitedBy.label} reached its ${account.provider} plan limit, so no other ${account.provider} subscription in the same plan is used until it resets.`,
       });
       continue;
     }
@@ -785,14 +809,14 @@ export function routeTask(
       const modelPoolId = resolveModelQuotaPool(account, modelId);
 
       if (modelPoolId && account.billingKind === "subscription") {
-        const poolLimitedBy = planLimited.get(`${account.provider}:${modelPoolId}`);
+        const poolLimitedBy = planLimited.get(`${accountPlanScope}:${modelPoolId}`);
         if (poolLimitedBy && poolLimitedBy !== account) {
           disqualified.push({
             accountId: account.id,
             accountLabel: account.label,
             modelId,
             reasonCode: "plan_limit_reached",
-            detail: `${poolLimitedBy.label} reached its ${account.provider} (${modelPoolId} pool) plan limit, so no other ${account.provider} subscription uses the '${modelPoolId}' pool until it resets.`,
+            detail: `${poolLimitedBy.label} reached its ${account.provider} (${modelPoolId} pool) plan limit, so no other ${account.provider} subscription in the same plan uses the '${modelPoolId}' pool until it resets.`,
           });
           continue;
         }
@@ -1008,14 +1032,21 @@ export function routeTask(
   let explanation: string;
   if (!selected) {
     // Names the provider (and pool when pool-scoped), not the account: this text also reaches notes that sandboxes can read.
-    const limits = [...planLimited.keys()].map((scopeKey) => {
-      const colonIdx = scopeKey.indexOf(":");
-      const provider = (colonIdx >= 0 ? scopeKey.slice(0, colonIdx) : scopeKey) as ProviderKind;
-      const poolId = colonIdx >= 0 ? scopeKey.slice(colonIdx + 1) : undefined;
-      const until = planLimitEndsAt(pool, provider, nowMs, poolId);
-      const label = poolId ? `${provider} (${poolId} pool)` : provider;
-      return ` The ${label} subscriptions are at a plan limit${until ? ` until ${until}` : ""}.`;
-    });
+    const limits = [
+      ...new Set(
+        [...planLimited.entries()].map(([scopeKey, limitedAccount]) => {
+          const baseScope = resolvePlanGroupScope(limitedAccount);
+          const poolId = scopeKey.startsWith(`${baseScope}:`)
+            ? scopeKey.slice(baseScope.length + 1)
+            : undefined;
+          const until = planLimitEndsAt(pool, baseScope, nowMs, poolId);
+          const label = poolId
+            ? `${limitedAccount.provider} (${poolId} pool)`
+            : limitedAccount.provider;
+          return ` The ${label} subscriptions are at a plan limit${until ? ` until ${until}` : ""}.`;
+        }),
+      ),
+    ];
     explanation = `No eligible account found for ${request.taskClass} (${disqualified.length} disqualified).${limits.join("")}`;
   } else {
     const runnerUp = ordered[1];
@@ -1065,10 +1096,11 @@ export function summarizePoolSpillover(
       (m) =>
         m.kind === "weekly" || m.kind === "monthly" || m.kind === "credits" || m.kind === "daily",
     );
+    const accountPlanScope = resolvePlanGroupScope(account);
     const eligibleLongWindows = longWindows.filter((m) => {
       if (account.billingKind !== "subscription") return true;
-      if (planLimited.has(account.provider)) return false;
-      if (m.poolId && planLimited.has(`${account.provider}:${m.poolId}`)) return false;
+      if (planLimited.has(accountPlanScope)) return false;
+      if (m.poolId && planLimited.has(`${accountPlanScope}:${m.poolId}`)) return false;
       return true;
     });
     const primaryLong =

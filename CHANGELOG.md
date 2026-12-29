@@ -2,6 +2,16 @@
 
 All notable changes to Headrace are documented in this file.
 
+## [0.9.1] - 2026-12-29
+
+### Added
+- **Multi-Subscription `planGroup` Isolation (`@headrace/core`, `@headrace/gateway`)**: Added optional opaque non-PII `planGroup` on `AccountRecord` and `LocalProviderTelemetry` (validated via `assertSafePlanGroup`/`normalizePlanGroup` with `/^[a-z0-9._:-]{1,64}$/i`, blocked from spoofing in HTTP Pool CRUD, and projected cleanly on gateway telemetry sync & pool status). `collectClaudeCodeTelemetry()` derives a salted SHA-256 fingerprint (`anthropic:sub-<12hex>`) from `claude auth status --json` organization/account identifiers without ever storing or emitting raw org/account UUIDs or emails, and `findPlanLimitedProviders()` / `isAccountUnavailable()` / `routeTask()` / `summarizePoolSpillover()` scope subscription plan limits by `account.planGroup ?? account.provider` (plus `poolId` for dual-pool accounts) so independent vendor subscriptions spill over cleanly while directories sharing the same org continue respecting shared plan limits.
+
+### Fixed
+- **macOS LaunchAgent Priority, Aqua Session & Probe Timeouts (`@headrace/cli`, `@headrace/core`)**: Switched generated LaunchAgent plist from `ProcessType=Background` to `ProcessType=Interactive` with `LimitLoadToSessionType=Aqua` so background telemetry probes run at normal priority with Aqua Keychain access instead of throttling onto E-cores. Raised `AGY_TIMEOUT_MS` to `15_000` and `CLAUDE_AUTH_TIMEOUT_MS` to `12_000`, skipped spawning `agy login --status` whenever `agy usage --json` succeeds (avoiding a redundant 314 MB binary spawn per healthy poll), and tagged killed/`SIGTERM` probe advisories with `(timed out)`.
+- **macOS APFS Disk % & Swap Pressure Warnings (`@headrace/core`)**: `collectHostInfraHealth()` now prefers `df -Pk /System/Volumes/Data` on `darwin` (falling back to `/`), computes `diskUsedPercent` directly from `(total - available) / total` to reflect real APFS container usage rather than the read-only root snapshot, and raises `host-headroom` status to `warn` whenever swap usage is `>= 85%`, disk free space is `<= 10%`, or free memory is `<= 15%`.
+- **CLI Table Widths & Authenticated MCP/Cockpit UX (`@headrace/cli`, `@headrace/core`, `@headrace/gateway`)**: Widened `headrace discover` `ACCOUNT` column (`20 -> 24`) and `headrace usage` `MODEL` column (`-> 34`) to prevent truncating multi-account Claude IDs and long Gemini model slugs; auto-detected `$HEADRACE_HOME/vault/gateway-auth.token` in `buildClientConnectSnippets()` / `headrace connect` to include authenticated MCP `Authorization: Bearer ${HEADRACE_GATEWAY_TOKEN}` header guidance; and surfaced Cockpit URL plus exact auth/admin token file paths (never raw token values) in `headrace daemon status`.
+
 ## [0.9.0] - 2026-12-29
 
 ### Added

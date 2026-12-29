@@ -52,6 +52,7 @@ import {
   computeAccountSpilloverUrgency,
   consolidateHiveMemory,
   lookupModelSpec,
+  normalizePlanGroup,
   parseVirtualModelAlias,
   projectSafeInfraHealth,
   redactLocalPathsInTelemetryText,
@@ -751,9 +752,11 @@ export function projectSafeLocalTelemetry(
   return {
     capturedAt: snapshot.capturedAt,
     providers: snapshot.providers.map((p) => {
-      const { configDir: _omittedConfigDir, ...rest } = p;
+      const { configDir: _omittedConfigDir, planGroup: rawPlanGroup, ...rest } = p;
+      const safePlanGroup = normalizePlanGroup(rawPlanGroup);
       return {
         ...rest,
+        ...(safePlanGroup ? { planGroup: safePlanGroup } : {}),
         label: scrubSensitiveTelemetryText(p.label) || p.accountId,
         activeSessions: p.activeSessions.map((s) => ({
           ...s,

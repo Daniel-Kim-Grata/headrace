@@ -499,9 +499,9 @@ export async function runDiscoverCommand(params: {
     io.stdout(
       `${prefix}HEADRACE LOCAL DISCOVERY (${snapshot.providers.length} providers scanned, ${authCount} authenticated)`,
     );
-    io.stdout("─".repeat(104));
+    io.stdout("─".repeat(108));
     io.stdout(
-      `${"ACCOUNT".padEnd(20)} ${"PROVIDER".padEnd(13)} ${"STATUS".padEnd(9)} ${"PLAN".padEnd(13)} ${"MODELS".padEnd(8)} QUOTA / STATE`,
+      `${"ACCOUNT".padEnd(24)} ${"PROVIDER".padEnd(13)} ${"STATUS".padEnd(9)} ${"PLAN".padEnd(13)} ${"MODELS".padEnd(8)} QUOTA / STATE`,
     );
 
     for (const p of snapshot.providers) {
@@ -510,7 +510,7 @@ export async function runDiscoverCommand(params: {
       const modelCount = String(p.models.length);
       const quotaSummary = summarizeProviderQuotaInline(p, snapshot, tickNow);
       io.stdout(
-        `${p.accountId.slice(0, 19).padEnd(20)} ${p.provider.slice(0, 12).padEnd(13)} ${statusStr.padEnd(9)} ${planStr.padEnd(13)} ${modelCount.padEnd(8)} ${quotaSummary}`,
+        `${p.accountId.slice(0, 23).padEnd(24)} ${p.provider.slice(0, 12).padEnd(13)} ${statusStr.padEnd(9)} ${planStr.padEnd(13)} ${modelCount.padEnd(8)} ${quotaSummary}`,
       );
     }
 
@@ -1036,12 +1036,12 @@ export async function runUsageCommand(params: {
       io.stdout(`  No local model turns recorded in the last ${windowHours}h.`);
     } else {
       io.stdout(
-        `  ${"PROVIDER".padEnd(13)} ${"MODEL".padEnd(28)} ${"TURNS".padStart(6)} ${"IN".padStart(8)} ${"OUT".padStart(8)} ${"CACHE/THK".padStart(10)} ${"EST. USD".padStart(10)}`,
+        `  ${"PROVIDER".padEnd(13)} ${"MODEL".padEnd(34)} ${"TURNS".padStart(6)} ${"IN".padStart(8)} ${"OUT".padStart(8)} ${"CACHE/THK".padStart(10)} ${"EST. USD".padStart(10)}`,
       );
       for (const u of usageByModel.slice(0, 15)) {
         const extraTok = (u.cacheReadTokens ?? 0) + (u.thinkingTokens ?? 0);
         io.stdout(
-          `  ${u.provider.slice(0, 12).padEnd(13)} ${u.model.slice(0, 27).padEnd(28)} ${String(u.turns).padStart(6)} ${formatCompactTokens(u.inputTokens).padStart(8)} ${formatCompactTokens(u.outputTokens).padStart(8)} ${formatCompactTokens(extraTok).padStart(10)} ${`$${u.estimatedCostUsd.toFixed(4)}`.padStart(10)}`,
+          `  ${u.provider.slice(0, 12).padEnd(13)} ${u.model.slice(0, 33).padEnd(34)} ${String(u.turns).padStart(6)} ${formatCompactTokens(u.inputTokens).padStart(8)} ${formatCompactTokens(u.outputTokens).padStart(8)} ${formatCompactTokens(extraTok).padStart(10)} ${`$${u.estimatedCostUsd.toFixed(4)}`.padStart(10)}`,
         );
       }
       if (usageByProvider.length > 0) {
@@ -2202,7 +2202,14 @@ export async function runDaemonCommand(params: {
         io.stdout(
           `  Health:   ${st.healthReachable ? `✓ reachable (${st.healthUrl}, ${st.healthLatencyMs ?? 0}ms${st.gatewayVersion ? `, v${st.gatewayVersion}` : ""})` : `· unreachable (${st.healthUrl}${st.healthError ? `: ${st.healthError}` : ""})`}`,
         );
+        io.stdout(`  Cockpit:  ${st.cockpitUrl}`);
         io.stdout(`  Auth:     ${st.requireAuth ? "enabled (token files)" : "open loopback"}`);
+        if (st.authTokenPath) {
+          io.stdout(`  Token:    ${st.authTokenPath} (Bearer / Cockpit unlock)`);
+        }
+        if (st.adminTokenPath) {
+          io.stdout(`  Admin:    ${st.adminTokenPath} (X-Headrace-Admin-Token)`);
+        }
         io.stdout(`  Logs:     ${st.logPath}`);
       }
       return 0;
