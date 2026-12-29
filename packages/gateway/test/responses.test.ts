@@ -419,6 +419,53 @@ describe("OpenAI Responses API", () => {
     },
   );
 
+  it("continues after a truncated stream without asking for unexecuted tool results", async () => {
+    answer = {
+      chunks: [
+        chunk({ content: "Trying." }),
+        chunk({
+          tool_calls: [
+            call(0, "shell", '{"cmd":', "c1"),
+            call(1, "apply_patch", '{"input":"part', "c2"),
+            call(2, "tool_search", '{"query":"docs"}', "c3"),
+          ],
+        }),
+        chunk({}, "length"),
+      ],
+    };
+    const events = await stream({ input: "go", tools: TOOLS });
+    const { output } = events.at(-1)?.response as { output: Json[] };
+    expect(output).toHaveLength(4);
+    answer = { json: { choices: [{ message: { content: "ok" }, finish_reason: "stop" }] } };
+    const res = await post({
+      tools: TOOLS,
+      input: [
+        user("go"),
+        {
+          type: "function_call",
+          call_id: "ok",
+          status: "completed",
+          name: "shell",
+          arguments: "{}",
+        },
+        { type: "function_call_output", call_id: "ok", output: "done" },
+        ...output,
+        user("continue"),
+      ],
+    });
+    expect(res.status).toBe(200);
+    const messages = requests[1]?.messages ?? [];
+    expect(messages.map((m) => [m.role, m.content])).toEqual([
+      ["user", "go"],
+      ["assistant", null],
+      ["tool", "done"],
+      ["assistant", "Trying."],
+      ["user", "continue"],
+    ]);
+    expect(messages.flatMap((m) => m.tool_calls ?? [])).toMatchObject([{ id: "ok" }]);
+    expect(messages[2]?.tool_call_id).toBe("ok");
+  });
+
   it("reports an answer that was cut short, and a stream that broke", async () => {
     answer = { chunks: [chunk({ content: "Hel" }), chunk({}, "length")] };
     const short = await stream({ input: "hi" });
@@ -454,6 +501,21 @@ describe("OpenAI Responses API", () => {
   it.each([
     ["a stored response", { input: "hi", previous_response_id: "resp_1" }],
     ["an empty input", { input: [] }],
+    [
+      "a result for a truncated call",
+      {
+        input: [
+          {
+            type: "function_call",
+            call_id: "c",
+            status: "incomplete",
+            name: "shell",
+            arguments: "",
+          },
+          { type: "function_call_output", call_id: "c", output: "unexpected" },
+        ],
+      },
+    ],
     ["a hosted tool that acts", { input: "hi", tools: [{ type: "code_interpreter" }] }],
     [
       "an output without its call",

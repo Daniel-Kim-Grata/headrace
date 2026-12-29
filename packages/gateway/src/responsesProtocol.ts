@@ -257,6 +257,8 @@ function addItem(messages: CompletionMessage[], tools: ToolList, item: unknown):
     case "custom_tool_call":
     case "tool_search_call":
     case "local_shell_call": {
+      // A replayed partial call never ran, so there is no tool result to pair with it.
+      if (type !== "local_shell_call" && item.status === "incomplete") return;
       const call = parseCall(item);
       const last = messages.at(-1);
       if (last?.role === "assistant") last.toolCalls = [...(last.toolCalls ?? []), call];
