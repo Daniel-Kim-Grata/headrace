@@ -2283,6 +2283,7 @@ export async function runDaemonCommand(params: {
   }
 
   const requireAuth = flags["require-auth"] === true;
+  const notifyMacOs = flags["notify-macos"] === true;
   const daemonOpts = {
     headraceHome: homeOverride,
     plistDir,
@@ -2291,6 +2292,7 @@ export async function runDaemonCommand(params: {
     requireAuth,
     probeIntervalSec,
     autoSyncIntervalMs: autoSyncIntervalSec * 1000,
+    notifyMacOs,
     explicitPort,
     explicitHost,
   };
@@ -2309,6 +2311,9 @@ export async function runDaemonCommand(params: {
         io.stdout(
           `  plutil lint:    ${res.validatedWithPlutil ? "PASS" : "skipped"} · launchctl loaded: ${String(res.loaded)}`,
         );
+        if (res.notifyMacOs) {
+          io.stdout("  macOS Alerts:   enabled (HEADRACE_NOTIFY_MACOS=1)");
+        }
         if (res.requireAuth && res.authTokenPath && res.adminTokenPath) {
           io.stdout(
             `  Auth Token:     ${res.authTokenPath} (0600, created=${String(res.authTokenCreated)})`,

@@ -51,6 +51,7 @@ import {
   type ModelCapability,
   type ModelFamily,
   type ProviderKind,
+  type QuotaAlertThresholdOverrides,
   QuotaReservationBook,
   type QuotaSnapshot,
   QuotaTrajectoryTracker,
@@ -128,6 +129,13 @@ import {
   probeHostHeadroom,
   recordFailoverWithDualPoolAwareness,
 } from "@headrace/sandboxes";
+import { type AlertService, type ExecFileLike, createAlertService } from "./alertService.js";
+import {
+  buildAnthropicResponseHeaders,
+  handleAnthropicCountTokensRequest,
+  resolveAnthropicRouteCandidates,
+} from "./anthropicCompatRoute.js";
+import { type ArenaService, createArenaService, handleArenaHttpRequest } from "./arenaService.js";
 import {
   AnthropicBlockWriter,
   type ParsedCompletionBody,
@@ -256,6 +264,7 @@ const VALID_PROVIDERS = new Set<ProviderKind>([
 ]);
 const VALID_ADAPTERS = new Set<AdapterKind>([
   "openai_compat",
+  "anthropic_compat",
   "codex_cli",
   "claude_cli",
   "gemini_cli",
@@ -337,6 +346,20 @@ export interface GatewayOptions {
   collectHostInfraHealthFn?: (
     options?: CollectHostInfraOptions,
   ) => Promise<HostInfraHealthSnapshot>;
+  /** Optional proactive quota alert threshold overrides. */
+  alertThresholds?: QuotaAlertThresholdOverrides;
+  /** Opt-in macOS desktop notifications for quota alert transitions (defaults to HEADRACE_NOTIFY_MACOS=1, off in tests). */
+  enableMacOsNotifications?: boolean;
+  /** Opt-in webhook URL for quota alert transitions (env/option-only, SSRF-validated). */
+  alertWebhookUrl?: string;
+  /** Optional injected execFile implementation for deterministic macOS alert testing. */
+  alertExecFileImpl?: ExecFileLike;
+  /** Optional injected fetch implementation for deterministic alert webhook testing. */
+  alertFetchImpl?: typeof fetch;
+  /** Optional platform override for deterministic alert testing. */
+  alertPlatform?: NodeJS.Platform;
+  /** Optional error hook when macOS or webhook alert delivery fails. */
+  onAlertNotifierError?: (channel: "macos" | "webhook", message: string) => void;
   /** Optional deterministic clock provider for tests. */
   nowMs?: () => number;
 }
@@ -352,6 +375,8 @@ export interface RunningGateway {
   coordStore: HiveCoordinationStore;
   trajectoryTracker: QuotaTrajectoryTracker;
   quotaReservations: QuotaReservationBook;
+  arenaService: ArenaService;
+  alertService: AlertService;
   persistAuthStateNow(): Promise<void>;
   probePoolNow(): Promise<{ probed: number; refreshed: number; transitions: string[] }>;
   autoSyncNow(): Promise<AutoSyncStatus>;
@@ -1571,6 +1596,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       if (probed > 0 || refreshed > 0 || authStateChanged || transitions.length > 0) {
         scheduleAuthStatePersist();
       }
+      if (!closingGateway) {
+        const evalNowMs = nowFn();
+        const evalAccounts = activeAccountsView();
+        const runway = computeAlertRunway(evalNowMs);
+        await alertService.evaluateNow(runway, evalAccounts, { nowMs: evalNowMs }).catch(() => {});
+      }
       return { probed, refreshed, transitions };
     })().finally(() => {
       probePoolInFlight = null;
@@ -1933,6 +1964,46 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     return infraHealthInFlight;
   };
 
+  const computeAlertRunway = (atMs: number, telemetryOverride?: LocalTelemetrySnapshot) => {
+    const visibleAccounts = activeAccountsView();
+    authBroker.reconcileClock(visibleAccounts, atMs);
+    const trajectories = trajectoryTracker.forecastPool(visibleAccounts, atMs);
+    const telemetry = telemetryOverride ?? cachedLocalTelemetry?.value;
+    return computePoolRunwayReport({
+      accounts: visibleAccounts,
+      ...(telemetry ? { telemetry } : {}),
+      trajectories,
+      nowMs: atMs,
+    });
+  };
+
+  const arenaService = createArenaService({
+    accounts,
+    store,
+    authBroker,
+    adapters,
+    pacer,
+    quotaReservations,
+    trajectoryTracker,
+    nowMs: nowFn,
+    onStateMutated: scheduleAuthStatePersist,
+  });
+
+  const alertService = createAlertService({
+    store,
+    getRunwayReport: (atMs) => computeAlertRunway(atMs ?? nowFn()),
+    getAccounts: activeAccountsView,
+    thresholds: options.alertThresholds,
+    nowMs: nowFn,
+    enableMacOsNotifications: options.enableMacOsNotifications,
+    webhookUrl: options.alertWebhookUrl,
+    execFileImpl: options.alertExecFileImpl,
+    fetchImpl: options.alertFetchImpl,
+    platform: options.alertPlatform,
+    homeDir: options.headraceHome ?? store.homeDir,
+    onNotifierError: options.onAlertNotifierError,
+  });
+
   interface LocalTelemetrySyncResultPayload {
     syncedAt: string;
     addedAccountIds: string[];
@@ -2124,6 +2195,14 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           autoSyncState.lastError = null;
           autoSyncState.lastAddedCount = result.addedAccountIds.length;
           autoSyncState.lastUpdatedCount = result.updatedAccountIds.length;
+          if (!closingGateway) {
+            const evalNowMs = nowFn();
+            const evalAccounts = activeAccountsView();
+            const runway = computeAlertRunway(evalNowMs);
+            await alertService
+              .evaluateNow(runway, evalAccounts, { nowMs: evalNowMs })
+              .catch(() => {});
+          }
         }
       } catch (err) {
         if (!closingGateway) {
@@ -2855,10 +2934,11 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     }
 
     const sessionHeader = req.headers["x-headrace-session-id"];
-    const sessionId = (typeof sessionHeader === "string" ? sessionHeader : params.cacheKey)?.slice(
-      0,
-      MAX_SESSION_ID_LENGTH,
-    );
+    const sessionId = (
+      typeof sessionHeader === "string"
+        ? sessionHeader
+        : (params.cacheKey ?? body.metadataSessionId)
+    )?.slice(0, MAX_SESSION_ID_LENGTH);
 
     const abortController = new AbortController();
     const onClientClose = () => {
@@ -2894,7 +2974,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             const { capabilities } = lookupModelSpec(m, catalog);
             return (
               requiredCapabilities.every((c) => capabilities.includes(c)) &&
-              !(requireModel && requestedModel && m !== requestedModel)
+              !(
+                requireModel &&
+                requestedModel &&
+                m !== requestedModel &&
+                m !== body.rawRequestedModel
+              )
             );
           }),
       );
@@ -2950,53 +3035,80 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         authBroker.reconcileClock(visibleAccounts, tickNow);
 
         const customModels = store.loadCustomModels();
-        const decision = routeTask(
-          visibleAccounts.map((a) => {
-            const blind = blindModels.get(a.id);
-            const blockedPoolModels =
-              excludedAccountPools.size > 0
-                ? a.models.filter((m) => {
-                    const pid = resolveModelQuotaPool(a, m);
-                    return Boolean(pid && excludedAccountPools.has(`${a.id}:${pid}`));
-                  })
-                : [];
-            const extraUnsupported =
-              blind || blockedPoolModels.length > 0
-                ? [...(blind ?? []), ...blockedPoolModels]
-                : undefined;
-            return extraUnsupported
-              ? { ...a, unsupportedModels: [...(a.unsupportedModels ?? []), ...extraUnsupported] }
-              : a;
-          }),
-          {
-            promptSummary: messages[messages.length - 1]?.content.slice(0, 120) ?? "",
-            taskClass,
-            preset,
-            weight,
-            trustTier,
-            requireZeroDataRetention,
-            preferredModel: requestedModel,
-            requireModel,
-            sessionId,
-            stickyAccountId: sessionId ? stickySessions.get(sessionId) : undefined,
-            excludeAccountIds:
-              deletingAccountIds.size > 0
-                ? [...attemptedAccounts, ...deletingAccountIds]
-                : attemptedAccounts,
-            requireClientTools: needsClientTools,
-            requiredCapabilities,
-          },
-          {
-            nowMs: tickNow,
-            supportsClientTools: (a) => adapters.supportsClientTools(a),
-            observations: store.loadObservations(),
-            customModelCatalog: customModels.models,
-            customBenchmarkPriors: customModels.benchmarkPriors,
-            trajectories: trajectoryTracker.forecastPool(visibleAccounts, tickNow),
-            providerHealthMultipliers: authBroker.getProviderHealthMultipliers(tickNow),
-            quotaReservations,
-          },
-        );
+        const sharedRouterOptions = {
+          nowMs: tickNow,
+          supportsClientTools: (a: AccountRecord) => adapters.supportsClientTools(a),
+          observations: store.loadObservations(),
+          customModelCatalog: customModels.models,
+          customBenchmarkPriors: customModels.benchmarkPriors,
+          trajectories: trajectoryTracker.forecastPool(visibleAccounts, tickNow),
+          providerHealthMultipliers: authBroker.getProviderHealthMultipliers(tickNow),
+          quotaReservations,
+        };
+        const excludedAccountIds =
+          deletingAccountIds.size > 0
+            ? [...attemptedAccounts, ...deletingAccountIds]
+            : attemptedAccounts;
+        const decision =
+          protocol === "anthropic"
+            ? resolveAnthropicRouteCandidates({
+                pool: visibleAccounts,
+                promptSummary: messages[messages.length - 1]?.content.slice(0, 120) ?? "",
+                requestedModel,
+                rawRequestedModel: body.rawRequestedModel,
+                requireModel,
+                taskClass,
+                preset,
+                weight,
+                trustTier,
+                requireZeroDataRetention,
+                sessionId,
+                stickyAccountId: sessionId ? stickySessions.get(sessionId) : undefined,
+                excludeAccountIds: excludedAccountIds,
+                excludeAccountPools: excludedAccountPools,
+                blindModels,
+                requireClientTools: needsClientTools,
+                requiredCapabilities,
+                routerOptions: sharedRouterOptions,
+              }).decision
+            : routeTask(
+                visibleAccounts.map((a) => {
+                  const blind = blindModels.get(a.id);
+                  const blockedPoolModels =
+                    excludedAccountPools.size > 0
+                      ? a.models.filter((m) => {
+                          const pid = resolveModelQuotaPool(a, m);
+                          return Boolean(pid && excludedAccountPools.has(`${a.id}:${pid}`));
+                        })
+                      : [];
+                  const extraUnsupported =
+                    blind || blockedPoolModels.length > 0
+                      ? [...(blind ?? []), ...blockedPoolModels]
+                      : undefined;
+                  return extraUnsupported
+                    ? {
+                        ...a,
+                        unsupportedModels: [...(a.unsupportedModels ?? []), ...extraUnsupported],
+                      }
+                    : a;
+                }),
+                {
+                  promptSummary: messages[messages.length - 1]?.content.slice(0, 120) ?? "",
+                  taskClass,
+                  preset,
+                  weight,
+                  trustTier,
+                  requireZeroDataRetention,
+                  preferredModel: requestedModel,
+                  requireModel,
+                  sessionId,
+                  stickyAccountId: sessionId ? stickySessions.get(sessionId) : undefined,
+                  excludeAccountIds: excludedAccountIds,
+                  requireClientTools: needsClientTools,
+                  requiredCapabilities,
+                },
+                sharedRouterOptions,
+              );
 
         if (!decision.selected) {
           if (needsVision && !hasCapableModel() && !asksAboutImage(messages)) {
@@ -3034,16 +3146,29 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         let streamMetaId = `chatcmpl_${attempt}`;
         let streamMetaModel = selected.modelId;
         const streamCreatedSec = Math.floor(tickNow / 1000);
-        const attemptHeadraceHeaders = {
-          "x-headrace-account": sanitizeHeaderValue(account.id),
-          "x-headrace-model": sanitizeHeaderValue(selected.modelId),
-          "x-headrace-preset": preset,
-          "x-headrace-task-class": taskClass,
-          "x-headrace-attempts": String(attempt),
-          "x-headrace-score": selected.breakdown.totalScore.toFixed(3),
-          "x-headrace-spillover-urgency": selected.breakdown.spilloverUrgency.toFixed(2),
-          "x-headrace-reason": sanitizeHeaderValue(decision.explanation),
-        };
+        const attemptHeadraceHeaders =
+          protocol === "anthropic"
+            ? buildAnthropicResponseHeaders({
+                accountId: account.id,
+                modelId: selected.modelId,
+                resolvedFromModel: body.rawRequestedModel,
+                preset,
+                taskClass,
+                attempts: attempt,
+                score: selected.breakdown.totalScore,
+                spilloverUrgency: selected.breakdown.spilloverUrgency,
+                reason: decision.explanation,
+              })
+            : {
+                "x-headrace-account": sanitizeHeaderValue(account.id),
+                "x-headrace-model": sanitizeHeaderValue(selected.modelId),
+                "x-headrace-preset": preset,
+                "x-headrace-task-class": taskClass,
+                "x-headrace-attempts": String(attempt),
+                "x-headrace-score": selected.breakdown.totalScore.toFixed(3),
+                "x-headrace-spillover-urgency": selected.breakdown.spilloverUrgency.toFixed(2),
+                "x-headrace-reason": sanitizeHeaderValue(decision.explanation),
+              };
 
         const writeNamedEvent = (event: string, data: Record<string, unknown>) => {
           res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
@@ -3155,7 +3280,11 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
                 messages,
                 looseOrder: body.looseOrder,
                 temperature: body.temperature,
+                ...(body.topP !== undefined ? { topP: body.topP } : {}),
                 maxTokens: body.maxTokens,
+                ...(body.stopSequences ? { stopSequences: body.stopSequences } : {}),
+                ...(body.thinking ? { thinking: body.thinking } : {}),
+                ...(body.effort ? { effort: body.effort } : {}),
                 tools: body.tools,
                 toolChoice: body.toolChoice,
                 parallelToolCalls: body.parallelToolCalls,
@@ -3277,7 +3406,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
                     type: "message_delta",
                     delta: {
                       stop_reason: anthropicStopReason(result.response),
-                      stop_sequence: null,
+                      stop_sequence: result.response.stopSequence ?? null,
                     },
                     // input_tokens is only known after the upstream finishes, so it is
                     // reported here rather than in message_start.
@@ -3345,7 +3474,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
                 model: result.response.model,
                 content: formatAnthropicContent(result.response),
                 stop_reason: anthropicStopReason(result.response),
-                stop_sequence: null,
+                stop_sequence: result.response.stopSequence ?? null,
                 usage: {
                   input_tokens: result.response.usage.promptTokens,
                   output_tokens: result.response.usage.completionTokens,
@@ -3709,10 +3838,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           "adapterKind",
           defaultAdapter,
         );
-        if (adapterKind === "openai_compat") {
+        if (adapterKind === "openai_compat" || adapterKind === "anthropic_compat") {
           throw httpError(
             403,
-            "Registering 'openai_compat' accounts over HTTP is forbidden (prevents host env/vault exfiltration and SSRF); use the local CLI 'headrace pool add'.",
+            `Registering '${adapterKind}' accounts over HTTP is forbidden (prevents host env/vault exfiltration and SSRF); use the local CLI 'headrace pool add'.`,
           );
         }
 
@@ -4987,6 +5116,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           },
           getSwarmStatus: getSwarmStatusView,
           listSwarms: listSwarmSummaries,
+          arenaService,
+          alertService,
+          assertPoolAdminAuthorized: () => assertPoolAdminAuthorized(req),
           projectSafeAccount,
         });
         if (mcpRes.response === null) {
@@ -6225,6 +6357,25 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         return;
       }
 
+      if (
+        await handleArenaHttpRequest(req, res, url, arenaService, {
+          assertPoolAdminAuthorized,
+          readJsonBody,
+        })
+      ) {
+        return;
+      }
+
+      if (
+        await alertService.handleHttpRequest(req, res, url, {
+          sendJson,
+          readJsonBody: readOptionalJsonBody,
+          assertAdminAuthorized: assertPoolAdminAuthorized,
+        })
+      ) {
+        return;
+      }
+
       if (method === "POST" && url.pathname === "/v1/chat/completions") {
         const { includeUsageInStream, ...body } = parseOpenAiChatBody(
           await readJsonBody(req, MAX_COMPLETION_BODY_BYTES),
@@ -6245,6 +6396,13 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           toolNames,
           cacheKey,
         });
+        return;
+      }
+
+      if (method === "POST" && url.pathname === "/v1/messages/count_tokens") {
+        const rawBody = await readJsonBody(req, MAX_COMPLETION_BODY_BYTES);
+        const countRes = handleAnthropicCountTokensRequest(rawBody);
+        sendJson(res, countRes.statusCode, countRes.body, countRes.headers);
         return;
       }
 
@@ -6341,6 +6499,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     coordStore,
     trajectoryTracker,
     quotaReservations,
+    arenaService,
+    alertService,
     persistAuthStateNow,
     probePoolNow,
     autoSyncNow,
@@ -6348,6 +6508,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     async close() {
       if (closePromise) return closePromise;
       closingGateway = true;
+      alertService.close();
+      arenaService.close();
       closePromise = (async () => {
         if (backgroundProbeTimer) {
           clearInterval(backgroundProbeTimer);

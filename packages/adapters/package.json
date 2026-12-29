@@ -1,6 +1,6 @@
 {
   "name": "@headrace/adapters",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Isolated-vault and host-profile CLI and HTTP provider adapters for Antigravity (agy), Codex, Claude Code, Gemini, Ollama local runtime, OpenAI-compatible APIs, and deterministic mock pools.",
   "license": "Apache-2.0",
   "author": "Daniel Kim",
@@ -26,7 +26,7 @@
     }
   },
   "dependencies": {
-    "@headrace/core": "1.0.0"
+    "@headrace/core": "1.1.0"
   },
   "files": ["dist", "LICENSE", "NOTICE"]
 }

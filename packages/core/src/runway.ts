@@ -567,6 +567,7 @@ interface InternalRunwayEntry {
   entry: AccountRunwayForecast;
   planScopeKey: PlanLimitScopeKey;
   basePlanScopeKey: PlanLimitScopeKey;
+  hasRunnableModels: boolean;
 }
 
 function isEntryPlanLimited(
@@ -586,6 +587,7 @@ function formatShiftTargetId(entry: Pick<AccountRunwayForecast, "accountId" | "p
 function buildRecommendedAction(
   entry: AccountRunwayForecast,
   shiftTargetLabels: readonly string[],
+  hasRunnableModels = true,
 ): string {
   if (entry.health === "disabled") {
     return "Account disabled; re-enable to restore routing capacity.";
@@ -650,7 +652,9 @@ function buildRecommendedAction(
     return "Pay-as-you-go fallback ready (billed per token).";
   }
   if (entry.billingKind === "local_free") {
-    return "Local free capacity ready (no vendor quota limit).";
+    return hasRunnableModels
+      ? "Local free capacity ready (no vendor quota limit)."
+      : "No local models installed; pull a model to enable local fallback capacity.";
   }
   return "On pace (no active quota window reported).";
 }
@@ -767,6 +771,15 @@ export function computePoolRunwayReport(options: ComputePoolRunwayOptions): Pool
     const safePlanGroup = normalizePlanGroup(account.planGroup);
     const safeLabel = scrubSensitiveTelemetryText(account.label) || account.id;
     const basePlanScopeKey = resolvePlanLimitScopeKey(account);
+    const unsupportedModels = new Set(account.unsupportedModels ?? []);
+    const runnableModelCount = account.models.filter(
+      (m) => typeof m === "string" && m.trim().length > 0 && !unsupportedModels.has(m),
+    ).length;
+    const localTelemetryHasZeroModels =
+      matchedProv !== undefined &&
+      matchedProv.provider === "local" &&
+      matchedProv.models.length === 0;
+    const hasRunnableModels = runnableModelCount > 0 && !localTelemetryHasZeroModels;
 
     const poolSlots: Array<string | undefined> =
       expansionPools.length > 0 ? expansionPools : [undefined];
@@ -852,6 +865,7 @@ export function computePoolRunwayReport(options: ComputePoolRunwayOptions): Pool
         entry,
         planScopeKey: resolvePlanLimitScopeKey(account, poolId),
         basePlanScopeKey,
+        hasRunnableModels,
       });
     }
   }
@@ -869,6 +883,7 @@ export function computePoolRunwayReport(options: ComputePoolRunwayOptions): Pool
           if (cand.entry.accountId === entry.accountId && cand.entry.poolId === entry.poolId) {
             return false;
           }
+          if (!cand.hasRunnableModels) return false;
           if (cand.entry.health !== "healthy") return false;
           if (cand.entry.paceStatus === "exhausted" || cand.entry.paceStatus === "burning_fast") {
             return false;
@@ -920,7 +935,11 @@ export function computePoolRunwayReport(options: ComputePoolRunwayOptions): Pool
       }
     }
 
-    entry.recommendedAction = buildRecommendedAction(entry, shiftTargetLabels);
+    entry.recommendedAction = buildRecommendedAction(
+      entry,
+      shiftTargetLabels,
+      item.hasRunnableModels,
+    );
   }
 
   internalEntries.sort((a, b) => {

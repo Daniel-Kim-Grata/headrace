@@ -168,7 +168,12 @@ function isRelativePathInside(
   const normCand = normalizePathForVaultComparison(candidatePath);
   const rel = path.relative(normRoot, normCand);
   if (rel === "") return allowEqual;
-  return !rel.startsWith("..") && !path.isAbsolute(rel);
+  return (
+    rel !== ".." &&
+    !rel.startsWith(`..${path.sep}`) &&
+    !rel.startsWith("../") &&
+    !path.isAbsolute(rel)
+  );
 }
 
 function isRegularNonSymlinkInsideVault(candidatePath: string, headraceHome: string): boolean {
@@ -393,6 +398,9 @@ export function resolveLocalGatewayBridgeTarget(
 
 /**
  * Decides whether `X-Headrace-Admin-Token` should be attached to an outgoing gateway MCP request.
+ * Under `live_swarms_only` (`--allow-live-swarms`), strictly authorizes only live
+ * `headrace_swarm_start` and `headrace_arena` calls (`dryRun` omitted or `false`); alert
+ * mutations (`ack`/`ack_all`/`evaluate`) and other admin calls require `all` (`--allow-admin`).
  */
 export function shouldAttachAdminHeader(
   adminScope: AdminHeaderScope,
@@ -405,7 +413,12 @@ export function shouldAttachAdminHeader(
   const params = parsedRpc.params;
   if (!params || typeof params !== "object" || Array.isArray(params)) return false;
   const p = params as Record<string, unknown>;
-  if (!Object.hasOwn(p, "name") || p.name !== "headrace_swarm_start") return false;
+  if (
+    !Object.hasOwn(p, "name") ||
+    (p.name !== "headrace_swarm_start" && p.name !== "headrace_arena")
+  ) {
+    return false;
+  }
   if (!Object.hasOwn(p, "arguments")) return false;
   const args = p.arguments;
   if (!args || typeof args !== "object" || Array.isArray(args)) return false;
@@ -450,20 +463,77 @@ function fileStamp(filePath: string): string {
   }
 }
 
-async function readBoundedResponseText(res: Response, maxBytes: number): Promise<string> {
+function makeAbortError(message = "Gateway MCP response read aborted."): Error {
+  const err = new Error(message);
+  err.name = "AbortError";
+  return err;
+}
+
+async function readBoundedResponseText(
+  res: Response,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<string> {
+  if (signal?.aborted) {
+    await res.body?.cancel().catch(() => {});
+    throw makeAbortError();
+  }
   if (!res.body) {
-    const text = await res.text();
-    if (Buffer.byteLength(text, "utf8") > maxBytes) {
-      throw new Error(`Gateway MCP response exceeded ${maxBytes}-byte limit.`);
+    let onAbort: (() => void) | undefined;
+    const textPromise = res.text();
+    try {
+      const text = signal
+        ? await new Promise<string>((resolve, reject) => {
+            onAbort = () => reject(makeAbortError());
+            if (signal.aborted) {
+              reject(makeAbortError());
+              return;
+            }
+            signal.addEventListener("abort", onAbort, { once: true });
+            textPromise.then(resolve, reject);
+          })
+        : await textPromise;
+      if (Buffer.byteLength(text, "utf8") > maxBytes) {
+        throw new Error(`Gateway MCP response exceeded ${maxBytes}-byte limit.`);
+      }
+      return text;
+    } finally {
+      if (signal && onAbort) {
+        signal.removeEventListener("abort", onAbort);
+      }
+      void textPromise.catch(() => {});
     }
-    return text;
   }
   const reader = res.body.getReader();
   const chunks: Buffer[] = [];
   let total = 0;
+  let onAbort: (() => void) | undefined;
+  const abortPromise = signal
+    ? new Promise<never>((_resolve, reject) => {
+        onAbort = () => {
+          reject(makeAbortError());
+          void reader.cancel().catch(() => {});
+        };
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+      })
+    : undefined;
+  void abortPromise?.catch(() => {});
   try {
     while (true) {
-      const { value, done } = await reader.read();
+      const readPromise = reader.read();
+      if (abortPromise) {
+        void readPromise.catch(() => {});
+      }
+      const { value, done } = abortPromise
+        ? await Promise.race([readPromise, abortPromise])
+        : await readPromise;
+      if (signal?.aborted) {
+        throw makeAbortError();
+      }
       if (done) break;
       if (value) {
         total += value.byteLength;
@@ -474,8 +544,21 @@ async function readBoundedResponseText(res: Response, maxBytes: number): Promise
         chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
       }
     }
+    if (signal?.aborted) {
+      throw makeAbortError();
+    }
   } finally {
-    reader.releaseLock();
+    if (signal && onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+    if (signal?.aborted) {
+      void reader.cancel().catch(() => {});
+    }
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore if lock was already released or stream cancelled on abort.
+    }
   }
   return Buffer.concat(chunks, total).toString("utf8");
 }
@@ -792,10 +875,27 @@ export function createStdioMcpBridge(options: StdioMcpBridgeOptions): StdioMcpBr
     return updated;
   };
 
-  const sendGatewayPost = async (rawJson: string, attachAdmin: boolean): Promise<Response> => {
+  interface GatewayPostHandle {
+    res: Response;
+    signal: AbortSignal;
+    cleanup: () => void;
+  }
+
+  const sendGatewayPost = async (
+    rawJson: string,
+    attachAdmin: boolean,
+  ): Promise<GatewayPostHandle> => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), requestTimeoutMs);
     const onAbortSignal = () => controller.abort();
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbortSignal);
+      shutdownAbort.signal.removeEventListener("abort", onAbortSignal);
+    };
     if (options.signal?.aborted || shutdownAbort.signal.aborted) {
       controller.abort();
     } else {
@@ -813,17 +913,17 @@ export function createStdioMcpBridge(options: StdioMcpBridgeOptions): StdioMcpBr
       if (attachAdmin && currentAdminToken) {
         headers["x-headrace-admin-token"] = currentAdminToken;
       }
-      return await fetchFn(target.mcpUrl, {
+      const res = await fetchFn(target.mcpUrl, {
         method: "POST",
         headers,
         body: rawJson,
         redirect: "error",
         signal: controller.signal,
       });
-    } finally {
-      clearTimeout(timer);
-      options.signal?.removeEventListener("abort", onAbortSignal);
-      shutdownAbort.signal.removeEventListener("abort", onAbortSignal);
+      return { res, signal: controller.signal, cleanup };
+    } catch (err) {
+      cleanup();
+      throw err;
     }
   };
 
@@ -859,153 +959,174 @@ export function createStdioMcpBridge(options: StdioMcpBridgeOptions): StdioMcpBr
     const attachAdmin = shouldAttachAdminHeader(target.adminScope, parsed);
     stats.gatewayRequests += 1;
 
-    let res: Response;
-    let sawUnauthorized = false;
+    let activePost: GatewayPostHandle | undefined;
     try {
-      res = await sendGatewayPost(rawJson, attachAdmin);
-      if (res.status === 401) {
-        sawUnauthorized = true;
-        const reloaded = reloadTokensFromDisk(attachAdmin);
-        if (reloaded && !shutdownAbort.signal.aborted && !options.signal?.aborted) {
-          stats.authRetries += 1;
-          res = await sendGatewayPost(rawJson, attachAdmin);
+      let sawUnauthorized = false;
+      try {
+        activePost = await sendGatewayPost(rawJson, attachAdmin);
+        if (activePost.res.status === 401) {
+          sawUnauthorized = true;
+          const reloaded = reloadTokensFromDisk(attachAdmin);
+          if (reloaded && !shutdownAbort.signal.aborted && !options.signal?.aborted) {
+            const firstPost = activePost;
+            activePost = undefined;
+            await firstPost.res.body?.cancel().catch(() => {});
+            firstPost.cleanup();
+            stats.authRetries += 1;
+            activePost = await sendGatewayPost(rawJson, attachAdmin);
+          }
         }
-      }
-    } catch (err) {
-      if (shutdownAbort.signal.aborted || options.signal?.aborted) {
-        return;
-      }
-      const errMsg = scrub(err instanceof Error ? err.message : String(err));
-      if (sawUnauthorized) {
-        stats.authFailures += 1;
-        logStderr(`Gateway MCP auth retry failed after HTTP 401: ${errMsg}`);
+      } catch (err) {
+        if (shutdownAbort.signal.aborted || options.signal?.aborted) {
+          return;
+        }
+        const errMsg = scrub(err instanceof Error ? err.message : String(err));
+        if (sawUnauthorized) {
+          stats.authFailures += 1;
+          logStderr(`Gateway MCP auth retry failed after HTTP 401: ${errMsg}`);
+          if (!isNotification) {
+            writeStdoutMessage(
+              makeJsonRpcError(
+                requestId,
+                -32000,
+                `Gateway authentication failed after HTTP 401 retry (${errMsg}). Verify your gateway auth/admin token configuration; refusing direct fallback.`,
+              ),
+            );
+          }
+          return;
+        }
+        if (
+          mode === "auto" &&
+          isNetworkFailureError(err) &&
+          !options.signal?.aborted &&
+          !shutdownAbort.signal.aborted
+        ) {
+          if (!fallbackLogged) {
+            logStderr(
+              `Gateway at ${target.url} unreachable (${errMsg}); falling back to direct in-process MCP mode.`,
+            );
+            fallbackLogged = true;
+          }
+          await invokeDirect();
+          return;
+        }
+        logStderr(`Gateway MCP request failed: ${errMsg}`);
         if (!isNotification) {
           writeStdoutMessage(
             makeJsonRpcError(
               requestId,
               -32000,
-              `Gateway authentication failed after HTTP 401 retry (${errMsg}). Verify your gateway auth/admin token configuration; refusing direct fallback.`,
+              `Headrace gateway at ${target.url} is unreachable (${errMsg}). Run 'headrace daemon start' and retry.`,
             ),
           );
         }
         return;
       }
-      if (
-        mode === "auto" &&
-        isNetworkFailureError(err) &&
-        !options.signal?.aborted &&
-        !shutdownAbort.signal.aborted
-      ) {
-        if (!fallbackLogged) {
-          logStderr(
-            `Gateway at ${target.url} unreachable (${errMsg}); falling back to direct in-process MCP mode.`,
-          );
-          fallbackLogged = true;
-        }
-        await invokeDirect();
+
+      const { res, signal: postSignal } = activePost;
+
+      if (shutdownAbort.signal.aborted || options.signal?.aborted) {
+        await res.body?.cancel().catch(() => {});
         return;
       }
-      logStderr(`Gateway MCP request failed: ${errMsg}`);
-      if (!isNotification) {
-        writeStdoutMessage(
-          makeJsonRpcError(
-            requestId,
-            -32000,
-            `Headrace gateway at ${target.url} is unreachable (${errMsg}). Run 'headrace daemon start' and retry.`,
-          ),
+
+      // Security invariant: HTTP 401/403 MUST FAIL CLOSED (NEVER fall back to direct mode!)
+      if (res.status === 401 || res.status === 403) {
+        stats.authFailures += 1;
+        const bodySnippet = await readBoundedResponseText(res, 16 * 1024, postSignal).catch(
+          () => "",
         );
+        if (shutdownAbort.signal.aborted || options.signal?.aborted) {
+          return;
+        }
+        const safeDetail = scrub(bodySnippet.slice(0, 200));
+        logStderr(`Gateway MCP auth failed (HTTP ${res.status}): ${safeDetail || "unauthorized"}`);
+        if (!isNotification) {
+          writeStdoutMessage(
+            makeJsonRpcError(
+              requestId,
+              -32000,
+              `Gateway authentication failed (HTTP ${res.status}). Verify your gateway auth/admin token configuration; refusing direct fallback.`,
+            ),
+          );
+        }
+        return;
       }
-      return;
-    }
 
-    if (shutdownAbort.signal.aborted || options.signal?.aborted) {
-      return;
-    }
-
-    // Security invariant: HTTP 401/403 MUST FAIL CLOSED (NEVER fall back to direct mode!)
-    if (res.status === 401 || res.status === 403) {
-      stats.authFailures += 1;
-      const bodySnippet = await readBoundedResponseText(res, 16 * 1024).catch(() => "");
-      const safeDetail = scrub(bodySnippet.slice(0, 200));
-      logStderr(`Gateway MCP auth failed (HTTP ${res.status}): ${safeDetail || "unauthorized"}`);
-      if (!isNotification) {
-        writeStdoutMessage(
-          makeJsonRpcError(
-            requestId,
-            -32000,
-            `Gateway authentication failed (HTTP ${res.status}). Verify your gateway auth/admin token configuration; refusing direct fallback.`,
-          ),
-        );
+      if (res.status === 202 || res.status === 204) {
+        await res.body?.cancel().catch(() => {});
+        return;
       }
-      return;
-    }
 
-    if (res.status === 202 || res.status === 204) {
-      return;
-    }
+      let bodyText = "";
+      try {
+        bodyText = await readBoundedResponseText(res, MAX_GATEWAY_MCP_RESPONSE_BYTES, postSignal);
+      } catch (err) {
+        if (shutdownAbort.signal.aborted || options.signal?.aborted) {
+          return;
+        }
+        const msg = scrub(err instanceof Error ? err.message : String(err));
+        logStderr(`Gateway MCP response read error: ${msg}`);
+        if (!isNotification) {
+          writeStdoutMessage(makeJsonRpcError(requestId, -32000, msg));
+        }
+        return;
+      }
 
-    let bodyText = "";
-    try {
-      bodyText = await readBoundedResponseText(res, MAX_GATEWAY_MCP_RESPONSE_BYTES);
-    } catch (err) {
       if (shutdownAbort.signal.aborted || options.signal?.aborted) {
         return;
       }
-      const msg = scrub(err instanceof Error ? err.message : String(err));
-      logStderr(`Gateway MCP response read error: ${msg}`);
-      if (!isNotification) {
-        writeStdoutMessage(makeJsonRpcError(requestId, -32000, msg));
-      }
-      return;
-    }
 
-    const trimmed = bodyText.trim();
-    if (!trimmed) {
-      if (!res.ok && !isNotification) {
-        writeStdoutMessage(
-          makeJsonRpcError(requestId, -32000, `Gateway MCP returned HTTP ${res.status}.`),
-        );
+      const trimmed = bodyText.trim();
+      if (!trimmed) {
+        if (!res.ok && !isNotification) {
+          writeStdoutMessage(
+            makeJsonRpcError(requestId, -32000, `Gateway MCP returned HTTP ${res.status}.`),
+          );
+        }
+        return;
       }
-      return;
-    }
 
-    let parsedResp: unknown;
-    try {
-      parsedResp = JSON.parse(trimmed);
-    } catch {
-      if (!isNotification) {
-        writeStdoutMessage(
-          makeJsonRpcError(
-            requestId,
-            -32000,
-            `Gateway MCP returned invalid JSON (HTTP ${res.status}): ${scrub(trimmed.slice(0, 200))}`,
-          ),
-        );
+      let parsedResp: unknown;
+      try {
+        parsedResp = JSON.parse(trimmed);
+      } catch {
+        if (!isNotification) {
+          writeStdoutMessage(
+            makeJsonRpcError(
+              requestId,
+              -32000,
+              `Gateway MCP returned invalid JSON (HTTP ${res.status}): ${scrub(trimmed.slice(0, 200))}`,
+            ),
+          );
+        }
+        return;
       }
-      return;
-    }
 
-    if (
-      parsedResp &&
-      typeof parsedResp === "object" &&
-      !Array.isArray(parsedResp) &&
-      (parsedResp as Record<string, unknown>).jsonrpc === "2.0"
-    ) {
-      if (!isNotification) {
-        writeStdoutMessage(parsedResp as Record<string, unknown>);
-      }
-      return;
-    }
-
-    if (!isNotification) {
-      const fallbackMsg =
+      if (
         parsedResp &&
         typeof parsedResp === "object" &&
         !Array.isArray(parsedResp) &&
-        typeof (parsedResp as Record<string, unknown>).error === "string"
-          ? scrub((parsedResp as Record<string, unknown>).error as string)
-          : `Gateway MCP returned HTTP ${res.status}.`;
-      writeStdoutMessage(makeJsonRpcError(requestId, -32000, fallbackMsg));
+        (parsedResp as Record<string, unknown>).jsonrpc === "2.0"
+      ) {
+        if (!isNotification) {
+          writeStdoutMessage(parsedResp as Record<string, unknown>);
+        }
+        return;
+      }
+
+      if (!isNotification) {
+        const fallbackMsg =
+          parsedResp &&
+          typeof parsedResp === "object" &&
+          !Array.isArray(parsedResp) &&
+          typeof (parsedResp as Record<string, unknown>).error === "string"
+            ? scrub((parsedResp as Record<string, unknown>).error as string)
+            : `Gateway MCP returned HTTP ${res.status}.`;
+        writeStdoutMessage(makeJsonRpcError(requestId, -32000, fallbackMsg));
+      }
+    } finally {
+      activePost?.cleanup();
     }
   };
 

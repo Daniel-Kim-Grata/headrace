@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { type AccountRecord, redactPotentialSecrets } from "@headrace/core";
+import { type AccountRecord, assertSafeConfigDir, redactPotentialSecrets } from "@headrace/core";
 import {
   assertSafeModelId,
   buildScrubbedCliEnv,
@@ -381,9 +382,10 @@ export interface GeminiCliAdapterOptions {
 }
 
 /**
- * Isolated-vault adapter for the official Google Gemini CLI (`gemini`).
- * Runs each account with an isolated 0700 `GEMINI_CLI_HOME` inside `$HEADRACE_HOME/vault`
- * and an ephemeral empty `0700` cwd.
+ * Adapter for the official Google Gemini CLI (`gemini`).
+ * Supports isolated-vault accounts (0700 `GEMINI_CLI_HOME` inside `$HEADRACE_HOME/vault`)
+ * as well as host-authenticated accounts (`useHostHome: true` or validated `configDir`)
+ * while always enforcing an ephemeral empty `0700` cwd and an admin-tier deny-all tool policy.
  */
 export class GeminiCliAdapter implements ProviderAdapter {
   readonly name = "gemini-cli";
@@ -401,6 +403,60 @@ export class GeminiCliAdapter implements ProviderAdapter {
 
   supports(account: AccountRecord): boolean {
     return account.adapterKind === "gemini_cli";
+  }
+
+  private resolveGeminiHomeAndEnv(account: AccountRecord): {
+    policyDir: string;
+    env: NodeJS.ProcessEnv;
+  } {
+    const hostHome = path.resolve(process.env.HOME ?? os.homedir());
+    const defaultHostGeminiDir = path.resolve(hostHome, ".gemini");
+
+    if (account.useHostHome === true || account.configDir) {
+      const resolvedConfigDir = account.configDir
+        ? assertSafeConfigDir(account.configDir, hostHome)
+        : defaultHostGeminiDir;
+      // Always store Headrace's deny-all policy inside Headrace's private 0700 vault dir so
+      // host `~/.gemini` is never mutated.
+      const policyDir = ensureIsolatedAccountHome(account, "gemini", this.headraceHome);
+
+      // Gemini CLI resolves its state directory as `path.join(GEMINI_CLI_HOME || HOME, ".gemini")`.
+      // Leave `GEMINI_CLI_HOME` unset for the default host `~/.gemini` profile so it uses host
+      // `~/.gemini/settings.json` and `~/.gemini/oauth_creds.json` directly.
+      if (resolvedConfigDir === defaultHostGeminiDir) {
+        return {
+          policyDir,
+          env: buildScrubbedCliEnv({}),
+        };
+      }
+
+      const isDotGeminiLeaf = path.basename(resolvedConfigDir) === ".gemini";
+      const geminiCliHome = isDotGeminiLeaf ? path.dirname(resolvedConfigDir) : resolvedConfigDir;
+      const resolvedGeminiCliHome = path.resolve(geminiCliHome);
+      if (resolvedGeminiCliHome === hostHome) {
+        return {
+          policyDir,
+          env: buildScrubbedCliEnv({}),
+        };
+      }
+      const safeGeminiCliHome = isDotGeminiLeaf
+        ? assertSafeConfigDir(geminiCliHome, hostHome)
+        : resolvedGeminiCliHome;
+      return {
+        policyDir,
+        env: buildScrubbedCliEnv({ GEMINI_CLI_HOME: safeGeminiCliHome }),
+      };
+    }
+
+    // Standard isolated-vault mode: strictly enforces vaultDir traversal & symlink guards.
+    const geminiHome = ensureIsolatedAccountHome(account, "gemini", this.headraceHome);
+    return {
+      policyDir: geminiHome,
+      env: buildScrubbedCliEnv({
+        ...isolatedXdgEnv(geminiHome),
+        GEMINI_CLI_HOME: geminiHome,
+      }),
+    };
   }
 
   async complete(
@@ -423,9 +479,12 @@ export class GeminiCliAdapter implements ProviderAdapter {
       };
     }
 
-    let geminiHome: string;
+    let policyDir: string;
+    let geminiEnv: NodeJS.ProcessEnv;
     try {
-      geminiHome = ensureIsolatedAccountHome(account, "gemini", this.headraceHome);
+      const resolved = this.resolveGeminiHomeAndEnv(account);
+      policyDir = resolved.policyDir;
+      geminiEnv = resolved.env;
     } catch (err) {
       return {
         ok: false,
@@ -456,7 +515,7 @@ export class GeminiCliAdapter implements ProviderAdapter {
 
     let policyPath: string;
     try {
-      policyPath = writeGeminiDenyAllPolicy(geminiHome);
+      policyPath = writeGeminiDenyAllPolicy(policyDir);
     } catch (err) {
       return {
         ok: false,
@@ -477,10 +536,7 @@ export class GeminiCliAdapter implements ProviderAdapter {
           binary: this.binary,
           args,
           cwd: emptyCwd,
-          env: buildScrubbedCliEnv({
-            ...isolatedXdgEnv(geminiHome),
-            GEMINI_CLI_HOME: geminiHome,
-          }),
+          env: geminiEnv,
           stdinText: prompt,
           timeoutMs: this.timeoutMs,
           signal,

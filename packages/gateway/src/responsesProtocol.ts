@@ -360,6 +360,15 @@ export function parseResponsesBody(body: JsonObject): ParsedResponsesBody {
   }
 
   const tools = toolList.toArray();
+  const toolChoice = parseToolChoice(body.tool_choice);
+  if (
+    tools.length === 0 &&
+    toolChoice !== undefined &&
+    toolChoice !== "auto" &&
+    toolChoice !== "none"
+  ) {
+    throw httpError(400, "Field 'tool_choice' requires at least one supported tool in 'tools'.");
+  }
   const resolvedModel = resolveRequestedModelField(body.model);
   return {
     stream: parseStream(body.stream),
@@ -374,7 +383,7 @@ export function parseResponsesBody(body: JsonObject): ParsedResponsesBody {
     ...(tools.length > 0
       ? {
           tools,
-          toolChoice: parseToolChoice(body.tool_choice),
+          toolChoice,
           ...(typeof body.parallel_tool_calls === "boolean"
             ? { parallelToolCalls: body.parallel_tool_calls }
             : {}),

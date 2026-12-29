@@ -2538,4 +2538,112 @@ describe("v0.9.0 CLI: upgraded doctor", () => {
     );
     expect(badAutoSync.code).toBe(1);
   });
+
+  it("retries launchctl bootstrap up to 3 attempts on transient Bootstrap failed: 5 / Input/output error after bootout", async () => {
+    const tmpDir = makeTempDir("headrace-v11-daemon-bootstrap-retry-");
+    const home = path.join(tmpDir, "home");
+    const plistDir = path.join(tmpDir, "LaunchAgents");
+    fs.mkdirSync(plistDir, { recursive: true });
+
+    // 1. Succeeds on 3rd attempt after 2 transient Bootstrap failed: 5 / Input/output error failures
+    let bootstrapAttempts = 0;
+    const sleeps: number[] = [];
+    const retryOk = await execCli(
+      ["daemon", "install", "--require-auth", "--home", home, "--plist-dir", plistDir, "--json"],
+      {
+        deps: {
+          daemon: {
+            platform: "darwin",
+            uid: 501,
+            sleepMs: async (ms) => {
+              sleeps.push(ms);
+            },
+            execFile: async (cmd, args) => {
+              if (cmd === "plutil") return { stdout: "", stderr: "" };
+              if (cmd === "launchctl" && args[0] === "bootout") return { stdout: "", stderr: "" };
+              if (cmd === "launchctl" && args[0] === "bootstrap") {
+                bootstrapAttempts += 1;
+                if (bootstrapAttempts === 1) {
+                  const err = new Error("Command failed: launchctl bootstrap") as Error & {
+                    stderr?: string;
+                  };
+                  err.stderr = "Bootstrap failed: 5: Input/output error";
+                  throw err;
+                }
+                if (bootstrapAttempts === 2) {
+                  throw new Error("Input/output error");
+                }
+                return { stdout: "", stderr: "" };
+              }
+              return { stdout: "", stderr: "" };
+            },
+          },
+        },
+      },
+    );
+    expect(retryOk.code).toBe(0);
+    expect(bootstrapAttempts).toBe(3);
+    expect(sleeps).toEqual([350, 700]);
+    expect((JSON.parse(retryOk.out) as { loaded: boolean }).loaded).toBe(true);
+
+    // 2. Exhausting all 3 transient attempts fails cleanly after 2 backoffs
+    let exhaustedAttempts = 0;
+    const exhaustedSleeps: number[] = [];
+    const retryExhausted = await execCli(
+      ["daemon", "install", "--home", home, "--plist-dir", plistDir],
+      {
+        deps: {
+          daemon: {
+            platform: "darwin",
+            uid: 501,
+            sleepMs: async (ms) => {
+              exhaustedSleeps.push(ms);
+            },
+            execFile: async (cmd, args) => {
+              if (cmd === "launchctl" && args[0] === "bootstrap") {
+                exhaustedAttempts += 1;
+                const err = new Error("launchctl bootstrap failed") as Error & { stderr?: string };
+                err.stderr = "Bootstrap failed: 5: Input/output error";
+                throw err;
+              }
+              return { stdout: "", stderr: "" };
+            },
+          },
+        },
+      },
+    );
+    expect(retryExhausted.code).toBe(1);
+    expect(exhaustedAttempts).toBe(3);
+    expect(exhaustedSleeps).toEqual([350, 700]);
+
+    // 3. Non-transient bootstrap failure fails fast on attempt 1 without sleeping
+    let nonTransientAttempts = 0;
+    const nonTransientSleeps: number[] = [];
+    const nonTransientFail = await execCli(
+      ["daemon", "install", "--home", home, "--plist-dir", plistDir],
+      {
+        deps: {
+          daemon: {
+            platform: "darwin",
+            uid: 501,
+            sleepMs: async (ms) => {
+              nonTransientSleeps.push(ms);
+            },
+            execFile: async (cmd, args) => {
+              if (cmd === "launchctl" && args[0] === "bootstrap") {
+                nonTransientAttempts += 1;
+                const err = new Error("Operation not permitted") as Error & { stderr?: string };
+                err.stderr = "Bootstrap failed: 1: Operation not permitted";
+                throw err;
+              }
+              return { stdout: "", stderr: "" };
+            },
+          },
+        },
+      },
+    );
+    expect(nonTransientFail.code).toBe(1);
+    expect(nonTransientAttempts).toBe(1);
+    expect(nonTransientSleeps).toEqual([]);
+  });
 });

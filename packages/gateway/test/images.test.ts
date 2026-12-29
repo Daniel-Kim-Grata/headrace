@@ -392,4 +392,25 @@ describe("images through the gateway", () => {
     expect(newImage.status).toBe(400);
     expect(requests).toHaveLength(1);
   });
+
+  it("allows dated and 1m Claude model aliases with images under x-headrace-require-model", async () => {
+    const pool = [account("claude-dated", ["claude-opus-4-6-20260205"])];
+    gw ??= await startGateway({ port: 0, headraceHome: home, accounts: pool });
+
+    const datedRes = await fetch(`${gw.url}/v1/messages`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-headrace-require-model": "true",
+      },
+      body: JSON.stringify({
+        model: "claude-opus-4-6-20260205",
+        max_tokens: 64,
+        messages: [{ role: "user", content: [PNG_BLOCK] }],
+      }),
+    });
+    expect(datedRes.status).toBe(200);
+    expect(datedRes.headers.get("x-headrace-account")).toBe("claude-dated");
+    expect(requests[0]?.model).toBe("claude-opus-4-6-20260205");
+  });
 });

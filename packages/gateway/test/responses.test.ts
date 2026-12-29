@@ -619,6 +619,45 @@ describe("OpenAI Responses API", () => {
         tool_choice: { type: "allowed_tools", mode: "auto", tools: [] },
       },
     ],
+    [
+      "hosted tool_choice when only hosted tools are sent",
+      {
+        input: "find latest CVE",
+        tools: [{ type: "web_search" }],
+        tool_choice: { type: "web_search" },
+      },
+    ],
+    [
+      "required tool_choice when only hosted tools are sent",
+      {
+        input: "find latest CVE",
+        tools: [{ type: "web_search" }],
+        tool_choice: "required",
+      },
+    ],
+    [
+      "named function tool_choice when tools are empty",
+      {
+        input: "run shell",
+        tools: [],
+        tool_choice: { type: "function", name: "shell" },
+      },
+    ],
+    [
+      "named custom tool_choice when only hosted tools are sent",
+      {
+        input: "edit file",
+        tools: [{ type: "image_generation" }],
+        tool_choice: { type: "custom", name: "apply_patch" },
+      },
+    ],
+    [
+      "allowed_tools tool_choice when tools are omitted",
+      {
+        input: "hi",
+        tool_choice: { type: "allowed_tools", mode: "required", tools: [] },
+      },
+    ],
     ["an invalid text.format", { input: "hi", text: { format: { type: "xml" } } }],
     ["a non-object text field", { input: "hi", text: "json_object" }],
     ["a non-object text.format", { input: "hi", text: { format: "json_object" } }],
@@ -820,6 +859,150 @@ describe("OpenAI Responses API", () => {
     } finally {
       await authGw.close();
       fs.rmSync(authHome, { recursive: true, force: true });
+    }
+  });
+
+  it("allows auto and none tool_choice with empty or hosted-only tools without forwarding tool_choice", async () => {
+    const cases: Json[] = [
+      { input: "hi", tools: [{ type: "web_search" }], tool_choice: "auto" },
+      { input: "hi", tools: [], tool_choice: "none" },
+      { input: "hi", tool_choice: "auto" },
+    ];
+    for (const body of cases) {
+      const res = await post(body);
+      expect(res.status).toBe(200);
+    }
+    expect(requests).toHaveLength(3);
+    for (const reqBody of requests) {
+      expect(reqBody.tools).toBeUndefined();
+      expect(reqBody.tool_choice).toBeUndefined();
+    }
+  });
+
+  it("streams text and tool calls over POST /v1/responses via an anthropic_compat account", async () => {
+    const anthRequests: Json[] = [];
+    const anthUpstream = http.createServer(async (req, res) => {
+      let raw = "";
+      for await (const part of req) raw += part;
+      anthRequests.push(JSON.parse(raw) as Json);
+      res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+      const sseEvents: Array<[string, Json]> = [
+        [
+          "message_start",
+          {
+            type: "message_start",
+            message: {
+              id: "msg_anth_1",
+              type: "message",
+              role: "assistant",
+              model: "claude-opus-4-6",
+              content: [],
+              usage: { input_tokens: 18, output_tokens: 0 },
+            },
+          },
+        ],
+        [
+          "content_block_start",
+          { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+        ],
+        [
+          "content_block_delta",
+          {
+            type: "content_block_delta",
+            index: 0,
+            delta: { type: "text_delta", text: "Checking now." },
+          },
+        ],
+        ["content_block_stop", { type: "content_block_stop", index: 0 }],
+        [
+          "content_block_start",
+          {
+            type: "content_block_start",
+            index: 1,
+            content_block: { type: "tool_use", id: "toolu_1", name: "shell", input: {} },
+          },
+        ],
+        [
+          "content_block_delta",
+          {
+            type: "content_block_delta",
+            index: 1,
+            delta: { type: "input_json_delta", partial_json: '{"cmd":"pwd"}' },
+          },
+        ],
+        ["content_block_stop", { type: "content_block_stop", index: 1 }],
+        [
+          "message_delta",
+          {
+            type: "message_delta",
+            delta: { stop_reason: "tool_use", stop_sequence: null },
+            usage: { output_tokens: 12 },
+          },
+        ],
+        ["message_stop", { type: "message_stop" }],
+      ];
+      for (const [ev, data] of sseEvents) {
+        res.write(`event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`);
+      }
+      res.end();
+    });
+    await new Promise<void>((resolve) => anthUpstream.listen(0, "127.0.0.1", resolve));
+    const anthHome = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-responses-anth-"));
+    const base = createDemoPool().find((a) => a.provider === "anthropic");
+    if (!base) throw new Error("missing demo anthropic account");
+    const anthGw = await startGateway({
+      port: 0,
+      headraceHome: anthHome,
+      accounts: [
+        {
+          ...base,
+          id: "anth-compat-1",
+          label: "anth-compat-1",
+          provider: "anthropic",
+          adapterKind: "anthropic_compat",
+          billingKind: "local_free",
+          models: ["claude-opus-4-6"],
+          minPacingMs: 0,
+          baseUrl: `http://127.0.0.1:${(anthUpstream.address() as AddressInfo).port}`,
+        },
+      ],
+    });
+    try {
+      const res = await fetch(`${anthGw.url}/v1/responses`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "claude-opus-4-6",
+          stream: true,
+          input: [user("Check directory")],
+          tools: TOOLS,
+        }),
+      });
+      expect(res.status).toBe(200);
+      expect(res.headers.get("x-headrace-account")).toBe("anth-compat-1");
+      const events = (await res.text())
+        .split("\n\n")
+        .filter(Boolean)
+        .map((block) => {
+          const [, data] = block.split("\n");
+          return JSON.parse(data?.slice(6) ?? "") as Json;
+        });
+      const done = events.filter((e) => e.type === "response.output_item.done").map((e) => e.item);
+      expect(done).toMatchObject([
+        { type: "message", content: [{ text: "Checking now." }] },
+        { type: "function_call", call_id: "toolu_1", name: "shell", arguments: '{"cmd":"pwd"}' },
+      ]);
+      expect(events.at(-1)).toMatchObject({
+        type: "response.completed",
+        response: { status: "completed", model: "claude-opus-4-6" },
+      });
+      expect(anthRequests).toHaveLength(1);
+      expect(anthRequests[0]?.stream).toBe(true);
+    } finally {
+      await anthGw.close();
+      anthUpstream.closeAllConnections();
+      await new Promise<void>((resolve) => anthUpstream.close(() => resolve()));
+      fs.rmSync(anthHome, { recursive: true, force: true });
     }
   });
 });
