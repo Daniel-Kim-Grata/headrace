@@ -291,6 +291,43 @@ function stripAnsiCodes(text: string): string {
   return out;
 }
 
+function truncateAnsiText(text: string, maxVisibleLen: number): string {
+  if (maxVisibleLen <= 0) return "";
+  if (stripAnsiCodes(text).length <= maxVisibleLen) return text;
+
+  const targetVisible = maxVisibleLen <= 1 ? maxVisibleLen : maxVisibleLen - 1;
+  let out = "";
+  let visible = 0;
+  let hasOpenStyle = false;
+  let i = 0;
+
+  while (i < text.length && visible < targetVisible) {
+    if (text[i] === ANSI_ESC && text[i + 1] === "[") {
+      let j = i + 2;
+      while (j < text.length) {
+        const ch = text[j];
+        if (ch === undefined || !((ch >= "0" && ch <= "9") || ch === ";")) break;
+        j += 1;
+      }
+      if (j < text.length && text[j] === "m") {
+        const seq = text.slice(i, j + 1);
+        out += seq;
+        hasOpenStyle = seq !== `${ANSI_ESC}[0m` && seq !== `${ANSI_ESC}[m`;
+        i = j + 1;
+        continue;
+      }
+    }
+    out += text[i] ?? "";
+    visible += 1;
+    i += 1;
+  }
+
+  if (hasOpenStyle) {
+    out += `${ANSI_ESC}[0m`;
+  }
+  return maxVisibleLen <= 1 ? out : `${out}…`;
+}
+
 function formatAutoSyncCompact(autoSync: AutoSyncStatus | undefined, palette: AnsiPalette): string {
   if (!autoSync) return palette.dim("unknown");
   if (!autoSync.enabled) return palette.dim("disabled");
@@ -1246,7 +1283,7 @@ export function renderWatchFrame(
       const toolSummary = toolChecks
         .map((c) => `${renderCheckBadge(c.status, p)} ${c.name}: ${truncateText(c.summary, 28)}`)
         .join("  |  ");
-      lines.push(`  Tools:  ${truncateText(toolSummary, Math.max(40, width - 10))}`);
+      lines.push(`  Tools:  ${truncateAnsiText(toolSummary, Math.max(40, width - 10))}`);
     }
     if (snapshot.infra.hostHeadroom) {
       const h = snapshot.infra.hostHeadroom;
@@ -1406,6 +1443,7 @@ export async function runWatchCommand(params: {
   let wakeSleep: (() => void) | undefined;
   let cursorHidden = false;
   let rawModeEnabled = false;
+  let stdinResumed = false;
 
   const requestStop = (): void => {
     stopped = true;
@@ -1486,6 +1524,7 @@ export async function runWatchCommand(params: {
         stdinStream.on("data", onKeyData);
         if (typeof stdinStream.resume === "function") {
           stdinStream.resume();
+          stdinResumed = true;
         }
       }
     }
@@ -1495,6 +1534,7 @@ export async function runWatchCommand(params: {
       tick += 1;
       try {
         const snapshot = await collectOnce(io.signal);
+        if (stopped) break;
         if (asJson) {
           io.stdout(JSON.stringify(snapshot));
         } else {
@@ -1506,6 +1546,7 @@ export async function runWatchCommand(params: {
           }
         }
       } catch (err) {
+        if (stopped) break;
         io.stderr(scrubSensitiveTelemetryText(err instanceof Error ? err.message : String(err)));
       }
       if (stopped) break;
@@ -1526,9 +1567,9 @@ export async function runWatchCommand(params: {
       } catch {
         // Ignore terminal teardown failure.
       }
-      if (typeof stdinStream.pause === "function") {
-        stdinStream.pause();
-      }
+    }
+    if (stdinResumed && typeof stdinStream.pause === "function") {
+      stdinStream.pause();
     }
     if (cursorHidden) {
       writeRaw("\x1b[?25h");

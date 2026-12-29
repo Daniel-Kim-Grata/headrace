@@ -63,7 +63,6 @@ import {
   routeTask,
   scrubSensitiveTelemetryText,
   summarizePoolSpillover,
-  summarizeSpilloverLedger,
   summarizeStoreLedger,
 } from "@headrace/core";
 import {
@@ -1767,7 +1766,7 @@ export async function handleMcpJsonRpcRequest(
                 windowHours,
               });
           const safeTelemetry = projectSafeLocalTelemetry(rawSnapshot);
-          const savings = summarizeSpilloverLedger(ctx.store.iterateLedgerEntries(), ctx.nowMs);
+          const savings = summarizeStoreLedger(ctx.store, ctx.nowMs);
           const runway = computePoolRunwayReport({
             accounts: ctx.accounts,
             telemetry: rawSnapshot,

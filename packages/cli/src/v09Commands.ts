@@ -110,6 +110,7 @@ export interface CliRuntimeDeps {
   watchColumns?: number;
   watchEnv?: NodeJS.ProcessEnv;
   spawnOpen?: (command: string, args: readonly string[]) => void;
+  openCommand?: string;
   platform?: NodeJS.Platform;
 }
 
@@ -2624,7 +2625,9 @@ export async function runOpenCommand(params: {
   let note: string | undefined;
 
   if (!printOnly) {
-    const openCmd = platform === "darwin" ? "open" : platform === "linux" ? "xdg-open" : null;
+    const openCmd =
+      deps?.openCommand ??
+      (platform === "darwin" ? "open" : platform === "linux" ? "xdg-open" : null);
     if (openCmd) {
       if (deps?.spawnOpen) {
         deps.spawnOpen(openCmd, [cockpitUrl]);
@@ -2635,6 +2638,20 @@ export async function runOpenCommand(params: {
             shell: false,
             detached: true,
             stdio: "ignore",
+          });
+          // Keep a no-op error listener so late post-spawn errors never become unhandled exceptions.
+          child.on("error", () => {});
+          await new Promise<void>((resolve, reject) => {
+            const onSpawn = () => {
+              child.off("error", onError);
+              resolve();
+            };
+            const onError = (err: Error) => {
+              child.off("spawn", onSpawn);
+              reject(err);
+            };
+            child.once("spawn", onSpawn);
+            child.once("error", onError);
           });
           child.unref();
           opened = true;

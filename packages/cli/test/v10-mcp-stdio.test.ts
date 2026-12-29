@@ -217,6 +217,66 @@ describe("v1.0.0 MCP stdio target resolution & least-privilege security invarian
       }),
     ).toThrow(/non-loopback/i);
 
+    // Symlink outside vault pointing into local vault MUST also be refused for non-loopback URLs
+    const symlinkTokenPath = path.join(tmpDir, "outside-link.token");
+    fs.symlinkSync(authPath, symlinkTokenPath);
+    expect(() =>
+      resolveLocalGatewayBridgeTarget({
+        gatewayUrl: "https://gateway.example.com",
+        authTokenFile: symlinkTokenPath,
+        headraceHome: home,
+        env: {},
+      }),
+    ).toThrow(/non-loopback/i);
+
+    // Case-varied vault path on case-insensitive filesystems (macOS/Windows) MUST NOT bypass guard
+    if (process.platform === "darwin" || process.platform === "win32") {
+      const upperVaultAuth = path.join(home, "VAULT", "gateway-auth.token");
+      const mixedVaultAdmin = path.join(home, "Vault", "Gateway-Admin.token");
+      expect(() =>
+        resolveLocalGatewayBridgeTarget({
+          gatewayUrl: "https://gateway.example.com",
+          authTokenFile: upperVaultAuth,
+          headraceHome: home,
+          env: {},
+        }),
+      ).toThrow(/non-loopback/i);
+      expect(() =>
+        resolveLocalGatewayBridgeTarget({
+          gatewayUrl: "https://gateway.example.com",
+          adminTokenFile: mixedVaultAdmin,
+          headraceHome: home,
+          env: {},
+        }),
+      ).toThrow(/non-loopback/i);
+    }
+
+    // Combining --allow-live-swarms with --admin-token-file or HEADRACE_ADMIN_TOKEN MUST keep live_swarms_only scope
+    const scopedWithFile = resolveLocalGatewayBridgeTarget({
+      headraceHome: home,
+      allowLiveSwarms: true,
+      adminTokenFile: adminPath,
+      env: {},
+    });
+    expect(scopedWithFile.adminToken).toBe("y".repeat(64));
+    expect(scopedWithFile.adminScope).toBe("live_swarms_only");
+
+    const scopedWithEnv = resolveLocalGatewayBridgeTarget({
+      headraceHome: home,
+      allowLiveSwarms: true,
+      env: { HEADRACE_ADMIN_TOKEN: "e".repeat(64) },
+    });
+    expect(scopedWithEnv.adminToken).toBe("e".repeat(64));
+    expect(scopedWithEnv.adminScope).toBe("live_swarms_only");
+
+    // Standalone --admin-token-file (without --allow-live-swarms) grants full admin scope
+    const standaloneAdminFile = resolveLocalGatewayBridgeTarget({
+      headraceHome: home,
+      adminTokenFile: adminPath,
+      env: {},
+    });
+    expect(standaloneAdminFile.adminScope).toBe("all");
+
     // Scoped admin header predicate checks
     expect(
       shouldAttachAdminHeader("live_swarms_only", {
@@ -257,6 +317,63 @@ describe("v1.0.0 MCP stdio target resolution & least-privilege security invarian
         params: { name: "headrace_swarm_start", arguments: { goal: "test" } },
       }),
     ).toBe(true);
+    expect(
+      shouldAttachAdminHeader("live_swarms_only", {
+        jsonrpc: "2.0",
+        id: 6,
+        method: "tools/call",
+        params: { name: "headrace_swarm_start", arguments: { goal: "test", dryRun: undefined } },
+      }),
+    ).toBe(true);
+    // Fail-closed for missing/non-object arguments or non-boolean dryRun values
+    expect(
+      shouldAttachAdminHeader("live_swarms_only", {
+        jsonrpc: "2.0",
+        id: 7,
+        method: "tools/call",
+        params: { name: "headrace_swarm_start" },
+      }),
+    ).toBe(false);
+    expect(
+      shouldAttachAdminHeader("live_swarms_only", {
+        jsonrpc: "2.0",
+        id: 8,
+        method: "tools/call",
+        params: { name: "headrace_swarm_start", arguments: null },
+      }),
+    ).toBe(false);
+    expect(
+      shouldAttachAdminHeader("live_swarms_only", {
+        jsonrpc: "2.0",
+        id: 9,
+        method: "tools/call",
+        params: { name: "headrace_swarm_start", arguments: [] },
+      }),
+    ).toBe(false);
+    expect(
+      shouldAttachAdminHeader("live_swarms_only", {
+        jsonrpc: "2.0",
+        id: 10,
+        method: "tools/call",
+        params: { name: "headrace_swarm_start", arguments: "bad" },
+      }),
+    ).toBe(false);
+    expect(
+      shouldAttachAdminHeader("live_swarms_only", {
+        jsonrpc: "2.0",
+        id: 11,
+        method: "tools/call",
+        params: { name: "headrace_swarm_start", arguments: { goal: "test", dryRun: "true" } },
+      }),
+    ).toBe(false);
+    expect(
+      shouldAttachAdminHeader("live_swarms_only", {
+        jsonrpc: "2.0",
+        id: 12,
+        method: "tools/call",
+        params: { name: "headrace_swarm_start", arguments: { goal: "test", dryRun: 1 } },
+      }),
+    ).toBe(false);
   });
 });
 
@@ -676,5 +793,180 @@ describe("v1.0.0 MCP stdio bridge: NDJSON framing, rotation retry, fail-closed a
     expect(connectOut.join("\n")).toContain('"command": "headrace"');
     expect(connectOut.join("\n")).toContain('"args": [');
     expect(connectOut.join("\n")).toContain('"mcp"');
+  });
+
+  it("aborts in-flight gateway fetches on close()/abort without direct fallback or spurious partial-line parse errors", async () => {
+    const tmpDir = makeTempDir();
+    const home = path.join(tmpDir, "home");
+    const store = new HeadraceStore(home);
+    store.initDirs();
+    store.savePool(createDemoPool(Date.parse("2026-12-29T18:00:00.000Z")));
+
+    const target = resolveLocalGatewayBridgeTarget({
+      gatewayUrl: "http://127.0.0.1:19998",
+      headraceHome: home,
+      env: {},
+    });
+
+    // 1. bridge.close() aborts hanging fetch immediately and drops partial stdin fragment cleanly
+    let fetchStartedResolve: (() => void) | undefined;
+    const fetchStarted = new Promise<void>((resolve) => {
+      fetchStartedResolve = resolve;
+    });
+    let observedAbort = false;
+    const hangingFetch: typeof fetch = (_url, init) =>
+      new Promise<Response>((_resolve, reject) => {
+        fetchStartedResolve?.();
+        const sig = init?.signal;
+        const onAbort = () => {
+          observedAbort = true;
+          const err = new Error("The operation was aborted");
+          err.name = "AbortError";
+          reject(err);
+        };
+        if (sig?.aborted) {
+          onAbort();
+          return;
+        }
+        sig?.addEventListener("abort", onAbort, { once: true });
+      });
+
+    const pipes1 = createMemoryPipes();
+    const bridge1 = createStdioMcpBridge({
+      mode: "auto",
+      target,
+      headraceHome: home,
+      input: pipes1.input,
+      output: pipes1.output,
+      errorOutput: pipes1.errorOutput,
+      fetch: hangingFetch,
+      requestTimeoutMs: 60_000,
+    });
+    const run1 = bridge1.start();
+    pipes1.input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" })}\n`);
+    await fetchStarted;
+    // Write truncated partial JSON without newline right before close()
+    pipes1.input.write('{"jsonrpc":"2.0","id":2,"meth');
+
+    const startedCloseAt = Date.now();
+    await bridge1.close();
+    await run1;
+    expect(Date.now() - startedCloseAt).toBeLessThan(2_000);
+    expect(observedAbort).toBe(true);
+    expect(bridge1.getStats().directRequests).toBe(0);
+    expect(bridge1.getStats().parseErrors).toBe(0);
+    expect(pipes1.getStdoutMessages()).toHaveLength(0);
+
+    // 2. External AbortSignal also aborts in-flight fetch and skips partial-line flush
+    let fetch2StartedResolve: (() => void) | undefined;
+    const fetch2Started = new Promise<void>((resolve) => {
+      fetch2StartedResolve = resolve;
+    });
+    let observedAbort2 = false;
+    const hangingFetch2: typeof fetch = (_url, init) =>
+      new Promise<Response>((_resolve, reject) => {
+        fetch2StartedResolve?.();
+        const sig = init?.signal;
+        const onAbort = () => {
+          observedAbort2 = true;
+          const err = new Error("The operation was aborted");
+          err.name = "AbortError";
+          reject(err);
+        };
+        if (sig?.aborted) {
+          onAbort();
+          return;
+        }
+        sig?.addEventListener("abort", onAbort, { once: true });
+      });
+
+    const abortCtrl = new AbortController();
+    const pipes2 = createMemoryPipes();
+    const bridge2 = createStdioMcpBridge({
+      mode: "auto",
+      target,
+      headraceHome: home,
+      input: pipes2.input,
+      output: pipes2.output,
+      errorOutput: pipes2.errorOutput,
+      fetch: hangingFetch2,
+      signal: abortCtrl.signal,
+      requestTimeoutMs: 60_000,
+    });
+    const run2 = bridge2.start();
+    pipes2.input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" })}\n`);
+    await fetch2Started;
+    pipes2.input.write('{"partial":true');
+    abortCtrl.abort();
+    await run2;
+    expect(observedAbort2).toBe(true);
+    expect(bridge2.getStats().directRequests).toBe(0);
+    expect(bridge2.getStats().parseErrors).toBe(0);
+    expect(pipes2.getStdoutMessages()).toHaveLength(0);
+  });
+
+  it("fails closed (never falls back to direct) when a 401 rotation retry hits a network error", async () => {
+    const tmpDir = makeTempDir();
+    const home = path.join(tmpDir, "home");
+    const store = new HeadraceStore(home);
+    store.initDirs();
+    store.savePool(createDemoPool(Date.parse("2026-12-29T18:00:00.000Z")));
+    fs.mkdirSync(path.join(home, "vault"), { recursive: true });
+
+    const tokenV1 = "a".repeat(64);
+    const tokenV2 = "b".repeat(64);
+    const authPath = path.join(home, "vault", "gateway-auth.token");
+    fs.writeFileSync(authPath, `${tokenV1}\n`, { mode: 0o600 });
+
+    let callCount = 0;
+    const flakyAuthFetch: typeof fetch = async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        fs.writeFileSync(authPath, `${tokenV2}\n`, { mode: 0o600 });
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      const err = new Error(`socket hang up for token ${tokenV2}`);
+      (err as Error & { cause?: { code: string } }).cause = { code: "ECONNRESET" };
+      throw err;
+    };
+
+    const target = resolveLocalGatewayBridgeTarget({
+      gatewayUrl: "http://127.0.0.1:19997",
+      headraceHome: home,
+      env: {},
+    });
+    const pipes = createMemoryPipes();
+    const bridge = createStdioMcpBridge({
+      mode: "auto",
+      target,
+      headraceHome: home,
+      input: pipes.input,
+      output: pipes.output,
+      errorOutput: pipes.errorOutput,
+      fetch: flakyAuthFetch,
+    });
+    const running = bridge.start();
+    pipes.input.end(`${JSON.stringify({ jsonrpc: "2.0", id: 55, method: "tools/list" })}\n`);
+    await running;
+
+    expect(callCount).toBe(2);
+    expect(bridge.getStats().authRetries).toBe(1);
+    expect(bridge.getStats().authFailures).toBe(1);
+    expect(bridge.getStats().directRequests).toBe(0);
+
+    const msgs = pipes.getStdoutMessages();
+    expect(msgs).toHaveLength(1);
+    expect(msgs[0]).toMatchObject({
+      jsonrpc: "2.0",
+      id: 55,
+      error: { code: -32000 },
+    });
+    const combined = `${pipes.getStdout()}\n${pipes.getStderr()}`;
+    expect(combined).toContain("401");
+    expect(combined).not.toContain(tokenV1);
+    expect(combined).not.toContain(tokenV2);
   });
 });

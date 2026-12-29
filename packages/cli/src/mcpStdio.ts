@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { validateUpstreamBaseUrl } from "@headrace/adapters";
 import {
@@ -127,35 +128,87 @@ function formatHostForUrl(host: string): string {
   return trimmed;
 }
 
+function tryRealpathForVaultCheck(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  const realpathFn = fs.realpathSync.native ?? fs.realpathSync;
+  try {
+    return realpathFn(resolved);
+  } catch {
+    // Resolve the nearest existing ancestor + remaining tail (handles macOS /var -> /private/var
+    // and non-existent target files cleanly).
+    let ancestor = path.dirname(resolved);
+    while (true) {
+      try {
+        const realAncestor = realpathFn(ancestor);
+        const tail = path.relative(ancestor, resolved);
+        return path.resolve(realAncestor, tail);
+      } catch {
+        const parent = path.dirname(ancestor);
+        if (parent === ancestor) {
+          return resolved;
+        }
+        ancestor = parent;
+      }
+    }
+  }
+}
+
+function normalizePathForVaultComparison(targetPath: string): string {
+  return process.platform === "darwin" || process.platform === "win32"
+    ? targetPath.toLowerCase()
+    : targetPath;
+}
+
+function isRelativePathInside(
+  rootDir: string,
+  candidatePath: string,
+  allowEqual: boolean,
+): boolean {
+  const normRoot = normalizePathForVaultComparison(rootDir);
+  const normCand = normalizePathForVaultComparison(candidatePath);
+  const rel = path.relative(normRoot, normCand);
+  if (rel === "") return allowEqual;
+  return !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
 function isRegularNonSymlinkInsideVault(candidatePath: string, headraceHome: string): boolean {
   try {
     const st = fs.lstatSync(candidatePath);
     if (st.isSymbolicLink() || !st.isFile()) return false;
     const vaultRoot = path.join(headraceHome, "vault");
-    const realVault = fs.realpathSync(vaultRoot);
-    const realCand = fs.realpathSync(candidatePath);
-    const rel = path.relative(realVault, realCand);
-    return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+    const realpathFn = fs.realpathSync.native ?? fs.realpathSync;
+    const realVault = realpathFn(vaultRoot);
+    const realCand = realpathFn(candidatePath);
+    return isRelativePathInside(realVault, realCand, false);
   } catch {
     return false;
   }
 }
 
 function isPathUnderVault(candidatePath: string, headraceHome: string): boolean {
+  const vaultRoots: string[] = [path.resolve(headraceHome, "vault")];
   try {
-    const vaultRoot = path.resolve(headraceHome, "vault");
-    const resolvedCand = path.resolve(candidatePath);
-    const relDirect = path.relative(vaultRoot, resolvedCand);
-    if (relDirect !== "" && !relDirect.startsWith("..") && !path.isAbsolute(relDirect)) {
+    const defaultVaultRoot = path.resolve(os.homedir(), ".headrace", "vault");
+    if (!vaultRoots.includes(defaultVaultRoot)) {
+      vaultRoots.push(defaultVaultRoot);
+    }
+  } catch {
+    // Ignore environments without a resolvable home directory.
+  }
+
+  const resolvedCand = path.resolve(candidatePath);
+  const realCand = tryRealpathForVaultCheck(resolvedCand);
+
+  for (const vaultRoot of vaultRoots) {
+    if (isRelativePathInside(vaultRoot, resolvedCand, true)) {
       return true;
     }
-    const realVault = fs.realpathSync(vaultRoot);
-    const realCand = fs.realpathSync(resolvedCand);
-    const relReal = path.relative(realVault, realCand);
-    return relReal !== "" && !relReal.startsWith("..") && !path.isAbsolute(relReal);
-  } catch {
-    return false;
+    const realVault = tryRealpathForVaultCheck(vaultRoot);
+    if (isRelativePathInside(realVault, realCand, true)) {
+      return true;
+    }
   }
+  return false;
 }
 
 function validateHeaderTokenValue(token: string, label: string): string {
@@ -278,14 +331,14 @@ export function resolveLocalGatewayBridgeTarget(
   let adminScope: AdminHeaderScope = "none";
 
   if (wantsAdmin) {
-    if (
-      options.allowAdmin ||
-      (typeof options.adminTokenFile === "string" && options.adminTokenFile.trim())
-    ) {
+    if (options.allowAdmin) {
       adminScope = "all";
     } else if (options.allowLiveSwarms) {
       adminScope = "live_swarms_only";
-    } else if (envAdminToken) {
+    } else if (
+      (typeof options.adminTokenFile === "string" && options.adminTokenFile.trim()) ||
+      envAdminToken
+    ) {
       adminScope = "all";
     }
 
@@ -347,16 +400,18 @@ export function shouldAttachAdminHeader(
 ): boolean {
   if (adminScope === "none") return false;
   if (adminScope === "all") return true;
-  if (parsedRpc.method !== "tools/call") return false;
+  if (!Object.hasOwn(parsedRpc, "method") || parsedRpc.method !== "tools/call") return false;
+  if (!Object.hasOwn(parsedRpc, "params")) return false;
   const params = parsedRpc.params;
   if (!params || typeof params !== "object" || Array.isArray(params)) return false;
   const p = params as Record<string, unknown>;
-  if (p.name !== "headrace_swarm_start") return false;
+  if (!Object.hasOwn(p, "name") || p.name !== "headrace_swarm_start") return false;
+  if (!Object.hasOwn(p, "arguments")) return false;
   const args = p.arguments;
-  if (args && typeof args === "object" && !Array.isArray(args)) {
-    return (args as Record<string, unknown>).dryRun !== true;
-  }
-  return true;
+  if (!args || typeof args !== "object" || Array.isArray(args)) return false;
+  const a = args as Record<string, unknown>;
+  if (!Object.hasOwn(a, "dryRun")) return true;
+  return a.dryRun === undefined || a.dryRun === false;
 }
 
 function projectSafeAccount(account: AccountRecord): Record<string, unknown> {
@@ -637,6 +692,7 @@ export function createStdioMcpBridge(options: StdioMcpBridgeOptions): StdioMcpBr
   let fallbackLogged = false;
   let closed = false;
   let directRuntime: DirectMcpRuntime | undefined;
+  const shutdownAbort = new AbortController();
 
   const scrub = (text: string): string => {
     let out = text;
@@ -739,8 +795,13 @@ export function createStdioMcpBridge(options: StdioMcpBridgeOptions): StdioMcpBr
   const sendGatewayPost = async (rawJson: string, attachAdmin: boolean): Promise<Response> => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), requestTimeoutMs);
-    const onCallerAbort = () => controller.abort();
-    options.signal?.addEventListener("abort", onCallerAbort, { once: true });
+    const onAbortSignal = () => controller.abort();
+    if (options.signal?.aborted || shutdownAbort.signal.aborted) {
+      controller.abort();
+    } else {
+      options.signal?.addEventListener("abort", onAbortSignal, { once: true });
+      shutdownAbort.signal.addEventListener("abort", onAbortSignal, { once: true });
+    }
     try {
       const headers: Record<string, string> = {
         "content-type": "application/json",
@@ -761,7 +822,8 @@ export function createStdioMcpBridge(options: StdioMcpBridgeOptions): StdioMcpBr
       });
     } finally {
       clearTimeout(timer);
-      options.signal?.removeEventListener("abort", onCallerAbort);
+      options.signal?.removeEventListener("abort", onAbortSignal);
+      shutdownAbort.signal.removeEventListener("abort", onAbortSignal);
     }
   };
 
@@ -798,18 +860,42 @@ export function createStdioMcpBridge(options: StdioMcpBridgeOptions): StdioMcpBr
     stats.gatewayRequests += 1;
 
     let res: Response;
+    let sawUnauthorized = false;
     try {
       res = await sendGatewayPost(rawJson, attachAdmin);
       if (res.status === 401) {
+        sawUnauthorized = true;
         const reloaded = reloadTokensFromDisk(attachAdmin);
-        if (reloaded) {
+        if (reloaded && !shutdownAbort.signal.aborted && !options.signal?.aborted) {
           stats.authRetries += 1;
           res = await sendGatewayPost(rawJson, attachAdmin);
         }
       }
     } catch (err) {
+      if (shutdownAbort.signal.aborted || options.signal?.aborted) {
+        return;
+      }
       const errMsg = scrub(err instanceof Error ? err.message : String(err));
-      if (mode === "auto" && isNetworkFailureError(err) && !options.signal?.aborted) {
+      if (sawUnauthorized) {
+        stats.authFailures += 1;
+        logStderr(`Gateway MCP auth retry failed after HTTP 401: ${errMsg}`);
+        if (!isNotification) {
+          writeStdoutMessage(
+            makeJsonRpcError(
+              requestId,
+              -32000,
+              `Gateway authentication failed after HTTP 401 retry (${errMsg}). Verify your gateway auth/admin token configuration; refusing direct fallback.`,
+            ),
+          );
+        }
+        return;
+      }
+      if (
+        mode === "auto" &&
+        isNetworkFailureError(err) &&
+        !options.signal?.aborted &&
+        !shutdownAbort.signal.aborted
+      ) {
         if (!fallbackLogged) {
           logStderr(
             `Gateway at ${target.url} unreachable (${errMsg}); falling back to direct in-process MCP mode.`,
@@ -829,6 +915,10 @@ export function createStdioMcpBridge(options: StdioMcpBridgeOptions): StdioMcpBr
           ),
         );
       }
+      return;
+    }
+
+    if (shutdownAbort.signal.aborted || options.signal?.aborted) {
       return;
     }
 
@@ -858,6 +948,9 @@ export function createStdioMcpBridge(options: StdioMcpBridgeOptions): StdioMcpBr
     try {
       bodyText = await readBoundedResponseText(res, MAX_GATEWAY_MCP_RESPONSE_BYTES);
     } catch (err) {
+      if (shutdownAbort.signal.aborted || options.signal?.aborted) {
+        return;
+      }
       const msg = scrub(err instanceof Error ? err.message : String(err));
       logStderr(`Gateway MCP response read error: ${msg}`);
       if (!isNotification) {
@@ -927,6 +1020,7 @@ export function createStdioMcpBridge(options: StdioMcpBridgeOptions): StdioMcpBr
     if (wasOversized) {
       stats.oversizedErrors += 1;
       queue = queue.then(() => {
+        if (shutdownAbort.signal.aborted || options.signal?.aborted) return;
         writeStdoutMessage(
           makeJsonRpcError(
             null,
@@ -945,6 +1039,7 @@ export function createStdioMcpBridge(options: StdioMcpBridgeOptions): StdioMcpBr
     if (!text.trim()) return;
 
     queue = queue.then(async () => {
+      if (shutdownAbort.signal.aborted || options.signal?.aborted) return;
       let parsed: unknown;
       try {
         parsed = JSON.parse(text);
@@ -1010,47 +1105,65 @@ export function createStdioMcpBridge(options: StdioMcpBridgeOptions): StdioMcpBr
     }
   };
 
-  const finishBridge = (): void => {
-    if (closed) return;
-    closed = true;
-    cleanupListeners();
-    flushLine();
-    void queue.finally(() => {
-      resolveDone?.();
-    });
-  };
-
-  const onEnd = (): void => {
-    finishBridge();
-  };
-
-  const onClose = (): void => {
-    finishBridge();
-  };
-
-  const onError = (err: Error): void => {
-    logStderr(`stdin stream error: ${err.message}`);
-    finishBridge();
-  };
-
-  const onAbort = (): void => {
-    finishBridge();
-  };
-
-  const onSignal = (): void => {
-    finishBridge();
-  };
-
-  const cleanupListeners = (): void => {
+  const cleanupInputListeners = (): void => {
     input.removeListener("data", onData);
     input.removeListener("end", onEnd);
     input.removeListener("close", onClose);
     input.removeListener("error", onError);
+  };
+
+  const cleanupShutdownListeners = (): void => {
     options.signal?.removeEventListener("abort", onAbort);
     if (installSignalHandlers) {
       process.removeListener("SIGINT", onSignal);
       process.removeListener("SIGTERM", onSignal);
     }
+  };
+
+  const finishBridge = (opts: { drainPartialLine: boolean; abortInFlight: boolean }): void => {
+    if (closed) {
+      if (opts.abortInFlight && !shutdownAbort.signal.aborted) {
+        shutdownAbort.abort();
+      }
+      return;
+    }
+    closed = true;
+    cleanupInputListeners();
+    if (opts.drainPartialLine) {
+      flushLine();
+    } else {
+      pendingChunks = [];
+      pendingBytes = 0;
+      lineOversized = false;
+    }
+    if (opts.abortInFlight && !shutdownAbort.signal.aborted) {
+      shutdownAbort.abort();
+    }
+    void queue.finally(() => {
+      cleanupShutdownListeners();
+      resolveDone?.();
+    });
+  };
+
+  const onEnd = (): void => {
+    finishBridge({ drainPartialLine: true, abortInFlight: false });
+  };
+
+  const onClose = (): void => {
+    finishBridge({ drainPartialLine: false, abortInFlight: true });
+  };
+
+  const onError = (err: Error): void => {
+    logStderr(`stdin stream error: ${err.message}`);
+    finishBridge({ drainPartialLine: false, abortInFlight: true });
+  };
+
+  const onAbort = (): void => {
+    finishBridge({ drainPartialLine: false, abortInFlight: true });
+  };
+
+  const onSignal = (): void => {
+    finishBridge({ drainPartialLine: false, abortInFlight: true });
   };
 
   const start = (): Promise<void> => {
@@ -1060,7 +1173,7 @@ export function createStdioMcpBridge(options: StdioMcpBridgeOptions): StdioMcpBr
     });
 
     if (options.signal?.aborted) {
-      finishBridge();
+      finishBridge({ drainPartialLine: false, abortInFlight: true });
       return donePromise;
     }
 
@@ -1081,7 +1194,7 @@ export function createStdioMcpBridge(options: StdioMcpBridgeOptions): StdioMcpBr
   };
 
   const close = async (): Promise<void> => {
-    finishBridge();
+    finishBridge({ drainPartialLine: false, abortInFlight: true });
     if (donePromise) {
       await donePromise;
     } else {

@@ -243,8 +243,27 @@ export function computeWindowRunway(
   const poolId = normalizePoolId(window.poolId);
   const resetMs = Date.parse(window.resetsAt);
   const rolledOver = Number.isFinite(resetMs) && resetMs <= nowMs;
+  const throttledByHealth = isWindowThrottledByHealth(window.kind, options.accountHealth);
 
   if (rolledOver) {
+    if (throttledByHealth) {
+      const remainingFraction = clamp01(window.remainingFraction);
+      return {
+        kind: window.kind,
+        ...(poolId ? { poolId } : {}),
+        remainingFraction: round4(remainingFraction),
+        remainingPercent: Math.round(remainingFraction * 100),
+        resetsAt: window.resetsAt,
+        hoursUntilReset: 0,
+        windowDurationHours,
+        burnRateFractionPerHour: 0,
+        burnRateSource: "idle",
+        projectedHoursToExhaustion: 0,
+        projectedRemainingAtReset: 0,
+        paceRatio: 0,
+        paceStatus: "exhausted",
+      };
+    }
     return {
       kind: window.kind,
       ...(poolId ? { poolId } : {}),
@@ -301,9 +320,7 @@ export function computeWindowRunway(
         ? 10
         : 0;
 
-  const exhausted =
-    remainingFraction <= EXHAUSTED_REMAINING_FLOOR ||
-    isWindowThrottledByHealth(window.kind, options.accountHealth);
+  const exhausted = remainingFraction <= EXHAUSTED_REMAINING_FLOOR || throttledByHealth;
 
   if (exhausted) {
     return {
@@ -794,11 +811,7 @@ export function computePoolRunwayReport(options: ComputePoolRunwayOptions): Pool
         : null;
       let burnRateFractionPerHour = primary ? primary.burnRateFractionPerHour : 0;
 
-      if (
-        accountThrottled &&
-        (!primary ||
-          (health === "throttled_burst" && !windowRunways.some((w) => w.kind === "burst_5h")))
-      ) {
+      if (accountThrottled) {
         paceStatus = "exhausted";
         projectedHoursToExhaustion = 0;
         projectedRemainingAtReset = 0;

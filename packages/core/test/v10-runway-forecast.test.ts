@@ -113,6 +113,37 @@ describe("v1.0.0 computeWindowRunway", () => {
     expect(
       computeWindowRunway(weeklyWin, { nowMs: NOW, accountHealth: "throttled_weekly" }).paceStatus,
     ).toBe("exhausted");
+
+    // Rolled-over windows MUST still report exhausted when accountHealth throttles that window
+    const rolledOverWeekly: QuotaWindow = {
+      kind: "weekly",
+      remainingFraction: 0.05,
+      windowDurationMs: 7 * DAY_MS,
+      resetsAt: iso(-60_000),
+    };
+    const rolledWeeklyRes = computeWindowRunway(rolledOverWeekly, {
+      nowMs: NOW,
+      accountHealth: "throttled_weekly",
+    });
+    expect(rolledWeeklyRes.paceStatus).toBe("exhausted");
+    expect(rolledWeeklyRes.projectedHoursToExhaustion).toBe(0);
+    expect(rolledWeeklyRes.projectedRemainingAtReset).toBe(0);
+    expect(rolledWeeklyRes.remainingFraction).toBe(0.05);
+
+    const rolledOverBurst: QuotaWindow = {
+      kind: "burst_5h",
+      remainingFraction: 0,
+      windowDurationMs: 5 * HOUR_MS,
+      resetsAt: iso(-60_000),
+    };
+    const rolledBurstRes = computeWindowRunway(rolledOverBurst, {
+      nowMs: NOW,
+      accountHealth: "throttled_burst",
+    });
+    expect(rolledBurstRes.paceStatus).toBe("exhausted");
+    expect(rolledBurstRes.projectedHoursToExhaustion).toBe(0);
+    expect(rolledBurstRes.projectedRemainingAtReset).toBe(0);
+    expect(rolledBurstRes.remainingFraction).toBe(0);
   });
 
   it("prefers multi-sample trajectory burn rate over window_elapsed and flags burning_fast", () => {
@@ -483,6 +514,126 @@ describe("v1.0.0 computePoolRunwayReport", () => {
     expect(report.summary.exhaustedCount).toBe(1);
     expect(report.summary.topAction).toContain("Claude Org 1A");
     expect(report.summary.topAction).toContain("Exhausted");
+  });
+
+  it("keeps actively throttled_weekly and throttled_burst accounts exhausted even when window resetsAt rolled over", () => {
+    const throttledWeeklyStale = makeAccount("claude-throttled-weekly", {
+      label: "Claude Weekly Throttled",
+      provider: "anthropic",
+      planGroup: "anthropic:sub-weekly-throttled",
+      health: "throttled_weekly",
+      cooldownUntil: iso(12 * HOUR_MS),
+      quota: {
+        capturedAt: iso(-2 * HOUR_MS),
+        source: "local_telemetry",
+        windows: [
+          {
+            kind: "weekly",
+            remainingFraction: 0.01,
+            windowDurationMs: 7 * DAY_MS,
+            resetsAt: iso(-30 * 60_000),
+          },
+        ],
+      },
+    });
+
+    const throttledBurstStale = makeAccount("codex-throttled-burst", {
+      label: "Codex Burst Throttled",
+      provider: "openai",
+      adapterKind: "codex_cli",
+      planGroup: "openai:sub-burst-throttled",
+      models: ["gpt-5.3-codex"],
+      health: "throttled_burst",
+      cooldownUntil: iso(2 * HOUR_MS),
+      quota: {
+        capturedAt: iso(-2 * HOUR_MS),
+        source: "local_telemetry",
+        windows: [
+          {
+            kind: "burst_5h",
+            remainingFraction: 0,
+            windowDurationMs: 5 * HOUR_MS,
+            resetsAt: iso(-15 * 60_000),
+          },
+          {
+            kind: "weekly",
+            remainingFraction: 0.9,
+            windowDurationMs: 7 * DAY_MS,
+            resetsAt: iso(20 * HOUR_MS),
+          },
+        ],
+      },
+    });
+
+    const healthyTarget = makeAccount("claude-healthy-backup", {
+      label: "Claude Healthy Backup",
+      provider: "anthropic",
+      planGroup: "anthropic:sub-healthy-backup",
+      health: "healthy",
+      quota: {
+        capturedAt: iso(0),
+        source: "local_telemetry",
+        windows: [
+          {
+            kind: "weekly",
+            remainingFraction: 0.85,
+            windowDurationMs: 7 * DAY_MS,
+            resetsAt: iso(24 * HOUR_MS),
+          },
+        ],
+      },
+    });
+
+    const expiredCooldownAccount = makeAccount("codex-recovered", {
+      label: "Codex Recovered",
+      provider: "openai",
+      adapterKind: "codex_cli",
+      planGroup: "openai:sub-recovered",
+      models: ["gpt-5.3-codex"],
+      health: "throttled_weekly",
+      cooldownUntil: iso(-10 * 60_000),
+      quota: {
+        capturedAt: iso(-2 * HOUR_MS),
+        source: "local_telemetry",
+        windows: [
+          {
+            kind: "weekly",
+            remainingFraction: 0.02,
+            windowDurationMs: 7 * DAY_MS,
+            resetsAt: iso(-10 * 60_000),
+          },
+        ],
+      },
+    });
+
+    const report = computePoolRunwayReport({
+      accounts: [throttledWeeklyStale, throttledBurstStale, healthyTarget, expiredCooldownAccount],
+      nowMs: NOW,
+    });
+
+    const weeklyEntry = report.entries.find((e) => e.accountId === "claude-throttled-weekly");
+    expect(weeklyEntry?.health).toBe("throttled_weekly");
+    expect(weeklyEntry?.paceStatus).toBe("exhausted");
+    expect(weeklyEntry?.projectedHoursToExhaustion).toBe(0);
+    expect(weeklyEntry?.projectedRemainingAtReset).toBe(0);
+    expect(weeklyEntry?.shiftTargets).toContain("claude-healthy-backup");
+
+    const burstEntry = report.entries.find((e) => e.accountId === "codex-throttled-burst");
+    expect(burstEntry?.health).toBe("throttled_burst");
+    expect(burstEntry?.paceStatus).toBe("exhausted");
+    expect(burstEntry?.projectedHoursToExhaustion).toBe(0);
+    expect(burstEntry?.projectedRemainingAtReset).toBe(0);
+    expect(burstEntry?.shiftTargets).toContain("claude-healthy-backup");
+
+    // Once cooldownUntil has passed and the window rolled over, account recovers to healthy on_pace
+    const recoveredEntry = report.entries.find((e) => e.accountId === "codex-recovered");
+    expect(recoveredEntry?.health).toBe("healthy");
+    expect(recoveredEntry?.paceStatus).toBe("on_pace");
+    expect(recoveredEntry?.remainingFraction).toBe(1);
+
+    expect(report.summary.exhaustedCount).toBe(2);
+    expect(report.summary.surplusExpiringCount).toBe(1);
+    expect(report.summary.onPaceCount).toBe(1);
   });
 });
 

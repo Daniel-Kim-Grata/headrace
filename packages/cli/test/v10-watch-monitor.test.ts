@@ -800,6 +800,175 @@ describe("v1.0.0 CLI flags, help, watch/top renderer, interactive TTY lifecycle,
       "--print-only",
     ]);
     expect(badOpen.code).toBe(1);
+
+    // Real spawn ENOENT path (no mocked spawnOpen): must NOT crash with unhandled 'error' event!
+    const missingBinJson = await execCli(
+      ["open", "--home", home, "--plist-dir", plistDir, "--json"],
+      {
+        deps: {
+          openCommand: "headrace-definitely-missing-opener-binary-xyz",
+        },
+      },
+    );
+    expect(missingBinJson.code).toBe(0);
+    const missingParsed = JSON.parse(missingBinJson.out) as {
+      url: string;
+      opened: boolean;
+      note?: string;
+    };
+    expect(missingParsed.url).toBe("http://127.0.0.1:7855/");
+    expect(missingParsed.opened).toBe(false);
+    expect(missingParsed.note).toContain("Could not launch");
+    expect(missingParsed.note).toContain("ENOENT");
+
+    const missingBinHuman = await execCli(["open", "--home", home, "--plist-dir", plistDir], {
+      deps: {
+        openCommand: "headrace-definitely-missing-opener-binary-xyz",
+      },
+    });
+    expect(missingBinHuman.code).toBe(0);
+    expect(missingBinHuman.out).not.toContain("Browser: launched");
+    expect(missingBinHuman.out).toContain("Note: Could not launch");
+  });
+
+  it("never slices ANSI escape codes in Panel 5 at narrow widths and cleans up stdin even if setRawMode fails", async () => {
+    const home = makeTempDir();
+    const plistDir = makeTempDir("headrace-v10-ansi-plist-");
+    const nowMs = Date.parse("2026-12-29T18:00:00.000Z");
+
+    const longToolsInfra: HostInfraHealthSnapshot = {
+      ...makeRichInfra(nowMs),
+      checks: [
+        { name: "cli:agy", category: "cli", status: "ok", summary: "agy available" },
+        { name: "cli:claude", category: "cli", status: "ok", summary: "claude available" },
+        {
+          name: "agswitch",
+          category: "account_switch",
+          status: "ok",
+          summary: "Active profile: work-account-primary-long-name",
+        },
+        {
+          name: "work-radar",
+          category: "worktrees",
+          status: "warn",
+          summary: "3 dirty worktrees needing cleanup soon",
+        },
+        {
+          name: "agent-sync",
+          category: "sync",
+          status: "error",
+          summary: "2 checks failed on sync verification",
+        },
+        {
+          name: "launchd:com.headrace.gateway",
+          category: "daemon",
+          status: "missing",
+          summary: "not installed on host",
+        },
+      ],
+    };
+
+    const jsonRes = await execCli(
+      ["watch", "--once", "--home", home, "--plist-dir", plistDir, "--json"],
+      {
+        deps: {
+          nowMs: () => nowMs,
+          collectLocalTelemetry: async () => makeRichV10Telemetry(nowMs),
+          collectHostInfraHealth: async () => longToolsInfra,
+          daemon: {
+            platform: "linux",
+            execFile: async () => ({ stdout: "", stderr: "" }),
+            fetch: async () => ({ ok: false, status: 503, text: async () => "" }),
+          },
+        },
+      },
+    );
+    expect(jsonRes.code).toBe(0);
+    const snap = JSON.parse(jsonRes.out) as WatchSnapshot;
+
+    const esc = String.fromCharCode(0x1b);
+    for (const width of [60, 72, 80]) {
+      const colored = renderWatchFrame(snap, { color: true, width, tick: 1, intervalSec: 5 });
+      const toolsLine = colored.split("\n").find((l) => l.startsWith("  Tools:"));
+      expect(toolsLine).toBeDefined();
+      expect(toolsLine).toContain("…");
+
+      // Every ESC byte in the entire frame MUST belong to a complete SGR sequence (\x1b[...m),
+      // and every styled sequence on each line must be closed by \x1b[0m before end of line.
+      for (const line of colored.split("\n")) {
+        let openStyle = false;
+        let idx = 0;
+        while (idx < line.length) {
+          if (line[idx] === esc) {
+            expect(line[idx + 1]).toBe("[");
+            let j = idx + 2;
+            while (j < line.length) {
+              const ch = line[j];
+              if (ch === undefined || !((ch >= "0" && ch <= "9") || ch === ";")) break;
+              j += 1;
+            }
+            expect(line[j]).toBe("m");
+            const seq = line.slice(idx, j + 1);
+            openStyle = seq !== `${esc}[0m` && seq !== `${esc}[m`;
+            idx = j + 1;
+            continue;
+          }
+          idx += 1;
+        }
+        expect(openStyle).toBe(false);
+      }
+    }
+
+    // Lifecycle polish: pause() runs even if setRawMode throws, and quitting mid-collect skips extra frame
+    let resumeCalls = 0;
+    let pauseCalls = 0;
+    const brokenRawStdin = Object.assign(new PassThrough(), {
+      isTTY: true,
+      setRawMode() {
+        throw new Error("ENOTTY");
+      },
+    });
+    const origResume = brokenRawStdin.resume.bind(brokenRawStdin);
+    const origPause = brokenRawStdin.pause.bind(brokenRawStdin);
+    brokenRawStdin.resume = () => {
+      resumeCalls += 1;
+      return origResume();
+    };
+    brokenRawStdin.pause = () => {
+      pauseCalls += 1;
+      return origPause();
+    };
+
+    const midCollectRes = await execCli(
+      ["watch", "--interval", "30", "--home", home, "--plist-dir", plistDir],
+      {
+        deps: {
+          nowMs: () => nowMs,
+          watchStdin: brokenRawStdin,
+          watchStdoutIsTty: true,
+          watchEnv: { NO_COLOR: "1" },
+          collectLocalTelemetry: async () => {
+            // Simulate user pressing 'q' while collectOnce is awaiting
+            brokenRawStdin.write("q");
+            await new Promise((r) => setImmediate(r));
+            return makeRichV10Telemetry(nowMs);
+          },
+          collectHostInfraHealth: async () => longToolsInfra,
+          daemon: {
+            platform: "linux",
+            execFile: async () => ({ stdout: "", stderr: "" }),
+            fetch: async () => ({ ok: false, status: 503, text: async () => "" }),
+          },
+        },
+      },
+    );
+    expect(midCollectRes.code).toBe(0);
+    expect(resumeCalls).toBeGreaterThanOrEqual(1);
+    expect(pauseCalls).toBeGreaterThanOrEqual(1);
+    // Should NOT emit a screen clear + frame after 'q' stopped the loop mid-collect!
+    expect(midCollectRes.rawOut).not.toContain("\x1b[2J\x1b[H");
+    expect(midCollectRes.rawOut.startsWith("\x1b[?25l")).toBe(true);
+    expect(midCollectRes.rawOut.endsWith("\x1b[?25h")).toBe(true);
   });
 
   it("renders quota runway pace badges, recommendations, and filtered runway JSON in `headrace usage`", async () => {
