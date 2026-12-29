@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { type AccountRecord, createDemoPool, saveVaultSecret } from "@headrace/core";
 import { afterEach, describe, expect, it } from "vitest";
-import { OpenAICompatibleAdapter } from "../src/index.js";
+import { MockProviderAdapter, OpenAICompatibleAdapter } from "../src/index.js";
 
 const tempHomes: string[] = [];
 
@@ -261,5 +261,143 @@ describe("v0.7.0 OpenAICompatibleAdapter encrypted vault secret resolution", () 
       expect(straddleSse.error.message).not.toContain("sk-scrub");
       expect(straddleSse.error.message).toContain("[REDACTED]");
     }
+
+    // Raw non-JSON HTTP 401 and raw non-JSON SSE `event: error` also scrub pre-truncation,
+    // and oversized upstream error.code is length-capped at 128 chars after scrubbing.
+    const rawStraddle = `RAW_ERR ${"x".repeat(382)}sk-scrub-me-777 trailing`;
+    const rawNonJson401Adapter = new OpenAICompatibleAdapter({
+      headraceHome: home,
+      fetchImpl: async () =>
+        new Response(rawStraddle, {
+          status: 401,
+          headers: { "content-type": "text/plain" },
+        }),
+    });
+    const raw401Res = await rawNonJson401Adapter.complete(
+      { ...account, apiKeySecretRef: "scrub-key" },
+      { model: "gpt-5.3-codex", messages: [{ role: "user", content: "hi" }] },
+    );
+    expect(raw401Res.ok).toBe(false);
+    if (!raw401Res.ok) {
+      expect(raw401Res.error.message).not.toContain("sk-scrub");
+      expect(raw401Res.error.message).toContain("[REDACTED]");
+    }
+
+    const rawNonJsonSseAdapter = new OpenAICompatibleAdapter({
+      headraceHome: home,
+      fetchImpl: async () =>
+        new Response(`event: error\ndata: ${rawStraddle}\n\n`, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        }),
+    });
+    const rawSseRes = await rawNonJsonSseAdapter.completeStream(
+      { ...account, apiKeySecretRef: "scrub-key" },
+      { model: "gpt-5.3-codex", messages: [{ role: "user", content: "hi" }] },
+      { onDelta: () => {} },
+    );
+    expect(rawSseRes.ok).toBe(false);
+    if (!rawSseRes.ok) {
+      expect(rawSseRes.error.message).not.toContain("sk-scrub");
+      expect(rawSseRes.error.message).toContain("[REDACTED]");
+    }
+
+    const longCodeAdapter = new OpenAICompatibleAdapter({
+      headraceHome: home,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              code: `code_${"z".repeat(300)}_sk-scrub-me-777`,
+              message: "err",
+            },
+          }),
+          { status: 401, headers: { "content-type": "application/json" } },
+        ),
+    });
+    const longCodeRes = await longCodeAdapter.complete(
+      { ...account, apiKeySecretRef: "scrub-key" },
+      { model: "gpt-5.3-codex", messages: [{ role: "user", content: "hi" }] },
+    );
+    expect(longCodeRes.ok).toBe(false);
+    if (!longCodeRes.ok) {
+      expect(longCodeRes.error.code).toBeDefined();
+      expect((longCodeRes.error.code ?? "").length).toBeLessThanOrEqual(128);
+      expect(longCodeRes.error.code).not.toContain("sk-scrub");
+    }
+
+    // buildVaultLoginPlan accurately identifies encrypted vault secret accounts
+    const { buildVaultLoginPlan } = await import("../src/vaultAuth.js");
+    expect(() => buildVaultLoginPlan({ ...account, apiKeySecretRef: "scrub-key" })).toThrow(
+      /encrypted vault secret 'scrub-key'/,
+    );
+
+    // Defense-in-depth: sensitive host env vars (HEADRACE_VAULT_KEY, AWS_SECRET_ACCESS_KEY, GITHUB_TOKEN)
+    // are rejected before fetch as localCode: account_misconfigured
+    let sensitiveFetchCalled = false;
+    const sensitiveGuardAdapter = new OpenAICompatibleAdapter({
+      headraceHome: home,
+      fetchImpl: async () => {
+        sensitiveFetchCalled = true;
+        return new Response("{}", { status: 200 });
+      },
+    });
+    const sensitiveRes = await sensitiveGuardAdapter.complete(
+      {
+        ...account,
+        apiKeySecretRef: undefined,
+        apiKeyEnvVar: "HEADRACE_VAULT_KEY",
+      },
+      { model: "gpt-5.3-codex", messages: [{ role: "user", content: "hi" }] },
+    );
+    expect(sensitiveRes.ok).toBe(false);
+    expect(sensitiveFetchCalled).toBe(false);
+    if (!sensitiveRes.ok) {
+      expect(sensitiveRes.error.localCode).toBe("account_misconfigured");
+    }
+
+    // MockProviderAdapter.supports() fails closed when adapterKind is non-mock or any real endpoint/cred is set
+    const mockAdapter = new MockProviderAdapter();
+    expect(
+      mockAdapter.supports({
+        ...baseAcc,
+        adapterKind: "mock",
+        baseUrl: undefined,
+        apiKeyEnvVar: undefined,
+        apiKeySecretRef: undefined,
+      }),
+    ).toBe(true);
+    expect(
+      mockAdapter.supports({
+        ...baseAcc,
+        adapterKind: "openai_compat",
+        baseUrl: undefined,
+        apiKeyEnvVar: undefined,
+        apiKeySecretRef: undefined,
+        quota: { capturedAt: new Date().toISOString(), source: "mock", windows: [] },
+      }),
+    ).toBe(false);
+    expect(
+      mockAdapter.supports({
+        ...baseAcc,
+        adapterKind: "codex_cli",
+        baseUrl: undefined,
+        quota: { capturedAt: new Date().toISOString(), source: "mock", windows: [] },
+      }),
+    ).toBe(false);
+    expect(
+      mockAdapter.supports({
+        ...baseAcc,
+        adapterKind: "mock",
+        apiKeyEnvVar: "OPENAI_API_KEY",
+      }),
+    ).toBe(false);
+    expect(
+      mockAdapter.supports({
+        ...baseAcc,
+        adapterKind: "mock",
+        apiKeySecretRef: "my-openai-key",
+      }),
+    ).toBe(false);
   });
 });

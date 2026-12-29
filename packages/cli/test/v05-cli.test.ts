@@ -315,7 +315,7 @@ if (cmd === "app-server") {
     fs.writeFileSync(fakeCodexPath, makeFakeCodexScript(), { mode: 0o755 });
 
     const prevCodexBin = process.env.HEADRACE_CODEX_BIN;
-    const prevTestKey = process.env.HEADRACE_TEST_CONSOLIDATE_KEY;
+    const prevTestKey = process.env.TEST_PROVIDER_CONSOLIDATE_KEY;
     process.env.HEADRACE_CODEX_BIN = fakeCodexPath;
 
     try {
@@ -537,7 +537,7 @@ if (process.argv[2] === "app-server") {
         const consHome = makeTempHome();
         const consStore = new HeadraceStore(consHome);
         consStore.initDirs();
-        process.env.HEADRACE_TEST_CONSOLIDATE_KEY = "sk-test-local-only";
+        process.env.TEST_PROVIDER_CONSOLIDATE_KEY = "sk-test-local-only";
         const now = Date.now();
         consStore.savePool([
           {
@@ -548,7 +548,7 @@ if (process.argv[2] === "app-server") {
             billingKind: "subscription",
             adapterKind: "openai_compat",
             baseUrl: `http://127.0.0.1:${mockPort}`,
-            apiKeyEnvVar: "HEADRACE_TEST_CONSOLIDATE_KEY",
+            apiKeyEnvVar: "TEST_PROVIDER_CONSOLIDATE_KEY",
             models: ["gpt-5.4", "gpt-5.3-codex"],
             maxConcurrency: 2,
             activeTasks: 0,
@@ -628,9 +628,9 @@ if (process.argv[2] === "app-server") {
         process.env.HEADRACE_CODEX_BIN = prevCodexBin;
       }
       if (prevTestKey === undefined) {
-        Reflect.deleteProperty(process.env, "HEADRACE_TEST_CONSOLIDATE_KEY");
+        Reflect.deleteProperty(process.env, "TEST_PROVIDER_CONSOLIDATE_KEY");
       } else {
-        process.env.HEADRACE_TEST_CONSOLIDATE_KEY = prevTestKey;
+        process.env.TEST_PROVIDER_CONSOLIDATE_KEY = prevTestKey;
       }
     }
   });

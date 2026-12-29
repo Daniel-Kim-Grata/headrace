@@ -212,13 +212,13 @@ describe("Provider adapters & zero-burn quota parsers", () => {
   ])("removes the whole key when only part of it has a known format: %s", async (key) => {
     const account = createDemoPool(NOW)[4];
     if (!account) throw new Error("Missing demo account");
-    vi.stubEnv("HEADRACE_TEST_KEY", key);
+    vi.stubEnv("TEST_PROVIDER_SCRUB_KEY", key);
     const adapter = new OpenAICompatibleAdapter({
       fetchImpl: async () => new Response(`Invalid header Bearer ${key}`, { status: 401 }),
     });
     const target: AccountRecord = {
       ...account,
-      apiKeyEnvVar: "HEADRACE_TEST_KEY",
+      apiKeyEnvVar: "TEST_PROVIDER_SCRUB_KEY",
       baseUrl: "http://127.0.0.1:1/v1",
     };
     const request = { model: "m", messages: [{ role: "user" as const, content: "hi" }] };
@@ -237,9 +237,9 @@ describe("Provider adapters & zero-burn quota parsers", () => {
     const httpAccount = {
       ...baseAcc,
       baseUrl: "https://api.openai.com/v1",
-      apiKeyEnvVar: "HEADRACE_UNSET_TEST_KEY",
+      apiKeyEnvVar: "TEST_PROVIDER_UNSET_API_KEY",
     };
-    Reflect.deleteProperty(process.env, "HEADRACE_UNSET_TEST_KEY");
+    Reflect.deleteProperty(process.env, "TEST_PROVIDER_UNSET_API_KEY");
 
     const registry = new AdapterRegistry();
     const res = await registry.complete(httpAccount, {

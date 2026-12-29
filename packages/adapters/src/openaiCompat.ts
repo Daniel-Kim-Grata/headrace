@@ -1,5 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { type AccountRecord, loadVaultSecret, redactPotentialSecrets } from "@headrace/core";
+import {
+  type AccountRecord,
+  assertSafeApiKeyEnvVarName,
+  loadVaultSecret,
+  redactPotentialSecrets,
+} from "@headrace/core";
 import { parseHttpRateLimitHeaders } from "./parsers.js";
 import type {
   AdapterExecutionResult,
@@ -106,7 +111,7 @@ function extractUpstreamErrorDetails(
         : typeof errObj.type === "string"
           ? errObj.type
           : undefined;
-    const code = rawCode ? scrub(rawCode) : undefined;
+    const code = rawCode ? scrub(rawCode).slice(0, 128) : undefined;
     const rawMsg = typeof errObj.message === "string" ? errObj.message : rawBody;
     const message = scrub(rawMsg).slice(0, 400);
     return { code, message };
@@ -359,7 +364,28 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       }
     }
 
-    const rawEnvKey = account.apiKeyEnvVar ? process.env[account.apiKeyEnvVar] : undefined;
+    let safeEnvVar: string | undefined;
+    if (account.apiKeyEnvVar !== undefined) {
+      try {
+        safeEnvVar = assertSafeApiKeyEnvVarName(account.apiKeyEnvVar);
+      } catch (err) {
+        return {
+          ok: false,
+          error: {
+            ok: false,
+            error: {
+              accountId: account.id,
+              provider: account.provider,
+              httpStatus: 401,
+              localCode: "account_misconfigured",
+              message: err instanceof Error ? err.message : "Invalid apiKeyEnvVar configuration.",
+            },
+          },
+        };
+      }
+    }
+
+    const rawEnvKey = safeEnvVar ? process.env[safeEnvVar] : undefined;
     if (account.billingKind !== "local_free" && !rawEnvKey) {
       return {
         ok: false,
@@ -370,16 +396,13 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
             provider: account.provider,
             httpStatus: 401,
             localCode: "account_misconfigured",
-            message: `Missing environment variable '${account.apiKeyEnvVar ?? "API_KEY"}'.`,
+            message: `Missing environment variable '${safeEnvVar ?? "API_KEY"}'.`,
           },
         },
       };
     }
     if (rawEnvKey !== undefined && rawEnvKey !== "") {
-      return validateHeaderToken(
-        rawEnvKey,
-        `environment variable '${account.apiKeyEnvVar ?? "API_KEY"}'`,
-      );
+      return validateHeaderToken(rawEnvKey, `environment variable '${safeEnvVar ?? "API_KEY"}'`);
     }
     return { ok: true, apiKey: undefined };
   }
@@ -848,7 +871,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
               : typeof errObj.type === "string"
                 ? errObj.type
                 : undefined;
-          const code = rawCode ? this.scrubSecret(rawCode, apiKey) : undefined;
+          const code = rawCode ? this.scrubSecret(rawCode, apiKey).slice(0, 128) : undefined;
           const message =
             typeof errObj.message === "string"
               ? this.scrubSecret(errObj.message, apiKey).slice(0, 400)

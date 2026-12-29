@@ -16,6 +16,7 @@ import type {
   ProviderKind,
   QuotaSnapshot,
   QuotaWindow,
+  QuotaWindowKind,
 } from "./types.js";
 import {
   type VaultLockHandle,
@@ -1289,17 +1290,19 @@ export class AuthBroker {
       ) {
         account.reliabilityScore = saved.reliabilityScore;
       }
-      if (
-        typeof saved.cooldownUntil === "string" &&
-        Number.isFinite(Date.parse(saved.cooldownUntil))
-      ) {
-        account.cooldownUntil = saved.cooldownUntil;
-      } else if (account.health === "healthy") {
-        // Clear any stale pool.json cooldown once persisted runtime state recovered to healthy.
-        account.cooldownUntil = undefined;
-      }
-      if (typeof saved.lastHealthMessage === "string") {
-        account.lastHealthMessage = saved.lastHealthMessage;
+      if (account.health !== "disabled") {
+        if (
+          typeof saved.cooldownUntil === "string" &&
+          Number.isFinite(Date.parse(saved.cooldownUntil))
+        ) {
+          account.cooldownUntil = saved.cooldownUntil;
+        } else if (account.health === "healthy") {
+          // Clear any stale pool.json cooldown once persisted runtime state recovered to healthy.
+          account.cooldownUntil = undefined;
+        }
+        if (typeof saved.lastHealthMessage === "string") {
+          account.lastHealthMessage = saved.lastHealthMessage;
+        }
       }
       if (Array.isArray(saved.unsupportedModels)) {
         const merged = new Set([
@@ -1771,6 +1774,160 @@ export class AuthBroker {
       },
       { timeoutMs: 5_000 },
     );
+  }
+
+  /**
+   * Clears in-memory failure counters, dirty tracking, and provider outage events
+   * for a removed account.
+   */
+  clearAccountInMemory(accountId: string): void {
+    this.counters.delete(accountId);
+    this.dirtyAccounts.delete(accountId);
+    this.accountStateUpdatedAtMs.delete(accountId);
+    this.accountStateOriginAtMs.delete(accountId);
+    this.hydratedAtMs.delete(accountId);
+    for (const [provider, events] of this.providerOutages.entries()) {
+      const kept = events.filter((e) => e.accountId !== accountId);
+      if (kept.length > 0) this.providerOutages.set(provider, kept);
+      else this.providerOutages.delete(provider);
+    }
+  }
+
+  /**
+   * Marks an account disabled by operator, clearing stale cooldowns and recording
+   * mutation recency for cross-process persistence.
+   */
+  markAccountDisabled(account: AccountRecord, nowMs = Date.now()): void {
+    this.counters.delete(account.id);
+    account.health = "disabled";
+    account.cooldownUntil = undefined;
+    account.lastHealthMessage = "Disabled by operator";
+    const obsReset = this.observedResetAtMs.get(account.id) ?? 0;
+    this.markAccountMutated(account.id, Math.max(nowMs, obsReset + 1));
+  }
+
+  /**
+   * Resets in-memory health, cooldowns, circuit breaker counters, and unsupported
+   * model markers for a single account (e.g. operator recovery or enable toggle).
+   * Callers persisting to `$HEADRACE_HOME/state/auth-state.json` should pair this
+   * with `resetAccountsInStore()` so persisted `unsupportedModels` and
+   * `providerOutages` do not resurrect on disk merge.
+   */
+  resetAccountHealth(account: AccountRecord, nowMs = Date.now(), preserveDisabled = false): void {
+    this.counters.delete(account.id);
+    if (!preserveDisabled || account.health !== "disabled") {
+      account.health = "healthy";
+    }
+    account.cooldownUntil = undefined;
+    account.lastHealthMessage = undefined;
+    account.unsupportedModels = undefined;
+    account.reliabilityScore = Math.max(
+      Number.isFinite(account.reliabilityScore) ? account.reliabilityScore : 0.98,
+      0.95,
+    );
+    for (const [provider, events] of this.providerOutages.entries()) {
+      const kept = events.filter((e) => e.accountId !== account.id);
+      if (kept.length > 0) this.providerOutages.set(provider, kept);
+      else this.providerOutages.delete(provider);
+    }
+    const obsReset = this.observedResetAtMs.get(account.id) ?? 0;
+    this.markAccountMutated(account.id, Math.max(nowMs, obsReset + 1));
+  }
+
+  /**
+   * Atomically removes a specific quota window kind (and its trajectory ring) for
+   * an account from `$HEADRACE_HOME/state/auth-state.json` under cross-process lock
+   * so cleared windows cannot be resurrected by additive quota snapshot merges.
+   */
+  async clearQuotaWindowInStore(
+    store: HeadraceStore,
+    accountId: string,
+    kind: QuotaWindowKind,
+    nowMs = Date.now(),
+  ): Promise<boolean> {
+    if (!accountId) return false;
+    store.initDirs();
+    let changed = false;
+    await withVaultLock(
+      store.locksDir,
+      "auth-state",
+      async () => {
+        const existing = store.loadAuthState();
+        if (!existing) return;
+
+        const nextAccounts: Record<string, PersistedAccountAuthState> = Object.create(null);
+        for (const key of Object.keys(existing.accounts ?? {})) {
+          const entry = existing.accounts[key];
+          if (!entry) continue;
+          if (key === accountId && entry.quota && Array.isArray(entry.quota.windows)) {
+            const prevCapturedAt =
+              typeof entry.quota.capturedAt === "string" &&
+              Number.isFinite(Date.parse(entry.quota.capturedAt))
+                ? entry.quota.capturedAt
+                : undefined;
+            const keptWindows = entry.quota.windows
+              .filter((w) => w && w.kind !== kind)
+              .map((w) => ({
+                ...w,
+                ...(!w.capturedAt && prevCapturedAt ? { capturedAt: prevCapturedAt } : {}),
+              }));
+            if (keptWindows.length !== entry.quota.windows.length) {
+              changed = true;
+              nextAccounts[key] = {
+                ...entry,
+                quota: {
+                  ...entry.quota,
+                  capturedAt: new Date(nowMs).toISOString(),
+                  windows: keptWindows,
+                },
+              };
+            } else {
+              nextAccounts[key] = entry;
+            }
+          } else {
+            nextAccounts[key] = entry;
+          }
+        }
+
+        const nextTrajectories: NonNullable<PersistedAuthState["trajectories"]> =
+          Object.create(null);
+        if (existing.trajectories && typeof existing.trajectories === "object") {
+          for (const key of Object.keys(existing.trajectories)) {
+            const accTraj = existing.trajectories[key];
+            if (!accTraj || typeof accTraj !== "object") continue;
+            if (key === accountId) {
+              const filtered: Partial<Record<QuotaWindowKind, (typeof accTraj)[QuotaWindowKind]>> =
+                Object.create(null);
+              for (const wk of Object.keys(accTraj) as QuotaWindowKind[]) {
+                if (wk === kind) {
+                  changed = true;
+                  continue;
+                }
+                if (accTraj[wk]) filtered[wk] = accTraj[wk];
+              }
+              if (Object.keys(filtered).length > 0) {
+                nextTrajectories[key] = filtered;
+              }
+            } else {
+              nextTrajectories[key] = accTraj;
+            }
+          }
+        }
+
+        if (!changed) return;
+
+        const { trajectories: _droppedTraj, ...restExisting } = existing;
+        store.saveAuthState({
+          ...restExisting,
+          schemaVersion: 1,
+          updatedAt: new Date(nowMs).toISOString(),
+          accounts: nextAccounts,
+          ...(Object.keys(nextTrajectories).length > 0 ? { trajectories: nextTrajectories } : {}),
+        });
+      },
+      { timeoutMs: 5_000 },
+    );
+    return changed;
   }
 
   /**

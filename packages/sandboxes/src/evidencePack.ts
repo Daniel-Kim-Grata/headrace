@@ -269,7 +269,19 @@ function readRegularFileNoFollow(
     if (maxBytes !== undefined && stat.size > maxBytes) {
       throw new Error(`File exceeds ${maxBytes}-byte limit: ${filePath}`);
     }
-    return fs.readFileSync(fd);
+    const chunks: Buffer[] = [];
+    const buf = Buffer.allocUnsafe(Math.min(64 * 1024, Math.max(1, maxBytes ?? 64 * 1024)));
+    let total = 0;
+    while (true) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      total += n;
+      if (maxBytes !== undefined && total > maxBytes) {
+        throw new Error(`File exceeds ${maxBytes}-byte limit: ${filePath}`);
+      }
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
+    return Buffer.concat(chunks, total);
   } finally {
     fs.closeSync(fd);
   }

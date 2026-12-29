@@ -2,35 +2,30 @@
 
 All notable changes to Headrace are documented in this file.
 
-## Unreleased
+## [0.9.0] - Unreleased
 
-- Images work through the gateway. `/v1/chat/completions` and `/v1/messages` pass images in messages and tool results to API-key and local accounts, on a model that can read them. Before, one screenshot made every later request in that conversation fail with `400`.
-- Open models with a name such as `qwen2.5vl` or `llava` count as able to read images. Set the `vision` capability in `models.json` for others.
-- When a model refuses an image, the gateway tries the next one that can read images. The refusal does not count as an outage.
+### Added
+- **Image Input & Vision Failover (`@headrace/core`, `@headrace/adapters`, `@headrace/gateway`)**: `/v1/chat/completions` and `/v1/messages` carry images in messages and tool results to API-key and local accounts on vision-capable models (`qwen2.5vl`, `llava`, frontier GPT/Claude/Gemini models, or custom `vision` capability in `models.json`). When a model refuses an image, the gateway tries the next vision-capable model without counting the refusal as an outage.
+- **Unified Gateway Protocol, Pool Lifecycle & First-Run Reconciliation**: Combined gateway tool-calls & image routing (`completionProtocols.ts`, 32 MiB completion bodies, `demoPool: false` default, live `adoptAddedAccounts`/`adoptExternalResets`) with full local Pool CRUD/quota management, virtual model aliases across OpenAI/Anthropic/explain/MCP, in-memory-only loopback Dashboard auth shell, and `headrace ask`/`connect`/`ping` CLI workflows.
 
 ## [0.8.0] - 2026-12-28
 
-- Coding agents can use their tools through the gateway. `/v1/chat/completions` and `/v1/messages` now carry tool definitions, tool calls and tool results, streaming included, to API-key and local accounts. Before, tools were dropped without an error.
-- **Changed:** A request with `tools` or `response_format` now returns `400` when only Codex, Claude or Gemini logins are connected, instead of a plain text answer.
-- Accept `developer` messages, text content parts, `max_completion_tokens` and `null` options from OpenAI clients, and request bodies up to 32 MiB on both completion routes.
-- Send `max_completion_tokens` to `api.openai.com`, whose reasoning models reject `max_tokens`.
-- Try routing and a simulated retry with `headrace demo`. This runs entirely in memory.
-- `headrace pool demo` now requires `--force` to replace a saved pool or reset existing account state. Scripts that reuse a demo directory can pass `--force` or use a fresh `--home`.
-- **Changed:** `headrace serve` with no saved accounts now returns `503` instead of synthetic answers. Pass `--demo` for the old behavior.
-- **Changed:** New Codex accounts run one request at a time, because parallel runs share one login file. A second request goes to another account, or gets `503` when there is none.
-- **Changed:** When one subscription reaches its limit, Headrace no longer moves to another subscription at the same provider. Work goes to another provider, an API key or a local model until the limit resets. When the provider names no reset time, the pause is 15 minutes, or an hour for a weekly limit. Set `HEADRACE_RESPECT_PLAN_LIMITS=false` for the old behavior.
-- `headrace auth reset <id>` returns an API account to rotation. A running gateway now picks up `auth reset`, `auth login` and `pool add` without a restart.
-- The dashboard works with `--require-auth`. It asks for the token instead of failing to load.
-- Guess the task class from whole words in the last user message. "axios" no longer routes as iOS work, or "framework" as video work.
-- Recognize Claude and Codex limit, sign-in and prompt-too-long messages. An oversized prompt no longer trips the circuit breaker on every account, and "try again in 3 days" sets a three-day cooldown.
-- A prompt blocked by a content filter (`403`) or a missing API key variable no longer signs the account out.
-- `pool add` refuses an id that differs from a saved one only by case, and `auth login` no longer re-enables a disabled account. `auth set-secret` refuses such a name too.
-- An account's own API key, and other text in a common key format, is removed from a provider or CLI error before the message is saved or shown.
-- Reset times in CLI limit messages ("resets Jan 3, 9am") set the length of the pause. A busy-service notice no longer counts as a plan limit.
-- When no account is left because of a plan limit, the error names the provider and the reset time.
-- Compare routing with round-robin on synthetic workloads with `node examples/routing-benchmark.mjs`, including a case where round-robin serves more tasks.
-- The background quota check skips a Codex account while it is answering a request.
-- Docs: Headrace leaves OAuth refreshes to each official CLI. The earlier text said the gateway did them itself.
+### Added
+- **Gateway Tool Calls & Modern OpenAI/Anthropic SDK Compatibility (`@headrace/core`, `@headrace/adapters`, `@headrace/gateway`)**: `/v1/chat/completions` and `/v1/messages` now carry tool definitions, tool calls, and tool results (streaming included) to API-key and local accounts, accept `role: "developer"` (normalized to `"system"`), structured content arrays (`text`, `input_text`, `image_url`), `max_completion_tokens` (mutually exclusive with `max_tokens`), `null` options, and request bodies up to 32 MiB, and send `max_completion_tokens` to `api.openai.com`. `/v1/chat/completions`, `/v1/messages`, `/api/route/explain`, and MCP `headrace_route_task` all accept virtual model aliases (`auto`, `headrace/balanced`, `headrace/drain_first`, `headrace/quality_first`, `headrace/conserve_cost`, `headrace/<taskClass>`, `headrace/<preset>/<taskClass>`), advertise virtual models on `/v1/models`, and return `X-Headrace-Preset`, `X-Headrace-Task-Class`, and `X-Headrace-Spillover-Urgency` provenance headers.
+- **Full Local Pool Lifecycle CRUD & Quota Window Management (`@headrace/core`, `@headrace/gateway`, `@headrace/cli`)**: Added `packages/core/src/poolOps.ts` (`assertSafeAccountId`, `assertSafeApiKeyEnvVarName`, `parseDurationToMs`, `upsertAccountQuotaWindow`, `removeAccountQuotaWindow`, `parseVirtualModelAlias`, `buildClientConnectSnippets`, `HEADRACE_VIRTUAL_MODELS`) and `AuthBroker.resetAccountHealth()` / `markAccountDisabled()` / `clearQuotaWindowInStore()`. Added CLI commands `headrace pool remove <id>`, `headrace pool enable|disable|reset-health <id>`, and `headrace pool quota <id> --window <kind> --remaining <0..100> [--resets-in <e.g. 3d|4h30m> | --resets-at <iso>] [--clear-window <kind>]`, plus vault-locked, transactional gateway endpoints `POST /api/pool/accounts`, `PATCH /api/pool/accounts/:id`, and `DELETE /api/pool/accounts/:id` enforcing a two-layer security boundary (rejecting raw secrets, forbidding HTTP registration/modification of `openai_compat` endpoints, host env/vault credential bindings, or `zeroDataRetention: true`, disallowing silent ID overwrites/case-clashes and active-task/probe deletions with `409 Conflict`, capping pool size at 64, and requiring a distinct `HEADRACE_ADMIN_TOKEN` / `--admin-token-file` via `X-Headrace-Admin-Token` whenever `authToken` or non-loopback binding is active).
+- **Direct CLI Prompt Dispatch, Offline Demo, Client Setup, Auth Recovery & Routing Benchmark (`@headrace/cli`, `@headrace/core`)**: Added `headrace demo` (in-memory offline routing preview), `headrace ask "<prompt>"` (direct local pool dispatch with failover, optional `--with-hive`, `--stream`, and ledger recording, or `--gateway <url>` dispatch), `headrace connect [all|env|openai|anthropic|claude-code|codex|cursor|mcp]`, `headrace ping`, `headrace auth reset <id>` (with live gateway pickup of `auth reset`, `auth login`, and `pool add`), and `node examples/routing-benchmark.mjs` synthetic workload comparison.
+- **Upgraded Local Control Plane Dashboard (`@headrace/gateway`)**: Loopback `GET /` serves a zero-data static shell (preserving DNS-rebinding Host/Origin/Sec-Fetch-Site guards while keeping all API/v1/MCP/health routes and non-loopback `GET /` strictly `401` under `--require-auth`) with an in-memory-only Bearer token unlock/lock flow, empty-pool guidance banner, visual pool Add/Pause/Enable/Set Quota/Reset Health/Remove controls, a **Live Routed SSE Chat Playground** with provenance badges, one-click **Connect Local Tools/SDKs/MCP** snippets, and a **Recent DAG Runs** status strip.
+
+### Changed
+- A request with `tools` or `response_format` returns `400` when only Codex, Claude, or Gemini logins are connected, instead of a plain text answer.
+- `headrace pool demo` requires `--force` to replace a saved pool or reset existing account state.
+- `headrace serve` with no saved accounts returns `503` instead of synthetic answers (pass `--demo` for the synthetic pool).
+- New Codex accounts default to `maxConcurrency: 1` (and background quota probes skip busy Codex accounts) because parallel runs share one login file.
+- Plan-limit respect is enabled by default: when one subscription reaches its limit, Headrace moves work to another provider, an API key, or a local model until reset (`HEADRACE_RESPECT_PLAN_LIMITS=false` opts out).
+
+### Fixed
+- **Plan-Limit Parsing, Recovery & Secret Scrubbing (`@headrace/core`, `@headrace/adapters`, `@headrace/cli`)**: Guess task class from whole words in the last user message; recognize Claude/Codex limit, sign-in, reset-time, and prompt-too-long messages without tripping circuit breakers; stop signing accounts out on `403` content refusals or missing API key env vars; refuse case-clashing IDs/secret names; scrub API keys and secret patterns from upstream/CLI errors pre-truncation; preserve disabled state across `auth login`; and clarify in docs that official CLIs own OAuth refreshes.
+- **v0.7.0 Audit Hardening & Manifest Polish (`@headrace/sandboxes`, `@headrace/adapters`, `@headrace/cli`)**: Preserved attempt-1 failure summaries when a retrying parallel DAG sibling is cancelled in `pacer.waitForSlot` by `waveAborted`; replaced `fs.readFileSync(fd)` in `readRegularFileNoFollow`, `readGatewayTokenFile`, and `evidence verify --pubkey` with bounded `fs.readSync` loops; capped scrubbed upstream `error.code` to 128 chars in `OpenAICompatibleAdapter`; fixed `buildVaultLoginPlan()` refusal messaging for `apiKeySecretRef` accounts; streamed `headrace savings --export` stdout row-by-row in constant memory; and normalized `repository.url` to `git+https://...` across all 6 workspace manifests.
 
 ## [0.7.0] - 2026-12-20
 

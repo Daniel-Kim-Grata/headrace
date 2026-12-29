@@ -744,14 +744,15 @@ export async function executeComposedPlan(
           try {
             await pacer.waitForSlot(account, wavePacingSignal);
           } catch (err) {
-            lastError = err instanceof Error ? err.message : String(err);
             if (options.signal?.aborted) {
+              lastError = err instanceof Error ? err.message : String(err);
               abortedDuringPacing = true;
             } else if (waveAborted) {
               cancelledByWaveAbort = true;
             } else {
               // Pacer reset (not a caller or wave abort): retry the stage within its attempt budget,
               // matching the gateway, instead of failing the whole run.
+              lastError = err instanceof Error ? err.message : String(err);
               pacingFailed = true;
             }
           }
