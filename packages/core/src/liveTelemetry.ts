@@ -1762,11 +1762,11 @@ function mapCodexWindowKind(windowMinutes: number): QuotaWindowKind {
   return "monthly";
 }
 
-function parseCodexRateLimitBucket(
-  rawBucket: unknown,
-  capturedAtIso: string,
-  nowMs: number,
-): QuotaWindow | null {
+function parseCodexRateLimitBucketFields(rawBucket: unknown): {
+  usedPercent: number;
+  windowMinutes: number;
+  resetMs: number;
+} | null {
   if (!rawBucket || typeof rawBucket !== "object" || Array.isArray(rawBucket)) return null;
   const b = rawBucket as Record<string, unknown>;
   const usedPercent = typeof b.used_percent === "number" ? b.used_percent : Number.NaN;
@@ -1776,17 +1776,28 @@ function parseCodexRateLimitBucket(
     !Number.isFinite(usedPercent) ||
     !Number.isFinite(windowMinutes) ||
     windowMinutes <= 0 ||
-    resetMs === undefined ||
-    resetMs <= nowMs
+    resetMs === undefined
   ) {
     return null;
   }
-  const kind = mapCodexWindowKind(windowMinutes);
+  return { usedPercent, windowMinutes, resetMs };
+}
+
+function parseCodexRateLimitBucket(
+  rawBucket: unknown,
+  capturedAtIso: string,
+  nowMs: number,
+): QuotaWindow | null {
+  const fields = parseCodexRateLimitBucketFields(rawBucket);
+  if (!fields || fields.resetMs <= nowMs) {
+    return null;
+  }
+  const kind = mapCodexWindowKind(fields.windowMinutes);
   return {
     kind,
-    remainingFraction: round4(clamp01(1 - usedPercent / 100)),
-    windowDurationMs: Math.round(windowMinutes * MINUTE_MS),
-    resetsAt: new Date(resetMs).toISOString(),
+    remainingFraction: round4(clamp01(1 - fields.usedPercent / 100)),
+    windowDurationMs: Math.round(fields.windowMinutes * MINUTE_MS),
+    resetsAt: new Date(fields.resetMs).toISOString(),
     capturedAt: capturedAtIso,
   };
 }
@@ -2048,7 +2059,7 @@ async function collectCodexTelemetry(
             nowMs,
           );
           if (
-            primaryWin &&
+            (primaryWin !== null || parseCodexRateLimitBucketFields(rateLimits.primary) !== null) &&
             rateLimits.secondary === null &&
             isRankNewerOrEqual(curRank, newestSecondaryNullRank)
           ) {

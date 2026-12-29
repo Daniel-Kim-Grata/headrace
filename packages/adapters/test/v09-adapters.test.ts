@@ -6,6 +6,7 @@ import path from "node:path";
 import { type AccountRecord, createDemoPool } from "@headrace/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  AGY_LOCKDOWN_SETTINGS,
   AGY_LOCKDOWN_SETTINGS_JSON,
   AdapterRegistry,
   AgyCliAdapter,
@@ -351,6 +352,20 @@ describe("v0.9.0 AgyCliAdapter (completion, effort clamping, stream-json, dual-p
     expect(resolveAgyModelAndEffort("gemini-pro-orchestrator", "xhigh", "max")).toEqual({
       model: "gemini-pro-orchestrator",
     });
+
+    // Lockdown settings include all valid agy 1.6.5 global deny rules (and omit invalid edit_file(*))
+    expect(AGY_LOCKDOWN_SETTINGS.permissions.deny).toEqual([
+      "command(*)",
+      "read_file(*)",
+      "write_file(*)",
+      "mcp(*)",
+      "read_url(*)",
+      "execute_url(*)",
+      "download_url(*)",
+      "escalate_admin(*)",
+    ]);
+    expect(AGY_LOCKDOWN_SETTINGS.permissions.deny).not.toContain("edit_file(*)");
+    expect(JSON.parse(AGY_LOCKDOWN_SETTINGS_JSON)).toEqual(AGY_LOCKDOWN_SETTINGS);
 
     // CLI args ALWAYS use stream-json stdin/stdout + --sandbox + --mode plan + --settings lockdown
     // and NEVER place prompts in OS argv (-p / -p=).
@@ -976,7 +991,7 @@ describe("v0.9.0 AgyCliAdapter (completion, effort clamping, stream-json, dual-p
     const tmpDir = makeTempDir("headrace-agy-guard-");
     const acc = makeAgyAccount();
 
-    // 1. parseAgyStreamLine recognizes real agy 1.6.5 step_type:"tool" and top-level tool events
+    // 1. parseAgyStreamLine recognizes real agy 1.6.5 step_type:"tool", step_type:"subagent", subagent_info, and top-level tool/subagent events
     expect(
       parseAgyStreamLine(
         JSON.stringify({
@@ -992,6 +1007,55 @@ describe("v0.9.0 AgyCliAdapter (completion, effort clamping, stream-json, dual-p
         }),
       ),
     ).toEqual({ kind: "tool_attempt", id: "c-tool", toolName: "run_command" });
+
+    expect(
+      parseAgyStreamLine(
+        JSON.stringify({
+          event: "step_update",
+          step_update: {
+            conversation_id: "c-sub-1",
+            step_index: 5,
+            state: "ACTIVE",
+            step_type: "subagent",
+          },
+        }),
+      ),
+    ).toEqual({ kind: "tool_attempt", id: "c-sub-1" });
+
+    expect(
+      parseAgyStreamLine(
+        JSON.stringify({
+          event: "step_update",
+          step_update: {
+            conversation_id: "c-sub-2",
+            step_type: "agent_response",
+            subagent_info: { role: "browser_subagent" },
+          },
+        }),
+      ),
+    ).toEqual({ kind: "tool_attempt", id: "c-sub-2", toolName: "browser_subagent" });
+
+    expect(
+      parseAgyStreamLine(
+        JSON.stringify({
+          event: "step_update",
+          step_update: {
+            conversation_id: "c-sub-3",
+            subagentInfo: { name: "researcher" },
+          },
+        }),
+      ),
+    ).toEqual({ kind: "tool_attempt", id: "c-sub-3", toolName: "researcher" });
+
+    expect(
+      parseAgyStreamLine(
+        JSON.stringify({
+          type: "subagent",
+          conversation_id: "c-sub-top",
+          subagent_info: { name: "helper" },
+        }),
+      ),
+    ).toEqual({ kind: "tool_attempt", id: "c-sub-top", toolName: "helper" });
 
     // 2. Interactive OAuth login prompt on stderr must kill process & settle < 2s with HTTP 401 (no 60s hang!)
     const oauthHangBin = path.join(tmpDir, "fake-agy-oauth-hang.mjs");

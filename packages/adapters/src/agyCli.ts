@@ -41,9 +41,10 @@ const POST_EXIT_MAX_WAIT_MS = 3_000;
 const FAST_KILL_GRACE_MS = 400;
 
 /**
- * Session-scoped `agy --settings` payload denying shell commands, filesystem reads/writes,
- * edits, external URLs, and MCP tools for text-only gateway completions.
- * Verified against `agy 1.6.5`: installs `global deny` rules overriding host `shared allow`.
+ * Session-scoped `agy --settings` payload denying shell commands, filesystem reads/writes
+ * (including edits, which `agy` checks under `write_file`), MCP tools, URL reads/executions/downloads,
+ * and admin escalations for text-only gateway completions.
+ * Verified against `agy 1.6.5`: installs all valid `global deny` rules overriding host `shared allow`.
  */
 export const AGY_LOCKDOWN_SETTINGS = {
   permissions: {
@@ -51,9 +52,11 @@ export const AGY_LOCKDOWN_SETTINGS = {
       "command(*)",
       "read_file(*)",
       "write_file(*)",
-      "edit_file(*)",
       "mcp(*)",
+      "read_url(*)",
       "execute_url(*)",
+      "download_url(*)",
+      "escalate_admin(*)",
     ],
   },
 } as const;
@@ -600,10 +603,13 @@ export function parseAgyStreamLine(line: string): ParsedAgyStreamEvent {
           ? stepObj.stepType.trim().toLowerCase()
           : "";
     const toolInfo = asRecord(stepObj.tool_info) ?? asRecord(stepObj.toolInfo);
+    const subagentInfo = asRecord(stepObj.subagent_info) ?? asRecord(stepObj.subagentInfo);
     const rawToolName =
       (typeof stepObj.tool_name === "string" && stepObj.tool_name.trim()) ||
       (typeof stepObj.toolName === "string" && stepObj.toolName.trim()) ||
       (typeof toolInfo?.name === "string" && toolInfo.name.trim()) ||
+      (typeof subagentInfo?.name === "string" && subagentInfo.name.trim()) ||
+      (typeof subagentInfo?.role === "string" && subagentInfo.role.trim()) ||
       undefined;
     const isToolStep =
       stepType === "tool" ||
@@ -613,10 +619,12 @@ export function parseAgyStreamLine(line: string): ParsedAgyStreamEvent {
       stepType === "tool_execution" ||
       stepType === "function_call" ||
       stepType === "permission_request" ||
+      stepType === "subagent" ||
       stepType.startsWith("tool_") ||
       stepType.endsWith("_tool") ||
       rawToolName !== undefined ||
       toolInfo !== undefined ||
+      subagentInfo !== undefined ||
       asRecord(stepObj.tool_call) !== undefined ||
       asRecord(stepObj.function_call) !== undefined;
     if (isToolStep) {
@@ -655,7 +663,7 @@ export function parseAgyStreamLine(line: string): ParsedAgyStreamEvent {
     return { kind: "ignore" };
   }
 
-  // Top-level tool execution / permission request events
+  // Top-level tool execution / permission request / subagent events
   if (
     type === "tool" ||
     type === "tool_call" ||
@@ -664,14 +672,21 @@ export function parseAgyStreamLine(line: string): ParsedAgyStreamEvent {
     type === "tool_execution" ||
     type === "permission_request" ||
     type === "function_call" ||
-    type === "mcp_tool_call"
+    type === "mcp_tool_call" ||
+    type === "subagent"
   ) {
-    const toolInfo = asRecord(obj.tool_info) ?? asRecord(obj.tool_call) ?? asRecord(obj.tool);
+    const toolInfo =
+      asRecord(obj.tool_info) ??
+      asRecord(obj.tool_call) ??
+      asRecord(obj.tool) ??
+      asRecord(obj.subagent_info) ??
+      asRecord(obj.subagentInfo);
     const rawToolName =
       (typeof obj.tool_name === "string" && obj.tool_name.trim()) ||
       (typeof obj.toolName === "string" && obj.toolName.trim()) ||
       (typeof obj.name === "string" && obj.name.trim()) ||
       (typeof toolInfo?.name === "string" && toolInfo.name.trim()) ||
+      (typeof toolInfo?.role === "string" && toolInfo.role.trim()) ||
       undefined;
     return {
       kind: "tool_attempt",

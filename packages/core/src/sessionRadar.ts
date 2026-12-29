@@ -273,6 +273,14 @@ export function classifySessionTail(
   };
 }
 
+function compareStalledSessions(a: StalledSessionRecord, b: StalledSessionRecord): number {
+  return (
+    Date.parse(b.lastActivityAt) - Date.parse(a.lastActivityAt) ||
+    a.tool.localeCompare(b.tool) ||
+    a.sessionId.localeCompare(b.sessionId)
+  );
+}
+
 /**
  * Cross-Tool Session Radar: scans local Claude Code & Codex session directories
  * read-only to find stalled sessions (429 / auth_expired / needs_human) and
@@ -325,7 +333,7 @@ export function scanStalledSessions(
     }
   }
 
-  stalled.sort((a, b) => Date.parse(b.lastActivityAt) - Date.parse(a.lastActivityAt));
+  stalled.sort(compareStalledSessions);
 
   return {
     scannedAt: new Date(nowMs).toISOString(),
@@ -473,7 +481,7 @@ export async function scanStalledSessionsAsync(
     );
   }
 
-  stalled.sort((a, b) => Date.parse(b.lastActivityAt) - Date.parse(a.lastActivityAt));
+  stalled.sort(compareStalledSessions);
 
   return {
     scannedAt: new Date(nowMs).toISOString(),

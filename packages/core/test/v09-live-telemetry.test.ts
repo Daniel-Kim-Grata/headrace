@@ -12,6 +12,7 @@ import {
   collectHostInfraHealth,
   collectLocalTelemetry,
   projectSafeInfraHealth,
+  scanStalledSessions,
   scanStalledSessionsAsync,
   syncLocalTelemetryToPool,
 } from "../src/index.js";
@@ -1606,6 +1607,134 @@ describe("v0.9.0 live local telemetry extractors, PII scrubbing, pool sync, and 
     });
     expect(expSnap.providers.find((p) => p.accountId === "codex-host")?.windows).toEqual([]);
 
+    // ProMax rollout whose 5h primary bucket already rolled over STILL suppresses older pre-ProMax unexpired 7d secondary
+    const rolledOverProMaxHome = path.join(baseTmp, "codex-promax-rolled-over");
+    const preProMaxFile = path.join(
+      rolledOverProMaxHome,
+      ".codex/sessions/2026/12/28/rollout-pre-promax.jsonl",
+    );
+    const rolledProMaxFile = path.join(
+      rolledOverProMaxHome,
+      ".codex/sessions/2026/12/29/rollout-promax-rolled.jsonl",
+    );
+    writeFileDeep(
+      preProMaxFile,
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: new Date(NOW - 24 * HOUR_MS).toISOString(),
+        payload: {
+          type: "token_count",
+          rate_limits: {
+            plan_type: "plus",
+            primary: {
+              used_percent: 80,
+              window_minutes: 300,
+              resets_at: Math.floor((NOW - 19 * HOUR_MS) / 1000),
+            },
+            secondary: {
+              used_percent: 45,
+              window_minutes: 10080,
+              resets_at: Math.floor((NOW + 4 * DAY_MS) / 1000), // Unexpired legacy secondary
+            },
+          },
+        },
+      }),
+    );
+    writeFileDeep(
+      rolledProMaxFile,
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: new Date(NOW - 6 * HOUR_MS).toISOString(),
+        payload: {
+          type: "token_count",
+          rate_limits: {
+            plan_type: "promax",
+            primary: {
+              used_percent: 30,
+              window_minutes: 300,
+              resets_at: Math.floor((NOW - HOUR_MS) / 1000), // Rolled over 5h bucket
+            },
+            secondary: null,
+          },
+        },
+      }),
+    );
+    fs.utimesSync(preProMaxFile, new Date(NOW - 24 * HOUR_MS), new Date(NOW - 24 * HOUR_MS));
+    fs.utimesSync(rolledProMaxFile, new Date(NOW - 6 * HOUR_MS), new Date(NOW - 6 * HOUR_MS));
+    const rolledProMaxSnap = await collectLocalTelemetry({
+      homeDir: rolledOverProMaxHome,
+      nowMs: NOW,
+      execFile: async () => {
+        const err = new Error("ENOENT") as NodeJS.ErrnoException;
+        err.code = "ENOENT";
+        throw err;
+      },
+      fetch: async () => ({ ok: false, status: 503, json: async () => ({}) }),
+    });
+    expect(rolledProMaxSnap.providers.find((p) => p.accountId === "codex-host")?.windows).toEqual(
+      [],
+    );
+
+    // Malformed { primary: null, secondary: null } heartbeat must NOT suppress a real older secondary window
+    const malformedHeartbeatHome = path.join(baseTmp, "codex-malformed-heartbeat");
+    const validDualFile = path.join(
+      malformedHeartbeatHome,
+      ".codex/sessions/2026/12/29/rollout-valid.jsonl",
+    );
+    const malformedFile = path.join(
+      malformedHeartbeatHome,
+      ".codex/sessions/2026/12/29/rollout-malformed.jsonl",
+    );
+    writeFileDeep(
+      validDualFile,
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: new Date(NOW - 10 * 60_000).toISOString(),
+        payload: {
+          type: "token_count",
+          rate_limits: {
+            plan_type: "plus",
+            primary: {
+              used_percent: 25,
+              window_minutes: 300,
+              resets_at: Math.floor((NOW + 3 * HOUR_MS) / 1000),
+            },
+            secondary: {
+              used_percent: 40,
+              window_minutes: 10080,
+              resets_at: Math.floor((NOW + 4 * DAY_MS) / 1000),
+            },
+          },
+        },
+      }),
+    );
+    writeFileDeep(
+      malformedFile,
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: new Date(NOW - 60_000).toISOString(),
+        payload: {
+          type: "token_count",
+          rate_limits: { primary: null, secondary: null },
+        },
+      }),
+    );
+    fs.utimesSync(validDualFile, new Date(NOW - 10 * 60_000), new Date(NOW - 10 * 60_000));
+    fs.utimesSync(malformedFile, new Date(NOW - 60_000), new Date(NOW - 60_000));
+    const malformedSnap = await collectLocalTelemetry({
+      homeDir: malformedHeartbeatHome,
+      nowMs: NOW,
+      execFile: async () => {
+        const err = new Error("ENOENT") as NodeJS.ErrnoException;
+        err.code = "ENOENT";
+        throw err;
+      },
+      fetch: async () => ({ ok: false, status: 503, json: async () => ({}) }),
+    });
+    const malformedCodexWins =
+      malformedSnap.providers.find((p) => p.accountId === "codex-host")?.windows ?? [];
+    expect(malformedCodexWins.map((w) => w.kind).sort()).toEqual(["burst_5h", "weekly"]);
+
     // 3. scanAntigravityBrains blocks intermediate ~/.gemini and ~/.gemini/antigravity symlink escapes
     const outsideGemini = path.join(baseTmp, "outside-gemini");
     writeFileDeep(
@@ -1750,5 +1879,41 @@ describe("v0.9.0 live local telemetry extractors, PII scrubbing, pool sync, and 
     for (let i = 1; i < orderedMs.length; i += 1) {
       expect(orderedMs[i - 1]).toBeGreaterThanOrEqual(orderedMs[i] ?? 0);
     }
+
+    // Equal-mtime stalled sessions break ties deterministically by (tool, sessionId) in both sync & async scanners
+    const tieClaudeRoot = path.join(baseTmp, "radar-tie-claude");
+    const tieCodexRoot = path.join(baseTmp, "radar-tie-codex");
+    const sameMtimeMs = NOW - 15 * 60_000;
+    const tieFixtures: Array<{ root: string; name: string }> = [
+      { root: tieCodexRoot, name: "zeta" },
+      { root: tieClaudeRoot, name: "zeta" },
+      { root: tieCodexRoot, name: "alpha" },
+      { root: tieClaudeRoot, name: "alpha" },
+    ];
+    for (const fixture of tieFixtures) {
+      const fp = path.join(fixture.root, `${fixture.name}.jsonl`);
+      writeFileDeep(
+        fp,
+        JSON.stringify({
+          type: "error",
+          timestamp: new Date(sameMtimeMs).toISOString(),
+          message: "HTTP 429 rate limit exceeded",
+        }),
+      );
+      fs.utimesSync(fp, new Date(sameMtimeMs), new Date(sameMtimeMs));
+    }
+    const tieRoots: Array<{ tool: "claude" | "codex"; dir: string }> = [
+      { tool: "codex", dir: tieCodexRoot },
+      { tool: "claude", dir: tieClaudeRoot },
+    ];
+    const syncTieRadar = scanStalledSessions([], { nowMs: NOW, scanRoots: tieRoots });
+    const asyncTieRadar = await scanStalledSessionsAsync([], { nowMs: NOW, scanRoots: tieRoots });
+    const expectedTieOrder = ["claude:alpha", "claude:zeta", "codex:alpha", "codex:zeta"];
+    expect(syncTieRadar.stalledSessions.map((s) => `${s.tool}:${s.sessionId}`)).toEqual(
+      expectedTieOrder,
+    );
+    expect(asyncTieRadar.stalledSessions.map((s) => `${s.tool}:${s.sessionId}`)).toEqual(
+      expectedTieOrder,
+    );
   });
 });

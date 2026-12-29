@@ -2116,5 +2116,134 @@ describe("v0.9.0 CLI: upgraded doctor", () => {
     expect(geminiRow?.cooldownRemainingMs).toBeGreaterThan(0);
     expect(threePRow?.cooldownReason).toBeUndefined();
     expect(threePRow?.cooldownRemainingMs).toBeUndefined();
+
+    // 5. Persisted dual-pool accounts not returned by live telemetry reuse the same per-pool cooldown logic
+    const persistedHome = makeTempDir("headrace-v09-persisted-dual-");
+    const persistedStore = new HeadraceStore(persistedHome);
+    const usageNowMs = Date.parse("2026-12-29T18:00:00.000Z");
+    const baseAccount = createDemoPool(usageNowMs)[2];
+    if (!baseAccount) throw new Error("missing demo account");
+    persistedStore.savePool([
+      {
+        ...baseAccount,
+        id: "antigravity-persisted-partial",
+        label: "Antigravity (Persisted Partial)",
+        provider: "antigravity",
+        adapterKind: "agy_cli",
+        health: "healthy",
+        cooldownUntil: "2026-12-29T19:00:00.000Z", // Must NOT bleed onto healthy 3p pool
+        quotaPools: {
+          gemini: { label: "Gemini Models", modelPatterns: ["gemini-*"] },
+          "3p": { label: "Claude and GPT models", modelPatterns: ["claude-*", "gpt-*"] },
+        },
+        quota: {
+          capturedAt: "2026-12-29T18:00:00.000Z",
+          source: "cli_rpc",
+          windows: [
+            {
+              kind: "burst_5h",
+              poolId: "gemini",
+              remainingFraction: 0,
+              windowDurationMs: 5 * 3_600_000,
+              resetsAt: "2026-12-29T20:00:00.000Z",
+            },
+            {
+              kind: "weekly",
+              poolId: "gemini",
+              remainingFraction: 0.7,
+              windowDurationMs: 7 * 24 * 3_600_000,
+              resetsAt: "2027-01-03T18:00:00.000Z",
+            },
+            {
+              kind: "burst_5h",
+              poolId: "3p",
+              remainingFraction: 1,
+              windowDurationMs: 5 * 3_600_000,
+              resetsAt: "2026-12-29T23:00:00.000Z",
+            },
+          ],
+        },
+      },
+      {
+        ...baseAccount,
+        id: "antigravity-persisted-throttled",
+        label: "Antigravity (Persisted Throttled)",
+        provider: "antigravity",
+        adapterKind: "agy_cli",
+        health: "throttled_weekly",
+        cooldownUntil: "2026-12-29T19:30:00.000Z",
+        quotaPools: {
+          gemini: { label: "Gemini Models", modelPatterns: ["gemini-*"] },
+          "3p": { label: "Claude and GPT models", modelPatterns: ["claude-*", "gpt-*"] },
+        },
+        quota: {
+          capturedAt: "2026-12-29T18:00:00.000Z",
+          source: "cli_rpc",
+          windows: [
+            {
+              kind: "burst_5h",
+              poolId: "gemini",
+              remainingFraction: 0.5,
+              windowDurationMs: 5 * 3_600_000,
+              resetsAt: "2026-12-29T21:00:00.000Z",
+            },
+            {
+              kind: "burst_5h",
+              poolId: "3p",
+              remainingFraction: 0.8,
+              windowDurationMs: 5 * 3_600_000,
+              resetsAt: "2026-12-29T21:00:00.000Z",
+            },
+          ],
+        },
+      },
+    ]);
+
+    const persistedDualRes = await execCli(["usage", "--home", persistedHome, "--json"], {
+      deps: {
+        nowMs: () => usageNowMs,
+        collectLocalTelemetry: async () => ({
+          capturedAt: "2026-12-29T18:00:00.000Z",
+          providers: [],
+          activeSessions: [],
+          stalledSessions: [],
+          usageByModel: [],
+          totalEstimatedCostUsd: 0,
+          ollamaModels: [],
+          ollamaLoadedModels: [],
+          advisories: [],
+        }),
+      },
+    });
+    expect(persistedDualRes.code).toBe(0);
+    const persistedJson = JSON.parse(persistedDualRes.out) as {
+      quotaPools: Array<{
+        accountId: string;
+        poolId?: string;
+        cooldownRemainingMs?: number;
+        cooldownReason?: string;
+      }>;
+    };
+    const partialGemini = persistedJson.quotaPools.find(
+      (r) => r.accountId === "antigravity-persisted-partial" && r.poolId === "gemini",
+    );
+    const partial3p = persistedJson.quotaPools.find(
+      (r) => r.accountId === "antigravity-persisted-partial" && r.poolId === "3p",
+    );
+    expect(partialGemini?.cooldownReason).toBe("429_rate_limit");
+    expect(partialGemini?.cooldownRemainingMs).toBe(2 * 3_600_000);
+    expect(partial3p?.cooldownReason).toBeUndefined();
+    expect(partial3p?.cooldownRemainingMs).toBeUndefined();
+
+    const throttledGemini = persistedJson.quotaPools.find(
+      (r) => r.accountId === "antigravity-persisted-throttled" && r.poolId === "gemini",
+    );
+    const throttled3p = persistedJson.quotaPools.find(
+      (r) => r.accountId === "antigravity-persisted-throttled" && r.poolId === "3p",
+    );
+    expect(throttledGemini?.cooldownReason).toBe("throttled_weekly");
+    expect(throttledGemini?.cooldownRemainingMs).toBe(90 * 60_000);
+    expect(throttled3p?.cooldownReason).toBe("throttled_weekly");
+    expect(throttled3p?.cooldownRemainingMs).toBe(90 * 60_000);
   });
 });
