@@ -209,7 +209,7 @@ export interface HandoffCapsule {
   capsuleId: string;
   createdAt: string;
   workspaceId: string;
-  fromTool: "claude" | "codex" | "dag" | "manual";
+  fromTool: "claude" | "codex" | "antigravity" | "dag" | "manual";
   sessionId?: string;
   stopReason: StalledStopReason;
   resetsAt?: string;

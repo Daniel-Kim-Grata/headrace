@@ -783,12 +783,14 @@ export function buildClientConnectSnippets(options: {
       gatewayUrl: base,
       requireAuth,
       snippet: [
+        "# Recommended one-command launcher (auto-loads 0600 vault token & unsets ambient ANTHROPIC_API_KEY):",
+        '# headrace wrap claude   # or: eval "$(headrace env --target claude)"',
         `ANTHROPIC_BASE_URL='${escapeSingleQuotedShell(base)}' \\`,
         `ANTHROPIC_AUTH_TOKEN="${shellTokenExpr}" \\`,
         "claude",
       ].join("\n"),
       notes:
-        "Point Claude Code at Headrace via ANTHROPIC_BASE_URL for full /v1/messages + /v1/messages/count_tokens parity (thinking, effort, dated model aliases) and automatic multi-subscription failover (Claude Max #1 -> Claude Max #2 -> Antigravity 3p or native anthropic_compat).",
+        "Tip: run 'headrace wrap claude [args...]' or 'eval \"$(headrace env --target claude)\"' for zero-friction failover without copying token paths. Pointing Claude Code at Headrace gives full /v1/messages + /v1/messages/count_tokens parity (thinking, effort, dated model aliases) and automatic multi-subscription failover (Claude Max #1 -> Claude Max #2 -> Antigravity 3p or native anthropic_compat).",
     },
     {
       target: "codex",
@@ -796,12 +798,14 @@ export function buildClientConnectSnippets(options: {
       gatewayUrl: `${base}/v1`,
       requireAuth,
       snippet: [
+        "# Recommended one-command launcher (auto-loads 0600 vault token):",
+        '# headrace wrap codex   # or: eval "$(headrace env --target codex)"',
         `OPENAI_BASE_URL='${escapeSingleQuotedShell(`${base}/v1`)}' \\`,
         `OPENAI_API_KEY="${shellTokenExpr}" \\`,
         "codex -m headrace/drain_first",
       ].join("\n"),
       notes:
-        "Routes Codex traffic through Headrace's OpenAI-compatible endpoint with virtual preset aliases and spillover tracking.",
+        "Tip: run 'headrace wrap codex [args...]' or 'eval \"$(headrace env --target codex)\"' for one-command proxy launch. Routes Codex traffic through Headrace's OpenAI-compatible endpoint with virtual preset aliases and spillover tracking.",
     },
     {
       target: "cursor",
@@ -818,22 +822,22 @@ export function buildClientConnectSnippets(options: {
     },
     {
       target: "mcp",
-      title: "MCP Config (24 Tools)",
+      title: "MCP Config (26 Tools)",
       gatewayUrl: `${base}/mcp`,
       requireAuth,
       snippet: mcpConfigJson,
       notes: requireAuth
-        ? `Exposes all 24 Headrace MCP tools (pool status, live local telemetry, usage & quota runway forecast, cross-model A/B arena, quota alerts, host infra health, multi-model swarm orchestration, routing simulation, Auto-Composer, Hive blackboard/memory/leases/signals, savings audit, and host headroom). Export HEADRACE_GATEWAY_TOKEN from ${tokenPath} before launching your MCP client: export HEADRACE_GATEWAY_TOKEN="${shellTokenExpr}"`
-        : "Exposes all 24 Headrace MCP tools (pool status, live local telemetry, usage & quota runway forecast, cross-model A/B arena, quota alerts, host infra health, multi-model swarm orchestration, routing simulation, Auto-Composer, Hive blackboard/memory/leases/signals, savings audit, and host headroom).",
+        ? `Exposes all 26 Headrace MCP tools (pool status, live local telemetry, usage & quota runway forecast, telemetry history & subscription ROI, stalled session handoff recovery, cross-model A/B arena, quota alerts, host infra health, multi-model swarm orchestration, routing simulation, Auto-Composer, Hive blackboard/memory/leases/signals, savings audit, and host headroom). Export HEADRACE_GATEWAY_TOKEN from ${tokenPath} before launching your MCP client: export HEADRACE_GATEWAY_TOKEN="${shellTokenExpr}"`
+        : "Exposes all 26 Headrace MCP tools (pool status, live local telemetry, usage & quota runway forecast, telemetry history & subscription ROI, stalled session handoff recovery, cross-model A/B arena, quota alerts, host infra health, multi-model swarm orchestration, routing simulation, Auto-Composer, Hive blackboard/memory/leases/signals, savings audit, and host headroom).",
     },
     {
       target: "mcp-stdio",
-      title: "MCP Stdio Config (24 Tools, Zero-Token)",
+      title: "MCP Stdio Config (26 Tools, Zero-Token)",
       gatewayUrl: "stdio://headrace",
       requireAuth: false,
       snippet: mcpStdioConfigJson,
       notes:
-        "Zero-token local stdio MCP transport exposing all 24 Headrace MCP tools with no running HTTP gateway or auth token required. Add '--allow-live-swarms' to args (e.g. [\"mcp\", \"--allow-live-swarms\"]) only when you explicitly want MCP clients to launch live swarm or arena executions (or '--allow-admin' to also authorize alert acknowledgements/evaluations).",
+        "Zero-token local stdio MCP transport exposing all 26 Headrace MCP tools with no running HTTP gateway or auth token required. Add '--allow-live-swarms' to args (e.g. [\"mcp\", \"--allow-live-swarms\"]) only when you explicitly want MCP clients to launch live swarm, arena, or session handoff executions (or '--allow-admin' to also authorize alert acknowledgements/evaluations).",
     },
   ];
 

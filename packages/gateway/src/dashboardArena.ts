@@ -58,8 +58,8 @@ export function renderArenaCardHtml(): string {
         </select>
       </div>
       <div class="controls">
-        <input id="arena-models" type="text" placeholder="Optional models CSV (e.g. gemini-4-neon-high,claude-opus-4-6,gpt-5.3-codex)" aria-label="Arena Models CSV" />
-        <input id="arena-accounts" type="text" placeholder="Optional accounts CSV (e.g. antigravity-host:gemini,antigravity-host:3p)" aria-label="Arena Accounts CSV" />
+        <input id="arena-models" type="text" placeholder="Optional CSV: model1,model2" aria-label="Arena Models CSV" />
+        <input id="arena-accounts" type="text" placeholder="Optional CSV: account1,account2:pool" aria-label="Arena Accounts CSV" />
         <select id="arena-count" aria-label="Arena Contestant Count">
           <option value="2">2 contestants</option>
           <option value="3" selected>3 contestants</option>

@@ -5,3 +5,5 @@ export * from "./mcp.js";
 export * from "./arenaService.js";
 export * from "./alertService.js";
 export * from "./anthropicCompatRoute.js";
+export * from "./handoffService.js";
+export * from "./historyService.js";

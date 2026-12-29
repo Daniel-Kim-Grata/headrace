@@ -316,7 +316,7 @@ function makeMockPoolForSwarms(nowMs = NOW): AccountRecord[] {
   }));
 }
 
-describe("v0.9.0 Gateway Telemetry, Dual-Pool CRUD, Usage, Infra, Multi-Model Swarms SSE, 24-Tool MCP & Cockpit", () => {
+describe("v0.9.0 Gateway Telemetry, Dual-Pool CRUD, Usage, Infra, Multi-Model Swarms SSE, 26-Tool MCP & Cockpit", () => {
   it("supports antigravity/agy_cli/ollama + quotaPools/effortCap/useHostHome Pool CRUD while blocking configDir & privileged fields", async () => {
     const home = makeTempHome("headrace-v09-crud-");
     const store = new HeadraceStore(home);
@@ -1213,7 +1213,7 @@ describe("v0.9.0 Gateway Telemetry, Dual-Pool CRUD, Usage, Infra, Multi-Model Sw
 
     try {
       const listed = await callMcp(1, "tools/list");
-      expect(listed.result?.tools).toHaveLength(24);
+      expect(listed.result?.tools).toHaveLength(26);
       const names = new Set((listed.result?.tools ?? []).map((t) => t.name));
       expect(names.has("headrace_local_telemetry")).toBe(true);
       expect(names.has("headrace_infra_health")).toBe(true);
@@ -1413,7 +1413,7 @@ describe("v0.9.0 Gateway Telemetry, Dual-Pool CRUD, Usage, Infra, Multi-Model Sw
     expect(html).toContain('<option value="antigravity">antigravity</option>');
     expect(html).toContain('<option value="agy_cli">agy_cli</option>');
     expect(html).toContain('<option value="ollama">ollama</option>');
-    expect(html).toContain("MCP Config (24 Tools)");
+    expect(html).toContain("MCP Config (26 Tools)");
 
     const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
     expect(scriptMatch?.[1]).toBeTruthy();

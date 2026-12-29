@@ -434,7 +434,7 @@ export interface BuildHandoffCapsuleOptions {
   sessionId?: string;
   /** Direct raw transcript JSONL text (for tests or explicit transcript handoffs). */
   transcriptText?: string;
-  fromTool?: "claude" | "codex" | "dag" | "manual";
+  fromTool?: "claude" | "codex" | "antigravity" | "dag" | "manual";
   goalOverride?: string;
   pool?: AccountRecord[];
   hiveStore?: HiveMemoryStore;

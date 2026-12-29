@@ -1034,7 +1034,9 @@ export function projectSafePoolRunwayReport(
 }
 
 function stalledToolToProvider(tool: StalledSessionRecord["tool"]): ProviderKind {
-  return tool === "claude" ? "anthropic" : "openai";
+  if (tool === "claude") return "anthropic";
+  if (tool === "antigravity") return "antigravity";
+  return "openai";
 }
 
 /**

@@ -1,6 +1,6 @@
 # Headrace Daily Driver Handbook
 
-An operator guide for running Headrace v1.1.0 day to day across multiple AI subscriptions, local models, terminal workflows, live A/B evaluation, proactive quota alerts, Claude Code failover, and cross-harness MCP clients.
+An operator guide for running Headrace v1.2.0 day to day across multiple AI subscriptions, local models, one-command failover proxy launches, stalled session recovery, telemetry history & ROI analytics, live A/B evaluation, proactive quota alerts, and cross-harness MCP clients.
 
 ---
 
@@ -34,6 +34,9 @@ headrace sync-local --apply
 
 | Step | Command | What it gives you |
 |---|---|---|
+| **Launch via failover proxy** | `headrace wrap claude` / `headrace wrap codex` | Launches Claude Code or Codex CLI pointed at the local failover gateway, auto-loading your `0600` vault bearer token into child memory only, unsetting ambient `ANTHROPIC_API_KEY`, and forwarding all trailing CLI flags verbatim (or run `eval "$(headrace env)"`). |
+| **Recover stalled sessions** | `headrace handoff [--list\|--run]` | Discovers stalled Claude Code, Codex CLI, and Antigravity Brain sessions, builds `planGroup`-aware redacted failover handoff plans/capsules, or executes live continuation onto a healthy subscription (`--run --stream`). |
+| **Inspect history & ROI** | `headrace history [--days 7]` | Displays persisted telemetry history ring-buffer analytics: subscription ROI, net value saved, weekly utilization, realized/projected reset waste, peak UTC burn hours, and Unicode sparklines. |
 | **Monitor live** | `headrace watch` (or `headrace top`) | 6-panel ANSI terminal dashboard: subscriptions & dual-pool bars, Ollama VRAM, quota runway advisories, 6-class Best Model matrix, daemon/auto-sync/host infra health, and recent routing/swarm events (`r` refresh, `q` quit, `--no-color`). |
 | **Snapshot usage & runway** | `headrace usage` | ASCII quota bars, runway pace badges (`[SURPLUS]`, `[ON PACE]`, `[BURN FAST]`, `[EXHAUSTED]`), reset countdowns, 24h token/USD-equivalent burn, Spillover-Rescue savings, and active/stalled sessions. |
 | **Compare models live** | `headrace arena "<prompt>"` | Cross-Model Live A/B Arena comparing 2–4 models concurrently on TTFT, wall duration, tok/s, PAYG-equivalent USD, and quota impact, with optional blind 3rd-family rubric judging (`--models`, `--accounts`, `--dry-run`, `list`, `show <id>`). |
@@ -44,6 +47,11 @@ headrace sync-local --apply
 Useful daily flags:
 
 ```bash
+headrace wrap claude --resume <sessionId> -p "Continue the migration"
+eval "$(headrace env --target all)"   # undo anytime with: eval "$(headrace env --unset)"
+headrace handoff --list
+headrace handoff --run --stream
+headrace history --days 7
 headrace watch --interval 10 --preset drain_first --no-color
 headrace watch --gateway http://127.0.0.1:7842 --once --json
 headrace usage --hours 168 --provider antigravity
@@ -72,19 +80,23 @@ Headrace probes your local environment with zero-PII extractors (`headrace disco
 | **Gemini CLI** (`google`) | `gemini_cli` | Stat-only `~/.gemini/oauth_creds.json` check + `~/.gemini/tmp/*/chats` usage scan | Runs gateway completions with a deny-all `--admin-policy` tool guard so prompts never trigger unintended local tool execution. |
 | **Ollama Local** (`local`, `local_free`) | `ollama` | Loopback `GET /api/tags` (installed models) & `GET /api/ps` (loaded VRAM) at `http://127.0.0.1:11434` (or `OLLAMA_HOST`, loopback HTTP/HTTPS only) | Unlimited local fallback (`billingKind: "local_free"`). Supports OpenAI-compatible tool calls and vision models (`qwen2.5vl`, `llava`, etc.) when cloud subscriptions are throttled or offline. |
 
-### Claude Code Multi-Subscription Failover (`ANTHROPIC_BASE_URL`)
+### Claude Code & Codex One-Command Failover Proxy (`headrace wrap` & `headrace env`)
 
-Point Claude Code directly at the local Headrace gateway to get seamless failover across multiple Claude Max subscriptions, Antigravity `3p`, and native Anthropic API accounts—without changing how you use Claude Code:
+Launch Claude Code or Codex CLI through your local Headrace failover gateway in one command—without copying vault token paths or colliding on ambient `ANTHROPIC_API_KEY` headers:
 
 ```bash
-ANTHROPIC_BASE_URL=http://127.0.0.1:7842 \
-ANTHROPIC_AUTH_TOKEN="$(cat ~/.headrace/vault/gateway-auth.token)" \
-claude
+# One-command wrapper (forwards all trailing flags verbatim, loads 0600 vault token into child env only)
+headrace wrap claude --resume abc -p "Continue the refactor"
+headrace wrap --preset drain_first codex
+
+# Or export into your current shell (reads the 0600 token file at eval time; never prints raw secrets)
+eval "$(headrace env --target claude)"
+eval "$(headrace env --unset)"
 ```
 
-*(When running without `--require-auth`, pass `ANTHROPIC_AUTH_TOKEN=headrace-local`. Run `headrace connect claude-code` anytime to print a ready-to-paste snippet for your current gateway setup.)*
+*(Manual equivalent when you prefer explicit env vars: `unset ANTHROPIC_API_KEY && ANTHROPIC_BASE_URL=http://127.0.0.1:7842 ANTHROPIC_AUTH_TOKEN="$(cat ~/.headrace/vault/gateway-auth.token)" claude`. Run `headrace connect claude-code` anytime to print a ready-to-paste snippet for your current gateway setup.)*
 
-What Headrace v1.1.0 handles transparently on the Anthropic Messages API path:
+What Headrace v1.2.0 handles transparently on the Anthropic Messages API path:
 
 - **Full `/v1/messages` + zero-burn `POST /v1/messages/count_tokens` parity**: Validates and serves `/v1/messages/count_tokens` locally with zero upstream quota burn, and forwards or normalizes Claude Code request features including `thinking`, `output_config.effort`, `stop_sequences`, `top_p`, `cache_control`, empty `tool_result.content: []`, plain-text `document` blocks, hashed `metadata.user_id` sticky sessions, `request-id` (`req_headrace_*`), and `stop_sequence` echo.
 - **Dated & `[1m]` model aliasing + automatic failover chain (`Claude Max #1 -> Claude Max #2 -> Antigravity 3p`)**: Normalizes Claude Code short aliases (`opus`, `sonnet`, `haiku`), dated snapshots (`claude-opus-4-6-20260205`, `claude-sonnet-4-6-20260205`), and context-window suffixes (`[1m]`) into tier-matched failover candidates across independent `planGroup` Claude Max subscriptions, native `anthropic_compat` accounts, and Antigravity `3p` equivalents (`claude-opus-5-5-high`, `claude-sonnet-5-5-high`).
@@ -149,7 +161,7 @@ Both `headrace serve` and `headrace daemon install` run a background local telem
    - `--mode auto` (default): forwards to the running local gateway; if the gateway is unreachable (`ECONNREFUSED` / network error), seamlessly falls back to direct in-process MCP execution against `$HEADRACE_HOME`. If the gateway responds `401` or `403`, it **fails closed** and never bypasses authentication via direct mode.
    - `--mode gateway`: always require the running gateway.
    - `--mode direct` (or `--standalone`): run purely in-process without contacting HTTP.
-4. **Least-privilege admin separation:** By default, `headrace mcp` never loads or sends `gateway-admin.token`. Pass `--allow-live-swarms` only when you explicitly want an MCP client to launch live (non-`dryRun`) runs via `headrace_swarm_start` or `headrace_arena` (attaching `X-Headrace-Admin-Token` *only* on those calls). Alert mutations (`headrace_alerts` with `action: "evaluate" | "ack" | "ack_all"`) and other admin calls require explicit `--allow-admin` (or `--admin-token-file <path>`) for trusted admin tooling.
+4. **Least-privilege admin separation:** By default, `headrace mcp` never loads or sends `gateway-admin.token`. Pass `--allow-live-swarms` only when you explicitly want an MCP client to launch live (non-`dryRun`) runs via `headrace_swarm_start`, `headrace_arena`, or `headrace_session_handoff` (`action: "execute"`) (attaching `X-Headrace-Admin-Token` *only* on those calls). Read-only `headrace_session_handoff` (`list`/`plan`) and `headrace_history` work without admin tokens (and offline in direct mode), while alert mutations (`headrace_alerts` with `action: "evaluate" | "ack" | "ack_all"`) and other admin calls require explicit `--allow-admin` (or `--admin-token-file <path>`) for trusted admin tooling.
 
 Print ready-to-paste configs anytime with `headrace connect mcp-stdio` (or see [examples/mcp-client-config.json](../examples/mcp-client-config.json)).
 
@@ -210,20 +222,22 @@ args = ["mcp"]
 
 If a client cannot spawn stdio commands, export `HEADRACE_GATEWAY_TOKEN` from `$HEADRACE_HOME/vault/gateway-auth.token` in your shell and point the client at `http://127.0.0.1:7842/mcp` with `Authorization: Bearer ${HEADRACE_GATEWAY_TOKEN}` (never hardcode the raw token in JSON). See `httpFallback` in [examples/mcp-client-config.json](../examples/mcp-client-config.json).
 
-### All 24 MCP Tools
+### All 26 MCP Tools
 
-- **Pool, Routing, Runway, Arena & Alerts (8):**
+- **Pool, Routing, Runway, History/ROI, Arena & Alerts (9):**
   - `headrace_pool_status` — Live account pool status, health states, and spillover urgency.
   - `headrace_route_task` — Explain the optimal `(account, model)` choice and score breakdown for a task.
   - `headrace_routing_trajectories` — Per-account/per-pool burn velocity and projected spillover/exhaustion ETAs.
   - `headrace_compose_goal` — Generate a typed multi-model Auto-Composer DAG for a goal.
   - `headrace_usage` — Combined local subscription/CLI token burn, Spillover-Rescue savings ledger, live quotas, active/stalled sessions, and **quota runway forecasts** with pace classification and shift recommendations (`refresh`, `windowHours`, `provider`).
+  - `headrace_history` — Query the persisted zero-PII telemetry history ring buffer (`days`, `provider`, `accountId`, `includeSeries`, `maxSeriesPoints`) for deduplicated subscription ROI, net value saved, weekly utilization, reset waste, peak UTC burn hours, and downsampled quota sparklines (works live and offline).
   - `headrace_local_telemetry` — Live zero-PII local subscription & Ollama telemetry snapshot plus `autoSync` status.
   - `headrace_arena` — Run or dry-run a Cross-Model Live A/B Arena across 2–4 models concurrently with TTFT, latency, tok/s, USD equivalent, quota impact, and optional blind 3rd-family rubric judging (`prompt`, `models`, `accounts`, `count`, `taskClass`, `preset`, `weight`, `judge`, `judgeModel`, `dryRun`; live runs require admin scope / `--allow-live-swarms`).
   - `headrace_alerts` — List, evaluate, or acknowledge proactive quota alerts (`action: list|evaluate|ack|ack_all`, `status`, `severity`, `evaluate`, `alertId`/`ackAlertId`, `limit`; read-only `list` works with Bearer auth, mutations require admin scope / `--allow-admin`).
-- **Swarms, Sessions & Host Infrastructure (5):**
+- **Swarms, Session Recovery & Host Infrastructure (6):**
   - `headrace_swarm_start` — Launch or dry-run a `fanout`, `dag`, or `pipeline` multi-model swarm (live execution requires admin scope / `--allow-live-swarms`).
   - `headrace_swarm_status` — Poll status, worker outputs, and synthesis for a swarm run.
+  - `headrace_session_handoff` — Discover stalled Claude Code, Codex CLI, and Antigravity Brain sessions, build redacted `planGroup`-aware failover handoff plans/capsules (`action: "list" | "plan"`, works live and offline), or execute a live continuation onto a healthy replacement subscription (`action: "execute"`, admin-gated / `--allow-live-swarms`).
   - `headrace_session_radar` — Detect stalled Claude Code / Codex sessions and suggest handoff targets.
   - `headrace_infra_health` — Cross-harness CLI, `agswitch`, `work-radar`, `agent-sync`, daemon, and host headroom matrix.
   - `headrace_host_headroom` — Live sanitized host RAM, swap, disk, and load admission report.
@@ -334,7 +348,7 @@ Single-key shortcuts are automatically ignored while typing inside text inputs, 
 | `K` or `Cmd+K` (`Ctrl+K`) | Toggle the **Quick-Action Drawer** with four tabs: **Ask** (routed prompt + `X-Headrace-*` provenance), **Route** (explain decision), **Swarm** (launch/dry-run directly into Mission Control SSE), and **Arena** (launch/dry-run a Cross-Model Live A/B Arena). |
 | `R` | Refresh all Cockpit panels (infra, telemetry, usage/runway, alerts, arena, pool, swarms, hive). |
 | `S` | **Sync Local Now** (`POST /api/telemetry/sync`; scrolls to the auth/admin unlock bar if locked). |
-| `1` – `7` | Jump smoothly to sections: `1` Live Telemetry, `2` Usage & Runway, `3` Swarm Mission Control, `4` Reservoir Pool, `5` Hive Memory, `6` Live A/B Arena, `7` Quota Alerts. |
+| `1` – `8` | Jump smoothly to sections: `1` Live Telemetry, `2` Usage & Runway, `3` Swarm Mission Control, `4` Reservoir Pool, `5` Hive Memory, `6` Live A/B Arena, `7` Quota Alerts, `8` Telemetry History & Subscription ROI. |
 | `?` | Toggle the inline Keyboard Shortcuts reference bar. |
 | `Esc` | Close the Quick-Action Drawer or Shortcuts help bar. |
 

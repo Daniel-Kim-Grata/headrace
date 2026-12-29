@@ -521,8 +521,8 @@ describe("v0.8.0 core pool lifecycle ops, virtual model aliases, and client snip
     });
     const mcpSnippet = mcp[0]?.snippet;
     if (!mcpSnippet) throw new Error("expected mcp snippet");
-    expect(mcp[0]?.title).toContain("24 Tools");
-    expect(mcp[0]?.notes).toContain("24 Headrace MCP tools");
+    expect(mcp[0]?.title).toContain("26 Tools");
+    expect(mcp[0]?.notes).toContain("26 Headrace MCP tools");
     const parsedMcp = JSON.parse(mcpSnippet) as {
       mcpServers: { headrace: { url: string; headers?: { Authorization: string } } };
     };
