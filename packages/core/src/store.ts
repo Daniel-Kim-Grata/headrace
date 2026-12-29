@@ -12,6 +12,7 @@ import type {
   PersistedAuthState,
   PersistedDagRun,
   SpilloverLedgerEntry,
+  SwarmRunRecord,
   TaskClass,
 } from "./types.js";
 
@@ -26,6 +27,7 @@ const VALID_CUSTOM_PROVIDERS = new Set([
   "openai",
   "anthropic",
   "google",
+  "antigravity",
   "openrouter",
   "local",
   "custom",
@@ -259,6 +261,7 @@ export class HeadraceStore {
   readonly auditPath: string;
   readonly ledgerPath: string;
   readonly runsDir: string;
+  readonly swarmsDir: string;
   readonly hiveDir: string;
   readonly hiveCoordDir: string;
   readonly vaultDir: string;
@@ -273,6 +276,7 @@ export class HeadraceStore {
     this.auditPath = path.join(this.homeDir, "state", "audit.ndjson");
     this.ledgerPath = path.join(this.homeDir, "state", "spillover-ledger.ndjson");
     this.runsDir = path.join(this.homeDir, "state", "runs");
+    this.swarmsDir = path.join(this.homeDir, "state", "swarms");
     this.hiveDir = path.join(this.homeDir, "state", "hive");
     this.hiveCoordDir = path.join(this.homeDir, "state", "hive-coord");
     this.vaultDir = path.join(this.homeDir, "vault", "accounts");
@@ -283,6 +287,7 @@ export class HeadraceStore {
     ensurePrivateDir(this.homeDir);
     ensurePrivateDir(path.join(this.homeDir, "state"));
     ensurePrivateDir(this.runsDir);
+    ensurePrivateDir(this.swarmsDir);
     ensurePrivateDir(this.hiveDir);
     ensurePrivateDir(this.hiveCoordDir);
     ensurePrivateDir(path.join(this.homeDir, "run"));
@@ -716,6 +721,52 @@ export class HeadraceStore {
         if (run) runs.push(run);
       } catch {
         // Skip invalid or symlinked run files cleanly.
+      }
+    }
+
+    runs.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+    return runs.slice(0, safeLimit);
+  }
+
+  saveSwarmRun(run: SwarmRunRecord): void {
+    this.initDirs();
+    const safeId = assertSafeRunId(run.swarmId);
+    const swarmPath = path.join(this.swarmsDir, `${safeId}.json`);
+    writeJsonAtomic(swarmPath, { ...run, swarmId: safeId });
+  }
+
+  loadSwarmRun(swarmId: string): SwarmRunRecord | null {
+    const safeId = assertSafeRunId(swarmId);
+    const swarmPath = path.join(this.swarmsDir, `${safeId}.json`);
+    const loaded = readJsonIfExists<SwarmRunRecord | null>(swarmPath, null);
+    if (!loaded || loaded.schemaVersion !== 1 || typeof loaded.swarmId !== "string") {
+      return null;
+    }
+    return loaded;
+  }
+
+  listSwarmRuns(limit = 50): SwarmRunRecord[] {
+    const safeLimit = Math.max(1, Math.min(limit, 200));
+    assertNotSymlink(this.swarmsDir);
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(this.swarmsDir, { withFileTypes: true });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw err;
+    }
+
+    const runs: SwarmRunRecord[] = [];
+    for (const entry of entries) {
+      if (entry.isSymbolicLink() || !entry.isFile() || !entry.name.endsWith(".json")) {
+        continue;
+      }
+      const swarmId = entry.name.slice(0, -".json".length);
+      try {
+        const run = this.loadSwarmRun(swarmId);
+        if (run) runs.push(run);
+      } catch {
+        // Skip invalid or symlinked swarm run files cleanly.
       }
     }
 

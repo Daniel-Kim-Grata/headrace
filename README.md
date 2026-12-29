@@ -33,19 +33,20 @@ The second pass excludes the first account and ranks the remaining options for t
 
 ## Why Headrace Exists
 
-Heavy AI builders routinely pay for overlapping plans — Claude Max/Pro, ChatGPT Pro/Plus (Codex), Gemini Pro/Ultra, Copilot, plus pay-as-you-go API keys and local models — and hit two opposite walls every week:
+Heavy AI builders routinely pay for overlapping plans — Antigravity (dual-pool Gemini + Claude/GPT), Claude Max/Pro, ChatGPT Pro/Plus (Codex), Gemini Pro/Ultra, Copilot, plus pay-as-you-go API keys and local Ollama models — and hit two opposite walls every week:
 
 1. **Mid-task throttling (`429`) & flaky auth**: Long agent loops slam into rolling 5-hour caps, collide on concurrent OAuth token refreshes, or stall silently overnight on expired sessions.
 2. **Spillover waste**: Another subscription resets its weekly quota in 3 days with **100% usage still sitting untouched**.
 3. **Single-model blind spots & unsafe local execution**: Most routers just round-robin HTTP requests. They don't know *which* connected model family excels at backend refactors vs visual QA vs security review, and they execute untrusted agent code directly on your laptop next to your SSH keys and OAuth tokens.
 
-Headrace combines five layers into one clean, local-first, open-source platform:
+Headrace combines six layers into one clean, local-first, open-source platform:
 
-1. **Zero-Spillover, Trajectory-Aware Quota Router**: Models every account's multi-horizon clocks (5-hour burst, 7-day weekly, 30-day billing/credits) **plus observed burn velocity** (`QuotaTrajectoryTracker`). Proactively drains accounts forecasted to waste unused quota at reset (`will_spillover`) while conserving accounts racing toward early lockouts (`will_exhaust_early`), combined with user-overridable `$HEADRACE_HOME/models.json` benchmark priors and recency/workspace-weighted empirical outcomes.
-2. **Auto-Composer (Benchmark-Driven Multi-Agent DAGs)**: Inspects *which* subscriptions you actually have connected, maps sub-tasks to live capability benchmarks (recalibrated by your own repo's verified pass/fail + latency outcomes), splits goals into typed DAGs, and **automatically enforces cross-family adversarial review** (e.g., Codex implements -> Claude audits).
-3. **Hybrid RRF Hive Memory & Non-Disruptive Cross-Agent Coordination**: Repo-scoped shared working memory with generation-cached **Hybrid Reciprocal Rank Fusion** (code-aware BM25 + per-word character n-gram fuzzy search + optional dense embeddings + 1-hop knowledge graph links + MMR diversity), normative contradiction detection, `git diff` auto-staleness, sandbox quarantine, **cooperative TTL scope intent leases** (`exclusive_write` / `shared_read`), strictly bounded delta-only signals, zero-token **`GET /v1/hive/events` SSE**, token-budgeted DAG context compilation (strictly stripping author rationale and peer chatter on adversarial reviews), 2K-token **Failover Handoff Capsules**, and spillover-powered memory consolidation.
-4. **Persistent Single-Writer Auth Broker & 7-State Health FSM**: Isolates every account in its own `0700` vault home, persists runtime FSM states, cooldowns, half-open circuit breakers, outages, and trajectories across restarts (`$HEADRACE_HOME/state/auth-state.json`), leaves OAuth refreshes to each official CLI, runs zero-burn background telemetry probes, and generates portable **Handoff Checkpoints** for mid-task failover.
-5. **Workload-Matched Execution Sandboxes (Tiers 0–5) & Human-Grade QA**: Matches each sub-task to the right isolation tier — from `<50ms` Tier 0 worktree runs (scrubbed env + private `$HOME` on the host; trusted commands only, not an OS sandbox in v0.8) to Tier 1 rootless OCI containers (with opt-in zero-credential Unix-socket broker mounting via `runContainerWithBroker`), Tier 2 MicroVMs (gVisor/Tart/Firecracker), Playwright Browser QA with Ed25519-signed SHA-256 **QA Evidence Packs**, Mobile Maestro iOS/Android runs, and FFmpeg creative sensory checks.
+1. **Zero-Spillover, Dual-Pool & Trajectory-Aware Quota Router**: Models every account's multi-horizon clocks (5-hour burst, 7-day weekly, 30-day billing/credits) **plus independent per-pool quota buckets** (such as Antigravity's separate `gemini` and `3p` Claude/GPT pools with `(provider, poolId)` plan-limit isolation) and **observed burn velocity** (`QuotaTrajectoryTracker`). Proactively drains accounts forecasted to waste unused quota at reset (`will_spillover`) while conserving accounts racing toward early lockouts (`will_exhaust_early`), combined with user-overridable `$HEADRACE_HOME/models.json` benchmark priors and recency/workspace-weighted empirical outcomes.
+2. **Live Local Telemetry, Ollama Discovery & Cross-Harness Infra Health**: Zero-PII local extractors (`headrace discover`, `headrace sync-local`, `headrace usage`, `headrace infra`) read live Antigravity dual-pool quotas (`agy usage --json`), multi-profile Claude Max usage & 429 `quotaLimits`, bounded Codex rollouts & `app-server --stdio` RPC, Gemini CLI sessions, and local **Ollama** `/api/tags` + `/api/ps` VRAM status—plus cross-harness health across AI CLIs, `agswitch`, `work-radar`, `agent-sync`, macOS LaunchAgent daemon, and host headroom.
+3. **Auto-Composer & Multi-Model Swarm Engine**: Inspects *which* subscriptions you actually have connected, maps sub-tasks to live capability benchmarks (recalibrated by your own repo's verified pass/fail + latency outcomes), and executes typed **Auto-Composer DAGs** or **Multi-Model Swarms** (`fanout` parallel workers + synthesizer/judge, `dag`, and `pipeline` role chains) with cross-family adversarial review (e.g., Codex/Gemini implements -> Claude audits), mid-swarm dual-pool `3p -> gemini` failover, cooperative scope leases, and real-time SSE streaming (`headrace swarm run`, `/api/swarms/*`).
+4. **Hybrid RRF Hive Memory & Non-Disruptive Cross-Agent Coordination**: Repo-scoped shared working memory with generation-cached **Hybrid Reciprocal Rank Fusion** (code-aware BM25 + per-word character n-gram fuzzy search + optional dense embeddings + 1-hop knowledge graph links + MMR diversity), normative contradiction detection, `git diff` auto-staleness, sandbox quarantine, **cooperative TTL scope intent leases** (`exclusive_write` / `shared_read`), strictly bounded delta-only signals, zero-token **`GET /v1/hive/events` SSE**, token-budgeted DAG context compilation (strictly stripping author rationale and peer chatter on adversarial reviews), 2K-token **Failover Handoff Capsules**, and spillover-powered memory consolidation.
+5. **Persistent Single-Writer Auth Broker & 7-State Health FSM**: Isolates every account in its own `0700` vault home (or validated host profile `configDir` / `useHostHome`), persists runtime FSM states, cooldowns, half-open circuit breakers, outages, and pool-scoped trajectories across restarts (`$HEADRACE_HOME/state/auth-state.json`), leaves OAuth refreshes to each official CLI, runs zero-burn background telemetry probes, and generates portable **Handoff Checkpoints** for mid-task failover.
+6. **Workload-Matched Execution Sandboxes (Tiers 0–5), Human-Grade QA & macOS Daemon**: Matches each sub-task to the right isolation tier — from `<50ms` Tier 0 worktree runs (scrubbed env + private `$HOME` on the host; trusted commands only, not an OS sandbox in v0.9) to Tier 1 rootless OCI containers (with opt-in zero-credential Unix-socket broker mounting via `runContainerWithBroker`), Tier 2 MicroVMs (gVisor/Tart/Firecracker), Playwright Browser QA with Ed25519-signed SHA-256 **QA Evidence Packs**, Mobile Maestro iOS/Android runs, and FFmpeg creative sensory checks—all backed by an optional one-command macOS LaunchAgent (`headrace daemon install`) with `0600` file-based auth & admin tokens.
 
 ---
 
@@ -53,10 +54,10 @@ Headrace combines five layers into one clean, local-first, open-source platform:
 
 ```mermaid
 flowchart TB
-    CLI["CLI / Control Plane UI / OpenAI-Compatible Gateway (:7842)"]
-    Core["Headrace Control Plane\nReset-Urgency Router · Auto-Composer · Workflow Packs · Audit Ledger"]
-    Auth["Split-Plane Auth Broker\nIsolated Logins · 7-State FSM · Zero-Burn Telemetry · Isolated Vault"]
-    Providers["Connected Reservoir Pool\nCodex / ChatGPT · Claude Code · Gemini · OpenAI-Compat APIs · Local Ollama/MLX"]
+    CLI["CLI / Unified Cockpit UI / OpenAI + Anthropic SSE Gateway (:7842) / 21-Tool MCP"]
+    Core["Headrace Control Plane\nDual-Pool Router · Live Local Telemetry · Auto-Composer · Swarm Orchestrator · Hive Memory"]
+    Auth["Split-Plane Auth Broker & Daemon\nIsolated Vaults / Host Profiles · 7-State FSM · Zero-Burn Telemetry · macOS LaunchAgent"]
+    Providers["Connected Reservoir Pool\nAntigravity (gemini + 3p) · Codex · Claude Code · Gemini · Ollama Local · OpenAI-Compat APIs"]
     Sandboxes["Workload-Matched Execution Plane (Zero Credentials Inside)\nT0 Worktree · T1 Container · T2 MicroVM · T3 Browser QA · T4 iOS/Android · T5 Creative GPU"]
 
     CLI --> Core
@@ -113,29 +114,39 @@ npm run headrace -- compose "Ship subscription checkout flow with backend CI and
 
 Auto-Composer decomposes the goal into a typed DAG, assigns each node to the optimal connected account/model + sandbox tier (T0–T5), and enforces cross-family adversarial review automatically.
 
-### 4. Probe local execution & QA capabilities
+### 4. Discover local subscriptions, inspect live usage & probe host infrastructure
 
 ```bash
-npm run headrace -- doctor
+npm run headrace -- discover               # Inspect Antigravity dual-pool, Claude Max, Codex, Gemini CLI & Ollama (read-only)
+npm run headrace -- sync-local --apply     # Sync discovered local accounts & live quotas into pool.json
+npm run headrace -- usage                  # Live ASCII quota bars, reset countdowns, token/USD burn & active sessions
+npm run headrace -- infra                  # Cross-harness matrix: AI CLIs, agswitch, work-radar, agent-sync, LaunchAgent, RAM/disk
+npm run headrace -- doctor                 # Execution & QA probe: Docker/Colima, KVM, Xcode simctl, adb, Playwright, FFmpeg, agy, Ollama & daemon
 ```
 
-Detects Docker/Colima, KVM/Firecracker, Xcode `simctl` (iOS Simulators), Android `adb`/emulator, Playwright, FFmpeg, Blender, Codex CLI, Claude CLI, and Gemini CLI on your machine.
-
-### 5. Launch the local OpenAI + Anthropic SSE Gateway, MCP Endpoint & Reservoir Dashboard
+### 5. Launch the Unified Cockpit Dashboard, Gateway, Swarms SSE & 21-Tool MCP Endpoint
 
 ```bash
 npm run headrace -- serve --port 7842
+# Or install as a background macOS LaunchAgent (com.headrace.gateway) with 0600 file-based auth & admin tokens:
+npm run headrace -- daemon install --require-auth
+npm run headrace -- daemon status
 ```
 
-- Open **`http://127.0.0.1:7842`** for the interactive Reservoir Dashboard (with in-memory Bearer token unlock when `--require-auth` is enabled, optional separated `X-Headrace-Admin-Token` via `--admin-token-file` / `HEADRACE_ADMIN_TOKEN`, visual **Add / Pause / Enable / Set Quota / Reset Health / Remove** pool controls for local subscription/demo entries, **Live Routed SSE Chat Playground** with `X-Headrace-*` provenance badges, one-click **Connect Local Tools / SDKs / MCP** snippets, persisted **Recent DAG Runs**, Spillover-Rescue Savings KPIs, Ledger Audit Integrity + CSV Export, Daily Spillover Trends, In-Flight Reservations, Live Host Headroom Telemetry, Routing Simulator, Auto-Composer DAG Visualizer, and interactive **Hive Blackboard & Consolidated Memory** panel).
-- Point any **OpenAI-compatible** client/SDK at **`http://127.0.0.1:7842/v1`** (`POST /v1/chat/completions` with `stream: true|false`, `role: "developer"`, structured text content arrays, `max_completion_tokens`, and virtual smart-routing model aliases `auto`, `headrace/balanced`, `headrace/drain_first`, `headrace/quality_first`, `headrace/conserve_cost`, or `headrace/<preset>/<taskClass>`; `GET /v1/models`).
-- Point **Anthropic Messages API** clients at **`http://127.0.0.1:7842`** (`POST /v1/messages` with `stream: true|false` and virtual aliases) — both protocols share spillover routing, pre-commit `429`/`401`/`529` failover, pacing, ZDR gates, Spillover Savings Ledger recording, and `X-Headrace-*` provenance headers.
+- Open **`http://127.0.0.1:7842`** for the interactive **Unified Model & Subscription Cockpit Dashboard** (strictly DOM-safe zero-`innerHTML`, with in-memory Bearer token unlock when `--require-auth` is enabled and optional separated `X-Headrace-Admin-Token` via `--admin-token-file` / `HEADRACE_ADMIN_TOKEN`):
+  - **Cross-Harness Infrastructure Health** strip (`agy`, `claude`, `codex`, `gemini`, `ollama`, `agswitch`, `work-radar`, `agent-sync`, LaunchAgent, host headroom).
+  - **Live Subscriptions & Dual-Pool Telemetry** cards showing Antigravity's separate `gemini` and `3p` (Claude/GPT) buckets, Claude Max profiles, Codex, Gemini CLI, and Ollama VRAM models with one-click **Sync Local Subscriptions**.
+  - **Usage, Cost-Equivalent & Active Sessions Radar** tables for recent token burn, avoided PAYG spend, and active/stalled CLI/IDE sessions.
+  - **Multi-Model Swarm Mission Control** to launch, dry-run, stream via SSE, and cancel `fanout`, `dag`, or `pipeline` swarms across distinct model families with live per-worker cards and synthesizer output.
+  - **Reservoir Pool CRUD & Controls** (visual Add/Pause/Enable/Set Quota/Reset Health/Remove for subscription/local/demo accounts), **Live Routed SSE Chat Playground** with `X-Headrace-*` provenance badges, one-click **Connect Local Tools / SDKs / MCP (21 Tools)** snippets, persisted **Recent DAG Runs**, Spillover-Rescue Savings KPIs, Ledger Audit Integrity + CSV Export, Daily Spillover Trends, In-Flight Reservations, Live Host Headroom Telemetry, Routing Simulator, Auto-Composer DAG Visualizer, and interactive **Hive Blackboard & Consolidated Memory** panel.
+- Point any **OpenAI-compatible** client/SDK at **`http://127.0.0.1:7842/v1`** (`POST /v1/chat/completions` with `stream: true|false`, `role: "developer"`, structured text/image content arrays, `max_completion_tokens`, and virtual smart-routing model aliases `auto`, `headrace/balanced`, `headrace/drain_first`, `headrace/quality_first`, `headrace/conserve_cost`, or `headrace/<preset>/<taskClass>`; `GET /v1/models`).
+- Point **Anthropic Messages API** clients at **`http://127.0.0.1:7842`** (`POST /v1/messages` with `stream: true|false` and virtual aliases) — both protocols share dual-pool spillover routing, pre-commit `429`/`401`/`529` failover, pacing, ZDR gates, Spillover Savings Ledger recording, and `X-Headrace-*` provenance headers.
 - Generate ready-to-paste local configs with **`npm run headrace -- connect`** (`env`, `openai`, `anthropic`, `claude-code`, `codex`, `cursor`, `mcp`), probe gateway health with **`npm run headrace -- ping`**, or send prompts directly from the shell with **`npm run headrace -- ask "<prompt>" --model headrace/drain_first --stream`**.
-- Connect any **MCP** client (Claude Code, Codex, Cursor) to **`http://127.0.0.1:7842/mcp`** (see [examples/mcp-client-config.json](examples/mcp-client-config.json)) to invoke all 17 tools: `headrace_pool_status`, `headrace_routing_trajectories`, `headrace_route_task`, `headrace_compose_goal`, `headrace_session_radar`, `headrace_spillover_savings`, `headrace_savings_audit`, `headrace_host_headroom`, `headrace_memory_query`, `headrace_blackboard_post`, `headrace_blackboard_read`, `headrace_handoff_capsule`, `headrace_memory_consolidate`, `headrace_hive_claim`, `headrace_hive_release`, `headrace_hive_signal`, and `headrace_hive_poll`.
-- Query, coordinate, or stream live zero-token updates via **`/v1/hive/blackboard`**, **`/v1/hive/memory/query`**, **`/v1/hive/leases/*`**, **`/v1/hive/signals`**, **`/v1/hive/events` (SSE)**, **`/api/auth/health`**, **`/api/routing/trajectories`**, **`/api/routing/reservations`**, **`/api/host/headroom`**, and **`/api/savings/{audit,series,export}`**.
+- Connect any **MCP** client (Claude Code, Codex, Cursor, Antigravity) to **`http://127.0.0.1:7842/mcp`** (see [examples/mcp-client-config.json](examples/mcp-client-config.json)) to invoke all **21 tools**: `headrace_pool_status`, `headrace_routing_trajectories`, `headrace_route_task`, `headrace_compose_goal`, `headrace_session_radar`, `headrace_spillover_savings`, `headrace_savings_audit`, `headrace_host_headroom`, `headrace_local_telemetry`, `headrace_infra_health`, `headrace_swarm_start`, `headrace_swarm_status`, `headrace_memory_query`, `headrace_blackboard_post`, `headrace_blackboard_read`, `headrace_handoff_capsule`, `headrace_memory_consolidate`, `headrace_hive_claim`, `headrace_hive_release`, `headrace_hive_signal`, and `headrace_hive_poll`.
+- Query, orchestrate, or stream live zero-token updates via **`/api/telemetry/local`**, **`/api/telemetry/sync`**, **`/api/usage`**, **`/api/infra`**, **`/api/swarms`** + **`/api/swarms/:id/events` (SSE)** + **`/api/swarms/:id/cancel`**, **`/v1/hive/blackboard`**, **`/v1/hive/memory/query`**, **`/v1/hive/leases/*`**, **`/v1/hive/signals`**, **`/v1/hive/events` (SSE)**, **`/api/auth/health`**, **`/api/routing/trajectories`**, **`/api/routing/reservations`**, **`/api/host/headroom`**, and **`/api/savings/{audit,series,export}`**.
 - Or run the self-contained local walkthrough (`bash examples/hive-demo.sh`) inside an ephemeral `$HEADRACE_HOME`.
 
-**Tools work through accounts that use an API key or a local server** (`--adapter openai_compat`), so a coding agent can run on the gateway. Codex, Claude and Gemini logins only exchange text here, so requests with `tools` or `response_format` skip them. If no connected account can carry the tools, the gateway answers `400` and says why.
+**Tools work through accounts that use an API key or a local server** (`--adapter openai_compat` or `--adapter ollama`), so a coding agent can run on the gateway. Antigravity, Codex, Claude and Gemini CLI logins only exchange text here, so requests with `tools` or `response_format` skip them. If no connected account can carry the tools, the gateway answers `400` and says why.
 
 **Images** in a message or a tool result go to the same accounts, on a model that can read them. That covers current GPT, Claude and Gemini models, and open models with a name such as `qwen2.5vl` or `llava`. If a model refuses the image, the gateway tries the next one. If none fits, it answers `400`. PDFs are not supported. For a model it doesn't recognize, add an entry to `$HEADRACE_HOME/models.json` (by default `~/.headrace/models.json`):
 
@@ -165,15 +176,33 @@ The gateway starts with the accounts you saved and picks up any you add later. W
 
 If an account drops out of rotation, fix it and run `headrace auth login <id>` for a CLI account or `headrace auth reset <id>` for an API key. A running gateway picks up either one, unless the key comes from an environment variable. Then restart it. A restart is also needed after you change an account that is already loaded.
 
-When one subscription reaches its limit, Headrace stops using your other subscriptions at that provider until the limit resets. If the provider names no reset time, Headrace waits 15 minutes, or an hour for a weekly limit, before it tries a subscription there again. Work moves to another provider, an API key or a local model. If you have none of those, requests fail until then. This gives you less total capacity from two plans at one provider, and keeps Headrace from working around a provider's limit. `HEADRACE_RESPECT_PLAN_LIMITS=false` turns it off. [Check the provider's terms](SECURITY.md#responsible-usage--provider-terms) first.
+When one subscription reaches its limit, Headrace stops using your other subscriptions at that provider until the limit resets (for dual-pool providers like Antigravity, limits are scoped per `(provider, poolId)` so exhausting the `3p` Claude/GPT pool never blocks the `gemini` pool, and vice versa). If the provider names no reset time, Headrace waits 15 minutes, or an hour for a weekly limit, before it tries a subscription there again. Work moves to another provider, an API key or a local model. If you have none of those, requests fail until then. This gives you less total capacity from two plans at one provider, and keeps Headrace from working around a provider's limit. `HEADRACE_RESPECT_PLAN_LIMITS=false` turns it off. [Check the provider's terms](SECURITY.md#responsible-usage--provider-terms) first.
 
-### 6. Run Tier 0–5 Verification, Hive Blackboard, Handoff Capsules, Resumable DAGs & Session Radar
+### 6. Run Multi-Model Swarms, Live Telemetry Sync, LaunchAgent Daemon, Hive Blackboard & Tier 0–5 Verification
 
 ```bash
-# Add a CLI subscription account, update its weekly reset quota, pause/resume, or inspect its isolated 0700 vault login plan
+# Discover & sync local subscriptions (Antigravity dual-pool, Claude Max, Codex, Gemini CLI, Ollama)
+npm run headrace -- discover
+npm run headrace -- sync-local --apply
+npm run headrace -- usage --hours 24
+npm run headrace -- infra
+
+# Register an Antigravity dual-pool CLI account, local Ollama daemon, or isolated-vault CLI account
+npm run headrace -- pool add --id agy-primary --provider antigravity --adapter agy_cli --models gemini-4-neon-high,claude-opus-5-5-high
+npm run headrace -- pool add --id local-ollama --provider local --adapter ollama --models qwen2.5-coder:32b --billing local_free
 npm run headrace -- pool add --id my-codex --provider openai --adapter codex_cli --models gpt-5.3-codex
 npm run headrace -- pool quota my-codex --window weekly --remaining 100 --resets-in 3d
 npm run headrace -- auth login my-codex --dry-run
+
+# Launch, dry-run, inspect, or cancel multi-model swarms (fanout, dag, or pipeline)
+npm run headrace -- swarm run "Audit auth failover & dual-pool routing" --mode fanout --parallel 3 --cross-family --dry-run
+npm run headrace -- swarm run "Ship checkout idempotency" --mode pipeline --cross-family
+npm run headrace -- swarm list
+
+# Manage the macOS LaunchAgent daemon (com.headrace.gateway) with 0600 auth & admin token files
+npm run headrace -- daemon install --require-auth --port 7842
+npm run headrace -- daemon status
+npm run headrace -- daemon logs --lines 50
 
 # Dispatch a prompt directly from the terminal (locally or via a running gateway) and print client setup snippets
 npm run headrace -- ask "Audit our Stripe webhook handler" --model headrace/drain_first/adversarial_code_review --stream
@@ -190,7 +219,7 @@ npm run headrace -- hive consolidate --mode auto
 npm run headrace -- compose "Ship mobile release" --pack mobile-app-qa --run
 npm run headrace -- runs list
 
-# Run a Tier 0-5 verification check and emit a SHA-256 verified QA Evidence Pack
+# Run a Tier 0-5 verification check and emit a SHA-256 + Ed25519 attested QA Evidence Pack
 npm run headrace -- verify --tier 0 -- node -e "console.log('verified')"
 
 # Inspect the Spillover-Rescue Savings Ledger and Session Radar
@@ -200,16 +229,17 @@ npm run headrace -- radar
 
 ---
 
-## Current Status (v0.8.0 Shipped vs Roadmap)
+## Current Status (v0.9.0 Shipped vs Roadmap)
 
-| Layer | v0.8.0 (Shipped Today) | Roadmap (v0.9+) |
+| Layer | v0.9.0 (Shipped Today) | Roadmap (v1.0+) |
 |---|---|---|
-| **Trajectory, Reservation & Benchmark Quota Router** | Multi-horizon urgency math + **`QuotaTrajectoryTracker` burn-velocity forecasting**, **synchronous in-flight `QuotaReservationBook`** across gateway, MCP, Hive consolidation, parallel DAGs, CLI `ask`, and UDS broker proxy (`GET /api/routing/reservations`), **full local pool lifecycle CRUD & manual/webhook quota window updates** (`pool add/remove/enable/disable/reset-health/quota`, `POST/PATCH/DELETE /api/pool/accounts`), **virtual routing model aliases** (`auto`, `headrace/<preset>`, `headrace/<taskClass>`, `headrace/<preset>/<taskClass>`), `$HEADRACE_HOME/models.json` custom catalog/priors, recency & workspace-weighted empirical Bayesian calibration, **Spillover-Rescue Savings Ledger** + **independent `auditSpilloverLedger()` verifier**, **multi-bucket `buildSpilloverTimeSeries()` analytics**, and **constant-memory formula-safe RFC-4180 CSV/NDJSON exports** (`headrace savings --audit/--series/--export`, `/api/savings/{audit,series,export}`) | Parquet exports & multi-host aggregated budget federation |
+| **Dual-Pool, Trajectory & Benchmark Quota Router** | Multi-horizon urgency math + **Antigravity dual-pool (`gemini` + `3p`) per-pool windows, `(provider, poolId)` plan-limit isolation, pool-scoped reservations & trajectories** + **`QuotaTrajectoryTracker` burn-velocity forecasting**, **synchronous in-flight `QuotaReservationBook`** across gateway, MCP, Hive consolidation, parallel DAGs, swarms, CLI `ask`, and UDS broker proxy (`GET /api/routing/reservations`), **full local pool lifecycle CRUD & manual/webhook quota window updates** (`pool add/remove/enable/disable/reset-health/quota`, `POST/PATCH/DELETE /api/pool/accounts`), **virtual routing model aliases** (`auto`, `headrace/<preset>`, `headrace/<taskClass>`, `headrace/<preset>/<taskClass>`), `$HEADRACE_HOME/models.json` custom catalog/priors (including Antigravity Gemini 4 & Claude 5.5 specs), recency & workspace-weighted empirical Bayesian calibration, **Spillover-Rescue Savings Ledger** + **independent `auditSpilloverLedger()` verifier**, **multi-bucket `buildSpilloverTimeSeries()` analytics**, and **constant-memory formula-safe RFC-4180 CSV/NDJSON exports** (`headrace savings --audit/--series/--export`, `/api/savings/{audit,series,export}`) | Parquet exports & multi-host aggregated budget federation |
+| **Live Local Telemetry & Cross-Harness Infra** | Zero-PII local extractors (`collectLocalTelemetry`, `syncLocalTelemetryToPool`, `collectHostInfraHealth`) for **Antigravity dual-pool (`agy usage --json`)**, multi-profile **Claude Max** (realpath-deduped 512 KiB 429 `quotaLimits` & usage), **Codex** (`app-server --stdio` `rateLimitsByLimitId.codex` + bounded 256 KiB rollout tailing), **Gemini CLI**, and **Ollama** (`/api/tags` + `/api/ps` VRAM), plus cross-harness checks for installed AI CLIs, `agswitch`, `work-radar`, `agent-sync`, macOS LaunchAgent, and host headroom (`headrace discover`, `sync-local [--apply|--watch]`, `usage`, `infra`, `/api/telemetry/{local,sync}`, `/api/usage`, `/api/infra`) | Windows/Linux systemd user daemon parity & remote telemetry collectors |
 | **Hybrid RRF Hive Memory & Zero-Waste Coordination** | Generation-cached **Hybrid RRF RAG** (BM25 + char n-gram fuzzy + optional dense vectors + 1-hop graph links + MMR diversity), contradiction detection, `file:line` git staleness, sandbox quarantine, **cooperative scope intent leases**, bounded **delta-only signal bus**, zero-token **`GET /v1/hive/events` SSE**, **ContextCompiler** peer-delta piggybacking with strict adversarial review stripping, Handoff Capsules, and reservation-aware spillover consolidation | Cross-machine encrypted CRDT memory sync |
-| **Persistent Auth Reliability, Encrypted Secrets & Live CLI Adapters** | Persistent **`$HEADRACE_HOME/state/auth-state.json`** FSM/circuit/outage/trajectory recovery, background zero-burn probes, a serialized refresh hook for embedders (`refreshAccountFn`), **AES-256-GCM + HKDF-SHA256 encrypted vault secrets** (`apiKeySecretRef`, `headrace auth set-secret|list-secrets|delete-secret`), **per-install `0600` gateway auth tokens** (`headrace auth init-token`, `headrace serve --require-auth`), isolated-vault Codex/Claude/Gemini/OpenAI adapters | OS Keychain / SecretService master-key wrapping |
-| **Auto-Composer & Parallel Resumable DAG Runner** | Pool inventory, 6 Workflow Packs, topological DAG planning (with rolled-over window simulated drain), cross-family adversarial review, **parallel multi-stage wave execution (`maxParallelStages` / `--parallel <n>`)** with shared `QuotaReservationBook`, `ContextCompiler` + coordination-aware `executeComposedPlan`, crash-safe resumable runs (`headrace compose --run`, `headrace runs list/show/approve/resume [--force]`) | Remote multi-node worker fan-out |
+| **Persistent Auth Reliability, Encrypted Secrets & Live Adapters** | Persistent **`$HEADRACE_HOME/state/auth-state.json`** FSM/circuit/outage/pool-scoped trajectory recovery, background zero-burn probes, serialized refresh hook (`refreshAccountFn`), **AES-256-GCM + HKDF-SHA256 encrypted vault secrets** (`apiKeySecretRef`, `headrace auth set-secret|list-secrets|delete-secret`), **per-install `0600` gateway & admin auth tokens** (`headrace auth init-token`, `headrace serve --require-auth`), **`AgyCliAdapter`** (clamped `--effort`, `stream-json` NDJSON, dual-pool probe), **`OllamaAdapter`** (keyless loopback/HTTPS + `/api/tags` & `/api/ps` discovery), and enhanced isolated-vault or validated host-profile (`configDir`/`useHostHome`) **Codex/Claude/Gemini/OpenAI-Compat** adapters (carrying tool calls and vision/images) | OS Keychain / SecretService master-key wrapping |
+| **Multi-Model Swarm Engine & Resumable DAG Runner** | `@headrace/sandboxes`: **`executeSwarm()` multi-model swarm orchestrator** (`fanout` parallel workers + synthesizer/judge, `dag`, `pipeline` with structured Handoff Capsules, cross-family diversity, mid-swarm dual-pool `3p -> gemini` failover, Hive scope leases, `AbortSignal` cancellation cleanup, `--dry-run`, persisted `$HEADRACE_HOME/state/swarms/<swarmId>.json`), plus Auto-Composer pool inventory, 6 Workflow Packs, topological DAG planning (with rolled-over window simulated drain), **parallel multi-stage wave execution (`maxParallelStages` / `--parallel <n>`)** with shared `QuotaReservationBook`, `ContextCompiler`, and crash-safe resumable runs (`headrace swarm run|list|show|cancel`, `headrace compose --run`, `headrace runs list/show/approve/resume [--force]`) | Remote multi-node worker fan-out |
 | **Sandboxes, Signed Evidence, Headroom Gate & Blind-Control QA** | `@headrace/sandboxes`: **Ed25519 cryptographically signed QA Evidence Packs** (`headrace evidence keygen|verify --require-signed`), **machine-wide `withHostHeadroomGate()` RAM/swap/disk admission gate & heavy-job serialization lock** (`headrace doctor --json`, `GET /api/host/headroom`, MCP `headrace_host_headroom`), **deterministic `buildBlindEvalPacket()` / `gradeBlindEval()` blind-control QA harness** (`headrace eval blind`), scoped `0600` Unix-socket Auth Broker Proxy with shared quota reservations, opt-in Tier 1 UDS broker mounting, Tiers 0–5 drivers | Warm pre-booted Firecracker snapshot pool daemon & live WebRTC browser takeover console |
-| **Gateway, MCP, Radar & CLI** | Hardened loopback OpenAI + Anthropic **SSE streaming** failover gateway (with `--require-auth`, carrying **tool calls and images** to API-key and local accounts, plus `developer` role, structured text content arrays, `max_completion_tokens`, virtual routing aliases, and loopback Dashboard in-memory token unlock), **17-tool MCP JSON-RPC endpoint (`POST /mcp`)**, Hive REST + **SSE (`/v1/hive/events`)**, Session Radar, dark-mode Reservoir Dashboard with visual pool CRUD/quota controls, live SSE Chat Playground, client setup copy snippets, persisted DAG run status, burn trajectories, live reservations, host headroom, ledger integrity, CSV export, daily trends, contradictions & live leases, plus **`headrace ask` / `connect` / `ping` / `demo`** CLI | Tailscale home-lab worker mesh & remote evidence verification |
+| **Unified Cockpit, Gateway, 21-Tool MCP & macOS Daemon** | Hardened loopback OpenAI + Anthropic **SSE streaming** failover gateway (with `--require-auth`, carrying **tool calls and images** to API-key and local/Ollama accounts, `developer` role, structured text/image content arrays, `max_completion_tokens`, virtual routing aliases, and loopback Dashboard in-memory token unlock), **21-tool MCP JSON-RPC endpoint (`POST /mcp`)**, **Swarm SSE (`/api/swarms/*`)**, **Telemetry/Usage/Infra APIs**, Hive REST + **SSE (`/v1/hive/events`)**, Session Radar, dark-mode **Unified Model & Subscription Cockpit Dashboard** (infra strip, dual-pool live telemetry cards, usage & active sessions, Swarm Mission Control, visual pool CRUD/quota controls, live SSE Chat Playground, client setup snippets, DAG runs, burn trajectories, reservations, headroom, ledger integrity, CSV export, daily trends, contradictions & live leases), **`headrace daemon`** macOS LaunchAgent (`com.headrace.gateway`), plus **`discover` / `sync-local` / `usage` / `swarm` / `infra` / `ask` / `connect` / `ping` / `demo`** CLI | Tailscale home-lab worker mesh & remote evidence verification |
 
 ---
 

@@ -1,0 +1,1039 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  type AccountRecord,
+  AuthBroker,
+  type ExecFileFn,
+  type FetchFn,
+  HeadraceStore,
+  QuotaTrajectoryTracker,
+  collectHostInfraHealth,
+  collectLocalTelemetry,
+  syncLocalTelemetryToPool,
+} from "../src/index.js";
+
+const NOW = Date.parse("2026-12-29T18:00:00.000Z");
+const HOUR_MS = 3_600_000;
+const DAY_MS = 24 * HOUR_MS;
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function writeFileDeep(filePath: string, content: string): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, content, "utf8");
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      // Restore permissions on any chmod-000 test files before cleanup
+      try {
+        const creds = path.join(dir, ".gemini", "oauth_creds.json");
+        if (fs.existsSync(creds)) fs.chmodSync(creds, 0o600);
+      } catch {
+        // Ignore cleanup helper errors.
+      }
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("v0.9.0 live local telemetry extractors, PII scrubbing, pool sync, and host infra health", () => {
+  it("collects all 5 providers with accurate dedup, bounded tailing, omitted reset synthesis, and zero PII/secret leaks", async () => {
+    const fakeHome = makeTempDir("headrace-v09-home-");
+
+    // ------------------------------------------------------------------
+    // 1. Antigravity dual-brain fixture (including duplicate convId across both dirs!)
+    // ------------------------------------------------------------------
+    const agySharedConvLine = JSON.stringify({
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      created_at: new Date(NOW - 3 * 60_000).toISOString(), // active (<10m)
+      model: "gemini-4-neon-xhigh",
+      input_tokens: 20_000,
+      cache_read_tokens: 5_000,
+      output_tokens: 1_200,
+    });
+    const agyCliOnlyLine = JSON.stringify({
+      step_index: 2,
+      type: "PLANNER_RESPONSE",
+      created_at: new Date(NOW - 2 * HOUR_MS).toISOString(),
+      model: "claude-opus-5-5-high",
+      input_tokens: 10_000,
+      cache_read_tokens: 0,
+      output_tokens: 800,
+    });
+    const agyStaleLine = JSON.stringify({
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      created_at: new Date(NOW - 72 * HOUR_MS).toISOString(), // Outside 24h window!
+      model: "gemini-4-neon-xhigh",
+      input_tokens: 999_999,
+      output_tokens: 999_999,
+    });
+    writeFileDeep(
+      path.join(
+        fakeHome,
+        ".gemini/antigravity/brain/conv-shared/.system_generated/logs/transcript.jsonl",
+      ),
+      `${agySharedConvLine}\n${agyStaleLine}\n`,
+    );
+    // Same convId placed in antigravity-cli/brain must NOT double-count!
+    writeFileDeep(
+      path.join(
+        fakeHome,
+        ".gemini/antigravity-cli/brain/conv-shared/.system_generated/logs/transcript.jsonl",
+      ),
+      `${agySharedConvLine}\n`,
+    );
+    writeFileDeep(
+      path.join(
+        fakeHome,
+        ".gemini/antigravity-cli/brain/conv-cli-only/.system_generated/logs/transcript.jsonl",
+      ),
+      `${agyCliOnlyLine}\n`,
+    );
+
+    // ------------------------------------------------------------------
+    // 2. Claude Code multi-account fixture + symlinked projects/ dedup + .key ignore
+    // ------------------------------------------------------------------
+    const reset7dSec = Math.floor((NOW + 3 * DAY_MS) / 1000);
+    const reset5hSec = Math.floor((NOW + 2 * HOUR_MS) / 1000);
+    const claudeLines = [
+      // Streaming chunk 1 (partial) for (msg_1, req_1)
+      JSON.stringify({
+        type: "assistant",
+        timestamp: new Date(NOW - 30 * 60_000).toISOString(),
+        requestId: "req_1",
+        message: {
+          id: "msg_1",
+          model: "claude-opus-5-5",
+          usage: {
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_read_input_tokens: 1000,
+            cache_creation_input_tokens: 500,
+          },
+        },
+      }),
+      // Streaming chunk 2 (FINAL — must replace chunk 1, not add to it!)
+      JSON.stringify({
+        type: "assistant",
+        timestamp: new Date(NOW - 29 * 60_000).toISOString(),
+        requestId: "req_1",
+        message: {
+          id: "msg_1",
+          model: "claude-opus-5-5",
+          usage: {
+            input_tokens: 100,
+            output_tokens: 450,
+            cache_read_input_tokens: 1000,
+            cache_creation_input_tokens: 500,
+          },
+        },
+      }),
+      // Synthetic row — MUST BE IGNORED!
+      JSON.stringify({
+        type: "assistant",
+        timestamp: new Date(NOW - 28 * 60_000).toISOString(),
+        requestId: "req_syn",
+        message: {
+          id: "msg_syn",
+          model: "<synthetic>",
+          usage: { input_tokens: 50_000, output_tokens: 50_000 },
+        },
+      }),
+      // Authoritative cost-state row
+      JSON.stringify({
+        type: "cost-state",
+        timestamp: new Date(NOW - 27 * 60_000).toISOString(),
+        sessionId: "claude-sess-1",
+        totalCostUSD: 1.2345,
+        modelUsage: {
+          "claude-opus-5-5": {
+            inputTokens: 100,
+            outputTokens: 450,
+            cacheReadInputTokens: 1000,
+            cacheCreationInputTokens: 500,
+            costUSD: 1.2345,
+          },
+        },
+      }),
+      // 429 quotaLimits rows (both seven_day and five_hour in Unix seconds!)
+      JSON.stringify({
+        type: "assistant",
+        timestamp: new Date(NOW - 20 * 60_000).toISOString(),
+        isApiErrorMessage: true,
+        quotaLimits: {
+          status: "rejected",
+          resetsAt: reset7dSec,
+          rateLimitType: "seven_day",
+        },
+      }),
+      JSON.stringify({
+        type: "assistant",
+        timestamp: new Date(NOW - 10 * 60_000).toISOString(),
+        isApiErrorMessage: true,
+        quotaLimits: {
+          five_hour: { status: "rejected", resetsAt: reset5hSec },
+        },
+      }),
+    ];
+    writeFileDeep(
+      path.join(fakeHome, ".claude/projects/my-repo/session-a.jsonl"),
+      `${claudeLines.join("\n")}\n`,
+    );
+    // Live PID & Dead PID session files + secret .key file that must NEVER be read
+    writeFileDeep(
+      path.join(fakeHome, ".claude/sessions/4242.json"),
+      JSON.stringify({
+        pid: 4242,
+        sessionId: "live-claude-session",
+        cwd: "/Users/dev/project",
+        startedAt: NOW - 15 * 60_000,
+        updatedAt: NOW - 60_000,
+        status: "running",
+      }),
+    );
+    writeFileDeep(
+      path.join(fakeHome, ".claude/sessions/9999.json"),
+      JSON.stringify({
+        pid: 9999,
+        sessionId: "dead-claude-session",
+        status: "active",
+      }),
+    );
+    writeFileDeep(
+      path.join(fakeHome, ".claude/sessions/4242.abcdef.key"),
+      JSON.stringify({ peerToken: "SUPER_SECRET_PEER_TOKEN_NEVER_LEAK" }),
+    );
+
+    // Second Claude profile whose projects/ is a SYMLINK to ~/.claude/projects (must NOT double count!)
+    fs.mkdirSync(path.join(fakeHome, ".claude-account2"), { recursive: true });
+    fs.symlinkSync(
+      path.join(fakeHome, ".claude/projects"),
+      path.join(fakeHome, ".claude-account2/projects"),
+    );
+    // Third Claude profile (.claude-account1) exists on disk but is signed out (exit 1 with JSON stdout)
+    fs.mkdirSync(path.join(fakeHome, ".claude-account1"), { recursive: true });
+
+    // ------------------------------------------------------------------
+    // 3. OpenAI Codex fixture (>300 KiB rollout testing bounded 256 KiB tail + 16 KiB head!)
+    // ------------------------------------------------------------------
+    const codexResetPrimary = Math.floor((NOW + 4 * DAY_MS) / 1000);
+    const codexResetSecondary = Math.floor((NOW + 3 * HOUR_MS) / 1000);
+    const headLine = JSON.stringify({
+      timestamp: new Date(NOW - 40 * 60_000).toISOString(),
+      type: "session_meta",
+      payload: {
+        id: "codex-session-01",
+        cwd: "/Users/dev/headrace",
+        model: "gpt-6.3-astra",
+      },
+    });
+    // Padding > 300 KiB so the file exceeds MAX_CODEX_TAIL_BYTES (256 KiB)
+    const padLine = JSON.stringify({ type: "pad", text: "x".repeat(4000) });
+    const padding = Array.from({ length: 80 }, () => padLine).join("\n");
+    const tokenCountLine = JSON.stringify({
+      timestamp: new Date(NOW - 2 * 60_000).toISOString(),
+      type: "event_msg",
+      payload: {
+        type: "token_count",
+        rate_limits: {
+          plan_type: "promax",
+          primary: {
+            used_percent: 23,
+            window_minutes: 10080,
+            resets_at: codexResetPrimary,
+          },
+          secondary: {
+            used_percent: 40,
+            window_minutes: 300,
+            resets_at: codexResetSecondary,
+          },
+        },
+        info: {
+          total_token_usage: { total_tokens: 15_000 },
+          last_token_usage: {
+            input_tokens: 12_000,
+            cached_input_tokens: 9_000,
+            output_tokens: 600,
+            reasoning_output_tokens: 150,
+            total_tokens: 12_600,
+          },
+        },
+      },
+    });
+    // Duplicate heartbeat with identical total_token_usage.total_tokens must NOT double-count!
+    const dupHeartbeat = JSON.stringify({
+      timestamp: new Date(NOW - 90_000).toISOString(),
+      type: "event_msg",
+      payload: {
+        type: "token_count",
+        rate_limits: null,
+        info: {
+          total_token_usage: { total_tokens: 15_000 },
+          last_token_usage: {
+            input_tokens: 12_000,
+            cached_input_tokens: 9_000,
+            output_tokens: 600,
+            reasoning_output_tokens: 150,
+          },
+        },
+      },
+    });
+    writeFileDeep(
+      path.join(fakeHome, ".codex/sessions/2026/12/29/rollout-2026-12-29T17-00-00.jsonl"),
+      `${headLine}\n${padding}\n${tokenCountLine}\n${dupHeartbeat}\n`,
+    );
+    writeFileDeep(
+      path.join(fakeHome, ".codex/models_cache.json"),
+      JSON.stringify({
+        identity: {
+          email: "codex-secret@example.com",
+          account_uuid: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        },
+        models: [
+          { slug: "gpt-6.3-astra", display_name: "GPT-6.3 Astra" },
+          { slug: "gpt-6.2-sol", display_name: "GPT-6.2 Sol" },
+        ],
+      }),
+    );
+
+    // ------------------------------------------------------------------
+    // 4. Gemini CLI fixture (oauth_creds.json chmod 000 proves strictly STAT-ONLY!)
+    // ------------------------------------------------------------------
+    const geminiCredsPath = path.join(fakeHome, ".gemini/oauth_creds.json");
+    writeFileDeep(
+      geminiCredsPath,
+      JSON.stringify({
+        access_token: "ya29.NEVER_READ_THIS_OAUTH_TOKEN",
+        refresh_token: "1//NEVER_READ_THIS_REFRESH_TOKEN",
+      }),
+    );
+    if (process.platform !== "win32") {
+      fs.chmodSync(geminiCredsPath, 0o000);
+    }
+    writeFileDeep(
+      path.join(fakeHome, ".gemini/tmp/proj-1/chats/session-2026-12-29.json"),
+      JSON.stringify({
+        sessionId: "gem-chat-1",
+        startTime: new Date(NOW - 10 * 60_000).toISOString(),
+        lastUpdated: new Date(NOW - 4 * 60_000).toISOString(),
+        messages: [
+          {
+            timestamp: new Date(NOW - 4 * 60_000).toISOString(),
+            model: "gemini-2.5-pro",
+            tokens: { input: 8000, output: 1500, cached: 2000, thoughts: 300 },
+          },
+        ],
+      }),
+    );
+
+    // ------------------------------------------------------------------
+    // 5. Mocked execFile & Ollama fetch (containing sensitive PII to prove scrubbing!)
+    // ------------------------------------------------------------------
+    const mockExecFile: ExecFileFn = async (cmd, args, opts) => {
+      if (cmd === "agy" && args[0] === "usage") {
+        return {
+          stdout: JSON.stringify({
+            status: "SUCCESS",
+            command: {
+              name: "usage",
+              data: {
+                groups: [
+                  {
+                    name: "Gemini Models",
+                    buckets: [
+                      {
+                        id: "gemini-weekly",
+                        window: "weekly",
+                        remaining_fraction: 0.91,
+                        reset_time: "2027-01-03T02:57:19Z",
+                      },
+                      {
+                        id: "gemini-5h",
+                        window: "5h",
+                        remaining_fraction: 0.85,
+                        reset_time: "2026-12-29T21:00:00Z",
+                      },
+                    ],
+                  },
+                  {
+                    name: "Claude and GPT models",
+                    buckets: [
+                      // Omitted reset_time at 100% -> must synthesize valid future resetsAt!
+                      { id: "3p-weekly", window: "weekly", remaining_fraction: 1 },
+                      { id: "3p-5h", window: "5h", remaining_fraction: 1 },
+                    ],
+                  },
+                ],
+              },
+            },
+          }),
+          stderr: "",
+        };
+      }
+      if (cmd === "agy" && args[0] === "models") {
+        return {
+          stdout: [
+            "gemini-4-neon-xhigh\tGemini Neon (XHigh)",
+            "gemini-4-carbon-low\tGemini Carbon (Low)",
+            "claude-opus-5-5-high\tClaude Opus 5.5 (High)",
+          ].join("\n"),
+          stderr: "Fetching available models...\n",
+        };
+      }
+      if (cmd === "agy" && args[0] === "login") {
+        return {
+          stdout: "Signed in as secret.user@private-domain.com (Google OAuth).\n",
+          stderr: "",
+        };
+      }
+      if (cmd === "claude" && args[0] === "auth") {
+        const cfg = opts?.env?.CLAUDE_CONFIG_DIR;
+        if (cfg?.endsWith(".claude-account1")) {
+          const err = new Error(
+            "Command failed: claude auth status --json",
+          ) as NodeJS.ErrnoException & {
+            stdout?: string;
+          };
+          err.stdout = JSON.stringify({ loggedIn: false });
+          throw err;
+        }
+        // Default host ~/.claude profile MUST leave CLAUDE_CONFIG_DIR unset so macOS Keychain lookup matches!
+        const isAcc2 = typeof cfg === "string" && cfg.endsWith(".claude-account2");
+        if (!isAcc2) {
+          expect(cfg).toBeUndefined();
+        }
+        return {
+          stdout: JSON.stringify({
+            loggedIn: true,
+            subscriptionType: "max",
+            planTier: isAcc2 ? "max_5x" : "max_20x",
+            loginExpiresAt: "2027-01-21T12:00:00.000Z",
+            email: isAcc2 ? "acc2.secret@private-domain.com" : "primary.secret@private-domain.com",
+            orgId: "org_SECRET_ORG_987654321",
+            orgName: "Secret Corp",
+            storedLoginOrganizationUuid: "11111111-2222-3333-4444-555555555555",
+            accessToken: "sk-ant-oat01-SECRET_TOKEN_VALUE",
+          }),
+          stderr: "",
+        };
+      }
+      if (cmd === "codex" && args[0] === "--version") {
+        return { stdout: "codex-cli 0.42.0\n", stderr: "" };
+      }
+      if (cmd === "gemini" && args[0] === "--version") {
+        return { stdout: "0.9.1\n", stderr: "" };
+      }
+      if (cmd === "ollama" && args[0] === "--version") {
+        return { stdout: "ollama version is 0.6.5\n", stderr: "" };
+      }
+      const err = new Error(`Unexpected command: ${cmd}`) as NodeJS.ErrnoException;
+      err.code = "ENOENT";
+      throw err;
+    };
+
+    const mockFetch: FetchFn = async (url) => {
+      if (url.endsWith("/api/tags")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            models: [
+              {
+                name: "qwen3-coder:30b",
+                size: 18_000_000_000,
+                details: { parameter_size: "30B", quantization_level: "Q4_K_M", family: "qwen3" },
+              },
+            ],
+          }),
+        };
+      }
+      if (url.endsWith("/api/ps")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            models: [
+              {
+                name: "qwen3-coder:30b",
+                size: 18_000_000_000,
+                size_vram: 16_500_000_000,
+                expires_at: "2026-12-29T18:30:00Z",
+              },
+            ],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    };
+
+    const snapshot = await collectLocalTelemetry({
+      execFile: mockExecFile,
+      fetch: mockFetch,
+      homeDir: fakeHome,
+      nowMs: NOW,
+      windowHours: 24,
+      isPidAlive: (pid) => pid === 4242,
+    });
+
+    // ------------------------------------------------------------------
+    // Assertions: Antigravity
+    // ------------------------------------------------------------------
+    const agy = snapshot.providers.find((p) => p.provider === "antigravity");
+    expect(agy).toBeDefined();
+    expect(agy?.installed).toBe(true);
+    expect(agy?.authenticated).toBe(true);
+    expect(agy?.windows).toHaveLength(4);
+    const threePWeekly = agy?.windows.find((w) => w.poolId === "3p" && w.kind === "weekly");
+    const threeP5h = agy?.windows.find((w) => w.poolId === "3p" && w.kind === "burst_5h");
+    expect(threePWeekly?.remainingFraction).toBe(1);
+    expect(threePWeekly?.resetsAt).toBe(new Date(NOW + 7 * DAY_MS).toISOString());
+    expect(threeP5h?.resetsAt).toBe(new Date(NOW + 5 * HOUR_MS).toISOString());
+    // Dual-brain deduplication: conv-shared counted ONCE (20_000 input, 1 turn), not twice!
+    const agyNeonUsage = agy?.usage.find((u) => u.model === "gemini-4-neon-xhigh");
+    expect(agyNeonUsage?.turns).toBe(1);
+    expect(agyNeonUsage?.inputTokens).toBe(20_000);
+    expect(agyNeonUsage?.cacheReadTokens).toBe(5_000);
+    const agyOpusUsage = agy?.usage.find((u) => u.model === "claude-opus-5-5-high");
+    expect(agyOpusUsage?.turns).toBe(1);
+    expect(agyOpusUsage?.inputTokens).toBe(10_000);
+
+    // ------------------------------------------------------------------
+    // Assertions: Claude Code multi-account + streaming dedup + realpath symlink dedup + 429 quotaLimits
+    // ------------------------------------------------------------------
+    const claudePrimary = snapshot.providers.find((p) => p.accountId === "claude-code-primary");
+    const claudeAcc2 = snapshot.providers.find((p) => p.accountId === "claude-code-account2");
+    const claudeAcc1 = snapshot.providers.find((p) => p.accountId === "claude-code-account1");
+    expect(claudePrimary?.authenticated).toBe(true);
+    expect(claudePrimary?.planTier).toBe("max_20x");
+    expect(claudePrimary?.subscriptionType).toBe("max");
+    expect(claudePrimary?.loginExpiresAt).toBe("2027-01-21T12:00:00.000Z");
+    expect(claudeAcc2?.authenticated).toBe(true);
+    expect(claudeAcc2?.planTier).toBe("max_5x");
+    expect(claudeAcc1?.authenticated).toBe(false);
+    expect(claudeAcc1?.advisories).toEqual([]);
+
+    // Streaming dedup: kept LAST chunk (outputTokens: 450, 1 turn), ignored <synthetic>, authoritative cost 1.2345!
+    expect(claudePrimary?.usage).toHaveLength(1);
+    expect(claudePrimary?.usage[0]).toMatchObject({
+      model: "claude-opus-5-5",
+      inputTokens: 100,
+      outputTokens: 450,
+      cacheReadTokens: 1000,
+      cacheCreationTokens: 500,
+      turns: 1,
+      estimatedCostUsd: 1.2345,
+    });
+    // Symlinked .claude-account2/projects was deduplicated via realpath -> zero double-counted usage!
+    expect(claudeAcc2?.usage).toHaveLength(0);
+    // 429 quotaLimits captured both seven_day and five_hour in ISO format
+    expect(claudePrimary?.windows).toHaveLength(2);
+    expect(claudePrimary?.windows.find((w) => w.kind === "weekly")).toMatchObject({
+      remainingFraction: 0,
+      resetsAt: new Date(reset7dSec * 1000).toISOString(),
+    });
+    expect(claudePrimary?.windows.find((w) => w.kind === "burst_5h")).toMatchObject({
+      remainingFraction: 0,
+      resetsAt: new Date(reset5hSec * 1000).toISOString(),
+    });
+    // Live PID 4242 active, dead PID 9999 filtered out
+    expect(claudePrimary?.activeSessions).toHaveLength(1);
+    expect(claudePrimary?.activeSessions[0]).toMatchObject({
+      pid: 4242,
+      sessionId: "live-claude-session",
+      status: "running",
+    });
+
+    // ------------------------------------------------------------------
+    // Assertions: Codex bounded reverse-tail + snake_case rate_limits + models_cache
+    // ------------------------------------------------------------------
+    const codex = snapshot.providers.find((p) => p.provider === "openai");
+    expect(codex?.authenticated).toBe(true);
+    expect(codex?.planTier).toBe("promax");
+    expect(codex?.models).toEqual(["gpt-6.3-astra", "gpt-6.2-sol"]);
+    expect(codex?.windows).toHaveLength(2);
+    expect(codex?.windows.find((w) => w.kind === "weekly")).toMatchObject({
+      remainingFraction: 0.77,
+      resetsAt: new Date(codexResetPrimary * 1000).toISOString(),
+    });
+    expect(codex?.windows.find((w) => w.kind === "burst_5h")).toMatchObject({
+      remainingFraction: 0.6,
+      resetsAt: new Date(codexResetSecondary * 1000).toISOString(),
+    });
+    // Deduped duplicate heartbeat -> 1 turn, uncached input = 12_000 - 9_000 = 3_000, cached = 9_000
+    expect(codex?.usage).toHaveLength(1);
+    expect(codex?.usage[0]).toMatchObject({
+      model: "gpt-6.3-astra",
+      inputTokens: 3_000,
+      cacheReadTokens: 9_000,
+      outputTokens: 600,
+      thinkingTokens: 150,
+      turns: 1,
+    });
+    expect(codex?.activeSessions[0]).toMatchObject({
+      sessionId: "codex-session-01",
+      cwd: "/Users/dev/headrace",
+      model: "gpt-6.3-astra",
+    });
+
+    // ------------------------------------------------------------------
+    // Assertions: Gemini CLI stat-only auth + chat usage
+    // ------------------------------------------------------------------
+    const gemini = snapshot.providers.find((p) => p.provider === "google");
+    expect(gemini?.installed).toBe(true);
+    expect(gemini?.authenticated).toBe(true);
+    expect(gemini?.usage[0]).toMatchObject({
+      model: "gemini-2.5-pro",
+      inputTokens: 8000,
+      outputTokens: 1500,
+      cacheReadTokens: 2000,
+      thinkingTokens: 300,
+      turns: 1,
+    });
+
+    // ------------------------------------------------------------------
+    // Assertions: Ollama
+    // ------------------------------------------------------------------
+    expect(snapshot.ollamaModels).toHaveLength(1);
+    expect(snapshot.ollamaModels[0]?.name).toBe("qwen3-coder:30b");
+    expect(snapshot.ollamaLoadedModels).toHaveLength(1);
+    expect(snapshot.ollamaLoadedModels[0]?.sizeVramBytes).toBe(16_500_000_000);
+
+    // ------------------------------------------------------------------
+    // STRICT ZERO-LEAK PRIVACY CHECK across the ENTIRE serialized snapshot!
+    // ------------------------------------------------------------------
+    const serialized = JSON.stringify(snapshot);
+    for (const forbidden of [
+      "secret.user@private-domain.com",
+      "primary.secret@private-domain.com",
+      "acc2.secret@private-domain.com",
+      "codex-secret@example.com",
+      "org_SECRET_ORG_987654321",
+      "Secret Corp",
+      "11111111-2222-3333-4444-555555555555",
+      "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+      "sk-ant-oat01-SECRET_TOKEN_VALUE",
+      "ya29.NEVER_READ_THIS_OAUTH_TOKEN",
+      "1//NEVER_READ_THIS_REFRESH_TOKEN",
+      "SUPER_SECRET_PEER_TOKEN_NEVER_LEAK",
+      "<synthetic>",
+    ]) {
+      expect(serialized).not.toContain(forbidden);
+    }
+  });
+
+  it("handles offline Ollama gracefully and rejects non-loopback plaintext HTTP Ollama URLs", async () => {
+    const emptyHome = makeTempDir("headrace-v09-empty-");
+    const enoentExec: ExecFileFn = async (cmd) => {
+      const err = new Error(`spawn ${cmd} ENOENT`) as NodeJS.ErrnoException;
+      err.code = "ENOENT";
+      throw err;
+    };
+    const offlineFetch: FetchFn = async () => {
+      throw new Error("connect ECONNREFUSED 127.0.0.1:11434");
+    };
+
+    const offline = await collectLocalTelemetry({
+      execFile: enoentExec,
+      fetch: offlineFetch,
+      homeDir: emptyHome,
+      nowMs: NOW,
+    });
+    expect(offline.ollamaModels).toEqual([]);
+    expect(offline.ollamaLoadedModels).toEqual([]);
+    expect(offline.advisories.some((a) => a.includes("Ollama daemon offline"))).toBe(true);
+
+    // Non-loopback plaintext HTTP URL is rejected without calling fetch
+    let fetchCalled = false;
+    const badUrlSnap = await collectLocalTelemetry({
+      execFile: enoentExec,
+      fetch: async () => {
+        fetchCalled = true;
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+      homeDir: emptyHome,
+      nowMs: NOW,
+      ollamaBaseUrl: "http://192.168.1.50:11434",
+    });
+    expect(fetchCalled).toBe(false);
+    expect(badUrlSnap.advisories.some((a) => a.includes("Refusing non-loopback HTTP"))).toBe(true);
+  });
+
+  it("syncLocalTelemetryToPool discovers local accounts, merges live quotas/trajectories, preserves disabled flags, and never clobbers custom API accounts", async () => {
+    const headraceHome = makeTempDir("headrace-v09-sync-");
+    const store = new HeadraceStore(headraceHome);
+
+    // Seed pool with: (1) operator-disabled antigravity account, (2) custom PAYG API account
+    const disabledAgy: AccountRecord = {
+      id: "antigravity-host",
+      label: "Operator Custom Label",
+      provider: "antigravity",
+      planName: "antigravity-ultra",
+      billingKind: "subscription",
+      adapterKind: "agy_cli",
+      useHostHome: true,
+      models: ["gemini-4-neon-xhigh"],
+      maxConcurrency: 3,
+      activeTasks: 0,
+      zeroDataRetention: false,
+      allowedTrustTiers: ["public", "private"],
+      health: "disabled",
+      reliabilityScore: 0.99,
+      lastHealthMessage: "Disabled by operator",
+      quota: {
+        capturedAt: new Date(NOW - HOUR_MS).toISOString(),
+        source: "local_telemetry",
+        windows: [],
+      },
+    };
+    const customApi: AccountRecord = {
+      id: "openai-payg-custom",
+      label: "OpenAI PAYG",
+      provider: "openai",
+      planName: "api-payg",
+      billingKind: "api_payg",
+      adapterKind: "openai_compat",
+      baseUrl: "https://api.openai.com/v1",
+      apiKeyEnvVar: "OPENAI_API_KEY",
+      models: ["gpt-5.4"],
+      maxConcurrency: 5,
+      activeTasks: 0,
+      zeroDataRetention: true,
+      allowedTrustTiers: ["public", "private", "regulated"],
+      health: "healthy",
+      reliabilityScore: 1,
+      quota: {
+        capturedAt: new Date(NOW - HOUR_MS).toISOString(),
+        source: "manual",
+        windows: [],
+      },
+    };
+    store.savePool([disabledAgy, customApi]);
+
+    const snapshot = {
+      capturedAt: new Date(NOW).toISOString(),
+      providers: [
+        {
+          provider: "antigravity" as const,
+          adapterKind: "agy_cli" as const,
+          accountId: "antigravity-host",
+          label: "Antigravity (Host)",
+          installed: true,
+          authenticated: true,
+          models: ["gemini-4-neon-xhigh", "claude-opus-5-5-high"],
+          quotaPools: {
+            gemini: { label: "Gemini Models", modelPatterns: ["gemini-*"] },
+            "3p": { label: "Claude and GPT models", modelPatterns: ["claude-*", "gpt-*"] },
+          },
+          windows: [
+            {
+              kind: "weekly" as const,
+              poolId: "gemini",
+              remainingFraction: 0.88,
+              windowDurationMs: 7 * DAY_MS,
+              resetsAt: new Date(NOW + 4 * DAY_MS).toISOString(),
+              capturedAt: new Date(NOW).toISOString(),
+            },
+          ],
+          activeSessions: [],
+          usage: [],
+          useHostHome: true,
+          advisories: [],
+        },
+        {
+          provider: "openai" as const,
+          adapterKind: "codex_cli" as const,
+          accountId: "codex-host",
+          label: "Codex (Host)",
+          installed: true,
+          authenticated: true,
+          planTier: "promax",
+          models: ["gpt-6.3-astra"],
+          windows: [
+            {
+              kind: "weekly" as const,
+              remainingFraction: 0.83,
+              windowDurationMs: 7 * DAY_MS,
+              resetsAt: new Date(NOW + 5 * DAY_MS).toISOString(),
+              capturedAt: new Date(NOW).toISOString(),
+            },
+          ],
+          activeSessions: [],
+          usage: [],
+          useHostHome: true,
+          advisories: [],
+        },
+        {
+          provider: "local" as const,
+          adapterKind: "ollama" as const,
+          accountId: "ollama-local",
+          label: "Ollama (Local)",
+          installed: true,
+          authenticated: true,
+          models: ["qwen3-coder:30b"],
+          windows: [],
+          activeSessions: [],
+          usage: [],
+          advisories: [],
+        },
+      ],
+      activeSessions: [],
+      stalledSessions: [],
+      usageByModel: [],
+      totalEstimatedCostUsd: 0,
+      ollamaModels: [{ name: "qwen3-coder:30b" }],
+      ollamaLoadedModels: [],
+      advisories: [],
+    };
+
+    const broker = new AuthBroker({ lockDir: store.locksDir });
+    const tracker = new QuotaTrajectoryTracker();
+    const res = await syncLocalTelemetryToPool(store, snapshot, {
+      nowMs: NOW,
+      authBroker: broker,
+      trajectoryTracker: tracker,
+    });
+
+    expect(res.updatedAccountIds).toEqual(["antigravity-host"]);
+    expect(res.addedAccountIds).toEqual(["codex-host", "ollama-local"]);
+    expect(res.totalPoolAccounts).toBe(4);
+
+    const savedPool = store.loadPool();
+    const savedAgy = savedPool.find((a) => a.id === "antigravity-host");
+    // Preserves disabled flag, custom label, maxConcurrency while merging models + live quota!
+    expect(savedAgy?.health).toBe("disabled");
+    expect(savedAgy?.label).toBe("Operator Custom Label");
+    expect(savedAgy?.maxConcurrency).toBe(3);
+    expect(savedAgy?.models).toContain("claude-opus-5-5-high");
+    expect(
+      savedAgy?.quota.windows.find((w) => w.poolId === "gemini" && w.kind === "weekly")
+        ?.remainingFraction,
+    ).toBe(0.88);
+
+    // Custom API account completely untouched!
+    const savedCustom = savedPool.find((a) => a.id === "openai-payg-custom");
+    expect(savedCustom).toEqual(customApi);
+
+    // Auth state persisted trajectories for both antigravity and codex
+    const persistedAuth = store.loadAuthState();
+    expect(persistedAuth?.trajectories?.["antigravity-host"]?.["gemini:weekly"]?.length).toBe(1);
+    expect(persistedAuth?.trajectories?.["codex-host"]?.weekly?.length).toBe(1);
+  });
+
+  it("collectHostInfraHealth checks CLIs, agswitch (email-scrubbed), work-radar, agent-sync, LaunchAgent, and host headroom", async () => {
+    const mockExecFile: ExecFileFn = async (cmd, args) => {
+      if (args[0] === "--version") {
+        if (cmd === "gemini") {
+          const err = new Error("ENOENT") as NodeJS.ErrnoException;
+          err.code = "ENOENT";
+          throw err;
+        }
+        return { stdout: `${cmd} 1.2.3\n`, stderr: "" };
+      }
+      if (cmd === "agswitch" && args[0] === "current") {
+        return { stdout: "personal  sensitive.email@example.com\n", stderr: "" };
+      }
+      if (cmd === "work-radar") {
+        return {
+          stdout: JSON.stringify([{ repo: "headrace", status: "DIRTY_UNCOMMITTED" }]),
+          stderr: "",
+        };
+      }
+      if (cmd === "agent-sync" && args[0] === "doctor") {
+        return {
+          stdout: "agent-sync doctor:\n  [OK] JSON configs valid\n  [OK] Permissions locked\n",
+          stderr: "",
+        };
+      }
+      if (cmd === "launchctl" && args[0] === "list") {
+        return {
+          stdout: '{\n  "PID" = 54321;\n  "LastExitStatus" = 0;\n};\n',
+          stderr: "",
+        };
+      }
+      if (cmd === "df") {
+        return {
+          stdout:
+            "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3s1 524288000 262144000 262144000 50% /\n",
+          stderr: "",
+        };
+      }
+      if (cmd === "sysctl") {
+        return {
+          stdout: "total = 2048.00M  used = 512.00M  free = 1536.00M\n",
+          stderr: "",
+        };
+      }
+      throw new Error(`Unexpected command ${cmd}`);
+    };
+
+    const health = await collectHostInfraHealth({
+      execFile: mockExecFile,
+      platform: "darwin",
+      nowMs: NOW,
+    });
+
+    // Overall status is "warn" due to 1 dirty worktree from work-radar
+    expect(health.overallStatus).toBe("warn");
+    expect(health.checks.find((c) => c.name === "cli:agy")?.status).toBe("ok");
+    expect(health.checks.find((c) => c.name === "cli:gemini")?.status).toBe("missing");
+    expect(health.checks.find((c) => c.name === "agswitch")).toMatchObject({
+      status: "ok",
+      summary: "Active agswitch profile: personal",
+    });
+    expect(health.checks.find((c) => c.name === "work-radar")?.status).toBe("warn");
+    expect(health.checks.find((c) => c.name === "agent-sync")?.status).toBe("ok");
+    expect(health.checks.find((c) => c.name === "launchd:com.headrace.gateway")).toMatchObject({
+      status: "ok",
+      details: { pid: 54321, lastExitStatus: 0 },
+    });
+    expect(health.hostHeadroom?.diskUsedPercent).toBe(50);
+    expect(health.hostHeadroom?.swapUsedMb).toBe(512);
+    expect(health.hostHeadroom?.swapTotalMb).toBe(2048);
+
+    // Email from `agswitch current` must NEVER leak!
+    expect(JSON.stringify(health)).not.toContain("sensitive.email@example.com");
+
+    // Error state when agent-sync fails or disk is >= 95% full
+    const errorHealth = await collectHostInfraHealth({
+      execFile: async (cmd, args) => {
+        if (args[0] === "--version") return { stdout: `${cmd} 1.0.0`, stderr: "" };
+        if (cmd === "agswitch") return { stdout: "work", stderr: "" };
+        if (cmd === "work-radar") return { stdout: "[]", stderr: "" };
+        if (cmd === "agent-sync") {
+          return { stdout: "[FAIL] Broken MCP config\n", stderr: "" };
+        }
+        if (cmd === "launchctl") {
+          return { stdout: '{ "PID" = 100; }', stderr: "" };
+        }
+        if (cmd === "df") {
+          return {
+            stdout:
+              "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3s1 104857600 100663296 1048576 96% /\n",
+            stderr: "",
+          };
+        }
+        return { stdout: "", stderr: "" };
+      },
+      platform: "darwin",
+      nowMs: NOW,
+    });
+    expect(errorHealth.overallStatus).toBe("error");
+    expect(errorHealth.checks.find((c) => c.name === "agent-sync")?.status).toBe("error");
+    expect(errorHealth.checks.find((c) => c.name === "host-headroom")?.status).toBe("error");
+  });
+
+  it("recovers auth_expired local accounts on sync and skips custom API accounts even on ID collision", async () => {
+    const headraceHome = makeTempDir("headrace-v09-sync-edge-");
+    const store = new HeadraceStore(headraceHome);
+
+    const expiredClaude: AccountRecord = {
+      id: "claude-code-primary",
+      label: "Claude Code (Default)",
+      provider: "anthropic",
+      planName: "max_20x",
+      billingKind: "subscription",
+      adapterKind: "claude_cli",
+      useHostHome: true,
+      models: ["claude-opus-4-6"],
+      maxConcurrency: 2,
+      activeTasks: 0,
+      zeroDataRetention: false,
+      allowedTrustTiers: ["public", "private"],
+      health: "auth_expired",
+      reliabilityScore: 0.9,
+      quota: {
+        capturedAt: new Date(NOW - HOUR_MS).toISOString(),
+        source: "local_telemetry",
+        windows: [],
+      },
+    };
+    const collidingCustomApi: AccountRecord = {
+      id: "codex-host",
+      label: "Operator Custom OpenAI Key",
+      provider: "openai",
+      planName: "payg",
+      billingKind: "api_payg",
+      adapterKind: "openai_compat",
+      apiKeyEnvVar: "OPENAI_API_KEY",
+      models: ["gpt-5.4"],
+      maxConcurrency: 4,
+      activeTasks: 0,
+      zeroDataRetention: true,
+      allowedTrustTiers: ["public", "private", "regulated"],
+      health: "healthy",
+      reliabilityScore: 1,
+      quota: {
+        capturedAt: new Date(NOW - HOUR_MS).toISOString(),
+        source: "manual",
+        windows: [],
+      },
+    };
+    store.savePool([expiredClaude, collidingCustomApi]);
+
+    const res = await syncLocalTelemetryToPool(
+      store,
+      {
+        capturedAt: new Date(NOW).toISOString(),
+        providers: [
+          {
+            provider: "anthropic",
+            adapterKind: "claude_cli",
+            accountId: "claude-code-primary",
+            label: "Claude Code (Default)",
+            installed: true,
+            authenticated: true,
+            planTier: "max_20x",
+            models: ["claude-opus-5-5"],
+            windows: [],
+            activeSessions: [],
+            usage: [],
+            useHostHome: true,
+            advisories: [],
+          },
+          {
+            provider: "openai",
+            adapterKind: "codex_cli",
+            accountId: "codex-host",
+            label: "Codex (Host)",
+            installed: true,
+            authenticated: true,
+            models: ["gpt-6.3-astra"],
+            windows: [],
+            activeSessions: [],
+            usage: [],
+            useHostHome: true,
+            advisories: [],
+          },
+        ],
+        activeSessions: [],
+        stalledSessions: [],
+        usageByModel: [],
+        totalEstimatedCostUsd: 0,
+        ollamaModels: [],
+        ollamaLoadedModels: [],
+        advisories: [],
+      },
+      { nowMs: NOW },
+    );
+
+    expect(res.updatedAccountIds).toEqual(["claude-code-primary"]);
+    expect(res.skippedAccountIds).toEqual(["codex-host"]);
+
+    const saved = store.loadPool();
+    expect(saved.find((a) => a.id === "claude-code-primary")?.health).toBe("healthy");
+    expect(saved.find((a) => a.id === "codex-host")).toEqual(collidingCustomApi);
+  });
+});

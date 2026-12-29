@@ -1,11 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { lookupModelSpec } from "./benchmarks.js";
-import { getQuotaWindowDurationMs } from "./quotaWindow.js";
+import {
+  filterWindowsForPool,
+  getQuotaWindowDurationMs,
+  resolveModelQuotaPool,
+} from "./quotaWindow.js";
 import {
   type RouterOptions,
   UNAVAILABLE_HEALTH_STATES,
   effectiveHealthState,
-  findPlanLimitedProviders,
+  isAccountUnavailable,
   routeTask,
 } from "./router.js";
 import { buildSandboxLaunchSpec } from "./sandbox.js";
@@ -48,16 +52,16 @@ export function inventoryPoolCapabilities(
   let dispatchableAccounts = 0;
   let hasVision = false;
   let hasVideoAudio = false;
-  const planLimited = findPlanLimitedProviders(pool, nowMs, options.respectPlanLimits);
-
   for (const account of pool) {
     providers.add(account.provider);
     const state = effectiveHealthState(account, nowMs);
-    const unavailable =
+    const accountUnavailable =
       UNAVAILABLE_HEALTH_STATES.has(state) ||
-      (account.billingKind === "subscription" && planLimited.has(account.provider));
+      isAccountUnavailable(account, pool, nowMs, {
+        respectPlanLimits: options.respectPlanLimits,
+      });
 
-    if (!unavailable) {
+    if (!accountUnavailable) {
       dispatchableAccounts += 1;
     }
 
@@ -66,7 +70,13 @@ export function inventoryPoolCapabilities(
       if (unsupported.has(modelId)) continue;
       models.add(modelId);
       const spec = lookupModelSpec(modelId, options.customModelCatalog);
-      if (!unavailable) {
+      const modelUnavailable =
+        accountUnavailable ||
+        isAccountUnavailable(account, pool, nowMs, {
+          modelId,
+          respectPlanLimits: options.respectPlanLimits,
+        });
+      if (!modelUnavailable) {
         families.add(spec.family);
       }
       if (spec.capabilities.includes("vision")) hasVision = true;
@@ -124,11 +134,16 @@ function applySimulatedDrain(
   accountId: string,
   weight: "light" | "medium" | "heavy",
   nowMs: number,
+  modelId?: string,
 ): void {
   const target = simPool.find((a) => a.id === accountId);
   if (!target) return;
   const drain = SIMULATED_BURST_DRAIN[weight];
-  for (const w of target.quota.windows) {
+  const poolId = modelId ? resolveModelQuotaPool(target, modelId) : undefined;
+  const windowsToDrain = poolId
+    ? filterWindowsForPool(target.quota.windows, poolId)
+    : target.quota.windows;
+  for (const w of windowsToDrain) {
     const stepDrain =
       w.kind === "burst_5h"
         ? drain
@@ -371,7 +386,13 @@ export function composeGoal(
           targetAcc.activeTasks += 1;
           waveActiveAccountIds.push(targetAcc.id);
         }
-        applySimulatedDrain(simPool, routing.selected.accountId, stage.weight, nowMs);
+        applySimulatedDrain(
+          simPool,
+          routing.selected.accountId,
+          stage.weight,
+          nowMs,
+          routing.selected.modelId,
+        );
       }
 
       const sandbox = buildSandboxLaunchSpec(stage.sandboxTier, {
@@ -494,7 +515,13 @@ export function replanRemainingNodes(
           targetAcc.activeTasks += 1;
           waveActiveAccountIds.push(targetAcc.id);
         }
-        applySimulatedDrain(simPool, routing.selected.accountId, node.weight, nowMs);
+        applySimulatedDrain(
+          simPool,
+          routing.selected.accountId,
+          node.weight,
+          nowMs,
+          routing.selected.modelId,
+        );
       }
 
       updatedById.set(node.id, {

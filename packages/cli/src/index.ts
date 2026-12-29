@@ -5,6 +5,7 @@ import {
   AdapterRegistry,
   assertSafeModelId,
   buildVaultLoginPlan,
+  resolveOllamaBaseUrl,
   runInteractiveVaultLogin,
   validateUpstreamBaseUrl,
 } from "@headrace/adapters";
@@ -69,7 +70,6 @@ import {
   listWorkflowPacks,
   mergeQuotaSnapshot,
   parseVirtualModelAlias,
-  probeHostCapabilities,
   removeAccountQuotaWindow,
   resolveWorkspaceId,
   routeTask,
@@ -100,6 +100,47 @@ import {
   startPersistedDagRun,
   verifyEvidencePack,
 } from "@headrace/sandboxes";
+import {
+  type CliRuntimeDeps,
+  collectDoctorExtras,
+  runDaemonCommand,
+  runDiscoverCommand,
+  runInfraCommand,
+  runSwarmCommand,
+  runUsageCommand,
+} from "./v09Commands.js";
+
+export {
+  DEFAULT_DAEMON_HOST,
+  DEFAULT_DAEMON_PORT,
+  DEFAULT_DAEMON_PROBE_INTERVAL_SEC,
+  LAUNCH_AGENT_FILENAME,
+  LAUNCH_AGENT_LABEL,
+  type DaemonActionResult,
+  type DaemonDeps,
+  type DaemonExecFileFn,
+  type DaemonFetchFn,
+  type DaemonInstallResult,
+  type DaemonLifecycleOptions,
+  type DaemonLogsResult,
+  type DaemonStatusResult,
+  type DaemonTokenFilesResult,
+  type LaunchAgentPlistOptions,
+  ensureDaemonTokenFiles,
+  generateLaunchAgentPlist,
+  getDaemonStatus,
+  installDaemon,
+  readDaemonLogs,
+  resolveCliBinPath,
+  resolveDaemonLogPath,
+  resolveDefaultLaunchPath,
+  resolvePlistPath,
+  restartDaemon,
+  startDaemon,
+  stopDaemon,
+  uninstallDaemon,
+} from "./daemon.js";
+export { type CliRuntimeDeps, findExecutableOnPath } from "./v09Commands.js";
 
 export interface CliIo {
   stdout: (line: string) => void;
@@ -137,6 +178,8 @@ const BOOLEAN_FLAGS = new Set([
   "demo",
   "with-hive",
   "stream",
+  "apply",
+  "cross-family",
 ]);
 
 async function readBoundedResponseText(res: Response, maxBytes: number): Promise<string> {
@@ -326,6 +369,11 @@ const VALUE_FLAGS = new Set([
   "gateway",
   "url",
   "billing",
+  "ollama-url",
+  "watch",
+  "hours",
+  "plist-dir",
+  "lines",
 ]);
 
 const VALID_TASK_CLASSES = new Set<TaskClass>([
@@ -355,6 +403,7 @@ const VALID_PROVIDERS = new Set<ProviderKind>([
   "openai",
   "anthropic",
   "google",
+  "antigravity",
   "openrouter",
   "local",
   "custom",
@@ -364,6 +413,8 @@ const VALID_ADAPTERS = new Set<AdapterKind>([
   "codex_cli",
   "claude_cli",
   "gemini_cli",
+  "agy_cli",
+  "ollama",
   "mock",
 ]);
 const VALID_BILLING_KINDS = new Set<AccountBillingKind>([
@@ -536,7 +587,7 @@ function resolveCliWorkspace(flags: Record<string, string | boolean>): string {
 }
 
 function printHelp(io: CliIo): void {
-  io.stdout(`Headrace v${HEADRACE_VERSION} — Zero-Spillover AI Subscription Router, Auto-Composer, Hive Memory & QA Sandboxes
+  io.stdout(`Headrace v${HEADRACE_VERSION} — Model & Subscription Orchestrator, Multi-Model Swarms, Live Telemetry, Hive Memory & QA Sandboxes
 
 Usage:
   headrace demo [--class <taskClass>] [--json]
@@ -548,12 +599,34 @@ Usage:
   headrace pool status [--home <dir>] [--json]
       Display connected reservoirs, reset countdowns, and spillover drain urgency.
 
-  headrace pool add --id <id> --provider <openai|anthropic|google|openrouter|local>
-                    --adapter <codex_cli|claude_cli|gemini_cli|openai_compat>
+  headrace pool add --id <id> --provider <openai|anthropic|google|antigravity|openrouter|local>
+                    --adapter <codex_cli|claude_cli|gemini_cli|agy_cli|ollama|openai_compat>
                     --models <m1,m2> [--plan <name>] [--billing <subscription|prepaid_credits|api_payg|local_free>]
                     [--base-url <url>] [--api-key-env <ENV> | --api-key-secret <vaultName>]
                     [--zero-retention] [--home <dir>] [--json]
-      Register a subscription CLI vault or API account into pool.json.
+      Register a subscription CLI vault, Ollama local daemon, or API account into pool.json.
+
+  headrace discover [--apply] [--ollama-url <url>] [--home <dir>] [--json]
+  headrace sync-local [--apply] [--dry-run] [--watch <sec>] [--ollama-url <url>] [--home <dir>] [--json]
+      Discover local subscriptions (Antigravity dual-pool, Claude Max, Codex, Gemini CLI, Ollama) and optionally sync into pool.json.
+
+  headrace usage [--provider <p>] [--hours <n>] [--ollama-url <url>] [--home <dir>] [--json]
+      Show live ASCII quota bars, reset countdowns, token & USD burn, spillover savings ledger, and active sessions radar.
+
+  headrace swarm run "<goal>" [--mode dag|fanout|pipeline] [--pack <id>] [--preset <p>] [--parallel <1..8>]
+                              [--models <csv>] [--cross-family] [--dry-run] [--gateway <url>] [--home <dir>] [--json]
+  headrace swarm list [--gateway <url>] [--home <dir>] [--json]
+  headrace swarm show <id> [--gateway <url>] [--home <dir>] [--json]
+  headrace swarm cancel <id> [--gateway <url>] [--home <dir>] [--json]
+      Launch, stream, inspect, and cancel multi-model DAG, cross-family fanout, or pipeline swarms.
+
+  headrace infra [--home <dir>] [--json]
+      Display host infrastructure matrix across AI CLIs, agswitch, work-radar, agent-sync, LaunchAgent, and RAM/disk/swap headroom.
+
+  headrace daemon <install|uninstall|status|start|stop|restart|logs>
+                  [--port 7842] [--host 127.0.0.1] [--require-auth] [--probe-interval 300]
+                  [--lines 50] [--home <dir>] [--plist-dir <dir>] [--json]
+      Install and manage the macOS LaunchAgent (com.headrace.gateway) with 0600 file-based auth/admin tokens.
 
   headrace pool remove <accountId> [--home <dir>] [--json]
   headrace pool <enable|disable|reset-health> <accountId> [--home <dir>] [--json]
@@ -634,8 +707,8 @@ Usage:
   headrace workflows [--json]
       List built-in Workflow Packs.
 
-  headrace doctor [--json]
-      Probe local container, MicroVM, mobile simulator, browser, media, and AI CLI runtimes.
+  headrace doctor [--ollama-url <url>] [--plist-dir <dir>] [--home <dir>] [--json]
+      Probe local container, MicroVM, mobile simulator, browser, media, AI CLIs (including agy), live Ollama, global CLI, and LaunchAgent status.
 
   headrace evidence keygen [--home <dir>] [--json]
   headrace evidence verify <packDir> [--require-signed] [--pubkey <pemPath>] [--home <dir>] [--json]
@@ -651,7 +724,7 @@ Usage:
       Inspect, audit, trend-bucket, or export the Spillover-Rescue Savings Ledger.
 
   headrace serve [--port 7842] [--host 127.0.0.1] [--probe-interval 300] [--require-auth | --auth-token-file <path> | --auth-token <token>] [--admin-token-file <path>] [--demo] [--home <dir>]
-      Start the local OpenAI + Anthropic SSE gateway, 17-tool MCP endpoint (/mcp), Hive API (/v1/hive/*), & Reservoir Dashboard.
+      Start the local OpenAI + Anthropic SSE gateway, 21-tool MCP endpoint (/mcp), Swarm SSE & Telemetry APIs, Hive API (/v1/hive/*), & Unified Cockpit Dashboard.
 `);
 }
 
@@ -697,7 +770,11 @@ function runDemo({ positionals, afterDoubleDash, flags }: ParsedArgs, io: CliIo,
   return retry.selected ? 0 : 1;
 }
 
-export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<number> {
+export async function runCli(
+  argv: string[],
+  io: CliIo = DEFAULT_IO,
+  deps?: CliRuntimeDeps,
+): Promise<number> {
   const parsed = parseArgs(argv);
   if (parsed.error) {
     io.stderr(parsed.error);
@@ -707,7 +784,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
   const { positionals, afterDoubleDash, flags } = parsed;
   const cmd = positionals[0];
   const asJson = flags.json === true;
-  const nowMs = Date.now();
+  const nowMs = deps?.nowMs ? deps.nowMs() : Date.now();
 
   if (cmd === "version" || flags.version === true) {
     if (asJson) {
@@ -815,9 +892,13 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           ? "claude_cli"
           : providerRes.value === "google"
             ? "gemini_cli"
-            : providerRes.value === "openai"
-              ? "codex_cli"
-              : "openai_compat";
+            : providerRes.value === "antigravity"
+              ? "agy_cli"
+              : providerRes.value === "local"
+                ? "ollama"
+                : providerRes.value === "openai"
+                  ? "codex_cli"
+                  : "openai_compat";
       const adapterRes = validateEnumFlag(flags.adapter, VALID_ADAPTERS, "adapter", defaultAdapter);
       if (!adapterRes.ok) {
         io.stderr(adapterRes.error);
@@ -848,7 +929,9 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       const isCli =
         adapterRes.value === "codex_cli" ||
         adapterRes.value === "claude_cli" ||
-        adapterRes.value === "gemini_cli";
+        adapterRes.value === "gemini_cli" ||
+        adapterRes.value === "agy_cli";
+      const isOllama = adapterRes.value === "ollama";
       const rawBaseUrl =
         typeof flags["base-url"] === "string" ? flags["base-url"].trim() : undefined;
       let validatedBaseUrl: string | undefined;
@@ -864,9 +947,16 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           io.stderr(err instanceof Error ? err.message : "Invalid '--base-url'.");
           return 1;
         }
+      } else if (isOllama) {
+        try {
+          validatedBaseUrl = resolveOllamaBaseUrl(rawBaseUrl);
+        } catch (err) {
+          io.stderr(err instanceof Error ? err.message : "Invalid '--base-url' for Ollama.");
+          return 1;
+        }
       } else if (rawBaseUrl) {
         io.stderr(
-          `Flag '--base-url' is only valid with '--adapter openai_compat' (not '${adapterRes.value}').`,
+          `Flag '--base-url' is only valid with '--adapter openai_compat' or '--adapter ollama' (not '${adapterRes.value}').`,
         );
         return 1;
       }
@@ -919,7 +1009,11 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       }
 
       const defaultBilling: AccountBillingKind =
-        providerRes.value === "local" ? "local_free" : isCli ? "subscription" : "api_payg";
+        providerRes.value === "local" || isOllama
+          ? "local_free"
+          : isCli
+            ? "subscription"
+            : "api_payg";
       const billingRes = validateEnumFlag(
         flags.billing,
         VALID_BILLING_KINDS,
@@ -931,7 +1025,8 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         return 1;
       }
       const billingKind = billingRes.value;
-      const zdr = flags["zero-retention"] === true;
+      const zdr = flags["zero-retention"] === true || isOllama;
+      const isAntigravity = providerRes.value === "antigravity" || adapterRes.value === "agy_cli";
 
       const record: AccountRecord = {
         id,
@@ -940,18 +1035,28 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         planName:
           typeof flags.plan === "string"
             ? flags.plan
-            : isCli
-              ? `${providerRes.value}-subscription`
-              : billingKind,
+            : isOllama
+              ? "ollama-local"
+              : isCli
+                ? `${providerRes.value}-subscription`
+                : billingKind,
         billingKind,
         adapterKind: adapterRes.value,
         vaultDir: isCli ? id : undefined,
+        ...(isAntigravity
+          ? {
+              quotaPools: {
+                gemini: { label: "Gemini Models", modelPatterns: ["gemini-*"] },
+                "3p": { label: "Claude and GPT models", modelPatterns: ["claude-*", "gpt-*"] },
+              },
+            }
+          : {}),
         baseUrl: validatedBaseUrl,
         apiKeyEnvVar: rawApiKeyEnv,
         ...(apiKeySecretRef ? { apiKeySecretRef } : {}),
         models,
         // Codex refreshes one auth.json per login; OpenAI advises against sharing it across jobs.
-        maxConcurrency: adapterRes.value === "codex_cli" ? 1 : 2,
+        maxConcurrency: adapterRes.value === "codex_cli" ? 1 : isOllama ? 4 : 2,
         activeTasks: 0,
         minPacingMs: isCli ? 1200 : 0,
         zeroDataRetention: zdr,
@@ -960,7 +1065,14 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         reliabilityScore: 0.98,
         quota: {
           capturedAt: new Date(nowMs).toISOString(),
-          source: adapterRes.value === "mock" ? "mock" : isCli ? "cli_rpc" : "manual",
+          source:
+            adapterRes.value === "mock"
+              ? "mock"
+              : isOllama
+                ? "local_telemetry"
+                : isCli
+                  ? "cli_rpc"
+                  : "manual",
           windows: [],
         },
       };
@@ -4607,11 +4719,95 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
     }
   }
 
+  const v09Helpers = {
+    validProviders: VALID_PROVIDERS,
+    validPresets: VALID_PRESETS,
+    validTrustTiers: VALID_TRUST_TIERS,
+    parseStrictIntFlag,
+    validateEnumFlag,
+    readGatewayTokenFile,
+    withSigintAbort,
+    loadHydratedPoolContext,
+    resolveCliWorkspace,
+  };
+
+  if (cmd === "discover" || cmd === "sync-local") {
+    return runDiscoverCommand({
+      commandName: cmd,
+      flags,
+      store,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "usage") {
+    return runUsageCommand({
+      flags,
+      store,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "swarm") {
+    return runSwarmCommand({
+      positionals,
+      flags,
+      store,
+      homeOverride,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "infra") {
+    return runInfraCommand({
+      flags,
+      io,
+      deps,
+    });
+  }
+
+  if (cmd === "daemon") {
+    return runDaemonCommand({
+      positionals,
+      flags,
+      homeOverride,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
   if (cmd === "doctor") {
-    const caps = await probeHostCapabilities();
+    const plistDir = typeof flags["plist-dir"] === "string" ? flags["plist-dir"] : undefined;
+    const ollamaUrl = typeof flags["ollama-url"] === "string" ? flags["ollama-url"] : undefined;
+    const extras = await collectDoctorExtras({
+      homeOverride,
+      plistDir,
+      ollamaUrl,
+      deps,
+    });
+    const caps = extras.caps;
     const headroom = probeHostHeadroom(store.homeDir, nowMs);
     if (asJson) {
-      io.stdout(JSON.stringify({ ...caps, headroom }, null, 2));
+      io.stdout(
+        JSON.stringify(
+          {
+            ...caps,
+            headroom,
+            ollama: extras.ollama,
+            globalBinary: extras.globalBinary,
+            launchAgent: extras.launchAgent,
+          },
+          null,
+          2,
+        ),
+      );
       return 0;
     }
     io.stdout(`Headrace Host Doctor (${caps.platform}/${caps.arch}, Node ${caps.nodeVersion})`);
@@ -4633,6 +4829,30 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
     for (const [k, v] of Object.entries(caps.clis)) {
       io.stdout(`  ${v ? "✓" : "·"} ${k}`);
     }
+    io.stdout(
+      `Ollama Daemon: ${
+        extras.ollama.reachable
+          ? `✓ ONLINE at ${extras.ollama.baseUrl} (${extras.ollama.installedModels} model(s), ${extras.ollama.loadedModels} in VRAM)`
+          : `· OFFLINE at ${extras.ollama.baseUrl}${extras.ollama.error ? ` (${extras.ollama.error})` : ""}`
+      }`,
+    );
+    io.stdout(
+      `Global CLI:    ${
+        extras.globalBinary.found
+          ? `✓ headrace on PATH (${extras.globalBinary.path})`
+          : "· headrace not found on PATH"
+      }`,
+    );
+    const la = extras.launchAgent;
+    io.stdout(
+      `LaunchAgent:   ${
+        la.running
+          ? `✓ ${la.label} running${la.pid ? ` (PID ${la.pid})` : ""}${la.healthReachable ? ", gateway healthy" : ", gateway unreachable"}`
+          : la.plistInstalled
+            ? `· ${la.label} installed (${la.loaded ? "loaded, not running" : "not loaded"})`
+            : `· ${la.label} not installed`
+      }`,
+    );
     return 0;
   }
 

@@ -1,7 +1,7 @@
 {
   "name": "@headrace/cli",
   "version": "0.9.0",
-  "description": "CLI for inspecting AI subscription pools, simulating reset-urgency routing, managing Hive Memory, running Auto-Composer, verifying Tiers 0-5, and launching the Headrace gateway.",
+  "description": "CLI and macOS LaunchAgent daemon manager for live subscription telemetry, dual-pool routing, multi-model swarms, Hive Memory, Auto-Composer, Tier 0-5 verification, and the Headrace gateway.",
   "license": "Apache-2.0",
   "author": "Daniel Kim",
   "homepage": "https://github.com/Daniel-Kim-Grata/headrace#readme",

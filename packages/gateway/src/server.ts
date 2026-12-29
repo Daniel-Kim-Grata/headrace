@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -13,10 +13,14 @@ import {
 import {
   type AccountBillingKind,
   type AccountHealthState,
+  type AccountQuotaPoolConfig,
   type AccountRecord,
   type AdapterKind,
   AuthBroker,
+  type CollectHostInfraOptions,
+  type CollectLocalTelemetryOptions,
   type ConsolidationCompleter,
+  type EffortLevel,
   HEADRACE_VERSION,
   HEADRACE_VIRTUAL_MODELS,
   HIVE_LEASE_MODES,
@@ -40,6 +44,8 @@ import {
   type HiveVerificationStatus,
   type HiveWorkspaceSummary,
   type HostCapabilities,
+  type HostInfraHealthSnapshot,
+  type LocalTelemetrySnapshot,
   type ModelCapability,
   type ModelFamily,
   type ProviderKind,
@@ -53,7 +59,14 @@ import {
   type RoutingPreset,
   type RoutingRequest,
   SPILLOVER_LEDGER_CSV_HEADER,
+  type SpilloverLedgerSummary,
   type SpilloverSeriesBucketKind,
+  type SwarmAgentRole,
+  type SwarmEvent,
+  type SwarmEventKind,
+  type SwarmRunRecord,
+  type SwarmTopology,
+  type SwarmWorkerSpec,
   type TaskClass,
   type TaskWeight,
   type TrustTier,
@@ -62,6 +75,7 @@ import {
   WORKFLOW_PACKS,
   type WorkflowPackId,
   assertSafeAccountId,
+  assertSafePoolId,
   assertSafeRecordId,
   assertSafeWorkspaceId,
   auditStoreLedger,
@@ -69,6 +83,8 @@ import {
   buildSpilloverLedgerEntry,
   buildSpilloverTimeSeries,
   classifyProviderError,
+  collectHostInfraHealth,
+  collectLocalTelemetry,
   composeGoal,
   computeAccountSpilloverUrgency,
   consolidateHiveMemory,
@@ -79,6 +95,7 @@ import {
   listWorkflowPacks,
   lookupModelSpec,
   mergeQuotaSnapshot,
+  normalizePoolId,
   parseVirtualModelAlias,
   probeHostCapabilities,
   removeAccountQuotaWindow,
@@ -86,12 +103,22 @@ import {
   sanitizeRelatedFiles,
   scanStalledSessions,
   scopePathsOverlap,
+  scrubSensitiveTelemetryText,
   summarizePoolSpillover,
   summarizeStoreLedger,
+  syncLocalTelemetryToPool,
   upsertAccountQuotaWindow,
   withVaultLock,
 } from "@headrace/core";
-import { evaluateHostHeadroom, probeHostHeadroom } from "@headrace/sandboxes";
+import {
+  type SwarmPipelineStageInput,
+  type SwarmSpecInput,
+  assertSafeSwarmId,
+  buildSwarmSpec,
+  evaluateHostHeadroom,
+  executeSwarm,
+  probeHostHeadroom,
+} from "@headrace/sandboxes";
 import {
   AnthropicBlockWriter,
   type ParsedCompletionBody,
@@ -107,9 +134,12 @@ import { renderDashboardHtml } from "./dashboard.js";
 import { httpError } from "./httpError.js";
 import {
   type HiveLiveEvent,
+  type McpSwarmStartInput,
   type SanitizedHostHeadroomReport,
   handleMcpJsonRpcRequest,
   projectSafeComposedPlan,
+  projectSafeLocalTelemetry,
+  projectSafeSwarmRecord,
 } from "./mcp.js";
 
 const SAFE_RUN_ID_REGEX = /^[a-zA-Z0-9._-]{1,96}$/;
@@ -121,12 +151,27 @@ const MAX_POOL_ACCOUNTS = 64;
 const MAX_STICKY_SESSIONS = 1000;
 const MAX_SESSION_ID_LENGTH = 128;
 const MAX_HIVE_SSE_SUBSCRIBERS = 64;
+const MAX_SWARM_SSE_SUBSCRIBERS = 64;
 const MAX_SSE_BUFFER_BYTES = 256 * 1024; // 256 KiB per-subscriber backpressure ceiling
 const HIVE_SSE_HEARTBEAT_MS = 15_000;
+const SWARM_SSE_HEARTBEAT_MS = 15_000;
 const PROBE_CACHE_TTL_MS = 30_000;
 const RADAR_CACHE_TTL_MS = 15_000;
 const HEADROOM_CACHE_TTL_MS = 5_000;
+const LOCAL_TELEMETRY_CACHE_TTL_MS = 10_000;
+const INFRA_CACHE_TTL_MS = 15_000;
 const AUTH_PERSIST_DEBOUNCE_MS = 250;
+const MAX_ACTIVE_SWARMS = 4;
+const MAX_RECENT_MANAGED_SWARMS = 50;
+const MAX_SWARM_BUFFERED_EVENTS = 500;
+const MAX_SWARM_OUTPUT_EVENTS_PER_WORKER = 64;
+const SAFE_MODEL_PATTERN_REGEX = /^[a-zA-Z0-9._:/\*-]{1,120}$/;
+
+const SWARM_TERMINAL_EVENTS = new Set<SwarmEventKind>([
+  "swarm_completed",
+  "swarm_failed",
+  "swarm_cancelled",
+]);
 
 const LOOPBACK_BIND_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
 
@@ -182,6 +227,7 @@ const VALID_PROVIDERS = new Set<ProviderKind>([
   "openai",
   "anthropic",
   "google",
+  "antigravity",
   "openrouter",
   "local",
   "custom",
@@ -191,7 +237,20 @@ const VALID_ADAPTERS = new Set<AdapterKind>([
   "codex_cli",
   "claude_cli",
   "gemini_cli",
+  "agy_cli",
+  "ollama",
   "mock",
+]);
+const VALID_EFFORT_LEVELS = new Set<EffortLevel>(["none", "low", "medium", "high", "xhigh", "max"]);
+const VALID_SWARM_TOPOLOGIES = new Set<SwarmTopology>(["dag", "fanout", "pipeline"]);
+const VALID_SWARM_ROLES = new Set<SwarmAgentRole>([
+  "architect",
+  "implementer",
+  "reviewer",
+  "qa",
+  "researcher",
+  "verifier",
+  "synthesizer",
 ]);
 const VALID_BILLING_KINDS = new Set<AccountBillingKind>([
   "subscription",
@@ -214,6 +273,7 @@ const FORBIDDEN_HTTP_POOL_PRIVILEGED_FIELDS = new Set([
   "apiKeySecretRef",
   "allowedTrustTiers",
   "vaultDir",
+  "configDir",
 ]);
 
 export type PoolAdminMode = "open_loopback" | "admin_token" | "cli_only";
@@ -241,6 +301,16 @@ export interface GatewayOptions {
   probeIntervalMs?: number;
   /** Optional proactive OAuth refresh callback invoked when an account crosses 70% token TTL. */
   refreshAccountFn?: (account: AccountRecord) => Promise<RefreshResult>;
+  /** Optional Ollama base URL override passed to local telemetry collection. */
+  ollamaBaseUrl?: string;
+  /** Optional local telemetry collector override for deterministic testing. */
+  collectLocalTelemetryFn?: (
+    options?: CollectLocalTelemetryOptions,
+  ) => Promise<LocalTelemetrySnapshot>;
+  /** Optional host infrastructure health collector override for deterministic testing. */
+  collectHostInfraHealthFn?: (
+    options?: CollectHostInfraOptions,
+  ) => Promise<HostInfraHealthSnapshot>;
   /** Optional deterministic clock provider for tests. */
   nowMs?: () => number;
 }
@@ -426,6 +496,22 @@ async function readJsonBody(
   }
 }
 
+async function readOptionalJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const hasContentType =
+    typeof req.headers["content-type"] === "string" &&
+    req.headers["content-type"].trim().length > 0;
+  if (hasContentType) {
+    return readJsonBody(req);
+  }
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    if (buf.length > 0) {
+      throw httpError(415, "Content-Type must be application/json.");
+    }
+  }
+  return {};
+}
+
 function parseStrictEnum<T extends string>(
   raw: unknown,
   valid: ReadonlySet<T>,
@@ -528,9 +614,488 @@ function parseStrictKindsField(raw: unknown, fieldName = "kinds"): HiveRecordKin
 }
 
 function assertNoHostPathFields(body: Record<string, unknown>): void {
-  if (Object.hasOwn(body, "cwd") || Object.hasOwn(body, "repoDir")) {
-    throw httpError(400, "Host filesystem paths ('cwd' / 'repoDir') are not accepted over HTTP.");
+  if (
+    Object.hasOwn(body, "cwd") ||
+    Object.hasOwn(body, "repoDir") ||
+    Object.hasOwn(body, "workspacePath")
+  ) {
+    throw httpError(
+      400,
+      "Host filesystem paths ('cwd' / 'repoDir' / 'workspacePath') are not accepted over HTTP.",
+    );
   }
+}
+
+function parseRefreshQueryParam(raw: string | null): boolean {
+  if (raw === null || raw === "") return false;
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "1" || normalized === "true") return true;
+  if (normalized === "0" || normalized === "false") return false;
+  throw httpError(400, "Query parameter 'refresh' must be '1', '0', 'true', or 'false'.");
+}
+
+function parseOptionalWindowHoursQuery(raw: string | null): number | undefined {
+  if (raw === null || raw === "") return undefined;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 720) {
+    throw httpError(400, "Query parameter 'windowHours' must be an integer between 1 and 720.");
+  }
+  return parsed;
+}
+
+function parseOptionalQuotaPools(raw: unknown): Record<string, AccountQuotaPoolConfig> | undefined {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw httpError(400, "Field 'quotaPools' must be a JSON object mapping poolId to config.");
+  }
+  const entries = Object.entries(raw as Record<string, unknown>);
+  if (entries.length === 0 || entries.length > 8) {
+    throw httpError(400, "Field 'quotaPools' must contain between 1 and 8 pool entries.");
+  }
+  const out: Record<string, AccountQuotaPoolConfig> = {};
+  for (const [rawPoolId, rawCfg] of entries) {
+    let poolId: string;
+    try {
+      poolId = assertSafePoolId(rawPoolId);
+    } catch (err) {
+      throw httpError(400, err instanceof Error ? err.message : `Invalid poolId '${rawPoolId}'.`);
+    }
+    if (!rawCfg || typeof rawCfg !== "object" || Array.isArray(rawCfg)) {
+      throw httpError(400, `Pool config for '${poolId}' must be a JSON object.`);
+    }
+    const cfg = rawCfg as Record<string, unknown>;
+    const normalized: AccountQuotaPoolConfig = {};
+    if (cfg.label !== undefined) {
+      const label = parseStrictOptionalStringField(cfg.label, `quotaPools.${poolId}.label`, 80);
+      if (label) normalized.label = label;
+    }
+    if (cfg.models !== undefined) {
+      if (!Array.isArray(cfg.models) || cfg.models.length > 32) {
+        throw httpError(
+          400,
+          `Field 'quotaPools.${poolId}.models' must be an array of up to 32 model ID strings.`,
+        );
+      }
+      const models: string[] = [];
+      for (const m of cfg.models) {
+        if (typeof m !== "string" || !m.trim()) {
+          throw httpError(400, `Every model in 'quotaPools.${poolId}.models' must be a string.`);
+        }
+        const trimmed = m.trim();
+        try {
+          assertSafeModelId(trimmed);
+        } catch (err) {
+          throw httpError(400, err instanceof Error ? err.message : `Invalid model '${trimmed}'.`);
+        }
+        if (!models.includes(trimmed)) models.push(trimmed);
+      }
+      normalized.models = models;
+    }
+    if (cfg.modelPatterns !== undefined) {
+      if (!Array.isArray(cfg.modelPatterns) || cfg.modelPatterns.length > 32) {
+        throw httpError(
+          400,
+          `Field 'quotaPools.${poolId}.modelPatterns' must be an array of up to 32 pattern strings.`,
+        );
+      }
+      const patterns: string[] = [];
+      for (const p of cfg.modelPatterns) {
+        if (typeof p !== "string" || !SAFE_MODEL_PATTERN_REGEX.test(p.trim())) {
+          throw httpError(
+            400,
+            `Invalid model pattern '${String(p)}' in 'quotaPools.${poolId}.modelPatterns'.`,
+          );
+        }
+        const trimmed = p.trim();
+        if (!patterns.includes(trimmed)) patterns.push(trimmed);
+      }
+      normalized.modelPatterns = patterns;
+    }
+    out[poolId] = normalized;
+  }
+  return out;
+}
+
+function parseOptionalEffortCap(raw: unknown, allowNull = false): EffortLevel | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null && allowNull) return null;
+  if (typeof raw !== "string" || !VALID_EFFORT_LEVELS.has(raw as EffortLevel)) {
+    throw httpError(
+      400,
+      `Invalid 'effortCap': expected one of [${[...VALID_EFFORT_LEVELS].join(", ")}].`,
+    );
+  }
+  return raw as EffortLevel;
+}
+
+function parseSwarmWorkersField(raw: unknown): SwarmWorkerSpec[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 16) {
+    throw httpError(400, "Field 'workers' must be an array of 1..16 worker definitions.");
+  }
+  const out: SwarmWorkerSpec[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw httpError(400, `Worker at index ${i} must be a JSON object.`);
+    }
+    const w = item as Record<string, unknown>;
+    const id = parseStrictOptionalStringField(w.id, `workers[${i}].id`, 64);
+    const title = parseStrictOptionalStringField(w.title, `workers[${i}].title`, 160);
+    const prompt = parseStrictOptionalStringField(w.prompt, `workers[${i}].prompt`, 16_000);
+    if (!id || !title || !prompt) {
+      throw httpError(
+        400,
+        `Worker at index ${i} requires non-empty strings 'id', 'title', and 'prompt'.`,
+      );
+    }
+    const role = parseStrictEnum(w.role, VALID_SWARM_ROLES, `workers[${i}].role`, "researcher");
+    if (w.role === undefined) {
+      throw httpError(400, `Worker '${id}' requires field 'role'.`);
+    }
+    const taskClass =
+      w.taskClass !== undefined
+        ? parseStrictEnum(
+            w.taskClass,
+            VALID_TASK_CLASSES,
+            `workers[${i}].taskClass`,
+            "backend_implementation",
+          )
+        : undefined;
+    const weight =
+      w.weight !== undefined
+        ? parseStrictEnum(w.weight, VALID_WEIGHTS, `workers[${i}].weight`, "medium")
+        : undefined;
+    const preferredProvider =
+      w.preferredProvider !== undefined
+        ? parseStrictEnum(
+            w.preferredProvider,
+            VALID_PROVIDERS,
+            `workers[${i}].preferredProvider`,
+            "openai",
+          )
+        : undefined;
+    let preferredModel: string | undefined;
+    if (w.preferredModel !== undefined) {
+      if (typeof w.preferredModel !== "string" || !w.preferredModel.trim()) {
+        throw httpError(400, `Field 'workers[${i}].preferredModel' must be a non-empty string.`);
+      }
+      try {
+        preferredModel = assertSafeModelId(w.preferredModel.trim());
+      } catch (err) {
+        throw httpError(400, err instanceof Error ? err.message : "Invalid preferredModel.");
+      }
+    }
+    let preferredAccountId: string | undefined;
+    if (w.preferredAccountId !== undefined) {
+      if (typeof w.preferredAccountId !== "string" || !w.preferredAccountId.trim()) {
+        throw httpError(
+          400,
+          `Field 'workers[${i}].preferredAccountId' must be a non-empty string.`,
+        );
+      }
+      try {
+        preferredAccountId = assertSafeAccountId(w.preferredAccountId.trim());
+      } catch (err) {
+        throw httpError(400, err instanceof Error ? err.message : "Invalid preferredAccountId.");
+      }
+    }
+    const effort =
+      w.effort !== undefined
+        ? parseStrictEnum(w.effort, VALID_EFFORT_LEVELS, `workers[${i}].effort`, "medium")
+        : undefined;
+    const dependsOn = parseStrictStringArrayField(w.dependsOn, `workers[${i}].dependsOn`, 16);
+    const readOnly =
+      w.readOnly !== undefined
+        ? parseStrictOptionalBoolField(w.readOnly, `workers[${i}].readOnly`, true)
+        : undefined;
+    const crossFamilyReviewOf = parseStrictOptionalStringField(
+      w.crossFamilyReviewOf,
+      `workers[${i}].crossFamilyReviewOf`,
+      64,
+    );
+    let timeoutSec: number | undefined;
+    if (w.timeoutSec !== undefined) {
+      if (
+        typeof w.timeoutSec !== "number" ||
+        !Number.isInteger(w.timeoutSec) ||
+        w.timeoutSec < 1 ||
+        w.timeoutSec > 600
+      ) {
+        throw httpError(400, `Field 'workers[${i}].timeoutSec' must be an integer in 1..600.`);
+      }
+      timeoutSec = w.timeoutSec;
+    }
+    out.push({
+      id,
+      role,
+      title,
+      prompt,
+      ...(taskClass ? { taskClass } : {}),
+      ...(weight ? { weight } : {}),
+      ...(dependsOn ? { dependsOn } : {}),
+      ...(preferredProvider ? { preferredProvider } : {}),
+      ...(preferredModel ? { preferredModel } : {}),
+      ...(preferredAccountId ? { preferredAccountId } : {}),
+      ...(effort ? { effort } : {}),
+      ...(readOnly !== undefined ? { readOnly } : {}),
+      ...(crossFamilyReviewOf ? { crossFamilyReviewOf } : {}),
+      ...(timeoutSec !== undefined ? { timeoutSec } : {}),
+    });
+  }
+  return out;
+}
+
+function parseSwarmStagesField(raw: unknown): SwarmPipelineStageInput[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 12) {
+    throw httpError(400, "Field 'stages' must be an array of 1..12 pipeline stage definitions.");
+  }
+  const out: SwarmPipelineStageInput[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw httpError(400, `Stage at index ${i} must be a JSON object.`);
+    }
+    const s = item as Record<string, unknown>;
+    if (s.role === undefined) {
+      throw httpError(400, `Stage at index ${i} requires field 'role'.`);
+    }
+    const role = parseStrictEnum(s.role, VALID_SWARM_ROLES, `stages[${i}].role`, "researcher");
+    const id = parseStrictOptionalStringField(s.id, `stages[${i}].id`, 64);
+    const title = parseStrictOptionalStringField(s.title, `stages[${i}].title`, 160);
+    const prompt = parseStrictOptionalStringField(s.prompt, `stages[${i}].prompt`, 16_000);
+    const taskClass =
+      s.taskClass !== undefined
+        ? parseStrictEnum(
+            s.taskClass,
+            VALID_TASK_CLASSES,
+            `stages[${i}].taskClass`,
+            "backend_implementation",
+          )
+        : undefined;
+    const weight =
+      s.weight !== undefined
+        ? parseStrictEnum(s.weight, VALID_WEIGHTS, `stages[${i}].weight`, "medium")
+        : undefined;
+    const preferredProvider =
+      s.preferredProvider !== undefined
+        ? parseStrictEnum(
+            s.preferredProvider,
+            VALID_PROVIDERS,
+            `stages[${i}].preferredProvider`,
+            "openai",
+          )
+        : undefined;
+    let preferredModel: string | undefined;
+    if (s.preferredModel !== undefined) {
+      if (typeof s.preferredModel !== "string" || !s.preferredModel.trim()) {
+        throw httpError(400, `Field 'stages[${i}].preferredModel' must be a non-empty string.`);
+      }
+      try {
+        preferredModel = assertSafeModelId(s.preferredModel.trim());
+      } catch (err) {
+        throw httpError(400, err instanceof Error ? err.message : "Invalid preferredModel.");
+      }
+    }
+    let preferredAccountId: string | undefined;
+    if (s.preferredAccountId !== undefined) {
+      if (typeof s.preferredAccountId !== "string" || !s.preferredAccountId.trim()) {
+        throw httpError(400, `Field 'stages[${i}].preferredAccountId' must be a non-empty string.`);
+      }
+      try {
+        preferredAccountId = assertSafeAccountId(s.preferredAccountId.trim());
+      } catch (err) {
+        throw httpError(400, err instanceof Error ? err.message : "Invalid preferredAccountId.");
+      }
+    }
+    const effort =
+      s.effort !== undefined
+        ? parseStrictEnum(s.effort, VALID_EFFORT_LEVELS, `stages[${i}].effort`, "medium")
+        : undefined;
+    const readOnly =
+      s.readOnly !== undefined
+        ? parseStrictOptionalBoolField(s.readOnly, `stages[${i}].readOnly`, true)
+        : undefined;
+    const crossFamilyReviewOf = parseStrictOptionalStringField(
+      s.crossFamilyReviewOf,
+      `stages[${i}].crossFamilyReviewOf`,
+      64,
+    );
+    let timeoutSec: number | undefined;
+    if (s.timeoutSec !== undefined) {
+      if (
+        typeof s.timeoutSec !== "number" ||
+        !Number.isInteger(s.timeoutSec) ||
+        s.timeoutSec < 1 ||
+        s.timeoutSec > 600
+      ) {
+        throw httpError(400, `Field 'stages[${i}].timeoutSec' must be an integer in 1..600.`);
+      }
+      timeoutSec = s.timeoutSec;
+    }
+    out.push({
+      role,
+      ...(id ? { id } : {}),
+      ...(title ? { title } : {}),
+      ...(prompt ? { prompt } : {}),
+      ...(taskClass ? { taskClass } : {}),
+      ...(weight ? { weight } : {}),
+      ...(preferredProvider ? { preferredProvider } : {}),
+      ...(preferredModel ? { preferredModel } : {}),
+      ...(preferredAccountId ? { preferredAccountId } : {}),
+      ...(effort ? { effort } : {}),
+      ...(readOnly !== undefined ? { readOnly } : {}),
+      ...(crossFamilyReviewOf ? { crossFamilyReviewOf } : {}),
+      ...(timeoutSec !== undefined ? { timeoutSec } : {}),
+    });
+  }
+  return out;
+}
+
+function round4(n: number): number {
+  return Math.round(n * 10_000) / 10_000;
+}
+
+function buildUsagePayload(
+  safeTelemetry: LocalTelemetrySnapshot,
+  savings: SpilloverLedgerSummary,
+  windowHours: number,
+) {
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let thinkingTokens = 0;
+  let cacheReadTokens = 0;
+  let cacheCreationTokens = 0;
+
+  interface ProviderUsageBucket {
+    provider: ProviderKind;
+    inputTokens: number;
+    outputTokens: number;
+    thinkingTokens: number;
+    cacheReadTokens: number;
+    cacheCreationTokens: number;
+    totalLocalTokens: number;
+    turns: number;
+    estimatedCostUsd: number;
+    ledgerRequests: number;
+    ledgerTokens: number;
+    rescuedRequests: number;
+    rescuedTokens: number;
+    estimatedAvoidedPaygUsd: number;
+    estimatedRescuedSpilloverUsd: number;
+  }
+
+  const byProviderMap = new Map<ProviderKind, ProviderUsageBucket>();
+  const ensureBucket = (provider: ProviderKind): ProviderUsageBucket => {
+    let bucket = byProviderMap.get(provider);
+    if (!bucket) {
+      bucket = {
+        provider,
+        inputTokens: 0,
+        outputTokens: 0,
+        thinkingTokens: 0,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 0,
+        totalLocalTokens: 0,
+        turns: 0,
+        estimatedCostUsd: 0,
+        ledgerRequests: 0,
+        ledgerTokens: 0,
+        rescuedRequests: 0,
+        rescuedTokens: 0,
+        estimatedAvoidedPaygUsd: 0,
+        estimatedRescuedSpilloverUsd: 0,
+      };
+      byProviderMap.set(provider, bucket);
+    }
+    return bucket;
+  };
+
+  for (const item of safeTelemetry.usageByModel) {
+    inputTokens += item.inputTokens;
+    outputTokens += item.outputTokens;
+    thinkingTokens += item.thinkingTokens ?? 0;
+    cacheReadTokens += item.cacheReadTokens ?? 0;
+    cacheCreationTokens += item.cacheCreationTokens ?? 0;
+    const b = ensureBucket(item.provider);
+    b.inputTokens += item.inputTokens;
+    b.outputTokens += item.outputTokens;
+    b.thinkingTokens += item.thinkingTokens ?? 0;
+    b.cacheReadTokens += item.cacheReadTokens ?? 0;
+    b.cacheCreationTokens += item.cacheCreationTokens ?? 0;
+    b.totalLocalTokens +=
+      item.inputTokens +
+      item.outputTokens +
+      (item.thinkingTokens ?? 0) +
+      (item.cacheReadTokens ?? 0) +
+      (item.cacheCreationTokens ?? 0);
+    b.turns += item.turns;
+    b.estimatedCostUsd = round4(b.estimatedCostUsd + item.estimatedCostUsd);
+  }
+
+  for (const acc of savings.byAccount) {
+    const b = ensureBucket(acc.provider);
+    b.ledgerRequests += acc.requests;
+    b.ledgerTokens += acc.totalTokens;
+    b.rescuedRequests += acc.rescuedRequests;
+    b.rescuedTokens += acc.rescuedTokens;
+    b.estimatedAvoidedPaygUsd = round4(b.estimatedAvoidedPaygUsd + acc.estimatedAvoidedPaygUsd);
+    b.estimatedRescuedSpilloverUsd = round4(
+      b.estimatedRescuedSpilloverUsd + acc.estimatedRescuedSpilloverUsd,
+    );
+  }
+
+  const byProvider = [...byProviderMap.values()].sort(
+    (a, b) =>
+      b.estimatedCostUsd +
+        b.estimatedAvoidedPaygUsd -
+        (a.estimatedCostUsd + a.estimatedAvoidedPaygUsd) ||
+      b.totalLocalTokens + b.ledgerTokens - (a.totalLocalTokens + a.ledgerTokens),
+  );
+
+  const totalLocalTokens =
+    inputTokens + outputTokens + thinkingTokens + cacheReadTokens + cacheCreationTokens;
+
+  return {
+    capturedAt: safeTelemetry.capturedAt,
+    windowHours,
+    totals: {
+      inputTokens,
+      outputTokens,
+      thinkingTokens,
+      cacheReadTokens,
+      cacheCreationTokens,
+      totalLocalTokens,
+      localEstimatedCostUsd: safeTelemetry.totalEstimatedCostUsd,
+      ledgerEntryCount: savings.entryCount,
+      ledgerTotalTokens: savings.totalTokens,
+      ledgerRescuedRequests: savings.rescuedRequestCount,
+      ledgerRescuedTokens: savings.rescuedTokens,
+      estimatedAvoidedPaygUsd: savings.estimatedAvoidedPaygUsd,
+      estimatedRescuedSpilloverUsd: savings.estimatedRescuedSpilloverUsd,
+    },
+    byProvider,
+    byModel: safeTelemetry.usageByModel,
+    spilloverSavings: savings,
+    liveQuotas: safeTelemetry.providers.map((p) => ({
+      accountId: p.accountId,
+      label: p.label,
+      provider: p.provider,
+      adapterKind: p.adapterKind,
+      installed: p.installed,
+      authenticated: p.authenticated,
+      ...(p.planTier ? { planTier: p.planTier } : {}),
+      ...(p.subscriptionType ? { subscriptionType: p.subscriptionType } : {}),
+      ...(p.quotaPools ? { quotaPools: p.quotaPools } : {}),
+      windows: p.windows,
+      models: p.models,
+    })),
+    activeSessions: safeTelemetry.activeSessions,
+    stalledSessions: safeTelemetry.stalledSessions,
+    ollamaLoadedModels: safeTelemetry.ollamaLoadedModels,
+    advisories: safeTelemetry.advisories,
+  };
 }
 
 function parseStrictHeaderEnum<T extends string>(
@@ -639,6 +1204,9 @@ function projectSafeAccount(account: AccountRecord) {
     planName: account.planName,
     billingKind: account.billingKind,
     adapterKind: account.adapterKind,
+    ...(account.useHostHome !== undefined ? { useHostHome: account.useHostHome } : {}),
+    ...(account.quotaPools ? { quotaPools: account.quotaPools } : {}),
+    ...(account.effortCap ? { effortCap: account.effortCap } : {}),
     models: account.models,
     unsupportedModels: account.unsupportedModels,
     maxConcurrency: account.maxConcurrency,
@@ -648,6 +1216,7 @@ function projectSafeAccount(account: AccountRecord) {
     health: account.health,
     reliabilityScore: account.reliabilityScore,
     cooldownUntil: account.cooldownUntil,
+    ...(account.lastProbedAt ? { lastProbedAt: account.lastProbedAt } : {}),
     quota: account.quota,
   };
 }
@@ -1337,7 +1906,559 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
   let probeInFlight: Promise<HostCapabilities> | null = null;
   let cachedRadar: { value: RadarReport; expiresAt: number } | null = null;
   let cachedHeadroom: { value: SanitizedHostHeadroomReport; expiresAt: number } | null = null;
+  let cachedLocalTelemetry: { value: LocalTelemetrySnapshot; expiresAt: number } | null = null;
+  let localTelemetryInFlight: Promise<LocalTelemetrySnapshot> | null = null;
+  let cachedInfraHealth: { value: HostInfraHealthSnapshot; expiresAt: number } | null = null;
+  let infraHealthInFlight: Promise<HostInfraHealthSnapshot> | null = null;
   let actualPort = port;
+
+  const collectLocalTelemetryImpl = options.collectLocalTelemetryFn ?? collectLocalTelemetry;
+  const collectHostInfraImpl = options.collectHostInfraHealthFn ?? collectHostInfraHealth;
+
+  const getCachedLocalTelemetry = async (
+    atMs: number,
+    opts?: { forceRefresh?: boolean; windowHours?: number },
+  ): Promise<LocalTelemetrySnapshot> => {
+    const forceRefresh = opts?.forceRefresh === true;
+    const windowHours = opts?.windowHours;
+    const useDefaultCache = windowHours === undefined || windowHours === 24;
+
+    if (
+      useDefaultCache &&
+      !forceRefresh &&
+      cachedLocalTelemetry &&
+      cachedLocalTelemetry.expiresAt > atMs
+    ) {
+      return cachedLocalTelemetry.value;
+    }
+
+    const runCollect = async (): Promise<LocalTelemetrySnapshot> => {
+      const snap = await collectLocalTelemetryImpl({
+        nowMs: atMs,
+        pool: activeAccountsView(),
+        ...(options.ollamaBaseUrl ? { ollamaBaseUrl: options.ollamaBaseUrl } : {}),
+        ...(windowHours !== undefined ? { windowHours } : {}),
+      });
+      if (useDefaultCache) {
+        cachedLocalTelemetry = {
+          value: snap,
+          expiresAt: nowFn() + LOCAL_TELEMETRY_CACHE_TTL_MS,
+        };
+      }
+      return snap;
+    };
+
+    if (!useDefaultCache || forceRefresh) {
+      return runCollect();
+    }
+    if (!localTelemetryInFlight) {
+      localTelemetryInFlight = runCollect().finally(() => {
+        localTelemetryInFlight = null;
+      });
+    }
+    return localTelemetryInFlight;
+  };
+
+  const getCachedInfraHealth = async (
+    atMs: number,
+    opts?: { forceRefresh?: boolean },
+  ): Promise<HostInfraHealthSnapshot> => {
+    const forceRefresh = opts?.forceRefresh === true;
+    if (!forceRefresh && cachedInfraHealth && cachedInfraHealth.expiresAt > atMs) {
+      return cachedInfraHealth.value;
+    }
+    const runCollect = async (): Promise<HostInfraHealthSnapshot> => {
+      const snap = await collectHostInfraImpl({ nowMs: atMs });
+      cachedInfraHealth = {
+        value: snap,
+        expiresAt: nowFn() + INFRA_CACHE_TTL_MS,
+      };
+      return snap;
+    };
+    if (forceRefresh) {
+      return runCollect();
+    }
+    if (!infraHealthInFlight) {
+      infraHealthInFlight = runCollect().finally(() => {
+        infraHealthInFlight = null;
+      });
+    }
+    return infraHealthInFlight;
+  };
+
+  // Multi-model Swarm runtime registry & real-time SSE hub.
+  interface SwarmSseSubscriber {
+    res: ServerResponse;
+    swarmId: string;
+  }
+  interface BufferedSwarmEvent {
+    seq: number;
+    event: SwarmEvent;
+  }
+  interface ManagedSwarmState {
+    swarmId: string;
+    controller: AbortController;
+    record: SwarmRunRecord;
+    events: BufferedSwarmEvent[];
+    nextSeq: number;
+    outputCountsByWorker: Map<string, number>;
+    active: boolean;
+    terminalEmitted: boolean;
+    promise: Promise<void>;
+    subscribers: Set<SwarmSseSubscriber>;
+  }
+
+  const managedSwarms = new Map<string, ManagedSwarmState>();
+  const swarmSseSubscribers = new Set<SwarmSseSubscriber>();
+  let swarmSseHeartbeat: ReturnType<typeof setInterval> | null = null;
+
+  const countActiveSwarms = (): number => {
+    let count = 0;
+    for (const s of managedSwarms.values()) {
+      if (s.active) count += 1;
+    }
+    return count;
+  };
+
+  const dropSwarmSseSubscriber = (sub: SwarmSseSubscriber, destroy = false): void => {
+    swarmSseSubscribers.delete(sub);
+    const managed = managedSwarms.get(sub.swarmId);
+    managed?.subscribers.delete(sub);
+    if (destroy) {
+      try {
+        sub.res.destroy();
+      } catch {
+        // Ignore teardown errors.
+      }
+    }
+    if (swarmSseSubscribers.size === 0 && swarmSseHeartbeat) {
+      clearInterval(swarmSseHeartbeat);
+      swarmSseHeartbeat = null;
+    }
+  };
+
+  const safeWriteSwarmSse = (sub: SwarmSseSubscriber, payload: string): boolean => {
+    if (sub.res.writableEnded || sub.res.destroyed) {
+      dropSwarmSseSubscriber(sub);
+      return false;
+    }
+    if (sub.res.writableLength > MAX_SSE_BUFFER_BYTES) {
+      dropSwarmSseSubscriber(sub, true);
+      return false;
+    }
+    try {
+      sub.res.write(payload);
+      return true;
+    } catch {
+      dropSwarmSseSubscriber(sub, true);
+      return false;
+    }
+  };
+
+  const ensureSwarmSseHeartbeat = (): void => {
+    if (swarmSseHeartbeat || swarmSseSubscribers.size === 0) return;
+    swarmSseHeartbeat = setInterval(() => {
+      for (const sub of [...swarmSseSubscribers]) {
+        safeWriteSwarmSse(sub, ": keepalive\n\n");
+      }
+    }, SWARM_SSE_HEARTBEAT_MS);
+    swarmSseHeartbeat.unref();
+  };
+
+  const closeSwarmSubscribers = (managed: ManagedSwarmState, sendSnapshot: boolean): void => {
+    const safeRec = projectSafeSwarmRecord(managed.record);
+    const snapshotFrame = `event: swarm_snapshot\ndata: ${JSON.stringify(safeRec)}\n\n`;
+    for (const sub of [...managed.subscribers]) {
+      if (sendSnapshot) {
+        safeWriteSwarmSse(sub, snapshotFrame);
+      }
+      managed.subscribers.delete(sub);
+      swarmSseSubscribers.delete(sub);
+      try {
+        if (!sub.res.writableEnded) sub.res.end();
+      } catch {
+        // Ignore write errors during stream teardown.
+      }
+    }
+    if (swarmSseSubscribers.size === 0 && swarmSseHeartbeat) {
+      clearInterval(swarmSseHeartbeat);
+      swarmSseHeartbeat = null;
+    }
+  };
+
+  const pruneInactiveManagedSwarms = (): void => {
+    if (managedSwarms.size <= MAX_RECENT_MANAGED_SWARMS) return;
+    for (const [id, state] of managedSwarms.entries()) {
+      if (managedSwarms.size <= MAX_RECENT_MANAGED_SWARMS) break;
+      if (!state.active && state.subscribers.size === 0) {
+        managedSwarms.delete(id);
+      }
+    }
+  };
+
+  const recordAndBroadcastSwarmEvent = (managed: ManagedSwarmState, ev: SwarmEvent): void => {
+    managed.record.updatedAt = ev.timestamp;
+    if (ev.kind === "swarm_started") {
+      managed.record.status = "running";
+    } else if (ev.kind === "swarm_completed") {
+      managed.record.status = "completed";
+    } else if (ev.kind === "swarm_failed") {
+      managed.record.status = "failed";
+    } else if (ev.kind === "swarm_cancelled") {
+      managed.record.status = "cancelled";
+    }
+    if (SWARM_TERMINAL_EVENTS.has(ev.kind)) {
+      managed.terminalEmitted = true;
+    } else if (ev.workerId) {
+      const target = managed.record.results.find((r) => r.workerId === ev.workerId);
+      if (target) {
+        if (ev.accountId) target.accountId = ev.accountId;
+        if (ev.modelId) target.modelId = ev.modelId;
+        const dataFamily = ev.data?.family;
+        if (typeof dataFamily === "string" && VALID_MODEL_FAMILIES.has(dataFamily as ModelFamily)) {
+          target.family = dataFamily as ModelFamily;
+        }
+        if (ev.kind === "worker_started") target.status = "running";
+        else if (ev.kind === "worker_completed") target.status = "completed";
+        else if (ev.kind === "worker_failed") {
+          target.status = "failed";
+          target.error = ev.message;
+        }
+      }
+    }
+
+    const seq = managed.nextSeq;
+    managed.nextSeq += 1;
+
+    let shouldBuffer = managed.events.length < MAX_SWARM_BUFFERED_EVENTS;
+    if (shouldBuffer && ev.kind === "worker_output") {
+      const key = ev.workerId ?? "_";
+      const prevCount = managed.outputCountsByWorker.get(key) ?? 0;
+      if (prevCount >= MAX_SWARM_OUTPUT_EVENTS_PER_WORKER) {
+        shouldBuffer = false;
+      } else {
+        managed.outputCountsByWorker.set(key, prevCount + 1);
+      }
+    }
+    if (shouldBuffer) {
+      managed.events.push({ seq, event: ev });
+    }
+
+    const frame = `id: ${seq}\nevent: ${ev.kind}\ndata: ${JSON.stringify(ev)}\n\n`;
+    for (const sub of [...managed.subscribers]) {
+      safeWriteSwarmSse(sub, frame);
+    }
+  };
+
+  const listSwarmSummaries = (limit = 50) => {
+    const safeLimit = Math.max(1, Math.min(limit, 100));
+    const byId = new Map<string, SwarmRunRecord>();
+    for (const persisted of store.listSwarmRuns(safeLimit)) {
+      byId.set(persisted.swarmId, persisted);
+    }
+    for (const [id, state] of managedSwarms.entries()) {
+      // Live in-memory state takes precedence over disk snapshot while active or newer.
+      const existing = byId.get(id);
+      if (
+        state.active ||
+        !existing ||
+        Date.parse(state.record.updatedAt) >= Date.parse(existing.updatedAt)
+      ) {
+        byId.set(id, state.record);
+      }
+    }
+    const sorted = [...byId.values()]
+      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+      .slice(0, safeLimit);
+
+    return {
+      activeCount: countActiveSwarms(),
+      maxActiveSwarms: MAX_ACTIVE_SWARMS,
+      swarms: sorted.map((r) => ({
+        swarmId: r.swarmId,
+        goal: r.goal,
+        topology: r.topology,
+        status: r.status,
+        preset: r.preset,
+        ...(r.workspaceId ? { workspaceId: r.workspaceId } : {}),
+        createdAt: r.createdAt,
+        updatedAt: r.updatedAt,
+        ...(r.completedAt ? { completedAt: r.completedAt } : {}),
+        workerCount: r.results.length,
+        completedWorkers: r.results.filter((w) => w.status === "completed").length,
+        failedWorkers: r.results.filter((w) => w.status === "failed").length,
+        active: managedSwarms.get(r.swarmId)?.active === true,
+        hasSynthesis: Boolean(r.synthesis?.output),
+        ...(r.summary ? { summary: r.summary.slice(0, 240) } : {}),
+        ...(r.error ? { error: r.error } : {}),
+      })),
+    };
+  };
+
+  const getSwarmStatusView = (swarmId: string): Record<string, unknown> | null => {
+    const managed = managedSwarms.get(swarmId);
+    if (managed) {
+      return {
+        ...projectSafeSwarmRecord(managed.record),
+        active: managed.active,
+      };
+    }
+    const persisted = store.loadSwarmRun(swarmId);
+    if (!persisted) return null;
+    return {
+      ...projectSafeSwarmRecord(persisted),
+      active: false,
+    };
+  };
+
+  interface LaunchSwarmParams {
+    swarmId?: string;
+    goal: string;
+    topology: SwarmTopology;
+    preset: RoutingPreset;
+    workspaceId?: string;
+    packId?: WorkflowPackId;
+    maxParallel?: number;
+    fanoutCount?: number;
+    tasks?: string[];
+    workers?: SwarmWorkerSpec[];
+    stages?: SwarmPipelineStageInput[];
+    crossFamily: boolean;
+    runSynthesizer: boolean;
+    judgeModel?: string;
+    judgeAccountId?: string;
+    trustTier: TrustTier;
+    requireZeroDataRetention: boolean;
+    timeoutSec?: number;
+    consolidateOnComplete?: boolean | "local" | "spillover" | "auto";
+    dryRun: boolean;
+    assertAuthorizedLive: () => void;
+  }
+
+  const launchOrSimulateSwarm = async (
+    params: LaunchSwarmParams,
+  ): Promise<{ statusCode: number; body: Record<string, unknown> }> => {
+    const atMs = nowFn();
+    const visibleAccounts = activeAccountsView();
+    authBroker.reconcileClock(visibleAccounts, atMs);
+
+    const specInput: SwarmSpecInput = {
+      ...(params.swarmId ? { swarmId: params.swarmId } : {}),
+      goal: params.goal,
+      topology: params.topology,
+      preset: params.preset,
+      ...(params.workspaceId ? { workspaceId: params.workspaceId } : {}),
+      trustTier: params.trustTier,
+      requireZeroDataRetention: params.requireZeroDataRetention,
+      ...(params.maxParallel !== undefined ? { maxConcurrency: params.maxParallel } : {}),
+      ...(params.timeoutSec !== undefined ? { timeoutSec: params.timeoutSec } : {}),
+      ...(params.workers ? { workers: params.workers } : {}),
+    };
+
+    if (params.dryRun) {
+      let dryRes: Awaited<ReturnType<typeof executeSwarm>>;
+      try {
+        dryRes = await executeSwarm(specInput, {
+          accounts: visibleAccounts,
+          store,
+          authBroker,
+          pacer,
+          quotaReservations,
+          trajectoryTracker,
+          hiveStore,
+          coordinationStore: coordStore,
+          workspaceId: params.workspaceId,
+          dryRun: true,
+          maxParallel: params.maxParallel,
+          fanoutCount: params.fanoutCount,
+          tasks: params.tasks,
+          crossFamily: params.crossFamily,
+          runSynthesizer: params.runSynthesizer,
+          judgeModel: params.judgeModel,
+          judgeAccountId: params.judgeAccountId,
+          stages: params.stages,
+          packId: params.packId,
+          nowMs: nowFn,
+        });
+      } catch (err) {
+        throw httpError(400, err instanceof Error ? err.message : "Invalid swarm specification.");
+      }
+
+      const safeRecord = projectSafeSwarmRecord(dryRes.record);
+      return {
+        statusCode: 200,
+        body: {
+          swarmId: safeRecord.swarmId,
+          dryRun: true,
+          status: safeRecord.status,
+          topology: safeRecord.topology,
+          preset: safeRecord.preset,
+          summary: safeRecord.summary,
+          plan: dryRes.dryRunPlan,
+          record: safeRecord,
+        },
+      };
+    }
+
+    // Live swarm execution gates: admin privilege check, shutdown check, pool check, concurrency cap.
+    params.assertAuthorizedLive();
+    if (closingGateway) {
+      throw httpError(503, "Gateway is shutting down.");
+    }
+    if (visibleAccounts.length === 0) {
+      throw httpError(
+        503,
+        "No accounts are connected. Add an account before launching a live swarm.",
+      );
+    }
+    if (countActiveSwarms() >= MAX_ACTIVE_SWARMS) {
+      throw httpError(
+        429,
+        `Too many concurrent active swarms (limit ${MAX_ACTIVE_SWARMS}). Cancel or wait for an active swarm to complete.`,
+      );
+    }
+
+    let built: ReturnType<typeof buildSwarmSpec>;
+    try {
+      built = buildSwarmSpec(
+        {
+          ...specInput,
+          swarmId: params.swarmId ?? `swarm-${randomUUID().slice(0, 12)}`,
+        },
+        {
+          accounts: visibleAccounts,
+          fanoutCount: params.fanoutCount,
+          tasks: params.tasks,
+          stages: params.stages,
+          packId: params.packId,
+          nowMs: nowFn,
+        },
+      );
+    } catch (err) {
+      throw httpError(400, err instanceof Error ? err.message : "Invalid swarm specification.");
+    }
+
+    const swarmId = assertSafeSwarmId(built.spec.swarmId ?? "");
+    if (params.swarmId && (managedSwarms.has(swarmId) || store.loadSwarmRun(swarmId) !== null)) {
+      throw httpError(409, `Swarm '${swarmId}' already exists.`);
+    }
+
+    const createdIso = new Date(nowFn()).toISOString();
+    const initialRecord: SwarmRunRecord = {
+      schemaVersion: 1,
+      swarmId,
+      goal: built.spec.goal,
+      topology: built.spec.topology,
+      status: "pending",
+      ...(built.spec.workspaceId ? { workspaceId: built.spec.workspaceId } : {}),
+      preset: built.spec.preset ?? params.preset,
+      createdAt: createdIso,
+      updatedAt: createdIso,
+      spec: built.spec,
+      results: built.spec.workers.map((w) => ({
+        workerId: w.id,
+        role: w.role,
+        title: w.title,
+        status: "pending",
+        attempts: 0,
+      })),
+      events: [],
+    };
+
+    const controller = new AbortController();
+    const managed: ManagedSwarmState = {
+      swarmId,
+      controller,
+      record: initialRecord,
+      events: [],
+      nextSeq: 1,
+      outputCountsByWorker: new Map(),
+      active: true,
+      terminalEmitted: false,
+      promise: Promise.resolve(),
+      subscribers: new Set(),
+    };
+    managedSwarms.set(swarmId, managed);
+
+    managed.promise = executeSwarm(
+      {
+        ...specInput,
+        swarmId,
+      },
+      {
+        accounts: activeAccountsView(),
+        adapters,
+        store,
+        authBroker,
+        pacer,
+        quotaReservations,
+        trajectoryTracker,
+        hiveStore,
+        coordinationStore: coordStore,
+        workspaceId: built.spec.workspaceId,
+        dryRun: false,
+        maxParallel: params.maxParallel,
+        fanoutCount: params.fanoutCount,
+        tasks: params.tasks,
+        stages: params.stages,
+        crossFamily: params.crossFamily,
+        runSynthesizer: params.runSynthesizer,
+        judgeModel: params.judgeModel,
+        judgeAccountId: params.judgeAccountId,
+        packId: params.packId,
+        consolidateOnComplete: params.consolidateOnComplete,
+        signal: controller.signal,
+        nowMs: nowFn,
+        onEvent: (ev) => {
+          recordAndBroadcastSwarmEvent(managed, ev);
+        },
+      },
+    )
+      .then((res) => {
+        managed.record = projectSafeSwarmRecord(res.record);
+        scheduleAuthStatePersist();
+      })
+      .catch((err) => {
+        const errMsg = scrubSensitiveTelemetryText(
+          err instanceof Error ? err.message : String(err),
+        );
+        managed.record.status = controller.signal.aborted ? "cancelled" : "failed";
+        managed.record.error = errMsg;
+        managed.record.updatedAt = new Date(nowFn()).toISOString();
+        managed.record.completedAt = managed.record.updatedAt;
+        if (!managed.terminalEmitted) {
+          recordAndBroadcastSwarmEvent(managed, {
+            timestamp: managed.record.updatedAt,
+            swarmId,
+            kind: controller.signal.aborted ? "swarm_cancelled" : "swarm_failed",
+            message: errMsg || "Swarm execution failed.",
+          });
+        }
+        try {
+          store.saveSwarmRun(managed.record);
+        } catch {
+          // Best-effort failure record persistence.
+        }
+      })
+      .finally(() => {
+        managed.active = false;
+        closeSwarmSubscribers(managed, true);
+        pruneInactiveManagedSwarms();
+      });
+
+    return {
+      statusCode: 202,
+      body: {
+        swarmId,
+        dryRun: false,
+        status: managed.record.status,
+        topology: built.spec.topology,
+        preset: built.spec.preset ?? params.preset,
+        eventsUrl: `/api/swarms/${encodeURIComponent(swarmId)}/events`,
+        record: projectSafeSwarmRecord(managed.record),
+      },
+    };
+  };
 
   const getCachedHostHeadroom = (nowMs: number): SanitizedHostHeadroomReport => {
     if (cachedHeadroom && cachedHeadroom.expiresAt > nowMs) {
@@ -2157,13 +3278,17 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
 
         const provider = parseStrictEnum(body.provider, VALID_PROVIDERS, "provider", "openai");
         const defaultAdapter: AdapterKind =
-          provider === "anthropic"
-            ? "claude_cli"
-            : provider === "google"
-              ? "gemini_cli"
-              : provider === "openai"
-                ? "codex_cli"
-                : "openai_compat";
+          provider === "antigravity"
+            ? "agy_cli"
+            : provider === "local"
+              ? "ollama"
+              : provider === "anthropic"
+                ? "claude_cli"
+                : provider === "google"
+                  ? "gemini_cli"
+                  : provider === "openai"
+                    ? "codex_cli"
+                    : "openai_compat";
         const adapterKind = parseStrictEnum(
           body.adapterKind,
           VALID_ADAPTERS,
@@ -2206,12 +3331,26 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           if (!models.includes(m)) models.push(m);
         }
 
+        const quotaPools = parseOptionalQuotaPools(body.quotaPools);
+        const effortCap = parseOptionalEffortCap(body.effortCap, false) ?? undefined;
+        let useHostHome: boolean | undefined;
+        if (body.useHostHome !== undefined) {
+          if (typeof body.useHostHome !== "boolean") {
+            throw httpError(400, "Field 'useHostHome' must be a boolean.");
+          }
+          useHostHome = body.useHostHome;
+        } else if (adapterKind === "agy_cli") {
+          useHostHome = true;
+        }
+
         const isCli =
           adapterKind === "codex_cli" ||
           adapterKind === "claude_cli" ||
-          adapterKind === "gemini_cli";
+          adapterKind === "gemini_cli" ||
+          adapterKind === "agy_cli";
+        const isOllama = adapterKind === "ollama";
         const defaultBilling: AccountBillingKind =
-          provider === "local" ? "local_free" : isCli ? "subscription" : "api_payg";
+          provider === "local" || isOllama ? "local_free" : isCli ? "subscription" : "api_payg";
         const billingKind = parseStrictEnum(
           body.billingKind,
           VALID_BILLING_KINDS,
@@ -2221,10 +3360,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         const label = parseStrictOptionalStringField(body.label, "label", 120) ?? id;
         const planName =
           parseStrictOptionalStringField(body.planName, "planName", 80) ??
-          (isCli ? `${provider}-subscription` : billingKind);
+          (isOllama ? "ollama-local" : isCli ? `${provider}-subscription` : billingKind);
 
         // Codex refreshes one auth.json per login; OpenAI advises against sharing it across jobs.
-        let maxConcurrency = adapterKind === "codex_cli" ? 1 : 2;
+        let maxConcurrency = adapterKind === "codex_cli" ? 1 : isOllama ? 4 : 2;
         if (body.maxConcurrency !== undefined) {
           if (
             typeof body.maxConcurrency !== "number" ||
@@ -2274,7 +3413,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             planName,
             billingKind,
             adapterKind,
-            vaultDir: isCli ? id : undefined,
+            vaultDir: isCli && !useHostHome ? id : undefined,
+            ...(useHostHome !== undefined ? { useHostHome } : {}),
+            ...(quotaPools ? { quotaPools } : {}),
+            ...(effortCap ? { effortCap } : {}),
             models,
             maxConcurrency,
             activeTasks: 0,
@@ -2399,11 +3541,14 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           body.enabled === undefined &&
           body.resetHealth === undefined &&
           body.quotaUpdate === undefined &&
-          body.clearWindow === undefined
+          body.clearWindow === undefined &&
+          body.quotaPools === undefined &&
+          body.effortCap === undefined &&
+          body.useHostHome === undefined
         ) {
           throw httpError(
             400,
-            "PATCH requires at least one of: 'enabled', 'resetHealth', 'quotaUpdate', or 'clearWindow'.",
+            "PATCH requires at least one of: 'enabled', 'resetHealth', 'quotaUpdate', 'clearWindow', 'quotaPools', 'effortCap', or 'useHostHome'.",
           );
         }
         if (body.enabled !== undefined && typeof body.enabled !== "boolean") {
@@ -2412,6 +3557,11 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         if (body.resetHealth !== undefined && typeof body.resetHealth !== "boolean") {
           throw httpError(400, "Field 'resetHealth' must be a boolean.");
         }
+        if (body.useHostHome !== undefined && typeof body.useHostHome !== "boolean") {
+          throw httpError(400, "Field 'useHostHome' must be a boolean.");
+        }
+        const patchedQuotaPools = parseOptionalQuotaPools(body.quotaPools);
+        const patchedEffortCap = parseOptionalEffortCap(body.effortCap, true);
         if (body.clearWindow !== undefined) {
           if (
             typeof body.clearWindow !== "string" ||
@@ -2423,9 +3573,24 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             );
           }
         }
+        let clearWindowPoolId: string | undefined;
+        if (body.clearWindowPoolId !== undefined) {
+          if (typeof body.clearWindowPoolId !== "string") {
+            throw httpError(400, "Field 'clearWindowPoolId' must be a string.");
+          }
+          try {
+            clearWindowPoolId = assertSafePoolId(body.clearWindowPoolId);
+          } catch (err) {
+            throw httpError(
+              400,
+              err instanceof Error ? err.message : "Invalid 'clearWindowPoolId'.",
+            );
+          }
+        }
         let validatedQuotaUpdate:
           | {
               kind: QuotaWindowKind;
+              poolId?: string;
               remainingPercent?: number;
               remainingFraction?: number;
               resetsIn?: string;
@@ -2442,6 +3607,20 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             throw httpError(400, "Field 'quotaUpdate' must be a JSON object.");
           }
           const qu = body.quotaUpdate as Record<string, unknown>;
+          let quPoolId: string | undefined;
+          if (qu.poolId !== undefined) {
+            if (typeof qu.poolId !== "string") {
+              throw httpError(400, "Field 'quotaUpdate.poolId' must be a string.");
+            }
+            try {
+              quPoolId = assertSafePoolId(qu.poolId);
+            } catch (err) {
+              throw httpError(
+                400,
+                err instanceof Error ? err.message : "Invalid 'quotaUpdate.poolId'.",
+              );
+            }
+          }
           if (qu.remainingPercent !== undefined && typeof qu.remainingPercent !== "number") {
             throw httpError(400, "Field 'quotaUpdate.remainingPercent' must be a number.");
           }
@@ -2459,6 +3638,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           }
           validatedQuotaUpdate = {
             kind: qu.kind as QuotaWindowKind,
+            ...(quPoolId ? { poolId: quPoolId } : {}),
             remainingPercent: qu.remainingPercent,
             remainingFraction: qu.remainingFraction,
             resetsIn: qu.resetsIn,
@@ -2480,6 +3660,17 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
 
           // Pure candidate computation & validation BEFORE any live mutation or disk write.
           const candidate: AccountRecord = structuredClone(account);
+          if (patchedQuotaPools !== undefined) {
+            candidate.quotaPools = patchedQuotaPools;
+          }
+          if (patchedEffortCap === null) {
+            candidate.effortCap = undefined;
+          } else if (patchedEffortCap !== undefined) {
+            candidate.effortCap = patchedEffortCap;
+          }
+          if (typeof body.useHostHome === "boolean") {
+            candidate.useHostHome = body.useHostHome;
+          }
           if (body.enabled === false) {
             candidate.health = "disabled";
             candidate.cooldownUntil = undefined;
@@ -2515,6 +3706,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
               candidate,
               body.clearWindow as QuotaWindowKind,
               postResetNow,
+              clearWindowPoolId,
             );
             candidate.quota = cleared.snapshot;
           }
@@ -2547,6 +3739,18 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           // never transiently exposes `health: "healthy"` to concurrent requests or probes.
           lastPoolMutationMs = postResetNow + 1;
 
+          if (patchedQuotaPools !== undefined) {
+            account.quotaPools = patchedQuotaPools;
+          }
+          if (patchedEffortCap === null) {
+            account.effortCap = undefined;
+          } else if (patchedEffortCap !== undefined) {
+            account.effortCap = patchedEffortCap;
+          }
+          if (typeof body.useHostHome === "boolean") {
+            account.useHostHome = body.useHostHome;
+          }
+
           if (body.enabled === false) {
             account.health = "disabled";
             account.cooldownUntil = undefined;
@@ -2563,14 +3767,21 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
 
           if (typeof body.clearWindow === "string") {
             const clearKind = body.clearWindow as QuotaWindowKind;
-            account.quota = removeAccountQuotaWindow(account, clearKind, postResetNow).snapshot;
-            trajectoryTracker.clearWindow(account.id, clearKind);
+            account.quota = removeAccountQuotaWindow(
+              account,
+              clearKind,
+              postResetNow,
+              clearWindowPoolId,
+            ).snapshot;
+            trajectoryTracker.clearWindow(account.id, clearKind, clearWindowPoolId);
             bumpQuotaMutationGen(account.id);
           }
           if (validatedQuotaUpdate) {
             account.quota = upsertAccountQuotaWindow(account, validatedQuotaUpdate, postResetNow);
+            const targetPool = normalizePoolId(validatedQuotaUpdate.poolId);
             const updatedWin = account.quota.windows.find(
-              (w) => w.kind === validatedQuotaUpdate.kind,
+              (w) =>
+                w.kind === validatedQuotaUpdate.kind && normalizePoolId(w.poolId) === targetPool,
             );
             if (updatedWin) {
               trajectoryTracker.recordSnapshot(
@@ -2598,6 +3809,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
                 account.id,
                 body.clearWindow as QuotaWindowKind,
                 postResetNow,
+                clearWindowPoolId,
               );
             }
             await persistAuthStateNow();
@@ -2789,6 +4001,470 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         return;
       }
 
+      if (method === "GET" && url.pathname === "/api/telemetry/local") {
+        const forceRefresh = parseRefreshQueryParam(url.searchParams.get("refresh"));
+        const windowHours = parseOptionalWindowHoursQuery(url.searchParams.get("windowHours"));
+        const rawSnapshot = await getCachedLocalTelemetry(nowMs, { forceRefresh, windowHours });
+        sendJson(res, 200, projectSafeLocalTelemetry(rawSnapshot));
+        return;
+      }
+
+      if (method === "POST" && url.pathname === "/api/telemetry/sync") {
+        assertPoolAdminAuthorized(req);
+        const body = await readOptionalJsonBody(req);
+        const discoverNewAccounts = parseStrictOptionalBoolField(
+          body.discoverNewAccounts,
+          "discoverNewAccounts",
+          true,
+        );
+        const includeUnauthenticated = parseStrictOptionalBoolField(
+          body.includeUnauthenticated,
+          "includeUnauthenticated",
+          false,
+        );
+
+        const syncPayload = await withPoolMutation(async () => {
+          const mutNow = Math.max(nowFn(), lastPoolMutationMs);
+          // Flush any pending debounced auth/trajectory writes before syncing so
+          // syncLocalTelemetryToPool merges on top of the latest live FSM state.
+          await persistAuthStateNow();
+          const rawSnapshot = await getCachedLocalTelemetry(mutNow, { forceRefresh: true });
+          // If an in-memory test pool was supplied without a pre-existing pool.json, seed it
+          // before syncing so existing accounts are preserved alongside discovered telemetry.
+          if (!followsSavedPool && accounts.length > 0 && !fs.existsSync(store.poolPath)) {
+            await withVaultLock(
+              store.locksDir,
+              "pool-state",
+              async () => {
+                if (!fs.existsSync(store.poolPath)) {
+                  store.savePool(accounts.map((a) => ({ ...a, activeTasks: 0 })));
+                }
+              },
+              { timeoutMs: 5_000 },
+            );
+          }
+
+          const syncRes = await syncLocalTelemetryToPool(store, rawSnapshot, {
+            nowMs: mutNow,
+            authBroker,
+            trajectoryTracker,
+            discoverNewAccounts,
+            includeUnauthenticated,
+            ...(options.ollamaBaseUrl ? { ollamaBaseUrl: options.ollamaBaseUrl } : {}),
+          });
+
+          // Reload live accounts in-place to preserve object identity & activeTasks for in-flight requests.
+          for (const synced of syncRes.accounts) {
+            const live = accounts.find((a) => a.id === synced.id);
+            if (live) {
+              const liveActiveTasks = live.activeTasks;
+              Object.assign(live, synced, { activeTasks: liveActiveTasks });
+            } else {
+              accounts.push({ ...synced, activeTasks: 0 });
+            }
+          }
+          for (const id of [...syncRes.addedAccountIds, ...syncRes.updatedAccountIds]) {
+            bumpQuotaMutationGen(id);
+          }
+          lastPoolMutationMs = mutNow + 1;
+          if (followsSavedPool) {
+            lastPoolStamp = fileStamp(store.poolPath);
+          }
+          if (persistAuthState) {
+            lastAuthStateStamp = fileStamp(store.authStatePath);
+          }
+
+          return {
+            syncedAt: syncRes.syncedAt,
+            addedAccountIds: syncRes.addedAccountIds,
+            updatedAccountIds: syncRes.updatedAccountIds,
+            skippedAccountIds: syncRes.skippedAccountIds,
+            totalPoolAccounts: syncRes.totalPoolAccounts,
+            accounts: accounts.map((a) => projectSafeAccount(a)),
+            telemetry: projectSafeLocalTelemetry(rawSnapshot),
+          };
+        });
+
+        sendJson(res, 200, syncPayload);
+        return;
+      }
+
+      if (method === "GET" && url.pathname === "/api/usage") {
+        const forceRefresh = parseRefreshQueryParam(url.searchParams.get("refresh"));
+        const windowHours = parseOptionalWindowHoursQuery(url.searchParams.get("windowHours"));
+        const effectiveWindowHours = windowHours ?? 24;
+        const rawSnapshot = await getCachedLocalTelemetry(nowMs, {
+          forceRefresh,
+          windowHours: effectiveWindowHours,
+        });
+        const safeSnapshot = projectSafeLocalTelemetry(rawSnapshot);
+        const savings = summarizeStoreLedger(store, nowMs);
+        sendJson(res, 200, buildUsagePayload(safeSnapshot, savings, effectiveWindowHours));
+        return;
+      }
+
+      if (method === "GET" && url.pathname === "/api/infra") {
+        const forceRefresh = parseRefreshQueryParam(url.searchParams.get("refresh"));
+        const infra = await getCachedInfraHealth(nowMs, { forceRefresh });
+        sendJson(res, 200, infra);
+        return;
+      }
+
+      if (method === "GET" && url.pathname === "/api/swarms") {
+        const rawLimit = url.searchParams.get("limit");
+        let limit = 50;
+        if (rawLimit !== null && rawLimit !== "") {
+          const parsedLimit = Number(rawLimit);
+          if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 100) {
+            throw httpError(400, "Query parameter 'limit' must be an integer between 1 and 100.");
+          }
+          limit = parsedLimit;
+        }
+        sendJson(res, 200, listSwarmSummaries(limit));
+        return;
+      }
+
+      if (method === "POST" && url.pathname === "/api/swarms") {
+        const body = await readJsonBody(req);
+        assertNoHostPathFields(body);
+
+        const goal = typeof body.goal === "string" ? body.goal.trim() : "";
+        if (!goal || goal.length > 16_000) {
+          throw httpError(400, "Field 'goal' is required and must be 1..16000 characters.");
+        }
+        const topology = parseStrictEnum(
+          body.topology,
+          VALID_SWARM_TOPOLOGIES,
+          "topology",
+          "fanout",
+        );
+        const preset = parseStrictEnum(body.preset, VALID_PRESETS, "preset", "balanced");
+        const trustTier = parseStrictEnum(
+          body.trustTier,
+          VALID_TRUST_TIERS,
+          "trustTier",
+          "private",
+        );
+        const requireZeroDataRetention = parseStrictOptionalBoolField(
+          body.requireZeroDataRetention,
+          "requireZeroDataRetention",
+          false,
+        );
+        const dryRun = parseStrictOptionalBoolField(body.dryRun, "dryRun", false);
+        const crossFamily = parseStrictOptionalBoolField(body.crossFamily, "crossFamily", true);
+        const runSynthesizer = parseStrictOptionalBoolField(
+          body.runSynthesizer,
+          "runSynthesizer",
+          true,
+        );
+
+        let swarmId: string | undefined;
+        if (body.swarmId !== undefined) {
+          if (typeof body.swarmId !== "string") {
+            throw httpError(400, "Field 'swarmId' must be a string.");
+          }
+          try {
+            swarmId = assertSafeSwarmId(body.swarmId);
+          } catch (err) {
+            throw httpError(400, err instanceof Error ? err.message : "Invalid 'swarmId'.");
+          }
+        }
+
+        const wsField = parseSafeHttpWorkspaceField(body.workspaceId, "workspaceId");
+        const repoField = parseSafeHttpWorkspaceField(body.repoId, "repoId");
+        const workspaceId = wsField ?? repoField;
+
+        let packId: WorkflowPackId | undefined;
+        if (body.packId !== undefined) {
+          if (typeof body.packId !== "string" || !Object.hasOwn(WORKFLOW_PACKS, body.packId)) {
+            throw httpError(400, `Unknown workflow pack '${String(body.packId)}'.`);
+          }
+          packId = body.packId as WorkflowPackId;
+        }
+
+        const rawParallel = body.maxParallel ?? body.maxConcurrency;
+        let maxParallel: number | undefined;
+        if (rawParallel !== undefined) {
+          if (
+            typeof rawParallel !== "number" ||
+            !Number.isInteger(rawParallel) ||
+            rawParallel < 1 ||
+            rawParallel > 8
+          ) {
+            throw httpError(400, "Field 'maxParallel' must be an integer between 1 and 8.");
+          }
+          maxParallel = rawParallel;
+        }
+
+        let fanoutCount: number | undefined;
+        if (body.fanoutCount !== undefined) {
+          if (
+            typeof body.fanoutCount !== "number" ||
+            !Number.isInteger(body.fanoutCount) ||
+            body.fanoutCount < 1 ||
+            body.fanoutCount > 8
+          ) {
+            throw httpError(400, "Field 'fanoutCount' must be an integer between 1 and 8.");
+          }
+          fanoutCount = body.fanoutCount;
+        }
+
+        const rawTasks = parseStrictStringArrayField(body.tasks, "tasks", 16);
+        const tasks = rawTasks?.map((t) => t.trim().slice(0, 8_000)).filter((t) => t.length > 0);
+        if (rawTasks !== undefined && (!tasks || tasks.length === 0)) {
+          throw httpError(400, "Field 'tasks' must contain non-empty strings.");
+        }
+
+        let judgeModel: string | undefined;
+        if (body.judgeModel !== undefined) {
+          if (typeof body.judgeModel !== "string" || !body.judgeModel.trim()) {
+            throw httpError(400, "Field 'judgeModel' must be a non-empty string.");
+          }
+          try {
+            judgeModel = assertSafeModelId(body.judgeModel.trim());
+          } catch (err) {
+            throw httpError(400, err instanceof Error ? err.message : "Invalid 'judgeModel'.");
+          }
+        }
+
+        let judgeAccountId: string | undefined;
+        if (body.judgeAccountId !== undefined) {
+          if (typeof body.judgeAccountId !== "string" || !body.judgeAccountId.trim()) {
+            throw httpError(400, "Field 'judgeAccountId' must be a non-empty string.");
+          }
+          try {
+            judgeAccountId = assertSafeAccountId(body.judgeAccountId.trim());
+          } catch (err) {
+            throw httpError(400, err instanceof Error ? err.message : "Invalid 'judgeAccountId'.");
+          }
+        }
+
+        let timeoutSec: number | undefined;
+        if (body.timeoutSec !== undefined) {
+          if (
+            typeof body.timeoutSec !== "number" ||
+            !Number.isInteger(body.timeoutSec) ||
+            body.timeoutSec < 1 ||
+            body.timeoutSec > 1800
+          ) {
+            throw httpError(400, "Field 'timeoutSec' must be an integer between 1 and 1800.");
+          }
+          timeoutSec = body.timeoutSec;
+        }
+
+        let consolidateOnComplete: boolean | "local" | "spillover" | "auto" | undefined;
+        if (body.consolidateOnComplete !== undefined) {
+          if (typeof body.consolidateOnComplete === "boolean") {
+            consolidateOnComplete = body.consolidateOnComplete;
+          } else {
+            consolidateOnComplete = parseStrictEnum(
+              body.consolidateOnComplete,
+              VALID_CONSOLIDATE_MODES,
+              "consolidateOnComplete",
+              "auto",
+            );
+          }
+        }
+
+        const workers = parseSwarmWorkersField(body.workers);
+        const stages = parseSwarmStagesField(body.stages);
+
+        const launched = await launchOrSimulateSwarm({
+          swarmId,
+          goal,
+          topology,
+          preset,
+          workspaceId,
+          packId,
+          maxParallel,
+          fanoutCount,
+          tasks,
+          workers,
+          stages,
+          crossFamily,
+          runSynthesizer,
+          judgeModel,
+          judgeAccountId,
+          trustTier,
+          requireZeroDataRetention,
+          timeoutSec,
+          consolidateOnComplete,
+          dryRun,
+          assertAuthorizedLive: () => assertPoolAdminAuthorized(req),
+        });
+        sendJson(res, launched.statusCode, launched.body);
+        return;
+      }
+
+      const swarmCancelMatch = /^\/api\/swarms\/([^/]+)\/cancel$/.exec(url.pathname);
+      if (method === "POST" && swarmCancelMatch) {
+        assertPoolAdminAuthorized(req);
+        await readOptionalJsonBody(req);
+        let decodedId: string;
+        try {
+          decodedId = decodeURIComponent(swarmCancelMatch[1] ?? "");
+        } catch {
+          throw httpError(400, "Invalid URL encoding in swarm ID.");
+        }
+        let swarmId: string;
+        try {
+          swarmId = assertSafeSwarmId(decodedId);
+        } catch (err) {
+          throw httpError(400, err instanceof Error ? err.message : "Invalid swarm ID.");
+        }
+
+        const managed = managedSwarms.get(swarmId);
+        if (!managed) {
+          const persisted = store.loadSwarmRun(swarmId);
+          if (!persisted) {
+            sendJson(res, 404, { error: `Swarm '${swarmId}' not found.` });
+            return;
+          }
+          sendJson(res, 200, {
+            swarmId,
+            cancelled: false,
+            status: persisted.status,
+            message: "Swarm is already in a terminal state.",
+          });
+          return;
+        }
+        if (!managed.active) {
+          sendJson(res, 200, {
+            swarmId,
+            cancelled: false,
+            status: managed.record.status,
+            message: "Swarm is already in a terminal state.",
+          });
+          return;
+        }
+        managed.controller.abort();
+        sendJson(res, 200, {
+          swarmId,
+          cancelled: true,
+          status: "cancelling",
+        });
+        return;
+      }
+
+      const swarmEventsMatch = /^\/api\/swarms\/([^/]+)\/events$/.exec(url.pathname);
+      if (method === "GET" && swarmEventsMatch) {
+        if (closingGateway) {
+          sendJson(res, 503, { error: "Gateway is shutting down." });
+          return;
+        }
+        if (swarmSseSubscribers.size >= MAX_SWARM_SSE_SUBSCRIBERS) {
+          sendJson(res, 429, {
+            error: `Too many concurrent Swarm SSE subscribers (limit ${MAX_SWARM_SSE_SUBSCRIBERS}).`,
+          });
+          return;
+        }
+        let decodedId: string;
+        try {
+          decodedId = decodeURIComponent(swarmEventsMatch[1] ?? "");
+        } catch {
+          throw httpError(400, "Invalid URL encoding in swarm ID.");
+        }
+        let swarmId: string;
+        try {
+          swarmId = assertSafeSwarmId(decodedId);
+        } catch (err) {
+          throw httpError(400, err instanceof Error ? err.message : "Invalid swarm ID.");
+        }
+
+        const parseNonNegSeq = (raw: string | null, label: string): number | null => {
+          if (raw === null || raw === "") return null;
+          const parsed = Number(raw);
+          if (!Number.isInteger(parsed) || parsed < 0) {
+            throw httpError(400, `${label} must be a non-negative integer.`);
+          }
+          return parsed;
+        };
+        const urlSince = parseNonNegSeq(url.searchParams.get("sinceSeq"), "sinceSeq");
+        const headerSince = parseNonNegSeq(
+          typeof req.headers["last-event-id"] === "string"
+            ? req.headers["last-event-id"].trim()
+            : null,
+          "Last-Event-ID",
+        );
+        const sinceSeq = Math.max(urlSince ?? 0, headerSince ?? 0);
+
+        const managed = managedSwarms.get(swarmId);
+        const persisted = managed ? null : store.loadSwarmRun(swarmId);
+        if (!managed && !persisted) {
+          sendJson(res, 404, { error: `Swarm '${swarmId}' not found.` });
+          return;
+        }
+
+        res.writeHead(200, {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-cache, no-transform",
+          connection: "keep-alive",
+          "x-content-type-options": "nosniff",
+        });
+
+        const sub: SwarmSseSubscriber = { res, swarmId };
+        const cleanup = () => {
+          dropSwarmSseSubscriber(sub);
+        };
+        req.once("close", cleanup);
+        res.once("close", cleanup);
+        res.once("error", cleanup);
+
+        if (!safeWriteSwarmSse(sub, `: connected swarmId=${swarmId}\n\n`)) return;
+
+        const replayList: BufferedSwarmEvent[] = managed
+          ? managed.events
+          : (persisted?.events ?? []).map((event, idx) => ({ seq: idx + 1, event }));
+        for (const item of replayList) {
+          if (item.seq <= sinceSeq) continue;
+          if (
+            !safeWriteSwarmSse(
+              sub,
+              `id: ${item.seq}\nevent: ${item.event.kind}\ndata: ${JSON.stringify(item.event)}\n\n`,
+            )
+          ) {
+            return;
+          }
+        }
+
+        if (!managed || !managed.active) {
+          const finalRecord = projectSafeSwarmRecord(
+            managed ? managed.record : (persisted as SwarmRunRecord),
+          );
+          safeWriteSwarmSse(sub, `event: swarm_snapshot\ndata: ${JSON.stringify(finalRecord)}\n\n`);
+          if (!res.writableEnded) res.end();
+          return;
+        }
+
+        managed.subscribers.add(sub);
+        swarmSseSubscribers.add(sub);
+        ensureSwarmSseHeartbeat();
+        return;
+      }
+
+      const swarmGetMatch = /^\/api\/swarms\/([^/]+)$/.exec(url.pathname);
+      if (method === "GET" && swarmGetMatch) {
+        let decodedId: string;
+        try {
+          decodedId = decodeURIComponent(swarmGetMatch[1] ?? "");
+        } catch {
+          throw httpError(400, "Invalid URL encoding in swarm ID.");
+        }
+        let swarmId: string;
+        try {
+          swarmId = assertSafeSwarmId(decodedId);
+        } catch (err) {
+          throw httpError(400, err instanceof Error ? err.message : "Invalid swarm ID.");
+        }
+        const found = getSwarmStatusView(swarmId);
+        if (!found) {
+          sendJson(res, 404, { error: `Swarm '${swarmId}' not found.` });
+          return;
+        }
+        sendJson(res, 200, found);
+        return;
+      }
+
       if (method === "GET" && url.pathname === "/api/runs") {
         const runs = store.listDagRuns(50).map((r) => ({
           runId: r.runId,
@@ -2895,6 +4571,35 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           nowMs,
           getCachedRadar,
           getCachedHostHeadroom,
+          getLocalTelemetry: (opts) =>
+            getCachedLocalTelemetry(nowMs, {
+              forceRefresh: opts?.refresh,
+              windowHours: opts?.windowHours,
+            }),
+          getInfraHealth: (opts) => getCachedInfraHealth(nowMs, { forceRefresh: opts?.refresh }),
+          startSwarm: async (input: McpSwarmStartInput) => {
+            const res = await launchOrSimulateSwarm({
+              goal: input.goal,
+              topology: input.topology,
+              preset: input.preset,
+              workspaceId: input.workspaceId,
+              packId: input.packId,
+              maxParallel: input.maxParallel,
+              fanoutCount: input.fanoutCount,
+              tasks: input.tasks,
+              crossFamily: input.crossFamily,
+              runSynthesizer: input.runSynthesizer,
+              judgeModel: input.judgeModel,
+              judgeAccountId: input.judgeAccountId,
+              trustTier: input.trustTier,
+              requireZeroDataRetention: input.requireZeroDataRetention,
+              dryRun: input.dryRun,
+              assertAuthorizedLive: () => assertPoolAdminAuthorized(req),
+            });
+            return res.body;
+          },
+          getSwarmStatus: getSwarmStatusView,
+          listSwarms: listSwarmSummaries,
           projectSafeAccount,
         });
         if (mcpRes.response === null) {
@@ -4248,6 +5953,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           clearInterval(hiveSseHeartbeat);
           hiveSseHeartbeat = null;
         }
+        if (swarmSseHeartbeat) {
+          clearInterval(swarmSseHeartbeat);
+          swarmSseHeartbeat = null;
+        }
         for (const sub of [...hiveSseSubscribers]) {
           hiveSseSubscribers.delete(sub);
           try {
@@ -4255,6 +5964,31 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           } catch {
             // Ignore write errors during shutdown.
           }
+        }
+        const activeSwarmPromises: Promise<void>[] = [];
+        for (const managed of managedSwarms.values()) {
+          if (managed.active) {
+            managed.controller.abort();
+            activeSwarmPromises.push(managed.promise);
+          }
+          closeSwarmSubscribers(managed, false);
+        }
+        for (const sub of [...swarmSseSubscribers]) {
+          swarmSseSubscribers.delete(sub);
+          try {
+            if (!sub.res.writableEnded) sub.res.end();
+          } catch {
+            // Ignore write errors during shutdown.
+          }
+        }
+        if (activeSwarmPromises.length > 0) {
+          await Promise.race([
+            Promise.allSettled(activeSwarmPromises),
+            new Promise<void>((resolve) => {
+              const t = setTimeout(resolve, 3_000);
+              t.unref();
+            }),
+          ]);
         }
         if (probePoolInFlight) {
           try {

@@ -1003,21 +1003,24 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
         Math.max(1, Math.ceil(request.messages.reduce((s, m) => s + m.content.length, 0) / 4));
       const finalCompletion = completionTokens || Math.max(1, Math.ceil(content.length / 4));
 
+      const response = {
+        id: responseId,
+        model: responseModel,
+        content,
+        finishReason: resolveFinishReason(rawFinishReason, toolCalls),
+        ...(toolCalls ? { toolCalls } : {}),
+        usage: {
+          promptTokens: finalPrompt,
+          completionTokens: finalCompletion,
+          totalTokens: totalTokens || finalPrompt + finalCompletion,
+        },
+        updatedQuota: rateMeta.snapshot,
+      };
+      callbacks.onDone?.(response);
+
       return {
         ok: true,
-        response: {
-          id: responseId,
-          model: responseModel,
-          content,
-          finishReason: resolveFinishReason(rawFinishReason, toolCalls),
-          ...(toolCalls ? { toolCalls } : {}),
-          usage: {
-            promptTokens: finalPrompt,
-            completionTokens: finalCompletion,
-            totalTokens: totalTokens || finalPrompt + finalCompletion,
-          },
-          updatedQuota: rateMeta.snapshot,
-        },
+        response,
       };
     } catch (err) {
       if (externalSignal?.aborted) {

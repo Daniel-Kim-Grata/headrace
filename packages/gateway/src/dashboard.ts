@@ -259,16 +259,125 @@ export function renderDashboardHtml(): string {
       align-items: center;
       flex-wrap: wrap;
     }
+    .cockpit-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+      gap: 12px;
+    }
+    .sub-card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 13px 15px;
+      display: grid;
+      gap: 8px;
+      align-content: start;
+    }
+    .dual-pool-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 8px;
+      margin-top: 4px;
+    }
+    .pool-bucket {
+      background: #0e131d;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      display: grid;
+      gap: 6px;
+    }
+    .pool-bucket-title {
+      font-size: 11px;
+      font-family: var(--mono);
+      font-weight: 700;
+      color: var(--accent);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .bar-fill.healthy { background: var(--green); }
+    .badge.muted-badge { color: var(--muted); border-color: rgba(139,155,180,0.3); }
+    .infra-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .data-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+      font-family: var(--mono);
+    }
+    .data-table th, .data-table td {
+      text-align: left;
+      padding: 7px 8px;
+      border-bottom: 1px solid rgba(38, 49, 71, 0.7);
+    }
+    .data-table th {
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+    .data-table td.num, .data-table th.num { text-align: right; }
+    .worker-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 12px;
+      margin-top: 12px;
+    }
+    .worker-card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      display: grid;
+      gap: 8px;
+      align-content: start;
+    }
+    .worker-out {
+      background: #090c12;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-family: var(--mono);
+      font-size: 11px;
+      white-space: pre-wrap;
+      max-height: 150px;
+      overflow-y: auto;
+    }
+    .session-item {
+      background: #0e131d;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 11px;
+      display: grid;
+      gap: 4px;
+      margin-bottom: 8px;
+    }
+    .chip-btn {
+      cursor: pointer;
+      background: #0e131d;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 3px 8px;
+      font-size: 11px;
+      font-family: var(--mono);
+      font-weight: 600;
+    }
   </style>
 </head>
 <body>
   <header>
     <div class="brand">
       <h1>Headrace</h1>
-      <span>Zero-Spillover AI Subscription Router, Auto-Composer &amp; Hive Memory</span>
+      <span>Model &amp; Subscription Orchestration Control Plane · Multi-Model Swarms &amp; Hive Memory</span>
     </div>
     <div class="header-right">
-      <div class="pill" id="endpoint-pill">v${HEADRACE_VERSION} · OpenAI + Anthropic SSE · MCP /mcp · Hive SSE /v1/hive/events</div>
+      <div class="pill" id="endpoint-pill">v${HEADRACE_VERSION} · OpenAI + Anthropic SSE · 21-Tool MCP · Swarms SSE · Telemetry</div>
       <button class="secondary small" id="lock-gateway-btn" style="display:none;">Lock Session</button>
     </div>
   </header>
@@ -281,6 +390,79 @@ export function renderDashboardHtml(): string {
         <button class="small" id="auth-unlock-btn">Unlock Dashboard</button>
       </div>
     </div>
+
+    <section class="card" id="infra-card">
+      <div class="dag-head" style="margin-bottom:10px;">
+        <h2 style="margin:0;">Cross-Harness Infrastructure Health</h2>
+        <button class="secondary small" id="refresh-infra-btn">Refresh Infra</button>
+      </div>
+      <div class="infra-strip" id="infra-health-strip"></div>
+    </section>
+
+    <section class="card" id="telemetry-card">
+      <div class="dag-head" style="margin-bottom:12px;">
+        <h2 style="margin:0;">Live Subscriptions &amp; Dual-Pool Telemetry</h2>
+        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+          <button class="secondary small" id="refresh-telemetry-btn">Refresh Telemetry</button>
+          <button class="small" id="sync-telemetry-btn">Sync Local Subscriptions</button>
+        </div>
+      </div>
+      <div class="out" id="telemetry-action-out" style="display:none; margin-bottom:12px;"></div>
+      <div class="cockpit-grid" id="telemetry-grid"></div>
+      <div class="telemetry-strip" id="telemetry-advisories" style="display:none;"></div>
+    </section>
+
+    <section class="card" id="usage-card">
+      <div class="dag-head" style="margin-bottom:12px;">
+        <h2 style="margin:0;">Usage, Cost-Equivalent &amp; Active Sessions Radar</h2>
+        <button class="secondary small" id="refresh-usage-btn">Refresh Usage</button>
+      </div>
+      <div class="kpis" id="usage-kpis"></div>
+      <div style="height:14px"></div>
+      <div class="grid-2">
+        <div>
+          <div class="acc-sub" style="margin-bottom:8px; text-transform:uppercase;">Recent Token Burn &amp; USD-Equivalent by Model</div>
+          <div id="usage-table-wrap"></div>
+        </div>
+        <div>
+          <div class="acc-sub" style="margin-bottom:8px; text-transform:uppercase;">Active &amp; Stalled CLI / IDE Sessions</div>
+          <div id="active-sessions-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card" id="swarm-card">
+      <div class="dag-head" style="margin-bottom:12px;">
+        <h2 style="margin:0;">Multi-Model Swarm Mission Control</h2>
+        <span class="badge family" id="swarm-status-pill">idle</span>
+      </div>
+      <div class="controls">
+        <input id="swarm-goal" placeholder="Swarm goal (e.g. Audit auth failover &amp; dual-pool quota routing across providers)" aria-label="Swarm Goal" />
+        <select id="swarm-topology" aria-label="Swarm Topology">
+          <option value="fanout">Fan-Out (Parallel + Judge)</option>
+          <option value="dag">DAG (Auto-Composer)</option>
+          <option value="pipeline">Pipeline (Role Chain)</option>
+        </select>
+        <select id="swarm-preset" aria-label="Swarm Routing Preset">
+          <option value="balanced">balanced</option>
+          <option value="drain_first">drain_first</option>
+          <option value="quality_first">quality_first</option>
+          <option value="conserve_cost">conserve_cost</option>
+        </select>
+      </div>
+      <div class="controls">
+        <label class="acc-sub" for="swarm-parallel">Parallelism (1-8):</label>
+        <input id="swarm-parallel" type="number" min="1" max="8" value="3" aria-label="Swarm Parallelism" />
+        <label class="check"><input type="checkbox" id="swarm-cross-family" checked /> Cross-Family</label>
+        <label class="check"><input type="checkbox" id="swarm-dry-run" /> Dry Run</label>
+        <button id="swarm-launch-btn">Launch Swarm</button>
+        <button class="danger" id="swarm-cancel-btn" disabled>Cancel Swarm</button>
+      </div>
+      <div class="telemetry-strip" id="swarms-recent-strip" style="display:none; margin-top:0; margin-bottom:12px;"></div>
+      <div class="worker-grid" id="swarm-workers-grid"></div>
+      <div class="out" id="swarm-events-log" style="display:none; margin-top:12px; max-height:180px; overflow-y:auto;"></div>
+      <div class="out" id="swarm-synthesis-out" style="display:none; margin-top:12px;"></div>
+    </section>
 
     <section class="card">
       <div class="dag-head" style="margin-bottom:12px;">
@@ -303,13 +485,14 @@ export function renderDashboardHtml(): string {
       </div>
 
       <details class="post-box" id="pool-add-box">
-        <summary>+ Add Subscription / Demo Account to Reservoir Pool</summary>
+        <summary>+ Add Subscription / Local / Demo Account to Reservoir Pool</summary>
         <div class="controls">
           <input id="add-acc-id" placeholder="Account ID (e.g. my-codex-pro)" aria-label="Account ID" />
           <select id="add-acc-provider" aria-label="Provider">
             <option value="openai">openai</option>
             <option value="anthropic">anthropic</option>
             <option value="google">google</option>
+            <option value="antigravity">antigravity</option>
             <option value="openrouter">openrouter</option>
             <option value="local">local</option>
             <option value="custom">custom</option>
@@ -318,6 +501,8 @@ export function renderDashboardHtml(): string {
             <option value="codex_cli">codex_cli</option>
             <option value="claude_cli">claude_cli</option>
             <option value="gemini_cli">gemini_cli</option>
+            <option value="agy_cli">agy_cli</option>
+            <option value="ollama">ollama</option>
             <option value="mock">mock</option>
           </select>
           <select id="add-acc-billing" aria-label="Billing kind">
@@ -328,11 +513,11 @@ export function renderDashboardHtml(): string {
           </select>
         </div>
         <div class="controls">
-          <input id="add-acc-plan" placeholder="Plan (e.g. chatgpt-pro, claude-max)" aria-label="Plan Name" />
-          <input id="add-acc-models" placeholder="Models CSV (e.g. gpt-5.3-codex, gpt-5-mini)" aria-label="Models CSV" />
+          <input id="add-acc-plan" placeholder="Plan (e.g. chatgpt-pro, claude-max, antigravity)" aria-label="Plan Name" />
+          <input id="add-acc-models" placeholder="Models CSV (e.g. gpt-5.3-codex, gemini-4-neon-high)" aria-label="Models CSV" />
           <button id="add-acc-btn">Add Account</button>
         </div>
-        <div class="acc-sub">Security boundary: credentialed openai_compat API accounts and zeroDataRetention (regulated) accounts must be registered locally via 'headrace pool add'.</div>
+        <div class="acc-sub">Security boundary: credentialed openai_compat API accounts, custom configDir/baseUrl, and zeroDataRetention (regulated) accounts must be registered locally via 'headrace pool add'.</div>
       </details>
 
       <div class="out" id="pool-action-out" style="display:none; margin-bottom:12px;"></div>
@@ -380,7 +565,7 @@ export function renderDashboardHtml(): string {
             <option value="claude-code">Claude Code CLI</option>
             <option value="codex">Codex CLI</option>
             <option value="cursor">Cursor / OpenAI IDE</option>
-            <option value="mcp">MCP Config (17 Tools)</option>
+            <option value="mcp">MCP Config (21 Tools)</option>
           </select>
           <button class="secondary" id="connect-copy-btn">Copy Snippet</button>
         </div>
@@ -503,10 +688,19 @@ export function renderDashboardHtml(): string {
       let poolAdminMode = "open_loopback";
       let sessionSeq = 0;
       let poolLoadSeq = 0;
+      let telemetryLoadSeq = 0;
+      let usageLoadSeq = 0;
+      let infraLoadSeq = 0;
+      let swarmsLoadSeq = 0;
+      let swarmStreamSeq = 0;
       let routeSeq = 0;
       let composeSeq = 0;
       let chatSeq = 0;
       let activeChatAbort = null;
+      let activeSwarmStreamAbort = null;
+      let activeSwarmId = "";
+      let liveSwarmWorkers = new Map();
+      let liveSwarmEvents = [];
       let hiveQuerySeq = 0;
       let hiveCoordSeq = 0;
       const STATIC_VIRTUAL_MODELS = [
@@ -534,7 +728,62 @@ export function renderDashboardHtml(): string {
       function fmtHours(ms) {
         const hrs = Math.max(0, ms / 3600000);
         if (hrs >= 24) return (hrs / 24).toFixed(1) + "d";
-        return hrs.toFixed(1) + "h";
+        if (hrs >= 1) return hrs.toFixed(1) + "h";
+        const mins = Math.max(0, Math.round(ms / 60000));
+        return mins + "m";
+      }
+
+      function fmtTokens(n) {
+        const v = Number(n || 0);
+        if (v >= 1000000) return (v / 1000000).toFixed(2) + "M";
+        if (v >= 1000) return (v / 1000).toFixed(1) + "k";
+        return String(Math.round(v));
+      }
+
+      function fmtBytes(bytes) {
+        const b = Number(bytes || 0);
+        if (b >= 1073741824) return (b / 1073741824).toFixed(1) + " GiB";
+        if (b >= 1048576) return Math.round(b / 1048576) + " MiB";
+        return b + " B";
+      }
+
+      function fmtResetCountdown(iso) {
+        const ms = Date.parse(String(iso || ""));
+        if (!Number.isFinite(ms)) return "n/a";
+        const diff = ms - Date.now();
+        if (diff <= 0) return "resetting";
+        return fmtHours(diff);
+      }
+
+      function barToneForRemaining(frac) {
+        const f = Number(frac);
+        if (!Number.isFinite(f) || f <= 0.05) return "exhausted";
+        if (f <= 0.25) return "critical";
+        return "healthy";
+      }
+
+      function renderWindowBar(win, labelPrefix) {
+        const wrap = el("div");
+        const frac = Number.isFinite(Number(win.remainingFraction)) ? Math.max(0, Math.min(1, Number(win.remainingFraction))) : 0;
+        const pct = Math.round(frac * 100);
+        const resetLabel = win.timeToResetMs !== undefined ? fmtHours(win.timeToResetMs) : fmtResetCountdown(win.resetsAt);
+        const paceNote = typeof win.paceRatio === "number" && Number.isFinite(win.paceRatio)
+          ? " · " + win.paceRatio.toFixed(2) + "x"
+          : "";
+        const burnNote = typeof win.burnRateFractionPerHour === "number" && win.burnRateFractionPerHour > 0
+          ? " · burn " + (win.burnRateFractionPerHour * 100).toFixed(1) + "%/h"
+          : "";
+        const prefix = labelPrefix ? labelPrefix + " " : "";
+        wrap.append(el("div", "acc-sub", prefix + win.kind + ": " + pct + "% left · resets " + resetLabel + paceNote + burnNote));
+        const track = el("div", "bar-track");
+        const tone = win.riskLevel
+          ? (win.riskLevel === "critical" || win.riskLevel === "high" ? "critical" : win.riskLevel === "exhausted" ? "exhausted" : win.riskLevel === "conserve" ? "conserve" : "healthy")
+          : barToneForRemaining(frac);
+        const fill = el("div", "bar-fill " + tone);
+        fill.style.width = pct + "%";
+        track.append(fill);
+        wrap.append(track);
+        return wrap;
       }
 
       function authHeaders(base, includeAdmin) {
@@ -555,6 +804,11 @@ export function renderDashboardHtml(): string {
         const setBtn = document.getElementById("admin-token-set-btn");
         const clearBtn = document.getElementById("admin-token-clear-btn");
         const addBox = document.getElementById("pool-add-box");
+        const syncBtn = document.getElementById("sync-telemetry-btn");
+        const canAdmin =
+          poolAdminMode === "open_loopback" ||
+          (poolAdminMode === "admin_token" && Boolean(gatewayAdminToken));
+        if (syncBtn) syncBtn.style.display = canAdmin ? "" : "none";
         if (poolAdminMode === "cli_only") {
           bar.style.display = "flex";
           msg.textContent = "HTTP pool admin disabled (inference authToken active without separate adminToken). Use 'headrace pool ...' or start with --admin-token-file.";
@@ -641,6 +895,11 @@ export function renderDashboardHtml(): string {
         poolAdminMode = "cli_only";
         sessionSeq += 1;
         poolLoadSeq += 1;
+        telemetryLoadSeq += 1;
+        usageLoadSeq += 1;
+        infraLoadSeq += 1;
+        swarmsLoadSeq += 1;
+        swarmStreamSeq += 1;
         routeSeq += 1;
         composeSeq += 1;
         chatSeq += 1;
@@ -650,6 +909,13 @@ export function renderDashboardHtml(): string {
           try { activeChatAbort.abort(); } catch {}
           activeChatAbort = null;
         }
+        if (activeSwarmStreamAbort) {
+          try { activeSwarmStreamAbort.abort(); } catch {}
+          activeSwarmStreamAbort = null;
+        }
+        activeSwarmId = "";
+        liveSwarmWorkers = new Map();
+        liveSwarmEvents = [];
         renderConnectSnippet();
         updatePoolAdminControls();
         const exportLink = document.getElementById("export-csv-link");
@@ -670,6 +936,7 @@ export function renderDashboardHtml(): string {
         for (const draftId of [
           "chat-prompt",
           "compose-goal",
+          "swarm-goal",
           "add-acc-id",
           "add-acc-plan",
           "add-acc-models",
@@ -680,6 +947,32 @@ export function renderDashboardHtml(): string {
         ]) {
           const draftEl = document.getElementById(draftId);
           if (draftEl) draftEl.value = "";
+        }
+        document.getElementById("infra-health-strip").replaceChildren();
+        document.getElementById("telemetry-grid").replaceChildren();
+        const telAdv = document.getElementById("telemetry-advisories");
+        telAdv.replaceChildren();
+        telAdv.style.display = "none";
+        const telAct = document.getElementById("telemetry-action-out");
+        telAct.textContent = "";
+        telAct.style.display = "none";
+        document.getElementById("usage-kpis").replaceChildren();
+        document.getElementById("usage-table-wrap").replaceChildren();
+        document.getElementById("active-sessions-list").replaceChildren();
+        const swarmsRecent = document.getElementById("swarms-recent-strip");
+        swarmsRecent.replaceChildren();
+        swarmsRecent.style.display = "none";
+        document.getElementById("swarm-workers-grid").replaceChildren();
+        const swarmEventsLog = document.getElementById("swarm-events-log");
+        swarmEventsLog.textContent = "";
+        swarmEventsLog.style.display = "none";
+        const swarmSynthOut = document.getElementById("swarm-synthesis-out");
+        swarmSynthOut.textContent = "";
+        swarmSynthOut.style.display = "none";
+        const swarmPill = document.getElementById("swarm-status-pill");
+        if (swarmPill) {
+          swarmPill.className = "badge family";
+          swarmPill.textContent = "locked";
         }
         document.getElementById("kpis").replaceChildren();
         document.getElementById("pool-list").replaceChildren();
@@ -727,6 +1020,36 @@ export function renderDashboardHtml(): string {
         const addBtn = document.getElementById("add-acc-btn");
         if (addBtn) {
           addBtn.disabled = false;
+        }
+        const syncBtn = document.getElementById("sync-telemetry-btn");
+        if (syncBtn) {
+          syncBtn.disabled = false;
+          syncBtn.textContent = "Sync Local Subscriptions";
+        }
+        const refreshTelBtn = document.getElementById("refresh-telemetry-btn");
+        if (refreshTelBtn) {
+          refreshTelBtn.disabled = false;
+          refreshTelBtn.textContent = "Refresh Telemetry";
+        }
+        const refreshUsageBtn = document.getElementById("refresh-usage-btn");
+        if (refreshUsageBtn) {
+          refreshUsageBtn.disabled = false;
+          refreshUsageBtn.textContent = "Refresh Usage";
+        }
+        const refreshInfraBtn = document.getElementById("refresh-infra-btn");
+        if (refreshInfraBtn) {
+          refreshInfraBtn.disabled = false;
+          refreshInfraBtn.textContent = "Refresh Infra";
+        }
+        const swarmLaunchBtn = document.getElementById("swarm-launch-btn");
+        if (swarmLaunchBtn) {
+          swarmLaunchBtn.disabled = false;
+          swarmLaunchBtn.textContent = "Launch Swarm";
+        }
+        const swarmCancelBtn = document.getElementById("swarm-cancel-btn");
+        if (swarmCancelBtn) {
+          swarmCancelBtn.disabled = true;
+          swarmCancelBtn.textContent = "Cancel Swarm";
         }
         document.getElementById("route-output").textContent = "Unlock the gateway to simulate routing.";
       }
@@ -1005,6 +1328,31 @@ export function renderDashboardHtml(): string {
 
           row.append(left, mid1, mid2, right);
           card.append(row);
+
+          const poolScopedWins = (item.windowUrgencies || []).filter((w) => Boolean(w.poolId));
+          if (poolScopedWins.length > 0) {
+            const byPool = new Map();
+            for (const w of poolScopedWins) {
+              if (!byPool.has(w.poolId)) byPool.set(w.poolId, []);
+              byPool.get(w.poolId).push(w);
+            }
+            const dpGrid = el("div", "dual-pool-grid");
+            for (const [poolId, wins] of byPool.entries()) {
+              const cfg = item.account.quotaPools && item.account.quotaPools[poolId];
+              const bucket = el("div", "pool-bucket");
+              const titleText = cfg && cfg.label ? "Pool: " + poolId + " (" + cfg.label + ")" : "Pool: " + poolId;
+              bucket.append(el("div", "pool-bucket-title", titleText));
+              for (const w of wins) {
+                bucket.append(renderWindowBar(w, ""));
+              }
+              dpGrid.append(bucket);
+            }
+            card.append(dpGrid);
+          }
+
+          if (item.account.effortCap) {
+            right.append(el("span", "badge memory", "effort <= " + item.account.effortCap));
+          }
 
           if (canMutatePool) {
             const accActions = el("div", "acc-actions");
@@ -1895,6 +2243,850 @@ export function renderDashboardHtml(): string {
         }
       }
 
+      function showTelemetryAction(text) {
+        const box = document.getElementById("telemetry-action-out");
+        box.textContent = text;
+        box.style.display = "block";
+      }
+
+      async function loadInfraHealth(forceRefresh) {
+        const reqSeq = ++infraLoadSeq;
+        const reqSession = sessionSeq;
+        const btn = document.getElementById("refresh-infra-btn");
+        if (forceRefresh && btn) {
+          btn.disabled = true;
+          btn.textContent = "Checking...";
+        }
+        try {
+          const res = await fetchJsonSafe(forceRefresh ? "/api/infra?refresh=1" : "/api/infra");
+          if (reqSeq !== infraLoadSeq || reqSession !== sessionSeq) return;
+          if (res.status === 401) {
+            handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
+            return;
+          }
+          const strip = document.getElementById("infra-health-strip");
+          strip.replaceChildren();
+          if (!res.ok) {
+            strip.append(el("span", "badge throttled", "infra error: " + res.error));
+            return;
+          }
+          const data = res.data;
+          const overallCls = data.overallStatus === "ok" ? "healthy" : data.overallStatus === "error" ? "throttled" : "critical";
+          strip.append(el("span", "badge " + overallCls, "INFRA " + String(data.overallStatus || "ok").toUpperCase()));
+          const checks = Array.isArray(data.checks) ? data.checks : [];
+          for (const chk of checks) {
+            const cls =
+              chk.status === "ok"
+                ? "healthy"
+                : chk.status === "warn"
+                  ? "critical"
+                  : chk.status === "error"
+                    ? "throttled"
+                    : "muted-badge";
+            const shortName = String(chk.name || "").replace(/^cli:/, "").replace(/^launchd:/, "");
+            const badge = el("span", "badge " + cls, shortName + ": " + chk.status);
+            badge.title = String(chk.summary || "");
+            strip.append(badge);
+          }
+          if (data.hostHeadroom) {
+            const hr = data.hostHeadroom;
+            const diskText = hr.diskAvailableGb !== undefined ? " · Disk " + Number(hr.diskAvailableGb).toFixed(1) + " GB free" : "";
+            strip.append(
+              el(
+                "span",
+                "acc-sub",
+                "RAM " + Math.round(hr.freeMemoryMb || 0) + "/" + Math.round(hr.totalMemoryMb || 0) + " MB free" + diskText
+              )
+            );
+          }
+        } finally {
+          if (forceRefresh && btn && reqSession === sessionSeq && reqSeq === infraLoadSeq) {
+            btn.disabled = false;
+            btn.textContent = "Refresh Infra";
+          }
+        }
+      }
+
+      async function loadLocalTelemetry(forceRefresh) {
+        const reqSeq = ++telemetryLoadSeq;
+        const reqSession = sessionSeq;
+        const btn = document.getElementById("refresh-telemetry-btn");
+        if (forceRefresh && btn) {
+          btn.disabled = true;
+          btn.textContent = "Refreshing...";
+        }
+        try {
+          const res = await fetchJsonSafe(
+            forceRefresh ? "/api/telemetry/local?refresh=1" : "/api/telemetry/local"
+          );
+          if (reqSeq !== telemetryLoadSeq || reqSession !== sessionSeq) return;
+          if (res.status === 401) {
+            handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
+            return;
+          }
+          const grid = document.getElementById("telemetry-grid");
+          const advStrip = document.getElementById("telemetry-advisories");
+          grid.replaceChildren();
+          advStrip.replaceChildren();
+          advStrip.style.display = "none";
+
+          if (!res.ok) {
+            grid.append(el("div", "out", "Telemetry unavailable: " + res.error));
+            return;
+          }
+          const snap = res.data;
+          const providers = Array.isArray(snap.providers) ? snap.providers : [];
+          if (providers.length === 0) {
+            grid.append(el("div", "acc-sub", "No local subscriptions detected yet."));
+            return;
+          }
+
+          for (const p of providers) {
+            const card = el("div", "sub-card");
+            const head = el("div", "dag-head");
+            head.append(el("div", "acc-title", p.label || p.accountId));
+            const badges = el("div", "hive-actions");
+            badges.append(
+              el("span", "badge " + (p.authenticated ? "healthy" : p.installed ? "critical" : "muted-badge"), p.authenticated ? "auth ok" : p.installed ? "signed out" : "not installed")
+            );
+            if (p.planTier || p.subscriptionType) {
+              badges.append(el("span", "badge memory", p.planTier || p.subscriptionType));
+            }
+            if (Array.isArray(p.activeSessions) && p.activeSessions.length > 0) {
+              badges.append(el("span", "badge family", p.activeSessions.length + " active"));
+            }
+            head.append(badges);
+            card.append(head);
+
+            const modelsCount = Array.isArray(p.models) ? p.models.length : 0;
+            card.append(
+              el(
+                "div",
+                "acc-sub",
+                p.provider + " · " + p.adapterKind + " · " + modelsCount + " model(s)"
+              )
+            );
+
+            const windows = Array.isArray(p.windows) ? p.windows : [];
+            const poolScoped = windows.filter((w) => Boolean(w.poolId));
+            if (poolScoped.length > 0) {
+              const byPool = new Map();
+              for (const w of poolScoped) {
+                if (!byPool.has(w.poolId)) byPool.set(w.poolId, []);
+                byPool.get(w.poolId).push(w);
+              }
+              const dpGrid = el("div", "dual-pool-grid");
+              for (const [poolId, wins] of byPool.entries()) {
+                const cfg = p.quotaPools && p.quotaPools[poolId];
+                const bucket = el("div", "pool-bucket");
+                const pTitle = cfg && cfg.label ? poolId + " · " + cfg.label : poolId;
+                bucket.append(el("div", "pool-bucket-title", pTitle));
+                for (const w of wins) {
+                  bucket.append(renderWindowBar(w, ""));
+                }
+                dpGrid.append(bucket);
+              }
+              card.append(dpGrid);
+            } else if (windows.length > 0) {
+              for (const w of windows) {
+                card.append(renderWindowBar(w, ""));
+              }
+            } else if (p.adapterKind === "ollama") {
+              const loaded = Array.isArray(snap.ollamaLoadedModels) ? snap.ollamaLoadedModels : [];
+              if (loaded.length > 0) {
+                const vramRow = el("div", "hive-actions");
+                for (const lm of loaded.slice(0, 4)) {
+                  const vramTxt = lm.sizeVramBytes ? " (" + fmtBytes(lm.sizeVramBytes) + " VRAM)" : "";
+                  vramRow.append(el("span", "badge healthy", lm.name + vramTxt));
+                }
+                card.append(vramRow);
+              } else {
+                card.append(el("div", "acc-sub", p.authenticated ? "0 models currently resident in VRAM" : "Ollama daemon offline"));
+              }
+            } else {
+              card.append(el("div", "acc-sub", "No active quota windows reported."));
+            }
+
+            if (Array.isArray(p.advisories) && p.advisories.length > 0) {
+              const has429 = p.advisories.some((a) => String(a).toLowerCase().includes("429") || String(a).toLowerCase().includes("cooldown"));
+              card.append(
+                el(
+                  "div",
+                  "acc-sub",
+                  (has429 ? "429/Cooldown: " : "Note: ") + p.advisories.slice(0, 2).join(" · ")
+                )
+              );
+            }
+
+            grid.append(card);
+          }
+
+          if (Array.isArray(snap.advisories) && snap.advisories.length > 0) {
+            advStrip.style.display = "flex";
+            advStrip.append(el("span", "badge critical", "TELEMETRY ADVISORIES"));
+            for (const adv of snap.advisories.slice(0, 4)) {
+              advStrip.append(el("span", "acc-sub", String(adv)));
+            }
+          }
+        } finally {
+          if (forceRefresh && btn && reqSession === sessionSeq && reqSeq === telemetryLoadSeq) {
+            btn.disabled = false;
+            btn.textContent = "Refresh Telemetry";
+          }
+        }
+      }
+
+      async function syncLocalSubscriptions() {
+        const reqSession = sessionSeq;
+        const btn = document.getElementById("sync-telemetry-btn");
+        btn.disabled = true;
+        btn.textContent = "Syncing...";
+        try {
+          const res = await fetchJsonSafe(
+            "/api/telemetry/sync",
+            {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ discoverNewAccounts: true }),
+            },
+            true
+          );
+          if (reqSession !== sessionSeq) return;
+          if (res.status === 401) {
+            handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
+            return;
+          }
+          if (!res.ok) {
+            showTelemetryAction("Sync error: " + res.error);
+            return;
+          }
+          const d = res.data;
+          const addedCount = Array.isArray(d.addedAccountIds) ? d.addedAccountIds.length : 0;
+          const updatedCount = Array.isArray(d.updatedAccountIds) ? d.updatedAccountIds.length : 0;
+          showTelemetryAction(
+            "Synced local subscriptions into pool (" +
+              addedCount +
+              " added, " +
+              updatedCount +
+              " updated, " +
+              String(d.totalPoolAccounts || 0) +
+              " total accounts)."
+          );
+          await Promise.all([loadPool(), loadLocalTelemetry(false), loadUsageRadar(false)]);
+        } finally {
+          if (reqSession === sessionSeq) {
+            btn.disabled = false;
+            btn.textContent = "Sync Local Subscriptions";
+          }
+        }
+      }
+
+      async function loadUsageRadar(forceRefresh) {
+        const reqSeq = ++usageLoadSeq;
+        const reqSession = sessionSeq;
+        const btn = document.getElementById("refresh-usage-btn");
+        if (forceRefresh && btn) {
+          btn.disabled = true;
+          btn.textContent = "Refreshing...";
+        }
+        try {
+          const res = await fetchJsonSafe(forceRefresh ? "/api/usage?refresh=1" : "/api/usage");
+          if (reqSeq !== usageLoadSeq || reqSession !== sessionSeq) return;
+          if (res.status === 401) {
+            handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
+            return;
+          }
+          const kpisEl = document.getElementById("usage-kpis");
+          const tableWrap = document.getElementById("usage-table-wrap");
+          const sessionsEl = document.getElementById("active-sessions-list");
+          kpisEl.replaceChildren();
+          tableWrap.replaceChildren();
+          sessionsEl.replaceChildren();
+
+          if (!res.ok) {
+            tableWrap.append(el("div", "out", "Usage unavailable: " + res.error));
+            return;
+          }
+          const data = res.data;
+          const totals = data.totals || {};
+          const activeSessions = Array.isArray(data.activeSessions) ? data.activeSessions : [];
+          const stalledSessions = Array.isArray(data.stalledSessions) ? data.stalledSessions : [];
+
+          const usageKpiItems = [
+            ["Local Tokens (" + String(data.windowHours || 24) + "h)", fmtTokens(totals.totalLocalTokens || 0)],
+            ["USD-Equivalent Spend", "$" + Number(totals.localEstimatedCostUsd || 0).toFixed(2)],
+            ["Spillover Rescued", "$" + Number(totals.estimatedRescuedSpilloverUsd || 0).toFixed(2)],
+            ["Total Avoided PAYG", "$" + Number(totals.estimatedAvoidedPaygUsd || 0).toFixed(2)],
+            ["Active Sessions", String(activeSessions.length)],
+            ["Stalled (429/Auth)", String(stalledSessions.length)],
+          ];
+          for (const [label, val] of usageKpiItems) {
+            const box = el("div", "kpi");
+            box.append(el("div", "label", label), el("div", "value", val));
+            kpisEl.append(box);
+          }
+
+          const byModel = Array.isArray(data.byModel) ? data.byModel : [];
+          if (byModel.length === 0) {
+            tableWrap.append(el("div", "acc-sub", "No recent local model token burn recorded in window."));
+          } else {
+            const table = el("table", "data-table");
+            const thead = document.createElement("thead");
+            const hr = document.createElement("tr");
+            for (const [col, cls] of [
+              ["Provider", ""],
+              ["Account", ""],
+              ["Model", ""],
+              ["Turns", "num"],
+              ["In / Out", "num"],
+              ["USD Eq.", "num"],
+            ]) {
+              const th = el("th", cls, col);
+              hr.append(th);
+            }
+            thead.append(hr);
+            table.append(thead);
+
+            const tbody = document.createElement("tbody");
+            for (const row of byModel.slice(0, 12)) {
+              const tr = document.createElement("tr");
+              tr.append(
+                el("td", "", row.provider),
+                el("td", "", row.accountLabel),
+                el("td", "", row.model),
+                el("td", "num", String(row.turns || 0)),
+                el("td", "num", fmtTokens(row.inputTokens || 0) + " / " + fmtTokens(row.outputTokens || 0)),
+                el("td", "num", "$" + Number(row.estimatedCostUsd || 0).toFixed(3))
+              );
+              tbody.append(tr);
+            }
+            table.append(tbody);
+            tableWrap.append(table);
+          }
+
+          if (activeSessions.length === 0 && stalledSessions.length === 0) {
+            sessionsEl.append(el("div", "acc-sub", "No active or stalled CLI/IDE sessions detected right now."));
+          } else {
+            for (const s of activeSessions.slice(0, 8)) {
+              const box = el("div", "session-item");
+              const top = el("div", "dag-head");
+              top.append(
+                el("strong", "", s.accountLabel || s.provider),
+                el("span", "badge healthy", s.provider + " · " + s.status)
+              );
+              box.append(top);
+              const parts = ["id=" + String(s.sessionId || "").slice(0, 18)];
+              if (s.model) parts.push("model=" + s.model);
+              if (s.cwd) parts.push("dir=" + s.cwd);
+              box.append(el("div", "acc-sub", parts.join(" · ")));
+              sessionsEl.append(box);
+            }
+            for (const st of stalledSessions.slice(0, 6)) {
+              const box = el("div", "session-item");
+              const top = el("div", "dag-head");
+              top.append(
+                el("strong", "", "STALLED (" + st.tool + "): " + st.stopReason),
+                el("span", "badge throttled", st.recommendedAccountId ? "handoff -> " + st.recommendedAccountId : "stalled")
+              );
+              box.append(top);
+              box.append(el("div", "acc-sub", String(st.detail || "").slice(0, 140)));
+              sessionsEl.append(box);
+            }
+          }
+        } finally {
+          if (forceRefresh && btn && reqSession === sessionSeq && reqSeq === usageLoadSeq) {
+            btn.disabled = false;
+            btn.textContent = "Refresh Usage";
+          }
+        }
+      }
+
+      function setSwarmStatusPill(statusText, cls) {
+        const pill = document.getElementById("swarm-status-pill");
+        if (!pill) return;
+        pill.className = "badge " + (cls || "family");
+        pill.textContent = statusText;
+      }
+
+      function renderSwarmWorkerCards() {
+        const grid = document.getElementById("swarm-workers-grid");
+        grid.replaceChildren();
+        for (const w of liveSwarmWorkers.values()) {
+          const card = el("div", "worker-card");
+          const head = el("div", "dag-head");
+          head.append(el("strong", "", w.workerId + " · " + (w.title || w.role || "worker")));
+          const statusCls =
+            w.status === "completed"
+              ? "healthy"
+              : w.status === "failed" || w.status === "cancelled"
+                ? "throttled"
+                : w.status === "running"
+                  ? "critical"
+                  : "family";
+          head.append(el("span", "badge " + statusCls, w.status || "pending"));
+          card.append(head);
+
+          const badges = el("div", "hive-actions");
+          if (w.role) badges.append(el("span", "badge memory", w.role));
+          if (w.accountId || w.accountLabel) {
+            badges.append(el("span", "badge family", w.accountLabel || w.accountId));
+          }
+          if (w.modelId) badges.append(el("span", "badge family", w.modelId));
+          if (w.family) badges.append(el("span", "badge healthy", w.family));
+          if (w.poolId) badges.append(el("span", "badge memory", "pool: " + w.poolId));
+          if (w.failovers && w.failovers > 0) {
+            badges.append(el("span", "badge critical", "failover x" + w.failovers));
+          }
+          card.append(badges);
+
+          if (w.error) {
+            card.append(el("div", "acc-sub", "Error: " + w.error));
+          }
+          if (w.output) {
+            card.append(el("div", "worker-out", w.output));
+          }
+          grid.append(card);
+        }
+      }
+
+      function renderSwarmRecordView(record, dryRunPlan) {
+        liveSwarmWorkers = new Map();
+        if (dryRunPlan && Array.isArray(dryRunPlan.workers)) {
+          for (const pw of dryRunPlan.workers) {
+            liveSwarmWorkers.set(pw.workerId, {
+              workerId: pw.workerId,
+              role: pw.role,
+              title: pw.title,
+              status: pw.accountId ? "planned" : "unassigned",
+              accountId: pw.accountId,
+              accountLabel: pw.accountLabel,
+              modelId: pw.modelId,
+              family: pw.family,
+              poolId: pw.poolId,
+              failovers: 0,
+              output: pw.explanation || "",
+            });
+          }
+          if (dryRunPlan.synthesizer) {
+            const sp = dryRunPlan.synthesizer;
+            liveSwarmWorkers.set(sp.workerId || "synthesizer", {
+              workerId: sp.workerId || "synthesizer",
+              role: sp.role || "synthesizer",
+              title: sp.title || "Synthesizer / Judge",
+              status: sp.accountId ? "planned" : "unassigned",
+              accountId: sp.accountId,
+              accountLabel: sp.accountLabel,
+              modelId: sp.modelId,
+              family: sp.family,
+              poolId: sp.poolId,
+              failovers: 0,
+              output: sp.explanation || "",
+            });
+          }
+          renderSwarmWorkerCards();
+          const synthOut = document.getElementById("swarm-synthesis-out");
+          synthOut.textContent = [
+            "DRY-RUN SWARM PLAN (" + dryRunPlan.topology + ", preset=" + dryRunPlan.preset + ")",
+            "  Model families:        " + ((dryRunPlan.modelFamilies || []).join(", ") || "none"),
+            "  Estimated PAYG cost:   $" + Number(dryRunPlan.totalEstimatedCostUsd || 0).toFixed(4),
+            "  Avoided PAYG savings:  $" + Number(dryRunPlan.totalEstimatedAvoidedPaygUsd || 0).toFixed(4),
+            dryRunPlan.advisories && dryRunPlan.advisories.length
+              ? "  Advisories:            " + dryRunPlan.advisories.join(" | ")
+              : "",
+          ].filter(Boolean).join("\\n");
+          synthOut.style.display = "block";
+          return;
+        }
+
+        if (!record) return;
+        const results = Array.isArray(record.results) ? record.results : [];
+        for (const r of results) {
+          liveSwarmWorkers.set(r.workerId, {
+            workerId: r.workerId,
+            role: r.role,
+            title: r.title,
+            status: r.status,
+            accountId: r.accountId,
+            accountLabel: r.accountLabel,
+            modelId: r.modelId,
+            family: r.family,
+            failovers: r.attempts && r.attempts > 1 ? r.attempts - 1 : 0,
+            output: r.output || "",
+            error: r.error || "",
+          });
+        }
+        if (record.synthesis) {
+          const s = record.synthesis;
+          liveSwarmWorkers.set(s.workerId || "synthesizer", {
+            workerId: s.workerId || "synthesizer",
+            role: s.role || "synthesizer",
+            title: s.title || "Synthesizer / Judge",
+            status: s.status,
+            accountId: s.accountId,
+            accountLabel: s.accountLabel,
+            modelId: s.modelId,
+            family: s.family,
+            failovers: s.attempts && s.attempts > 1 ? s.attempts - 1 : 0,
+            output: s.output || "",
+            error: s.error || "",
+          });
+        }
+        renderSwarmWorkerCards();
+
+        const synthOut = document.getElementById("swarm-synthesis-out");
+        const finalText =
+          (record.synthesis && record.synthesis.output) ||
+          record.summary ||
+          record.error ||
+          "";
+        if (finalText) {
+          synthOut.textContent = finalText;
+          synthOut.style.display = "block";
+        }
+      }
+
+      async function loadRecentSwarms() {
+        const reqSeq = ++swarmsLoadSeq;
+        const reqSession = sessionSeq;
+        const res = await fetchJsonSafe("/api/swarms?limit=8");
+        if (reqSeq !== swarmsLoadSeq || reqSession !== sessionSeq) return;
+        if (res.status === 401) {
+          handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
+          return;
+        }
+        const strip = document.getElementById("swarms-recent-strip");
+        strip.replaceChildren();
+        if (!res.ok || !Array.isArray(res.data.swarms) || res.data.swarms.length === 0) {
+          strip.style.display = "none";
+          return;
+        }
+        strip.style.display = "flex";
+        strip.append(
+          el(
+            "span",
+            "badge memory",
+            "SWARMS (" + String(res.data.activeCount || 0) + "/" + String(res.data.maxActiveSwarms || 4) + " active)"
+          )
+        );
+        for (const sw of res.data.swarms.slice(0, 6)) {
+          const btn = el(
+            "button",
+            "chip-btn",
+            sw.swarmId + " [" + sw.topology + ":" + sw.status + " " + sw.completedWorkers + "/" + sw.workerCount + "]"
+          );
+          btn.addEventListener("click", () => {
+            void inspectSwarm(sw.swarmId);
+          });
+          strip.append(btn);
+        }
+      }
+
+      async function inspectSwarm(swarmId) {
+        const reqSession = sessionSeq;
+        const res = await fetchJsonSafe("/api/swarms/" + encodeURIComponent(swarmId));
+        if (reqSession !== sessionSeq) return;
+        if (res.status === 401) {
+          handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
+          return;
+        }
+        if (!res.ok) return;
+        const rec = res.data;
+        const cls =
+          rec.status === "completed"
+            ? "healthy"
+            : rec.status === "failed" || rec.status === "cancelled"
+              ? "throttled"
+              : "critical";
+        setSwarmStatusPill(rec.swarmId + " · " + rec.status, cls);
+        renderSwarmRecordView(rec, null);
+        const logEl = document.getElementById("swarm-events-log");
+        if (Array.isArray(rec.events) && rec.events.length > 0) {
+          logEl.textContent = rec.events
+            .slice(-20)
+            .map((e) => "[" + e.kind + "] " + (e.workerId ? e.workerId + ": " : "") + e.message)
+            .join("\\n");
+          logEl.style.display = "block";
+        }
+      }
+
+      async function streamSwarmEvents(swarmId, reqSession, reqStreamSeq) {
+        if (activeSwarmStreamAbort) {
+          try { activeSwarmStreamAbort.abort(); } catch {}
+          activeSwarmStreamAbort = null;
+        }
+        const controller = new AbortController();
+        activeSwarmStreamAbort = controller;
+        const isCurrent = () => reqSession === sessionSeq && reqStreamSeq === swarmStreamSeq;
+        const logEl = document.getElementById("swarm-events-log");
+        const cancelBtn = document.getElementById("swarm-cancel-btn");
+        const launchBtn = document.getElementById("swarm-launch-btn");
+
+        try {
+          const res = await fetch("/api/swarms/" + encodeURIComponent(swarmId) + "/events", {
+            headers: authHeaders({ accept: "text/event-stream" }),
+            signal: controller.signal,
+          });
+          if (!isCurrent()) return;
+          if (res.status === 401) {
+            handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
+            return;
+          }
+          if (!res.ok || !res.body) {
+            setSwarmStatusPill(swarmId + " · stream error", "throttled");
+            return;
+          }
+
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buf = "";
+          let currentEvent = "";
+
+          const handleFrame = (rawLine) => {
+            if (!isCurrent()) return;
+            const line = rawLine.trim();
+            if (!line) {
+              currentEvent = "";
+              return;
+            }
+            if (line.startsWith("event:")) {
+              currentEvent = line.slice(6).trim();
+              return;
+            }
+            if (!line.startsWith("data:")) return;
+            const rawPayload = line.slice(5).trim();
+            if (!rawPayload) return;
+            let parsed;
+            try {
+              parsed = JSON.parse(rawPayload);
+            } catch {
+              return;
+            }
+
+            if (currentEvent === "swarm_snapshot") {
+              const cls =
+                parsed.status === "completed"
+                  ? "healthy"
+                  : parsed.status === "failed" || parsed.status === "cancelled"
+                    ? "throttled"
+                    : "critical";
+              setSwarmStatusPill(swarmId + " · " + parsed.status, cls);
+              renderSwarmRecordView(parsed, null);
+              return;
+            }
+
+            const kind = parsed.kind || currentEvent;
+            liveSwarmEvents.push(
+              "[" + kind + "] " + (parsed.workerId ? parsed.workerId + ": " : "") + (parsed.message || "")
+            );
+            if (liveSwarmEvents.length > 40) liveSwarmEvents.shift();
+            logEl.textContent = liveSwarmEvents.join("\\n");
+            logEl.style.display = "block";
+
+            if (parsed.workerId) {
+              const existing = liveSwarmWorkers.get(parsed.workerId) || {
+                workerId: parsed.workerId,
+                role: parsed.role || "worker",
+                title: parsed.workerId,
+                status: "pending",
+                failovers: 0,
+                output: "",
+                error: "",
+              };
+              if (parsed.role) existing.role = parsed.role;
+              if (parsed.accountId) existing.accountId = parsed.accountId;
+              if (parsed.modelId) existing.modelId = parsed.modelId;
+              if (parsed.data && parsed.data.family) existing.family = parsed.data.family;
+              if (parsed.data && parsed.data.poolId) existing.poolId = parsed.data.poolId;
+              if (kind === "worker_started" || kind === "synthesizer_started") existing.status = "running";
+              else if (kind === "worker_completed" || kind === "synthesizer_completed") existing.status = "completed";
+              else if (kind === "worker_failed") {
+                existing.status = "failed";
+                existing.error = parsed.message || "failed";
+              } else if (kind === "worker_failover") {
+                existing.failovers = (existing.failovers || 0) + 1;
+              } else if (kind === "worker_output" && parsed.data && typeof parsed.data.delta === "string") {
+                existing.output = (existing.output || "") + parsed.data.delta;
+              }
+              liveSwarmWorkers.set(parsed.workerId, existing);
+              renderSwarmWorkerCards();
+            }
+
+            if (kind === "swarm_completed") setSwarmStatusPill(swarmId + " · completed", "healthy");
+            else if (kind === "swarm_failed") setSwarmStatusPill(swarmId + " · failed", "throttled");
+            else if (kind === "swarm_cancelled") setSwarmStatusPill(swarmId + " · cancelled", "throttled");
+          };
+
+          try {
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done || !isCurrent()) break;
+              buf += decoder.decode(value, { stream: true });
+              const lines = buf.split("\\n");
+              buf = lines.pop() || "";
+              for (const rawLine of lines) handleFrame(rawLine);
+            }
+            if (isCurrent()) {
+              buf += decoder.decode();
+              if (buf.trim()) handleFrame(buf);
+            }
+          } finally {
+            try { await reader.cancel(); } catch {}
+          }
+          if (isCurrent()) {
+            await Promise.all([loadRecentSwarms(), loadPool(), loadUsageRadar(false)]);
+          }
+        } catch (err) {
+          if (!isCurrent()) return;
+          if (err && err.name === "AbortError") return;
+          setSwarmStatusPill(swarmId + " · stream closed", "critical");
+        } finally {
+          if (activeSwarmStreamAbort === controller) {
+            activeSwarmStreamAbort = null;
+          }
+          if (isCurrent()) {
+            activeSwarmId = "";
+            if (cancelBtn) {
+              cancelBtn.disabled = true;
+              cancelBtn.textContent = "Cancel Swarm";
+            }
+            if (launchBtn) {
+              launchBtn.disabled = false;
+              launchBtn.textContent = "Launch Swarm";
+            }
+          }
+        }
+      }
+
+      async function launchSwarm() {
+        const reqSession = sessionSeq;
+        const reqStreamSeq = ++swarmStreamSeq;
+        const goal = document.getElementById("swarm-goal").value.trim();
+        const topology = document.getElementById("swarm-topology").value;
+        const preset = document.getElementById("swarm-preset").value;
+        const parallelRaw = Number(document.getElementById("swarm-parallel").value || "3");
+        const maxParallel = Number.isInteger(parallelRaw) && parallelRaw >= 1 && parallelRaw <= 8 ? parallelRaw : 3;
+        const crossFamily = document.getElementById("swarm-cross-family").checked;
+        const dryRun = document.getElementById("swarm-dry-run").checked;
+        const launchBtn = document.getElementById("swarm-launch-btn");
+        const cancelBtn = document.getElementById("swarm-cancel-btn");
+        const synthOut = document.getElementById("swarm-synthesis-out");
+        const logEl = document.getElementById("swarm-events-log");
+
+        if (!goal) {
+          synthOut.textContent = "Enter a Swarm goal first.";
+          synthOut.style.display = "block";
+          return;
+        }
+
+        launchBtn.disabled = true;
+        launchBtn.textContent = dryRun ? "Planning..." : "Launching...";
+        liveSwarmWorkers = new Map();
+        liveSwarmEvents = [];
+        document.getElementById("swarm-workers-grid").replaceChildren();
+        logEl.textContent = "";
+        logEl.style.display = "none";
+        synthOut.textContent = "";
+        synthOut.style.display = "none";
+
+        try {
+          const payload = {
+            goal,
+            topology,
+            preset,
+            maxParallel,
+            crossFamily,
+            dryRun,
+          };
+          if (topology === "fanout") payload.fanoutCount = maxParallel;
+
+          const res = await fetchJsonSafe(
+            "/api/swarms",
+            {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify(payload),
+            },
+            !dryRun
+          );
+          if (reqSession !== sessionSeq || reqStreamSeq !== swarmStreamSeq) return;
+          if (res.status === 401) {
+            handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
+            return;
+          }
+          if (!res.ok) {
+            setSwarmStatusPill("error", "throttled");
+            synthOut.textContent = "Swarm launch error: " + res.error;
+            synthOut.style.display = "block";
+            launchBtn.disabled = false;
+            launchBtn.textContent = "Launch Swarm";
+            return;
+          }
+
+          if (res.data.dryRun) {
+            setSwarmStatusPill(res.data.swarmId + " · dry-run", "memory");
+            renderSwarmRecordView(res.data.record, res.data.plan);
+            launchBtn.disabled = false;
+            launchBtn.textContent = "Launch Swarm";
+            return;
+          }
+
+          activeSwarmId = res.data.swarmId;
+          setSwarmStatusPill(activeSwarmId + " · running", "critical");
+          launchBtn.textContent = "Running...";
+          renderSwarmRecordView(res.data.record, null);
+          if (cancelBtn) {
+            cancelBtn.disabled = false;
+            cancelBtn.textContent = "Cancel Swarm";
+          }
+          void loadRecentSwarms();
+          void streamSwarmEvents(activeSwarmId, reqSession, reqStreamSeq);
+        } catch (err) {
+          if (reqSession !== sessionSeq || reqStreamSeq !== swarmStreamSeq) return;
+          setSwarmStatusPill("error", "throttled");
+          synthOut.textContent = "Swarm error: " + (err && err.message ? err.message : String(err));
+          synthOut.style.display = "block";
+          launchBtn.disabled = false;
+          launchBtn.textContent = "Launch Swarm";
+        }
+      }
+
+      async function cancelActiveSwarm() {
+        if (!activeSwarmId) return;
+        const reqSession = sessionSeq;
+        const targetId = activeSwarmId;
+        const cancelBtn = document.getElementById("swarm-cancel-btn");
+        cancelBtn.disabled = true;
+        cancelBtn.textContent = "Cancelling...";
+        try {
+          const res = await fetchJsonSafe(
+            "/api/swarms/" + encodeURIComponent(targetId) + "/cancel",
+            {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({}),
+            },
+            true
+          );
+          if (reqSession !== sessionSeq) return;
+          if (res.status === 401) {
+            handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
+            return;
+          }
+          if (!res.ok) {
+            const synthOut = document.getElementById("swarm-synthesis-out");
+            synthOut.textContent = "Cancel error: " + res.error;
+            synthOut.style.display = "block";
+            cancelBtn.disabled = false;
+            cancelBtn.textContent = "Cancel Swarm";
+          }
+        } catch {
+          if (reqSession === sessionSeq) {
+            cancelBtn.disabled = false;
+            cancelBtn.textContent = "Cancel Swarm";
+          }
+        }
+      }
+
       async function unlockWithToken() {
         const input = document.getElementById("auth-token-input");
         const supplied = input.value.trim();
@@ -1906,7 +3098,15 @@ export function renderDashboardHtml(): string {
         input.value = "";
         const ok = await loadPool();
         if (ok) {
-          await Promise.all([runRoute(), runCompose(), runHiveQuery()]);
+          await Promise.all([
+            loadInfraHealth(false),
+            loadLocalTelemetry(false),
+            loadUsageRadar(false),
+            loadRecentSwarms(),
+            runRoute(),
+            runCompose(),
+            runHiveQuery(),
+          ]);
         } else if (gatewayAuthToken === supplied) {
           gatewayAuthToken = "";
           if (authRequiredMode) {
@@ -1941,6 +3141,11 @@ export function renderDashboardHtml(): string {
         gatewayAdminToken = "";
         sessionSeq += 1;
         poolLoadSeq += 1;
+        telemetryLoadSeq += 1;
+        usageLoadSeq += 1;
+        infraLoadSeq += 1;
+        swarmsLoadSeq += 1;
+        swarmStreamSeq += 1;
         routeSeq += 1;
         composeSeq += 1;
         chatSeq += 1;
@@ -1950,6 +3155,13 @@ export function renderDashboardHtml(): string {
           try { activeChatAbort.abort(); } catch {}
           activeChatAbort = null;
         }
+        if (activeSwarmStreamAbort) {
+          try { activeSwarmStreamAbort.abort(); } catch {}
+          activeSwarmStreamAbort = null;
+        }
+        activeSwarmId = "";
+        liveSwarmWorkers = new Map();
+        liveSwarmEvents = [];
         poolAdminMode = "cli_only";
         updatePoolAdminControls();
         const exportLink = document.getElementById("export-csv-link");
@@ -1962,9 +3174,30 @@ export function renderDashboardHtml(): string {
       document.getElementById("add-acc-provider").addEventListener("change", (ev) => {
         const p = ev.target.value;
         const adapterSel = document.getElementById("add-acc-adapter");
-        adapterSel.value = p === "anthropic" ? "claude_cli" : p === "google" ? "gemini_cli" : p === "openai" ? "codex_cli" : "mock";
+        const billingSel = document.getElementById("add-acc-billing");
+        adapterSel.value =
+          p === "antigravity"
+            ? "agy_cli"
+            : p === "local"
+              ? "ollama"
+              : p === "anthropic"
+                ? "claude_cli"
+                : p === "google"
+                  ? "gemini_cli"
+                  : p === "openai"
+                    ? "codex_cli"
+                    : "mock";
+        if (billingSel) {
+          billingSel.value = p === "local" ? "local_free" : "subscription";
+        }
       });
 
+      document.getElementById("refresh-infra-btn").addEventListener("click", () => { void loadInfraHealth(true); });
+      document.getElementById("refresh-telemetry-btn").addEventListener("click", () => { void loadLocalTelemetry(true); });
+      document.getElementById("sync-telemetry-btn").addEventListener("click", () => { void syncLocalSubscriptions(); });
+      document.getElementById("refresh-usage-btn").addEventListener("click", () => { void loadUsageRadar(true); });
+      document.getElementById("swarm-launch-btn").addEventListener("click", () => { void launchSwarm(); });
+      document.getElementById("swarm-cancel-btn").addEventListener("click", () => { void cancelActiveSwarm(); });
       document.getElementById("auth-unlock-btn").addEventListener("click", () => { void unlockWithToken(); });
       document.getElementById("auth-token-input").addEventListener("keydown", (ev) => {
         if (ev.key === "Enter") {
@@ -2008,7 +3241,17 @@ export function renderDashboardHtml(): string {
       renderConnectSnippet();
       loadPool()
         .then((ok) => {
-          if (ok) return Promise.all([runRoute(), runCompose(), runHiveQuery()]);
+          if (ok) {
+            return Promise.all([
+              loadInfraHealth(false),
+              loadLocalTelemetry(false),
+              loadUsageRadar(false),
+              loadRecentSwarms(),
+              runRoute(),
+              runCompose(),
+              runHiveQuery(),
+            ]);
+          }
         })
         .catch((err) => {
           showAuthBanner("Dashboard initialization failed: " + (err && err.message ? err.message : String(err)), false);

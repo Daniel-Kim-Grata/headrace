@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { redactPotentialSecrets } from "./hiveMemory.js";
+import { normalizePoolId, parseQuotaWindowKey, quotaWindowKey } from "./quotaWindow.js";
 import type { HeadraceStore } from "./store.js";
 import { type QuotaTrajectoryTracker, mergeTrajectoryHistories } from "./trajectory.js";
 import type {
@@ -15,6 +16,7 @@ import type {
   PersistedProviderOutageEvent,
   ProviderKind,
   QuotaSnapshot,
+  QuotaTrajectoryKey,
   QuotaWindow,
   QuotaWindowKind,
 } from "./types.js";
@@ -384,6 +386,7 @@ const VALID_PROVIDERS: ReadonlySet<ProviderKind> = new Set([
   "openai",
   "anthropic",
   "google",
+  "antigravity",
   "openrouter",
   "local",
   "custom",
@@ -430,9 +433,11 @@ function normalizeQuotaWindow(w: unknown, fallbackCapturedAt?: string): QuotaWin
   }
   const winCap = validIso(cand.capturedAt) ?? validIso(fallbackCapturedAt);
   if (!winCap) return null;
-  const { capturedAt: _rawCap, ...rest } = cand as QuotaWindow;
+  const { capturedAt: _rawCap, poolId: rawPoolId, ...rest } = cand as QuotaWindow;
+  const safePoolId = normalizePoolId(rawPoolId);
   return {
     ...rest,
+    ...(safePoolId ? { poolId: safePoolId } : {}),
     capturedAt: winCap,
   };
 }
@@ -478,13 +483,14 @@ export function mergeQuotaSnapshot(
     return existing;
   }
   if (!existingCap && existingWins.length === 0) {
-    const deduped = new Map<QuotaWindow["kind"], QuotaWindow>();
+    const deduped = new Map<QuotaTrajectoryKey, QuotaWindow>();
     for (const w of incomingWins) {
-      const prev = deduped.get(w.kind);
+      const key = quotaWindowKey(w.kind, w.poolId);
+      const prev = deduped.get(key);
       const prevMs = prev?.capturedAt ? Date.parse(prev.capturedAt) : Number.NEGATIVE_INFINITY;
       const nextMs = w.capturedAt ? Date.parse(w.capturedAt) : Number.NEGATIVE_INFINITY;
       if (!prev || nextMs >= prevMs) {
-        deduped.set(w.kind, w);
+        deduped.set(key, w);
       }
     }
     let bestMs = Number.NEGATIVE_INFINITY;
@@ -505,23 +511,25 @@ export function mergeQuotaSnapshot(
     };
   }
 
-  const byKind = new Map<QuotaWindow["kind"], QuotaWindow>();
+  const byKey = new Map<QuotaTrajectoryKey, QuotaWindow>();
   for (const w of existingWins) {
-    const prev = byKind.get(w.kind);
+    const key = quotaWindowKey(w.kind, w.poolId);
+    const prev = byKey.get(key);
     const prevMs = prev?.capturedAt ? Date.parse(prev.capturedAt) : Number.NEGATIVE_INFINITY;
     const nextMs = w.capturedAt ? Date.parse(w.capturedAt) : Number.NEGATIVE_INFINITY;
     if (!prev || nextMs >= prevMs) {
-      byKind.set(w.kind, w);
+      byKey.set(key, w);
     }
   }
 
   let anyWindowUpdated = false;
   for (const w of incomingWins) {
-    const prev = byKind.get(w.kind);
+    const key = quotaWindowKey(w.kind, w.poolId);
+    const prev = byKey.get(key);
     const prevMs = prev?.capturedAt ? Date.parse(prev.capturedAt) : Number.NEGATIVE_INFINITY;
     const nextMs = w.capturedAt ? Date.parse(w.capturedAt) : Number.NEGATIVE_INFINITY;
     if (!prev || nextMs >= prevMs) {
-      byKind.set(w.kind, w);
+      byKey.set(key, w);
       anyWindowUpdated = true;
     }
   }
@@ -541,7 +549,7 @@ export function mergeQuotaSnapshot(
   for (const candIso of [
     existingCap,
     incomingCap,
-    ...[...byKind.values()].map((w) => w.capturedAt),
+    ...[...byKey.values()].map((w) => w.capturedAt),
   ]) {
     if (!candIso) continue;
     const ms = Date.parse(candIso);
@@ -559,7 +567,7 @@ export function mergeQuotaSnapshot(
     capturedAt: maxCapturedIso,
     source: incomingIsNewer ? incoming.source : existing.source,
     ...(limitReached !== undefined ? { limitReached } : {}),
-    windows: [...byKind.values()],
+    windows: [...byKey.values()],
   };
 }
 
@@ -1844,8 +1852,10 @@ export class AuthBroker {
     accountId: string,
     kind: QuotaWindowKind,
     nowMs = Date.now(),
+    poolId?: string,
   ): Promise<boolean> {
     if (!accountId) return false;
+    const safePool = normalizePoolId(poolId);
     store.initDirs();
     let changed = false;
     await withVaultLock(
@@ -1866,7 +1876,13 @@ export class AuthBroker {
                 ? entry.quota.capturedAt
                 : undefined;
             const keptWindows = entry.quota.windows
-              .filter((w) => w && w.kind !== kind)
+              .filter((w) => {
+                if (!w) return false;
+                if (safePool !== undefined) {
+                  return !(w.kind === kind && normalizePoolId(w.poolId) === safePool);
+                }
+                return w.kind !== kind;
+              })
               .map((w) => ({
                 ...w,
                 ...(!w.capturedAt && prevCapturedAt ? { capturedAt: prevCapturedAt } : {}),
@@ -1896,10 +1912,16 @@ export class AuthBroker {
             const accTraj = existing.trajectories[key];
             if (!accTraj || typeof accTraj !== "object") continue;
             if (key === accountId) {
-              const filtered: Partial<Record<QuotaWindowKind, (typeof accTraj)[QuotaWindowKind]>> =
-                Object.create(null);
-              for (const wk of Object.keys(accTraj) as QuotaWindowKind[]) {
-                if (wk === kind) {
+              const filtered: Partial<
+                Record<QuotaTrajectoryKey, (typeof accTraj)[QuotaTrajectoryKey]>
+              > = Object.create(null);
+              const targetKey = safePool !== undefined ? quotaWindowKey(kind, safePool) : undefined;
+              for (const wk of Object.keys(accTraj) as QuotaTrajectoryKey[]) {
+                const matches =
+                  targetKey !== undefined
+                    ? wk === targetKey
+                    : parseQuotaWindowKey(wk)?.kind === kind;
+                if (matches) {
                   changed = true;
                   continue;
                 }

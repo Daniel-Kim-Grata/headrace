@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { getQuotaWindowDurationMs } from "./quotaWindow.js";
-import type { AccountRecord, QuotaWindowKind, TaskWeight } from "./types.js";
+import { getQuotaWindowDurationMs, normalizePoolId, quotaWindowKey } from "./quotaWindow.js";
+import type { AccountRecord, QuotaTrajectoryKey, QuotaWindowKind, TaskWeight } from "./types.js";
 
 const DEFAULT_RESERVATION_TTL_MS = 120_000;
 const MAX_RESERVATION_TTL_MS = 3_600_000;
@@ -49,6 +49,7 @@ export const TASK_WEIGHT_RESERVATION_FRACTIONS: Record<
 export interface QuotaReservationHandle {
   readonly id: string;
   readonly accountId: string;
+  readonly poolId?: string;
   readonly fractions: Readonly<Partial<Record<QuotaWindowKind, number>>>;
   readonly createdAtMs: number;
   readonly expiresAtMs: number;
@@ -57,6 +58,7 @@ export interface QuotaReservationHandle {
 export interface AccountReservationSummary {
   activeCount: number;
   reservedByWindow: Partial<Record<QuotaWindowKind, number>>;
+  reservedByPoolWindow?: Partial<Record<QuotaTrajectoryKey, number>>;
 }
 
 function round4(value: number): number {
@@ -103,6 +105,7 @@ export class QuotaReservationBook {
     fractions: Partial<Record<QuotaWindowKind, number>>,
     ttlMs = DEFAULT_RESERVATION_TTL_MS,
     nowMs = Date.now(),
+    poolId?: string,
   ): QuotaReservationHandle {
     this.sweepAccount(accountId, nowMs);
     const boundedTtl =
@@ -110,9 +113,11 @@ export class QuotaReservationBook {
         ? Math.min(MAX_RESERVATION_TTL_MS, Math.max(1, Math.floor(ttlMs)))
         : DEFAULT_RESERVATION_TTL_MS;
     const cleanFractions = sanitizeFractions(fractions);
+    const safePoolId = normalizePoolId(poolId);
     const handle: QuotaReservationHandle = {
       id: `qres_${randomUUID().slice(0, 12)}`,
       accountId,
+      ...(safePoolId ? { poolId: safePoolId } : {}),
       fractions: cleanFractions,
       createdAtMs: nowMs,
       expiresAtMs: nowMs + boundedTtl,
@@ -146,11 +151,12 @@ export class QuotaReservationBook {
     weight: TaskWeight = "medium",
     ttlMs = DEFAULT_RESERVATION_TTL_MS,
     nowMs = Date.now(),
+    poolId?: string,
   ): QuotaReservationHandle {
     const template = Object.hasOwn(TASK_WEIGHT_RESERVATION_FRACTIONS, weight)
       ? TASK_WEIGHT_RESERVATION_FRACTIONS[weight]
       : TASK_WEIGHT_RESERVATION_FRACTIONS.medium;
-    return this.reserve(accountId, { ...template }, ttlMs, nowMs);
+    return this.reserve(accountId, { ...template }, ttlMs, nowMs, poolId);
   }
 
   release(reservationId: string): boolean {
@@ -192,7 +198,10 @@ export class QuotaReservationBook {
   }
 
   /**
-   * Returns total active reserved fraction for `(accountId, windowKind)` in `[0, 1]`.
+   * Returns total active reserved fraction for `(accountId, windowKind, poolId?)` in `[0, 1]`.
+   * When `poolId` is supplied, counts reservations targeting that `poolId` plus account-wide
+   * (un-scoped) reservations, while isolating other pools. When `poolId` is omitted, counts
+   * un-scoped reservations only.
    * When `minCreatedAtMs` is supplied (e.g. a window reset boundary), only
    * reservations created at or after `minCreatedAtMs` are counted.
    */
@@ -201,13 +210,20 @@ export class QuotaReservationBook {
     windowKind: QuotaWindowKind,
     nowMs = Date.now(),
     minCreatedAtMs?: number,
+    poolId?: string,
   ): number {
     this.sweepAccount(accountId, nowMs);
     const bucket = this.byAccount.get(accountId);
     if (!bucket || bucket.size === 0) return 0;
+    const targetPool = normalizePoolId(poolId);
     let sum = 0;
     for (const entry of bucket.values()) {
       if (minCreatedAtMs !== undefined && entry.createdAtMs < minCreatedAtMs) {
+        continue;
+      }
+      if (targetPool !== undefined) {
+        if (entry.poolId !== undefined && entry.poolId !== targetPool) continue;
+      } else if (entry.poolId !== undefined) {
         continue;
       }
       const val = entry.fractions[windowKind];
@@ -238,6 +254,7 @@ export class QuotaReservationBook {
             w.kind,
             nowMs,
             rolledOver ? resetMs : undefined,
+            w.poolId,
           );
           if (reserved <= 0) return w;
           const base = rolledOver ? 1 : clampUnit(w.remainingFraction);
@@ -265,15 +282,24 @@ export class QuotaReservationBook {
       const reservedByWindow: Partial<Record<QuotaWindowKind, number>> = Object.create(
         null,
       ) as Partial<Record<QuotaWindowKind, number>>;
-      for (const kind of VALID_WINDOW_KINDS) {
-        const sum = this.getReservedFraction(accountId, kind, nowMs);
-        if (sum > 0) {
-          reservedByWindow[kind] = sum;
+      const reservedByPoolWindow: Partial<Record<QuotaTrajectoryKey, number>> = Object.create(
+        null,
+      ) as Partial<Record<QuotaTrajectoryKey, number>>;
+      let hasPoolEntries = false;
+      for (const entry of bucket.values()) {
+        if (entry.poolId) hasPoolEntries = true;
+        for (const kind of VALID_WINDOW_KINDS) {
+          const val = entry.fractions[kind];
+          if (typeof val !== "number" || !Number.isFinite(val) || val <= 0) continue;
+          reservedByWindow[kind] = round4(clampUnit((reservedByWindow[kind] ?? 0) + val));
+          const key = quotaWindowKey(kind, entry.poolId);
+          reservedByPoolWindow[key] = round4(clampUnit((reservedByPoolWindow[key] ?? 0) + val));
         }
       }
       out[accountId] = {
         activeCount: bucket.size,
         reservedByWindow,
+        ...(hasPoolEntries ? { reservedByPoolWindow } : {}),
       };
     }
     return out;

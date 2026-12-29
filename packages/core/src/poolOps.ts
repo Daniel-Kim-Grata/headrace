@@ -1,4 +1,6 @@
-import { getQuotaWindowDurationMs } from "./quotaWindow.js";
+import os from "node:os";
+import path from "node:path";
+import { assertSafePoolId, getQuotaWindowDurationMs, normalizePoolId } from "./quotaWindow.js";
 import type {
   AccountRecord,
   QuotaSnapshot,
@@ -220,8 +222,54 @@ export function parseDurationToMs(raw: string): number {
   return totalMs;
 }
 
+const BLOCKED_CONFIG_DIR_ROOTS = new Set([
+  "/",
+  "/etc",
+  "/bin",
+  "/sbin",
+  "/usr",
+  "/System",
+  "/Library",
+  "/private/etc",
+  "/dev",
+  "/proc",
+  "/sys",
+]);
+
+/**
+ * Validates a local CLI profile directory (such as `~/.claude-account2` or `~/.codex`),
+ * expanding a leading `~/` and blocking traversal segments, control characters, and system roots.
+ */
+export function assertSafeConfigDir(raw: string, homeDir = os.homedir()): string {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (!trimmed || trimmed.length > 512) {
+    throw new Error("Config directory path must be a non-empty string (<= 512 chars).");
+  }
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: reject ASCII control characters in config paths
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) {
+    throw new Error("Config directory path must not contain control characters.");
+  }
+  const rawSegments = trimmed.split(/[\\/]+/);
+  if (rawSegments.includes("..")) {
+    throw new Error(`Refusing config directory with parent traversal ('..'): '${trimmed}'.`);
+  }
+  const expanded =
+    trimmed === "~"
+      ? homeDir
+      : trimmed.startsWith("~/") || trimmed.startsWith("~\\")
+        ? path.join(homeDir, trimmed.slice(2))
+        : trimmed;
+  const resolved = path.resolve(expanded);
+  if (BLOCKED_CONFIG_DIR_ROOTS.has(resolved)) {
+    throw new Error(`Refusing protected system path as configDir: '${resolved}'.`);
+  }
+  return resolved;
+}
+
 export interface QuotaWindowUpdateInput {
   kind: QuotaWindowKind;
+  /** Optional quota pool identifier (e.g. `"gemini"` or `"3p"`). Defaults to account-wide when omitted. */
+  poolId?: string;
   /** Remaining fraction in [0, 1]. Mutually exclusive with `remainingPercent`. */
   remainingFraction?: number;
   /** Remaining percentage in [0, 100]. Mutually exclusive with `remainingFraction`. */
@@ -251,6 +299,8 @@ export function upsertAccountQuotaWindow(
       `Invalid quota window kind '${String(input.kind)}'. Allowed: ${[...VALID_QUOTA_WINDOW_KINDS].join(", ")}.`,
     );
   }
+
+  const normalizedPoolId = input.poolId !== undefined ? assertSafePoolId(input.poolId) : undefined;
 
   if (input.remainingFraction !== undefined && input.remainingPercent !== undefined) {
     throw new Error("Provide either 'remainingFraction' or 'remainingPercent', not both.");
@@ -322,7 +372,9 @@ export function upsertAccountQuotaWindow(
     }
     resetsAtIso = new Date(parsed).toISOString();
   } else {
-    const existingWin = account.quota.windows.find((w) => w.kind === input.kind);
+    const existingWin = account.quota.windows.find(
+      (w) => w.kind === input.kind && normalizePoolId(w.poolId) === normalizedPoolId,
+    );
     const existingMs = existingWin ? Date.parse(existingWin.resetsAt) : Number.NaN;
     if (Number.isFinite(existingMs) && existingMs > nowMs) {
       resetsAtIso = new Date(existingMs).toISOString();
@@ -356,6 +408,7 @@ export function upsertAccountQuotaWindow(
       : undefined;
   const nextWindow: QuotaWindow = {
     kind: input.kind,
+    ...(normalizedPoolId ? { poolId: normalizedPoolId } : {}),
     remainingFraction,
     windowDurationMs,
     resetsAt: resetsAtIso,
@@ -375,7 +428,7 @@ export function upsertAccountQuotaWindow(
   // Preserve original per-window capturedAt on untouched sibling windows so bumping
   // the enclosing snapshot capturedAt never forward-dates stale siblings.
   const kept = account.quota.windows
-    .filter((w) => w.kind !== input.kind)
+    .filter((w) => !(w.kind === input.kind && normalizePoolId(w.poolId) === normalizedPoolId))
     .map((w) => ({
       ...w,
       ...(!w.capturedAt && prevCapturedAt ? { capturedAt: prevCapturedAt } : {}),
@@ -390,18 +443,20 @@ export function upsertAccountQuotaWindow(
 }
 
 /**
- * Removes a quota window kind from an account's QuotaSnapshot.
+ * Removes a quota window kind (optionally scoped to `poolId`) from an account's QuotaSnapshot.
  */
 export function removeAccountQuotaWindow(
   account: AccountRecord,
   kind: QuotaWindowKind,
   nowMs = Date.now(),
+  poolId?: string,
 ): { snapshot: QuotaSnapshot; removed: boolean } {
   if (!VALID_QUOTA_WINDOW_KINDS.has(kind)) {
     throw new Error(
       `Invalid quota window kind '${String(kind)}'. Allowed: ${[...VALID_QUOTA_WINDOW_KINDS].join(", ")}.`,
     );
   }
+  const normalizedPoolId = poolId !== undefined ? assertSafePoolId(poolId) : undefined;
   const before = account.quota.windows.length;
   const prevCapturedAt =
     typeof account.quota.capturedAt === "string" &&
@@ -409,7 +464,11 @@ export function removeAccountQuotaWindow(
       ? account.quota.capturedAt
       : undefined;
   const kept = account.quota.windows
-    .filter((w) => w.kind !== kind)
+    .filter((w) =>
+      normalizedPoolId !== undefined
+        ? !(w.kind === kind && normalizePoolId(w.poolId) === normalizedPoolId)
+        : w.kind !== kind,
+    )
     .map((w) => ({
       ...w,
       ...(!w.capturedAt && prevCapturedAt ? { capturedAt: prevCapturedAt } : {}),
@@ -619,7 +678,7 @@ export function buildClientConnectSnippets(options: {
       requireAuth,
       snippet: mcpConfigJson,
       notes:
-        "Exposes all 17 Headrace MCP tools (pool status, routing simulation, Auto-Composer, Hive blackboard/memory/leases/signals, savings audit, and host headroom).",
+        "Exposes all 21 Headrace MCP tools (pool status, live local telemetry, host infra health, multi-model swarm orchestration, routing simulation, Auto-Composer, Hive blackboard/memory/leases/signals, savings audit, and host headroom).",
     },
   ];
 

@@ -1,8 +1,10 @@
 import { type AccountRecord, redactPotentialSecrets } from "@headrace/core";
+import { AgyCliAdapter } from "./agyCli.js";
 import { ClaudeCliAdapter } from "./claudeCli.js";
 import { CodexCliAdapter } from "./codexCli.js";
 import { GeminiCliAdapter } from "./geminiCli.js";
 import { MockProviderAdapter } from "./mock.js";
+import { OllamaAdapter } from "./ollamaAdapter.js";
 import { OpenAICompatibleAdapter } from "./openaiCompat.js";
 import type {
   AdapterExecutionResult,
@@ -29,9 +31,11 @@ export class AdapterRegistry {
   constructor(adapters?: ProviderAdapter[], options: AdapterRegistryOptions = {}) {
     this.adapters = adapters ?? [
       new OpenAICompatibleAdapter({ headraceHome: options.headraceHome }),
+      new OllamaAdapter({ headraceHome: options.headraceHome }),
       new CodexCliAdapter({ headraceHome: options.headraceHome }),
       new ClaudeCliAdapter({ headraceHome: options.headraceHome }),
       new GeminiCliAdapter({ headraceHome: options.headraceHome }),
+      new AgyCliAdapter({ headraceHome: options.headraceHome }),
       new MockProviderAdapter(),
     ];
   }
@@ -79,6 +83,7 @@ export class AdapterRegistry {
       result.response.toolCalls?.forEach((call, index) => {
         callbacks.onToolCallDelta?.({ index, ...call });
       });
+      callbacks.onDone?.(result.response);
     }
     return result;
   }

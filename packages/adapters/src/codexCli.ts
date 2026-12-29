@@ -1,10 +1,17 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   type AccountRecord,
   HEADRACE_VERSION,
   type QuotaSnapshot,
+  type QuotaWindow,
+  type QuotaWindowKind,
+  assertSafeConfigDir,
   redactPotentialSecrets,
+  scrubSensitiveTelemetryText,
 } from "@headrace/core";
 import {
   assertSafeModelId,
@@ -26,6 +33,205 @@ import type {
 } from "./types.js";
 
 const MAX_PROBE_BUFFER_BYTES = 1024 * 1024; // 1 MiB
+const MAX_ROLLOUT_TAIL_BYTES = 256 * 1024; // 256 KiB bounded tail for 500MB+ rollouts
+const MAX_ROLLOUT_FILES = 60;
+
+function statRegularFileNoFollow(filePath: string): fs.Stats | null {
+  try {
+    const st = fs.lstatSync(filePath);
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+    return st;
+  } catch {
+    return null;
+  }
+}
+
+function readBoundedTailUtf8(
+  filePath: string,
+  maxBytes: number,
+): { text: string; size: number; mtimeMs: number } | null {
+  let fd: number;
+  try {
+    fd = fs.openSync(
+      filePath,
+      fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
+    );
+  } catch {
+    return null;
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) return null;
+    if (stat.size === 0) return { text: "", size: 0, mtimeMs: stat.mtimeMs };
+    const bytesToRead = Math.min(stat.size, maxBytes);
+    const offset = stat.size - bytesToRead;
+    const buf = Buffer.alloc(bytesToRead);
+    const bytesRead = fs.readSync(fd, buf, 0, bytesToRead, offset);
+    let text = buf.subarray(0, bytesRead).toString("utf8");
+    if (offset > 0) {
+      const nl = text.indexOf("\n");
+      text = nl >= 0 ? text.slice(nl + 1) : "";
+    }
+    return { text, size: stat.size, mtimeMs: stat.mtimeMs };
+  } catch {
+    return null;
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // Ignore close failure.
+    }
+  }
+}
+
+function parseEventTimestampMs(raw: unknown): number | undefined {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    return raw < 1_000_000_000_000 ? Math.round(raw * 1000) : Math.round(raw);
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    const ms = Date.parse(raw.trim());
+    if (Number.isFinite(ms)) return ms;
+  }
+  return undefined;
+}
+
+function collectCodexRolloutFiles(
+  sessionsRoot: string,
+  maxFiles: number,
+): Array<{ filePath: string; mtimeMs: number }> {
+  const results: Array<{ filePath: string; mtimeMs: number }> = [];
+  try {
+    const rootStat = fs.lstatSync(sessionsRoot);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return results;
+  } catch {
+    return results;
+  }
+
+  const walk = (dir: string, depth: number): void => {
+    if (depth > 5 || results.length >= maxFiles * 3) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => b.name.localeCompare(a.name));
+    for (const entry of entries) {
+      if (results.length >= maxFiles * 3) break;
+      if (entry.isSymbolicLink()) continue;
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(fullPath, depth + 1);
+      } else if (
+        entry.isFile() &&
+        entry.name.startsWith("rollout-") &&
+        entry.name.endsWith(".jsonl")
+      ) {
+        const fstat = statRegularFileNoFollow(fullPath);
+        if (fstat) {
+          results.push({ filePath: fullPath, mtimeMs: fstat.mtimeMs });
+        }
+      }
+    }
+  };
+
+  walk(sessionsRoot, 0);
+  results.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return results.slice(0, maxFiles);
+}
+
+/**
+ * Zero-spawn Codex quota fallback reading bounded 256 KiB reverse-tails of recent
+ * `<codexHome>/sessions/STAR/rollout-*.jsonl` files for `event_msg:token_count`
+ * snake_case `rate_limits` snapshots. Never reads credential files or full 500MB rollouts.
+ */
+export function readCodexRolloutQuota(codexHome: string, nowMs = Date.now()): QuotaSnapshot | null {
+  const sessionsRoot = path.join(codexHome, "sessions");
+  const rolloutFiles = collectCodexRolloutFiles(sessionsRoot, MAX_ROLLOUT_FILES);
+  if (rolloutFiles.length === 0) return null;
+
+  const bestByKind = new Map<QuotaWindowKind, { tsMs: number; window: QuotaWindow }>();
+  let newestTsMs = Number.NEGATIVE_INFINITY;
+  let latestLimitReached: string | undefined;
+
+  for (const file of rolloutFiles) {
+    // Once both burst_5h and weekly are populated from newer rollouts, skip strictly older files.
+    const burstBest = bestByKind.get("burst_5h");
+    const weeklyBest = bestByKind.get("weekly");
+    if (burstBest && weeklyBest && file.mtimeMs < Math.min(burstBest.tsMs, weeklyBest.tsMs)) {
+      break;
+    }
+
+    const tail = readBoundedTailUtf8(file.filePath, MAX_ROLLOUT_TAIL_BYTES);
+    if (!tail || !tail.text) continue;
+
+    const lines = tail.text.split("\n");
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const line = lines[i];
+      if (!line || !line.includes("token_count")) continue;
+      let obj: Record<string, unknown>;
+      try {
+        const parsed = JSON.parse(line);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+        obj = parsed as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+
+      if (obj.type !== "event_msg") continue;
+      const payload =
+        obj.payload && typeof obj.payload === "object" && !Array.isArray(obj.payload)
+          ? (obj.payload as Record<string, unknown>)
+          : undefined;
+      if (!payload || payload.type !== "token_count") continue;
+
+      const rawLimits =
+        payload.rate_limits &&
+        typeof payload.rate_limits === "object" &&
+        !Array.isArray(payload.rate_limits)
+          ? (payload.rate_limits as Record<string, unknown>)
+          : payload.rateLimits &&
+              typeof payload.rateLimits === "object" &&
+              !Array.isArray(payload.rateLimits)
+            ? (payload.rateLimits as Record<string, unknown>)
+            : undefined;
+      if (!rawLimits) continue;
+
+      const eventTsMs = parseEventTimestampMs(obj.timestamp ?? payload.timestamp) ?? file.mtimeMs;
+      const eventTsIso = new Date(eventTsMs).toISOString();
+      const snap = parseCliQuotaPayload("openai", { rate_limits: rawLimits }, nowMs);
+      if (snap.windows.length === 0) continue;
+
+      if (eventTsMs > newestTsMs) {
+        newestTsMs = eventTsMs;
+        if (snap.limitReached) {
+          latestLimitReached = snap.limitReached;
+        }
+      }
+
+      for (const win of snap.windows) {
+        const taggedWin: QuotaWindow = { ...win, capturedAt: eventTsIso };
+        const prev = bestByKind.get(win.kind);
+        // Scanning reverse-tail (newest lines first): strict `>` preserves later lines on equal timestamps.
+        if (!prev || eventTsMs > prev.tsMs) {
+          bestByKind.set(win.kind, { tsMs: eventTsMs, window: taggedWin });
+        }
+      }
+      if (bestByKind.has("burst_5h") && bestByKind.has("weekly")) {
+        break;
+      }
+    }
+  }
+
+  if (bestByKind.size === 0) return null;
+
+  return {
+    capturedAt: new Date(Number.isFinite(newestTsMs) ? newestTsMs : nowMs).toISOString(),
+    source: "local_telemetry",
+    windows: [...bestByKind.values()].map((v) => v.window),
+    ...(latestLimitReached ? { limitReached: latestLimitReached } : {}),
+  };
+}
 
 /**
  * Codex features disabled for gateway completions. `--sandbox read-only` only blocks
@@ -167,6 +373,41 @@ export class CodexCliAdapter implements ProviderAdapter {
     return account.adapterKind === "codex_cli";
   }
 
+  private resolveCodexHomeAndEnv(account: AccountRecord): {
+    codexHome: string;
+    env: NodeJS.ProcessEnv;
+    isHostManaged: boolean;
+  } {
+    const hostHome = process.env.HOME ?? os.homedir();
+    if (account.useHostHome === true) {
+      const codexHome = account.configDir
+        ? assertSafeConfigDir(account.configDir, hostHome)
+        : path.join(hostHome, ".codex");
+      return {
+        codexHome,
+        env: buildScrubbedCliEnv({ CODEX_HOME: codexHome }),
+        isHostManaged: true,
+      };
+    }
+
+    if (account.configDir) {
+      const codexHome = assertSafeConfigDir(account.configDir, hostHome);
+      return {
+        codexHome,
+        env: buildScrubbedCliEnv({ CODEX_HOME: codexHome }),
+        isHostManaged: true,
+      };
+    }
+
+    // Standard isolated-vault mode: strictly enforces vaultDir traversal & symlink guards.
+    const codexHome = ensureIsolatedAccountHome(account, "codex", this.headraceHome);
+    return {
+      codexHome,
+      env: buildCodexEnv(codexHome),
+      isHostManaged: false,
+    };
+  }
+
   async complete(
     account: AccountRecord,
     request: CompletionRequest,
@@ -187,9 +428,10 @@ export class CodexCliAdapter implements ProviderAdapter {
       };
     }
 
-    let codexHome: string;
+    let codexEnv: NodeJS.ProcessEnv;
     try {
-      codexHome = ensureIsolatedAccountHome(account, "codex", this.headraceHome);
+      const resolved = this.resolveCodexHomeAndEnv(account);
+      codexEnv = resolved.env;
     } catch (err) {
       return {
         ok: false,
@@ -197,22 +439,6 @@ export class CodexCliAdapter implements ProviderAdapter {
           accountId: account.id,
           provider: account.provider,
           httpStatus: 401,
-          localCode: "account_misconfigured",
-          message: err instanceof Error ? err.message : String(err),
-        },
-      };
-    }
-
-    let codexEnv: NodeJS.ProcessEnv;
-    try {
-      codexEnv = buildCodexEnv(codexHome);
-    } catch (err) {
-      return {
-        ok: false,
-        error: {
-          accountId: account.id,
-          provider: account.provider,
-          httpStatus: 500,
           localCode: "account_misconfigured",
           message: err instanceof Error ? err.message : String(err),
         },
@@ -352,29 +578,54 @@ export class CodexCliAdapter implements ProviderAdapter {
   }
 
   /**
-   * Zero-burn quota probe using `codex app-server` JSON-RPC (`account/rateLimits/read`).
-   * Spends zero prompt tokens, bounds stdout buffering, handles stdin EPIPE safely,
-   * and escalates SIGTERM -> SIGKILL cleanly so no orphan process remains.
+   * Zero-burn quota probe using `codex app-server --stdio` JSON-RPC (`account/rateLimits/read`),
+   * parsing both `rateLimits` and `rateLimitsByLimitId.codex`, with a zero-spawn rollout JSONL
+   * fallback (`readCodexRolloutQuota`) when `useHostHome` is active or `app-server` times out/fails.
    */
   async probeQuota(account: AccountRecord, timeoutMs = 10_000): Promise<QuotaProbeResult> {
     let codexHome: string;
-    try {
-      codexHome = ensureIsolatedAccountHome(account, "codex", this.headraceHome);
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) };
-    }
-
     let probeEnv: NodeJS.ProcessEnv;
     try {
-      probeEnv = buildCodexEnv(codexHome);
+      const resolved = this.resolveCodexHomeAndEnv(account);
+      codexHome = resolved.codexHome;
+      probeEnv = resolved.env;
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
 
+    // Zero-spawn fast path when using host-home Codex profile with live rollout telemetry.
+    if (account.useHostHome === true) {
+      const rolloutQuota = readCodexRolloutQuota(codexHome);
+      if (rolloutQuota && rolloutQuota.windows.length > 0) {
+        return { ok: true, quota: rolloutQuota };
+      }
+    }
+
+    const rpcResult = await this.probeViaAppServer(codexHome, probeEnv, timeoutMs);
+    if (rpcResult.ok && rpcResult.quota.windows.length > 0) {
+      return rpcResult;
+    }
+
+    // Fallback to zero-spawn rollout JSONL reverse-tail when app-server fails, times out,
+    // or returns empty windows.
+    const fallbackQuota = readCodexRolloutQuota(codexHome);
+    if (fallbackQuota && fallbackQuota.windows.length > 0) {
+      return { ok: true, quota: fallbackQuota };
+    }
+
+    return rpcResult;
+  }
+
+  private probeViaAppServer(
+    codexHome: string,
+    probeEnv: NodeJS.ProcessEnv,
+    timeoutMs: number,
+  ): Promise<QuotaProbeResult> {
+    const spawnCwd = fs.existsSync(codexHome) ? codexHome : os.tmpdir();
     return new Promise<QuotaProbeResult>((resolve) => {
       const useProcessGroup = process.platform !== "win32";
-      const child = spawn(this.binary, ["app-server"], {
-        cwd: codexHome,
+      const child = spawn(this.binary, ["app-server", "--stdio"], {
+        cwd: spawnCwd,
         detached: useProcessGroup,
         env: probeEnv,
         stdio: ["pipe", "pipe", "pipe"],
@@ -437,7 +688,10 @@ export class CodexCliAdapter implements ProviderAdapter {
       }, timeoutMs);
 
       child.once("error", (err) => {
-        finish({ ok: false, error: `Codex probe spawn failed: ${err.message}` });
+        finish({
+          ok: false,
+          error: scrubSensitiveTelemetryText(`Codex probe spawn failed: ${err.message}`),
+        });
       });
 
       child.stderr.on("data", (d: Buffer) => {
@@ -471,7 +725,10 @@ export class CodexCliAdapter implements ProviderAdapter {
 
           if (msg.id === 1) {
             if (msg.error) {
-              finish({ ok: false, error: msg.error.message ?? "Codex initialize failed." });
+              finish({
+                ok: false,
+                error: scrubSensitiveTelemetryText(msg.error.message ?? "Codex initialize failed."),
+              });
               return;
             }
             writeLine({
@@ -482,11 +739,14 @@ export class CodexCliAdapter implements ProviderAdapter {
             });
           } else if (msg.id === 2) {
             if (msg.error) {
-              finish({ ok: false, error: msg.error.message ?? "rateLimits/read failed." });
+              finish({
+                ok: false,
+                error: scrubSensitiveTelemetryText(msg.error.message ?? "rateLimits/read failed."),
+              });
               return;
             }
             const payload =
-              msg.result && typeof msg.result === "object"
+              msg.result && typeof msg.result === "object" && !Array.isArray(msg.result)
                 ? (msg.result as Record<string, unknown>)
                 : {};
             const quota: QuotaSnapshot = parseCliQuotaPayload("openai", payload);
@@ -497,9 +757,10 @@ export class CodexCliAdapter implements ProviderAdapter {
       });
 
       child.once("close", (code) => {
+        const cleanStderr = scrubSensitiveTelemetryText(redactPotentialSecrets(stderr.trim()));
         finish({
           ok: false,
-          error: stderr.trim() || `Codex app-server exited (code ${code}) before returning quota.`,
+          error: cleanStderr || `Codex app-server exited (code ${code}) before returning quota.`,
         });
       });
 

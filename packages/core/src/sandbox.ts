@@ -265,6 +265,7 @@ export async function probeHostCapabilities(): Promise<HostCapabilities> {
     codex,
     claude,
     gemini,
+    agy,
     ollama,
   ] = await Promise.all([
     hasBinary("docker"),
@@ -280,6 +281,7 @@ export async function probeHostCapabilities(): Promise<HostCapabilities> {
     hasBinary("codex"),
     hasBinary("claude"),
     hasBinary("gemini"),
+    hasBinary("agy"),
     hasBinary("ollama"),
   ]);
 
@@ -320,6 +322,7 @@ export async function probeHostCapabilities(): Promise<HostCapabilities> {
       codex,
       claude,
       gemini,
+      agy,
       ollama,
     },
     supportedTiers,

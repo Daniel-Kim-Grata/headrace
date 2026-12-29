@@ -5,6 +5,7 @@ export * from "./brokerProxy.js";
 export * from "./worktree.js";
 export * from "./qaDrivers.js";
 export * from "./dagRunner.js";
+export * from "./swarmRunner.js";
 export * from "./headroomGate.js";
 export * from "./blindEval.js";
 export * from "./timeouts.js";
