@@ -9,13 +9,21 @@ import type {
   ToolChoice,
   ToolDefinition,
 } from "@headrace/adapters";
-import { HEADRACE_VERSION } from "@headrace/core";
+import {
+  HEADRACE_VERSION,
+  type RoutingPreset,
+  type TaskClass,
+  parseVirtualModelAlias,
+} from "@headrace/core";
 import { httpError } from "./httpError.js";
 
 /** One completion request, whichever of the two client protocols it arrived in. */
 export interface ParsedCompletionBody {
   messages: CompletionMessage[];
   requestedModel?: string;
+  virtualPreset?: RoutingPreset;
+  virtualTaskClass?: TaskClass;
+  isVirtualModel: boolean;
   temperature?: number;
   maxTokens?: number;
   stream: boolean;
@@ -62,8 +70,29 @@ export function parsePositiveInt(raw: unknown, field: string): number | undefine
   return raw;
 }
 
-export function parseRequestedModel(raw: unknown): string | undefined {
-  return typeof raw === "string" && raw !== "auto" ? raw : undefined;
+export function resolveRequestedModelField(raw: unknown): {
+  isVirtualModel: boolean;
+  requestedModel?: string;
+  virtualPreset?: RoutingPreset;
+  virtualTaskClass?: TaskClass;
+} {
+  if (raw === undefined || raw === null) {
+    return { isVirtualModel: true };
+  }
+  if (typeof raw !== "string") {
+    throw httpError(400, "Field 'model' must be a string.");
+  }
+  try {
+    const parsed = parseVirtualModelAlias(raw);
+    return {
+      isVirtualModel: parsed.isVirtual,
+      requestedModel: parsed.concreteModel,
+      virtualPreset: parsed.preset,
+      virtualTaskClass: parsed.taskClass,
+    };
+  } catch (err) {
+    throw httpError(400, err instanceof Error ? err.message : "Invalid 'model' value.");
+  }
 }
 
 function requireMessages(raw: unknown): unknown[] {
@@ -178,7 +207,11 @@ function parseOpenAiContent(raw: unknown, role: unknown): ContentPart[] | null {
   }
   const takesImages = role === "user" || role === "tool";
   return raw.map((part): ContentPart => {
-    if (isObject(part) && part.type === "text" && typeof part.text === "string") {
+    if (
+      isObject(part) &&
+      (part.type === "text" || part.type === "input_text") &&
+      typeof part.text === "string"
+    ) {
       return { type: "text", text: part.text };
     }
     if (isObject(part) && part.type === "refusal" && typeof part.refusal === "string") {
@@ -304,12 +337,21 @@ export function parseOpenAiChatBody(
   if (parallelToolCalls !== undefined && typeof parallelToolCalls !== "boolean") {
     throw httpError(400, "Field 'parallel_tool_calls' must be a boolean.");
   }
+  if (
+    body.max_tokens !== undefined &&
+    body.max_tokens !== null &&
+    body.max_completion_tokens !== undefined &&
+    body.max_completion_tokens !== null
+  ) {
+    throw httpError(400, "Provide either 'max_tokens' or 'max_completion_tokens', not both.");
+  }
+  const resolvedModel = resolveRequestedModelField(body.model);
   return {
     stream: parseStream(body.stream),
     includeUsageInStream:
       isObject(body.stream_options) && body.stream_options.include_usage === true,
     messages: moveToolImages(requireMessages(body.messages).map(parseOpenAiMessage)),
-    requestedModel: parseRequestedModel(body.model),
+    ...resolvedModel,
     temperature: parseTemperature(body.temperature, 2),
     maxTokens:
       parsePositiveInt(body.max_completion_tokens, "max_completion_tokens") ??
@@ -499,10 +541,11 @@ export function parseAnthropicMessagesBody(body: JsonObject): ParsedCompletionBo
 
   const tools = parseAnthropicTools(body.tools);
   const serial = isObject(body.tool_choice) && body.tool_choice.disable_parallel_tool_use === true;
+  const resolvedModel = resolveRequestedModelField(body.model);
   return {
     stream: parseStream(body.stream),
     messages,
-    requestedModel: parseRequestedModel(body.model),
+    ...resolvedModel,
     temperature: parseTemperature(body.temperature, 1),
     maxTokens: parsePositiveInt(body.max_tokens, "max_tokens"),
     ...(tools

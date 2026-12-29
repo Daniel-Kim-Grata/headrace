@@ -59,7 +59,7 @@ function assertNotSymlink(targetPath: string): void {
  */
 export function ensureIsolatedAccountHome(
   account: Pick<AccountRecord, "id" | "vaultDir">,
-  subdir: "codex" | "claude" | "gemini",
+  subdir: "codex" | "claude" | "gemini" | "agy",
   headraceHome?: string,
 ): string {
   const home = resolveHeadraceHome(headraceHome);

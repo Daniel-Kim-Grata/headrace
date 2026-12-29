@@ -1,13 +1,13 @@
 {
   "name": "@headrace/cli",
-  "version": "0.8.0",
-  "description": "CLI for inspecting AI subscription pools, simulating reset-urgency routing, managing Hive Memory, running Auto-Composer, verifying Tiers 0-5, and launching the Headrace gateway.",
+  "version": "1.0.0",
+  "description": "CLI and macOS LaunchAgent daemon manager for live subscription telemetry, dual-pool routing, multi-model swarms, Hive Memory, Auto-Composer, Tier 0-5 verification, and the Headrace gateway.",
   "license": "Apache-2.0",
   "author": "Daniel Kim",
   "homepage": "https://github.com/Daniel-Kim-Grata/headrace#readme",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Daniel-Kim-Grata/headrace.git",
+    "url": "git+https://github.com/Daniel-Kim-Grata/headrace.git",
     "directory": "packages/cli"
   },
   "bugs": {
@@ -20,7 +20,7 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
-    "headrace": "./dist/bin.js"
+    "headrace": "dist/bin.js"
   },
   "exports": {
     ".": {
@@ -29,10 +29,10 @@
     }
   },
   "dependencies": {
-    "@headrace/core": "0.8.0",
-    "@headrace/adapters": "0.8.0",
-    "@headrace/sandboxes": "0.8.0",
-    "@headrace/gateway": "0.8.0"
+    "@headrace/core": "1.0.0",
+    "@headrace/adapters": "1.0.0",
+    "@headrace/sandboxes": "1.0.0",
+    "@headrace/gateway": "1.0.0"
   },
   "files": ["dist", "LICENSE", "NOTICE"]
 }

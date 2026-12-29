@@ -19,9 +19,9 @@ import {
   moveToolImages,
   nonEmptyString,
   parsePositiveInt,
-  parseRequestedModel,
   parseStream,
   parseTemperature,
+  resolveRequestedModelField,
 } from "./completionProtocols.js";
 import { httpError } from "./httpError.js";
 
@@ -119,7 +119,10 @@ class ToolList {
   private define(ref: ToolRef, raw: JsonObject, parameters: unknown): void {
     const name = upstreamToolName(ref.name, ref.namespace);
     const known = this.names.get(name);
-    if (known && (known.name !== ref.name || known.namespace !== ref.namespace)) {
+    if (
+      known &&
+      (known.kind !== ref.kind || known.name !== ref.name || known.namespace !== ref.namespace)
+    ) {
       throw httpError(400, `Two tools have the same name '${name}'.`);
     }
     this.names.set(name, ref);
@@ -343,13 +346,17 @@ export function parseResponsesBody(body: JsonObject): ParsedResponsesBody {
   const instructions = optionalString(body.instructions);
   if (instructions) messages.push({ role: "system", content: instructions });
   for (const item of input) addItem(messages, toolList, item);
+  if (messages.length === 0) {
+    throw httpError(400, "Field 'input' must contain at least one supported message or tool item.");
+  }
 
   const tools = toolList.toArray();
+  const resolvedModel = resolveRequestedModelField(body.model);
   return {
     stream: parseStream(body.stream),
     looseOrder: true,
     messages: joinLeadingSystemMessages(moveToolImages(messages)),
-    requestedModel: parseRequestedModel(body.model),
+    ...resolvedModel,
     temperature: parseTemperature(body.temperature, 2),
     maxTokens: parsePositiveInt(body.max_output_tokens, "max_output_tokens"),
     responseFormat: parseTextFormat(body.text),

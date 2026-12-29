@@ -1,9 +1,24 @@
 {
   "mcpServers": {
     "headrace": {
-      "url": "http://127.0.0.1:7842/mcp",
-      "headers": {
-        "Content-Type": "application/json"
+      "command": "headrace",
+      "args": ["mcp"]
+    }
+  },
+  "_notes": {
+    "recommended_stdio": "Default 'headrace mcp' uses zero-secret-leak NDJSON stdio: it auto-discovers the local loopback gateway and reads $HEADRACE_HOME/vault/gateway-auth.token at runtime (never writing secrets into client config files), retries once on 401 token rotation, fails closed on 401/403, and falls back to direct in-process MCP mode when the daemon is offline. Exposes all 22 Headrace MCP tools including headrace_usage.",
+    "optional_live_swarms": "Pass [\"mcp\", \"--allow-live-swarms\"] only when you explicitly want an MCP client to launch live (non-dry-run) swarms via headrace_swarm_start. By default, the separate gateway-admin.token is never loaded or sent.",
+    "streamable_http_fallback": "If a client only supports Streamable HTTP MCP, export HEADRACE_GATEWAY_TOKEN from $HEADRACE_HOME/vault/gateway-auth.token in your shell environment (never hardcode tokens in JSON) and use the httpFallback entry below."
+  },
+  "httpFallback": {
+    "mcpServers": {
+      "headrace": {
+        "type": "http",
+        "url": "http://127.0.0.1:7842/mcp",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer ${HEADRACE_GATEWAY_TOKEN}"
+        }
       }
     }
   }

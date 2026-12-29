@@ -1,4 +1,5 @@
 import { lookupModelSpec } from "./benchmarks.js";
+import { resolveModelQuotaPool } from "./quotaWindow.js";
 import { computeAccountSpilloverUrgency } from "./router.js";
 import type { HeadraceStore } from "./store.js";
 import type {
@@ -40,7 +41,14 @@ export function buildSpilloverLedgerEntry(params: {
   const completionTokens = clampNonNegativeInt(params.completionTokens);
   const totalTokens = promptTokens + completionTokens;
 
-  const urgency = computeAccountSpilloverUrgency(params.account, nowMs);
+  const poolId = resolveModelQuotaPool(params.account, params.modelId);
+  const urgency = computeAccountSpilloverUrgency(
+    params.account,
+    nowMs,
+    undefined,
+    undefined,
+    poolId,
+  );
   const longWindows = urgency.metrics.filter(
     (m) =>
       m.kind === "weekly" || m.kind === "monthly" || m.kind === "credits" || m.kind === "daily",
@@ -260,6 +268,7 @@ const VALID_LEDGER_PROVIDERS = new Set([
   "openai",
   "anthropic",
   "google",
+  "antigravity",
   "openrouter",
   "local",
   "custom",

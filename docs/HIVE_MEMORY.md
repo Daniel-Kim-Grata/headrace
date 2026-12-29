@@ -155,7 +155,7 @@ When an agent stalls on a 5-hour burst limit (`429`), weekly quota cap, or expir
   - `headrace hive leases [--workspace <id>] [--trust <tier>] [--include-quarantined] [--json]`
   - `headrace hive signal --kind <kind> --agent <from> --summary "<msg>" [--to <agent>] [--to-role <role>] [--files <f1,f2>] [--ref-record <id>] [--json]`
   - `headrace hive poll [--agent <id>] [--role <role>] [--files <f1,f2>] [--since <seq>] [--limit <n>] [--trust <tier>] [--json]`
-- **MCP (`POST /mcp` — 15 total tools; 10 Hive + trajectory tools)**:
+- **MCP (`POST /mcp` — 21 total tools; 10 Hive + trajectory tools)**:
   - `headrace_memory_query`
   - `headrace_blackboard_post`
   - `headrace_blackboard_read`

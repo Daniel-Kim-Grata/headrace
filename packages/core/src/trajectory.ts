@@ -1,8 +1,14 @@
-import { getQuotaWindowDurationMs } from "./quotaWindow.js";
+import {
+  getQuotaWindowDurationMs,
+  normalizePoolId,
+  parseQuotaWindowKey,
+  quotaWindowKey,
+} from "./quotaWindow.js";
 import type {
   AccountRecord,
   AccountTrajectoryForecast,
   QuotaSnapshot,
+  QuotaTrajectoryKey,
   QuotaTrajectorySample,
   QuotaWindow,
   QuotaWindowKind,
@@ -58,12 +64,14 @@ export function forecastWindowTrajectory(
 ): WindowTrajectoryForecast {
   const durationMs = getQuotaWindowDurationMs(window);
   const resetMs = Date.parse(window.resetsAt);
+  const poolId = normalizePoolId(window.poolId);
 
   // If the quota cycle already rolled over, match `computeWindowUrgency` / `computeBurstHeadroomScore`
   // by treating the window as freshly reset and idle (never discounting headroom with stale velocity).
   if (Number.isFinite(resetMs) && resetMs <= nowMs) {
     return {
       kind: window.kind,
+      ...(poolId ? { poolId } : {}),
       sampleCount: 1,
       burnRateFractionPerHour: 0,
       projectedRemainingAtReset: 1,
@@ -125,6 +133,7 @@ export function forecastWindowTrajectory(
   if (remaining <= 0.005) {
     return {
       kind: window.kind,
+      ...(poolId ? { poolId } : {}),
       sampleCount: Math.max(1, ordered.length),
       burnRateFractionPerHour: 0,
       projectedRemainingAtReset: 0,
@@ -189,6 +198,7 @@ export function forecastWindowTrajectory(
 
   return {
     kind: window.kind,
+    ...(poolId ? { poolId } : {}),
     sampleCount: Math.max(1, ordered.length),
     burnRateFractionPerHour: Number(burnRateFractionPerHour.toFixed(6)),
     projectedRemainingAtReset: Number(projectedRemainingAtReset.toFixed(4)),
@@ -198,19 +208,19 @@ export function forecastWindowTrajectory(
 }
 
 /**
- * Merges two persisted per-account trajectory histories per `(accountId, windowKind)`,
+ * Merges two persisted per-account trajectory histories per `(accountId, poolId:windowKind)`,
  * deduplicating by timestamp and retaining only samples from the newest reset cycle.
  */
 export function mergeTrajectoryHistories(
   existing:
-    | Record<string, Partial<Record<QuotaWindowKind, QuotaTrajectorySample[]>>>
+    | Record<string, Partial<Record<QuotaTrajectoryKey, QuotaTrajectorySample[]>>>
     | undefined
     | null,
   incoming:
-    | Record<string, Partial<Record<QuotaWindowKind, QuotaTrajectorySample[]>>>
+    | Record<string, Partial<Record<QuotaTrajectoryKey, QuotaTrajectorySample[]>>>
     | undefined
     | null,
-): Record<string, Partial<Record<QuotaWindowKind, QuotaTrajectorySample[]>>> {
+): Record<string, Partial<Record<QuotaTrajectoryKey, QuotaTrajectorySample[]>>> {
   const merged = new QuotaTrajectoryTracker();
   merged.hydrateHistory(existing);
   merged.mergeFromHistory(incoming);
@@ -223,7 +233,7 @@ export function mergeTrajectoryHistories(
  * on cycle rollovers, and computes burn-velocity forecasts for spillover-aware routing.
  */
 export class QuotaTrajectoryTracker {
-  private readonly history = new Map<string, Map<QuotaWindowKind, QuotaTrajectorySample[]>>();
+  private readonly history = new Map<string, Map<QuotaTrajectoryKey, QuotaTrajectorySample[]>>();
 
   recordSnapshot(accountId: string, quota: QuotaSnapshot, nowMs = Date.now()): void {
     if (!accountId || isUnsafeKey(accountId) || !quota || !Array.isArray(quota.windows)) return;
@@ -238,11 +248,12 @@ export class QuotaTrajectoryTracker {
 
     for (const w of quota.windows) {
       if (!VALID_WINDOW_KINDS.has(w.kind)) continue;
+      const key = quotaWindowKey(w.kind, w.poolId);
       const winCapturedMs =
         typeof w.capturedAt === "string" ? Date.parse(w.capturedAt) : Number.NaN;
       const sampleTimeMs = Number.isFinite(winCapturedMs) ? winCapturedMs : fallbackTimeMs;
       const rem = clamp01(w.remainingFraction);
-      const samples = byWindow.get(w.kind) ?? [];
+      const samples = byWindow.get(key) ?? [];
       const prev = samples[samples.length - 1];
 
       if (prev) {
@@ -277,7 +288,7 @@ export class QuotaTrajectoryTracker {
       if (samples.length > MAX_SAMPLES_PER_WINDOW) {
         samples.splice(0, samples.length - MAX_SAMPLES_PER_WINDOW);
       }
-      byWindow.set(w.kind, samples);
+      byWindow.set(key, samples);
     }
   }
 
@@ -291,12 +302,31 @@ export class QuotaTrajectoryTracker {
     this.history.delete(accountId);
   }
 
+  clearWindow(accountId: string, kind: QuotaWindowKind, poolId?: string): void {
+    const byWindow = this.history.get(accountId);
+    if (!byWindow) return;
+    const safePool = normalizePoolId(poolId);
+    if (safePool !== undefined) {
+      byWindow.delete(quotaWindowKey(kind, safePool));
+    } else {
+      for (const key of [...byWindow.keys()]) {
+        if (parseQuotaWindowKey(key)?.kind === kind) {
+          byWindow.delete(key);
+        }
+      }
+    }
+    if (byWindow.size === 0) {
+      this.history.delete(accountId);
+    }
+  }
+
   forecastAccount(account: AccountRecord, nowMs = Date.now()): AccountTrajectoryForecast {
     const byWindow = this.history.get(account.id);
     const snapshotCapturedMs = Date.parse(account.quota.capturedAt);
-    const windows: Partial<Record<QuotaWindowKind, WindowTrajectoryForecast>> = {};
+    const windows: Partial<Record<QuotaTrajectoryKey, WindowTrajectoryForecast>> = {};
     for (const w of account.quota.windows) {
-      const samples = byWindow?.get(w.kind) ?? [];
+      const key = quotaWindowKey(w.kind, w.poolId);
+      const samples = byWindow?.get(key) ?? [];
       const winCapturedMs =
         typeof w.capturedAt === "string" ? Date.parse(w.capturedAt) : Number.NaN;
       const obsCapturedMs = Number.isFinite(winCapturedMs)
@@ -304,7 +334,7 @@ export class QuotaTrajectoryTracker {
         : Number.isFinite(snapshotCapturedMs)
           ? snapshotCapturedMs
           : undefined;
-      windows[w.kind] = forecastWindowTrajectory(w, samples, nowMs, obsCapturedMs);
+      windows[key] = forecastWindowTrajectory(w, samples, nowMs, obsCapturedMs);
     }
     return {
       accountId: account.id,
@@ -325,19 +355,19 @@ export class QuotaTrajectoryTracker {
     return out;
   }
 
-  exportHistory(): Record<string, Partial<Record<QuotaWindowKind, QuotaTrajectorySample[]>>> {
+  exportHistory(): Record<string, Partial<Record<QuotaTrajectoryKey, QuotaTrajectorySample[]>>> {
     const out: Record<
       string,
-      Partial<Record<QuotaWindowKind, QuotaTrajectorySample[]>>
+      Partial<Record<QuotaTrajectoryKey, QuotaTrajectorySample[]>>
     > = Object.create(null);
     for (const [accountId, byWindow] of this.history.entries()) {
       if (isUnsafeKey(accountId)) continue;
-      const windows: Partial<Record<QuotaWindowKind, QuotaTrajectorySample[]>> =
+      const windows: Partial<Record<QuotaTrajectoryKey, QuotaTrajectorySample[]>> =
         Object.create(null);
       let count = 0;
-      for (const [kind, samples] of byWindow.entries()) {
+      for (const [key, samples] of byWindow.entries()) {
         if (samples.length > 0) {
-          windows[kind] = samples.slice(-MAX_SAMPLES_PER_WINDOW).map((s) => ({ ...s }));
+          windows[key] = samples.slice(-MAX_SAMPLES_PER_WINDOW).map((s) => ({ ...s }));
           count += 1;
         }
       }
@@ -350,7 +380,7 @@ export class QuotaTrajectoryTracker {
 
   hydrateHistory(
     raw:
-      | Record<string, Partial<Record<QuotaWindowKind, QuotaTrajectorySample[]>>>
+      | Record<string, Partial<Record<QuotaTrajectoryKey, QuotaTrajectorySample[]>>>
       | undefined
       | null,
   ): void {
@@ -359,7 +389,7 @@ export class QuotaTrajectoryTracker {
 
   mergeFromHistory(
     raw:
-      | Record<string, Partial<Record<QuotaWindowKind, QuotaTrajectorySample[]>>>
+      | Record<string, Partial<Record<QuotaTrajectoryKey, QuotaTrajectorySample[]>>>
       | undefined
       | null,
     replaceExisting = false,
@@ -374,12 +404,13 @@ export class QuotaTrajectoryTracker {
         byWindow = new Map();
         this.history.set(accountId, byWindow);
       }
-      for (const kindKey of Object.keys(winMap)) {
-        if (!VALID_WINDOW_KINDS.has(kindKey as QuotaWindowKind)) continue;
-        const kind = kindKey as QuotaWindowKind;
-        const arr = winMap[kind];
+      for (const rawKey of Object.keys(winMap)) {
+        const parsedKey = parseQuotaWindowKey(rawKey);
+        if (!parsedKey) continue;
+        const key = quotaWindowKey(parsedKey.kind, parsedKey.poolId);
+        const arr = winMap[rawKey as QuotaTrajectoryKey];
         if (!Array.isArray(arr)) continue;
-        const existing = replaceExisting ? [] : (byWindow.get(kind) ?? []);
+        const existing = replaceExisting ? [] : (byWindow.get(key) ?? []);
         const combined = [...existing, ...arr]
           .filter((s): s is QuotaTrajectorySample =>
             Boolean(
@@ -423,7 +454,7 @@ export class QuotaTrajectoryTracker {
           replayed.push(s);
         }
         if (replayed.length > 0) {
-          byWindow.set(kind, replayed.slice(-MAX_SAMPLES_PER_WINDOW));
+          byWindow.set(key, replayed.slice(-MAX_SAMPLES_PER_WINDOW));
         }
       }
     }

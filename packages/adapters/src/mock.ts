@@ -29,7 +29,9 @@ export class MockProviderAdapter implements ProviderAdapter {
 
   supports(account: AccountRecord): boolean {
     if (this.allowAll) return true;
-    return account.quota.source === "mock" && !account.baseUrl;
+    if (account.adapterKind && account.adapterKind !== "mock") return false;
+    if (account.baseUrl || account.apiKeyEnvVar || account.apiKeySecretRef) return false;
+    return account.adapterKind === "mock" || account.quota.source === "mock";
   }
 
   injectFault(accountId: string, error: Omit<AuthErrorSignal, "accountId">): void {

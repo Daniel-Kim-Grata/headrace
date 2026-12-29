@@ -99,10 +99,10 @@ describe("OpenAI Responses API", () => {
     fs.rmSync(home, { recursive: true, force: true });
   });
 
-  const post = (body: Json) =>
+  const post = (body: Json, headers: Record<string, string> = {}) =>
     fetch(`${gw.url}/v1/responses`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...headers },
       body: JSON.stringify({ model: "gpt-5.4", store: false, ...body }),
     });
 
@@ -522,10 +522,244 @@ describe("OpenAI Responses API", () => {
       { input: [{ type: "function_call_output", call_id: "c", output: "" }] },
     ],
     ["a file", { input: [{ role: "user", content: [{ type: "input_file", file_id: "f" }] }] }],
+    [
+      "a plain http image url",
+      {
+        input: [
+          { role: "user", content: [{ type: "input_image", image_url: "http://10.0.0.1/a" }] },
+        ],
+      },
+    ],
+    [
+      "a file:// image url",
+      {
+        input: [
+          { role: "user", content: [{ type: "input_image", image_url: "file:///etc/hosts" }] },
+        ],
+      },
+    ],
+    ["only dropped reasoning items", { input: [{ type: "reasoning", summary: [] }] }],
+    [
+      "only an empty assistant message",
+      {
+        input: [
+          { type: "message", role: "assistant", content: [{ type: "output_text", text: "" }] },
+        ],
+      },
+    ],
+    [
+      "only additional_tools",
+      {
+        input: [
+          {
+            type: "additional_tools",
+            tools: [{ type: "function", name: "shell", parameters: {} }],
+          },
+        ],
+      },
+    ],
+    [
+      "only an incomplete tool call",
+      {
+        input: [
+          {
+            type: "function_call",
+            call_id: "c",
+            status: "incomplete",
+            name: "shell",
+            arguments: "",
+          },
+        ],
+      },
+    ],
+    [
+      "a function tool colliding with client tool_search",
+      {
+        input: "hi",
+        tools: [
+          { type: "tool_search", execution: "client", parameters: {} },
+          { type: "function", name: "tool_search", parameters: {} },
+        ],
+      },
+    ],
+    [
+      "a custom tool colliding with a function tool of the same name",
+      {
+        input: "hi",
+        tools: [
+          { type: "custom", name: "edit" },
+          { type: "function", name: "edit", parameters: {} },
+        ],
+      },
+    ],
+    [
+      "allowed_tools tool_choice",
+      {
+        input: "hi",
+        tools: TOOLS,
+        tool_choice: { type: "allowed_tools", mode: "auto", tools: [] },
+      },
+    ],
+    ["an invalid text.format", { input: "hi", text: { format: { type: "xml" } } }],
+    ["an unknown headrace virtual model alias", { input: "hi", model: "headrace/not_a_preset" }],
   ])("refuses %s", async (_name, body) => {
     const res = await post(body);
     expect(res.status).toBe(400);
     expect(((await res.json()) as { error: { message: string } }).error.message).toBeTruthy();
     expect(requests).toHaveLength(0);
+  });
+
+  it("supports virtual model aliases and rejects x-headrace-require-model on virtual aliases", async () => {
+    const autoRes = await post({ model: "auto", input: "hi" });
+    expect(autoRes.status).toBe(200);
+    expect(requests[0]?.model).toBe("gpt-5.4");
+
+    const aliasRes = await post({ model: "headrace/drain_first", input: "hi" });
+    expect(aliasRes.status).toBe(200);
+    expect(aliasRes.headers.get("x-headrace-preset")).toBe("drain_first");
+    expect(requests[1]?.model).toBe("gpt-5.4");
+
+    const rejected = await post(
+      { model: "headrace/drain_first", input: "hi" },
+      { "x-headrace-require-model": "true" },
+    );
+    expect(rejected.status).toBe(400);
+    expect(requests).toHaveLength(2);
+  });
+
+  it("translates text.format structured outputs and named tool_choice", async () => {
+    const jsonObjRes = await post({
+      input: "return json",
+      text: { format: { type: "json_object" } },
+    });
+    expect(jsonObjRes.status).toBe(200);
+    expect(requests[0]?.response_format).toEqual({ type: "json_object" });
+
+    const schemaRes = await post({
+      input: "return schema",
+      text: {
+        format: {
+          type: "json_schema",
+          name: "plan",
+          strict: true,
+          schema: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] },
+        },
+      },
+      tools: TOOLS,
+      tool_choice: { type: "function", name: "find", namespace: "mcp__docs__" },
+    });
+    expect(schemaRes.status).toBe(200);
+    expect(requests[1]?.response_format).toEqual({
+      type: "json_schema",
+      json_schema: {
+        name: "plan",
+        strict: true,
+        schema: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] },
+      },
+    });
+    expect(requests[1]?.tool_choice).toEqual({
+      type: "function",
+      function: { name: "mcp__docs__find" },
+    });
+
+    const customChoiceRes = await post({
+      input: "patch",
+      tools: TOOLS,
+      tool_choice: { type: "custom", name: "apply_patch" },
+    });
+    expect(customChoiceRes.status).toBe(200);
+    expect(requests[2]?.tool_choice).toEqual({
+      type: "function",
+      function: { name: "apply_patch" },
+    });
+  });
+
+  it("enforces auth, trust-tier/ZDR routing, and scrubs + scopes 503 diagnostics", async () => {
+    const authHome = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-responses-auth-"));
+    const base = createDemoPool().find((a) => a.id === "enterprise-zdr-1");
+    if (!base) throw new Error("missing demo account");
+    const baseUrl = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}/v1`;
+    const authGw = await startGateway({
+      port: 0,
+      headraceHome: authHome,
+      authToken: "secret-gw-token-1234",
+      accounts: [
+        {
+          ...base,
+          id: "pub-api",
+          label: "public-api",
+          billingKind: "local_free" as const,
+          models: ["gpt-5.4"],
+          allowedTrustTiers: ["public"],
+          zeroDataRetention: false,
+          minPacingMs: 0,
+          baseUrl,
+        },
+        {
+          ...base,
+          id: "reg-zdr",
+          label: "regulated-vault-only",
+          billingKind: "local_free" as const,
+          models: ["gpt-5.4"],
+          allowedTrustTiers: ["regulated"],
+          zeroDataRetention: true,
+          minPacingMs: 0,
+          baseUrl,
+        },
+      ],
+    });
+    try {
+      const unauth = await fetch(`${authGw.url}/v1/responses`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "gpt-5.4", input: "hi" }),
+      });
+      expect(unauth.status).toBe(401);
+      expect(requests).toHaveLength(0);
+
+      const zdrRes = await fetch(`${authGw.url}/v1/responses`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer secret-gw-token-1234",
+          "x-headrace-trust-tier": "regulated",
+          "x-headrace-zero-retention": "true",
+        },
+        body: JSON.stringify({ model: "gpt-5.4", input: "regulated prompt" }),
+      });
+      expect(zdrRes.status).toBe(200);
+      expect(zdrRes.headers.get("x-headrace-account")).toBe("reg-zdr");
+
+      // Mark the regulated account unhealthy with sensitive text, then exhaust the public account.
+      const regAccount = authGw.accounts.find((a) => a.id === "reg-zdr");
+      if (!regAccount) throw new Error("missing reg-zdr");
+      regAccount.health = "auth_expired";
+      regAccount.lastHealthMessage = "regulated-only incident for sec@corp.example";
+
+      const leakedKey = `sk-proj-${"a1b2c3d4".repeat(4)}`;
+      answer = {
+        status: 401,
+        json: { error: { message: `Invalid key ${leakedKey} for ops@example.com` } },
+      };
+      const exhausted = await fetch(`${authGw.url}/v1/responses`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer secret-gw-token-1234",
+          "x-headrace-trust-tier": "public",
+        },
+        body: JSON.stringify({ model: "gpt-5.4", input: "public prompt", tools: TOOLS }),
+      });
+      expect(exhausted.status).toBe(503);
+      const errText = await exhausted.text();
+      expect(errText).toContain("public-api");
+      expect(errText).not.toContain(leakedKey);
+      expect(errText).not.toContain("ops@example.com");
+      expect(errText).not.toContain("regulated-vault-only");
+      expect(errText).not.toContain("regulated-only incident");
+    } finally {
+      await authGw.close();
+      fs.rmSync(authHome, { recursive: true, force: true });
+    }
   });
 });

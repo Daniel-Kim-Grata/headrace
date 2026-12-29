@@ -93,11 +93,16 @@ describe("images through the gateway", () => {
     };
   }
 
-  async function ask(accounts: AccountRecord[], route: string, messages: Json[]) {
+  async function ask(
+    accounts: AccountRecord[],
+    route: string,
+    messages: Json[],
+    headers: Record<string, string> = {},
+  ) {
     gw ??= await startGateway({ port: 0, headraceHome: home, accounts });
     const res = await fetch(`${gw.url}${route}`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...headers },
       body: JSON.stringify({ max_tokens: 64, messages }),
     });
     const body = (await res.json()) as { error?: { message: string } };
@@ -327,5 +332,64 @@ describe("images through the gateway", () => {
     const res = await ask([account("sees", ["gpt-5.4"])], route, [{ role, content: [part] }]);
     expect(res.status).toBe(400);
     expect(requests).toHaveLength(0);
+  });
+
+  it("drops old/tool images and rejects new images when only a non-ZDR/lower-trust account has vision", async () => {
+    const pool = [
+      account("public-vision", ["gpt-5.4"], {
+        allowedTrustTiers: ["public", "private"],
+        zeroDataRetention: false,
+      }),
+      account("zdr-text", ["qwen3-coder-local"], {
+        allowedTrustTiers: ["regulated", "private"],
+        zeroDataRetention: true,
+      }),
+    ];
+
+    const regToolShot = await ask(pool, "/v1/chat/completions", TOOL_SHOT, {
+      "x-headrace-trust-tier": "regulated",
+    });
+    expect(regToolShot).toMatchObject({ status: 200, account: "zdr-text" });
+    expect(JSON.stringify(requests[0]?.messages)).toContain("No connected model can read images");
+    expect(JSON.stringify(requests[0]?.messages)).not.toContain("image_url");
+
+    const zdrOldImage = await ask(
+      pool,
+      "/v1/chat/completions",
+      [
+        { role: "user", content: [PNG_PART] },
+        { role: "user", content: "Carry on with text only" },
+      ],
+      { "x-headrace-zero-retention": "true" },
+    );
+    expect(zdrOldImage).toMatchObject({ status: 200, account: "zdr-text" });
+
+    const regNewImage = await ask(
+      pool,
+      "/v1/chat/completions",
+      [{ role: "user", content: [PNG_PART] }],
+      { "x-headrace-trust-tier": "regulated" },
+    );
+    expect(regNewImage.status).toBe(400);
+    expect(requests).toHaveLength(2);
+  });
+
+  it("ignores account.unsupportedModels when checking vision capability", async () => {
+    const pool = [
+      account("mixed", ["gpt-5.4", "qwen3-coder-local"], {
+        unsupportedModels: ["gpt-5.4"],
+      }),
+    ];
+
+    const toolShot = await ask(pool, "/v1/chat/completions", TOOL_SHOT);
+    expect(toolShot).toMatchObject({ status: 200, account: "mixed" });
+    expect(JSON.stringify(requests[0]?.messages)).toContain("No connected model can read images");
+    expect(requests[0]?.model).toBe("qwen3-coder-local");
+
+    const newImage = await ask(pool, "/v1/chat/completions", [
+      { role: "user", content: [PNG_PART] },
+    ]);
+    expect(newImage.status).toBe(400);
+    expect(requests).toHaveLength(1);
   });
 });

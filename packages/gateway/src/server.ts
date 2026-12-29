@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -8,14 +8,23 @@ import {
   type AdapterExecutionResult,
   AdapterRegistry,
   type CompletionMessage,
+  assertSafeModelId,
 } from "@headrace/adapters";
 import {
+  type AccountBillingKind,
   type AccountHealthState,
+  type AccountQuotaPoolConfig,
   type AccountRecord,
+  type AdapterKind,
   AuthBroker,
   type AuthErrorSignal,
+  type AutoSyncStatus,
+  type CollectHostInfraOptions,
+  type CollectLocalTelemetryOptions,
   type ConsolidationCompleter,
+  type EffortLevel,
   HEADRACE_VERSION,
+  HEADRACE_VIRTUAL_MODELS,
   HIVE_LEASE_MODES,
   HIVE_MEMORY_KINDS,
   HIVE_RECORD_KINDS,
@@ -37,11 +46,15 @@ import {
   type HiveVerificationStatus,
   type HiveWorkspaceSummary,
   type HostCapabilities,
+  type HostInfraHealthSnapshot,
+  type LocalTelemetrySnapshot,
   type ModelCapability,
   type ModelFamily,
+  type ProviderKind,
   QuotaReservationBook,
   type QuotaSnapshot,
   QuotaTrajectoryTracker,
+  type QuotaWindowKind,
   type RadarReport,
   type RefreshResult,
   RequestPacer,
@@ -49,21 +62,34 @@ import {
   type RoutingRequest,
   SPILLOVER_LEDGER_CSV_HEADER,
   type SpilloverSeriesBucketKind,
+  type SwarmAgentRole,
+  type SwarmEvent,
+  type SwarmEventKind,
+  type SwarmRunRecord,
+  type SwarmTopology,
+  type SwarmWorkerSpec,
   type TaskClass,
   type TaskWeight,
   type TrustTier,
+  VALID_QUOTA_WINDOW_KINDS,
   VaultLockTimeoutError,
   WORKFLOW_PACKS,
   type WorkflowPackId,
+  assertSafeAccountId,
+  assertSafePoolId,
   assertSafeRecordId,
   assertSafeWorkspaceId,
   auditStoreLedger,
   buildHandoffCapsule,
   buildSpilloverLedgerEntry,
   buildSpilloverTimeSeries,
+  buildUsageReportPayload,
   classifyProviderError,
+  collectHostInfraHealth,
+  collectLocalTelemetry,
   composeGoal,
   computeAccountSpilloverUrgency,
+  computePoolRunwayReport,
   consolidateHiveMemory,
   createDemoPool,
   formatSpilloverLedgerCsvRow,
@@ -73,16 +99,35 @@ import {
   looksLikeContextOverflow,
   lookupModelSpec,
   mergeQuotaSnapshot,
+  normalizePlanGroup,
+  normalizePoolId,
+  parseVirtualModelAlias,
   probeHostCapabilities,
-  redactPotentialSecrets,
+  projectSafeInfraHealth,
+  redactLocalPathsInTelemetryText,
+  removeAccountQuotaWindow,
+  resolveModelQuotaPool,
   routeTask,
   sanitizeRelatedFiles,
   scanStalledSessions,
   scopePathsOverlap,
+  scrubSensitiveTelemetryText,
   summarizePoolSpillover,
   summarizeStoreLedger,
+  syncLocalTelemetryToPool,
+  upsertAccountQuotaWindow,
+  withVaultLock,
 } from "@headrace/core";
-import { evaluateHostHeadroom, probeHostHeadroom } from "@headrace/sandboxes";
+import {
+  type SwarmPipelineStageInput,
+  type SwarmSpecInput,
+  assertSafeSwarmId,
+  buildSwarmSpec,
+  evaluateHostHeadroom,
+  executeSwarm,
+  probeHostHeadroom,
+  recordFailoverWithDualPoolAwareness,
+} from "@headrace/sandboxes";
 import {
   AnthropicBlockWriter,
   type ParsedCompletionBody,
@@ -100,9 +145,13 @@ import { renderDashboardHtml } from "./dashboard.js";
 import { httpError } from "./httpError.js";
 import {
   type HiveLiveEvent,
+  type McpSwarmStartInput,
   type SanitizedHostHeadroomReport,
   handleMcpJsonRpcRequest,
   projectSafeComposedPlan,
+  projectSafeLocalTelemetry,
+  projectSafeSwarmDryRunPlan,
+  projectSafeSwarmRecord,
 } from "./mcp.js";
 import {
   ResponsesStreamWriter,
@@ -116,15 +165,35 @@ const SAFE_RUN_ID_REGEX = /^[a-zA-Z0-9._-]{1,96}$/;
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
 // A coding agent resends its whole conversation each turn, which passes 1 MiB in ordinary use.
 const MAX_COMPLETION_BODY_BYTES = 32 * 1024 * 1024; // 32 MiB
+const MAX_POOL_ACCOUNTS = 64;
 const MAX_STICKY_SESSIONS = 1000;
 const MAX_SESSION_ID_LENGTH = 128;
 const MAX_HIVE_SSE_SUBSCRIBERS = 64;
+const MAX_SWARM_SSE_SUBSCRIBERS = 64;
 const MAX_SSE_BUFFER_BYTES = 256 * 1024; // 256 KiB per-subscriber backpressure ceiling
 const HIVE_SSE_HEARTBEAT_MS = 15_000;
+const SWARM_SSE_HEARTBEAT_MS = 15_000;
 const PROBE_CACHE_TTL_MS = 30_000;
 const RADAR_CACHE_TTL_MS = 15_000;
 const HEADROOM_CACHE_TTL_MS = 5_000;
+const LOCAL_TELEMETRY_CACHE_TTL_MS = 10_000;
+const INFRA_CACHE_TTL_MS = 15_000;
 const AUTH_PERSIST_DEBOUNCE_MS = 250;
+const DEFAULT_AUTOSYNC_INTERVAL_MS = 300_000;
+const MIN_AUTOSYNC_INTERVAL_MS = 100;
+const MAX_AUTOSYNC_INTERVAL_MS = 2_147_483_647;
+const AUTOSYNC_INITIAL_DELAY_MAX_MS = 5_000;
+const MAX_ACTIVE_SWARMS = 4;
+const MAX_RECENT_MANAGED_SWARMS = 50;
+const MAX_SWARM_BUFFERED_EVENTS = 500;
+const MAX_SWARM_OUTPUT_EVENTS_PER_WORKER = 64;
+const SAFE_MODEL_PATTERN_REGEX = /^[a-zA-Z0-9._:/\*-]{1,120}$/;
+
+const SWARM_TERMINAL_EVENTS = new Set<SwarmEventKind>([
+  "swarm_completed",
+  "swarm_failed",
+  "swarm_cancelled",
+]);
 
 const LOOPBACK_BIND_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
 
@@ -176,6 +245,62 @@ const VALID_CONSOLIDATE_MODES = new Set<"auto" | "local" | "spillover">([
   "local",
   "spillover",
 ]);
+const VALID_PROVIDERS = new Set<ProviderKind>([
+  "openai",
+  "anthropic",
+  "google",
+  "antigravity",
+  "openrouter",
+  "local",
+  "custom",
+]);
+const VALID_ADAPTERS = new Set<AdapterKind>([
+  "openai_compat",
+  "codex_cli",
+  "claude_cli",
+  "gemini_cli",
+  "agy_cli",
+  "ollama",
+  "mock",
+]);
+const VALID_EFFORT_LEVELS = new Set<EffortLevel>(["none", "low", "medium", "high", "xhigh", "max"]);
+const VALID_SWARM_TOPOLOGIES = new Set<SwarmTopology>(["dag", "fanout", "pipeline"]);
+const VALID_SWARM_ROLES = new Set<SwarmAgentRole>([
+  "architect",
+  "implementer",
+  "reviewer",
+  "qa",
+  "researcher",
+  "verifier",
+  "synthesizer",
+]);
+const VALID_BILLING_KINDS = new Set<AccountBillingKind>([
+  "subscription",
+  "prepaid_credits",
+  "api_payg",
+  "local_free",
+]);
+const FORBIDDEN_RAW_SECRET_FIELDS = new Set([
+  "apiKey",
+  "api_key",
+  "secret",
+  "token",
+  "accessToken",
+  "refreshToken",
+  "password",
+]);
+const FORBIDDEN_HTTP_POOL_PRIVILEGED_FIELDS = new Set([
+  "baseUrl",
+  "apiKeyEnvVar",
+  "apiKeySecretRef",
+  "allowedTrustTiers",
+  "vaultDir",
+  "configDir",
+  "useHostHome",
+  "planGroup",
+]);
+
+export type PoolAdminMode = "open_loopback" | "admin_token" | "cli_only";
 export interface GatewayOptions {
   host?: string;
   port?: number;
@@ -190,12 +315,28 @@ export interface GatewayOptions {
   radarScanRoots?: Array<{ tool: "claude" | "codex"; dir: string }>;
   /** Optional Bearer/API token required when binding non-loopback or when configured. */
   authToken?: string;
+  /** Optional dedicated pool-administration token (`X-Headrace-Admin-Token`), distinct from `authToken`. Required to enable HTTP pool mutations when `authToken` is active or when bound non-loopback. */
+  adminToken?: string;
   /** Persist AuthBroker runtime FSM & quota trajectories to `$HEADRACE_HOME/state/auth-state.json`. Defaults to true when `headraceHome` is provided or pool is loaded from disk. */
   persistAuthState?: boolean;
+  /** Persist HTTP pool mutations to `$HEADRACE_HOME/pool.json`. Defaults to true only when the pool was loaded from disk (`!options.accounts`). */
+  persistPoolState?: boolean;
   /** Optional periodic zero-burn quota + proactive refresh interval in ms (0 disables). */
   probeIntervalMs?: number;
+  /** Optional periodic local subscription auto-sync interval in ms (0 disables; positive clamped to >= 100ms). */
+  autoSyncIntervalMs?: number;
   /** Optional proactive OAuth refresh callback invoked when an account crosses 70% token TTL. */
   refreshAccountFn?: (account: AccountRecord) => Promise<RefreshResult>;
+  /** Optional Ollama base URL override passed to local telemetry collection. */
+  ollamaBaseUrl?: string;
+  /** Optional local telemetry collector override for deterministic testing. */
+  collectLocalTelemetryFn?: (
+    options?: CollectLocalTelemetryOptions,
+  ) => Promise<LocalTelemetrySnapshot>;
+  /** Optional host infrastructure health collector override for deterministic testing. */
+  collectHostInfraHealthFn?: (
+    options?: CollectHostInfraOptions,
+  ) => Promise<HostInfraHealthSnapshot>;
   /** Optional deterministic clock provider for tests. */
   nowMs?: () => number;
 }
@@ -213,6 +354,8 @@ export interface RunningGateway {
   quotaReservations: QuotaReservationBook;
   persistAuthStateNow(): Promise<void>;
   probePoolNow(): Promise<{ probed: number; refreshed: number; transitions: string[] }>;
+  autoSyncNow(): Promise<AutoSyncStatus>;
+  getAutoSyncStatus(): AutoSyncStatus;
   close(): Promise<void>;
 }
 
@@ -301,10 +444,7 @@ function assertLoopbackAndOriginSafety(
   authToken?: string,
 ): void {
   if (authToken) {
-    // The dashboard page holds no data and asks for the token itself, because a browser cannot
-    // attach one to a page load. Every request it then makes is checked here.
-    const isDashboardPage = req.method === "GET" && (req.url ?? "").split("?")[0] === "/";
-    if (!isDashboardPage && !verifyRequestAuthToken(req, authToken)) {
+    if (!verifyRequestAuthToken(req, authToken)) {
       throw httpError(401, "Missing or invalid gateway authentication token.");
     }
   }
@@ -386,6 +526,22 @@ async function readJsonBody(
   } catch (err) {
     throw httpError(400, `Invalid JSON body: ${err instanceof Error ? err.message : String(err)}`);
   }
+}
+
+async function readOptionalJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const hasContentType =
+    typeof req.headers["content-type"] === "string" &&
+    req.headers["content-type"].trim().length > 0;
+  if (hasContentType) {
+    return readJsonBody(req);
+  }
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    if (buf.length > 0) {
+      throw httpError(415, "Content-Type must be application/json.");
+    }
+  }
+  return {};
 }
 
 function parseStrictEnum<T extends string>(
@@ -490,9 +646,374 @@ function parseStrictKindsField(raw: unknown, fieldName = "kinds"): HiveRecordKin
 }
 
 function assertNoHostPathFields(body: Record<string, unknown>): void {
-  if (Object.hasOwn(body, "cwd") || Object.hasOwn(body, "repoDir")) {
-    throw httpError(400, "Host filesystem paths ('cwd' / 'repoDir') are not accepted over HTTP.");
+  if (
+    Object.hasOwn(body, "cwd") ||
+    Object.hasOwn(body, "repoDir") ||
+    Object.hasOwn(body, "workspacePath")
+  ) {
+    throw httpError(
+      400,
+      "Host filesystem paths ('cwd' / 'repoDir' / 'workspacePath') are not accepted over HTTP.",
+    );
   }
+}
+
+function parseRefreshQueryParam(raw: string | null): boolean {
+  if (raw === null || raw === "") return false;
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "1" || normalized === "true") return true;
+  if (normalized === "0" || normalized === "false") return false;
+  throw httpError(400, "Query parameter 'refresh' must be '1', '0', 'true', or 'false'.");
+}
+
+function parseOptionalWindowHoursQuery(raw: string | null): number | undefined {
+  if (raw === null || raw === "") return undefined;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 720) {
+    throw httpError(400, "Query parameter 'windowHours' must be an integer between 1 and 720.");
+  }
+  return parsed;
+}
+
+function parseOptionalQuotaPools(raw: unknown): Record<string, AccountQuotaPoolConfig> | undefined {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw httpError(400, "Field 'quotaPools' must be a JSON object mapping poolId to config.");
+  }
+  const entries = Object.entries(raw as Record<string, unknown>);
+  if (entries.length === 0 || entries.length > 8) {
+    throw httpError(400, "Field 'quotaPools' must contain between 1 and 8 pool entries.");
+  }
+  const out: Record<string, AccountQuotaPoolConfig> = {};
+  for (const [rawPoolId, rawCfg] of entries) {
+    let poolId: string;
+    try {
+      poolId = assertSafePoolId(rawPoolId);
+    } catch (err) {
+      throw httpError(400, err instanceof Error ? err.message : `Invalid poolId '${rawPoolId}'.`);
+    }
+    if (!rawCfg || typeof rawCfg !== "object" || Array.isArray(rawCfg)) {
+      throw httpError(400, `Pool config for '${poolId}' must be a JSON object.`);
+    }
+    const cfg = rawCfg as Record<string, unknown>;
+    const normalized: AccountQuotaPoolConfig = {};
+    if (cfg.label !== undefined) {
+      const label = parseStrictOptionalStringField(cfg.label, `quotaPools.${poolId}.label`, 80);
+      if (label) normalized.label = label;
+    }
+    if (cfg.models !== undefined) {
+      if (!Array.isArray(cfg.models) || cfg.models.length > 32) {
+        throw httpError(
+          400,
+          `Field 'quotaPools.${poolId}.models' must be an array of up to 32 model ID strings.`,
+        );
+      }
+      const models: string[] = [];
+      for (const m of cfg.models) {
+        if (typeof m !== "string" || !m.trim()) {
+          throw httpError(400, `Every model in 'quotaPools.${poolId}.models' must be a string.`);
+        }
+        const trimmed = m.trim();
+        try {
+          assertSafeModelId(trimmed);
+        } catch (err) {
+          throw httpError(400, err instanceof Error ? err.message : `Invalid model '${trimmed}'.`);
+        }
+        if (!models.includes(trimmed)) models.push(trimmed);
+      }
+      normalized.models = models;
+    }
+    if (cfg.modelPatterns !== undefined) {
+      if (!Array.isArray(cfg.modelPatterns) || cfg.modelPatterns.length > 32) {
+        throw httpError(
+          400,
+          `Field 'quotaPools.${poolId}.modelPatterns' must be an array of up to 32 pattern strings.`,
+        );
+      }
+      const patterns: string[] = [];
+      for (const p of cfg.modelPatterns) {
+        if (typeof p !== "string" || !SAFE_MODEL_PATTERN_REGEX.test(p.trim())) {
+          throw httpError(
+            400,
+            `Invalid model pattern '${String(p)}' in 'quotaPools.${poolId}.modelPatterns'.`,
+          );
+        }
+        const trimmed = p.trim();
+        if (!patterns.includes(trimmed)) patterns.push(trimmed);
+      }
+      normalized.modelPatterns = patterns;
+    }
+    out[poolId] = normalized;
+  }
+  return out;
+}
+
+function parseOptionalEffortCap(raw: unknown, allowNull = false): EffortLevel | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null && allowNull) return null;
+  if (typeof raw !== "string" || !VALID_EFFORT_LEVELS.has(raw as EffortLevel)) {
+    throw httpError(
+      400,
+      `Invalid 'effortCap': expected one of [${[...VALID_EFFORT_LEVELS].join(", ")}].`,
+    );
+  }
+  return raw as EffortLevel;
+}
+
+function parseSwarmWorkersField(raw: unknown): SwarmWorkerSpec[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 16) {
+    throw httpError(400, "Field 'workers' must be an array of 1..16 worker definitions.");
+  }
+  const out: SwarmWorkerSpec[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw httpError(400, `Worker at index ${i} must be a JSON object.`);
+    }
+    const w = item as Record<string, unknown>;
+    const id = parseStrictOptionalStringField(w.id, `workers[${i}].id`, 64);
+    const title = parseStrictOptionalStringField(w.title, `workers[${i}].title`, 160);
+    const prompt = parseStrictOptionalStringField(w.prompt, `workers[${i}].prompt`, 16_000);
+    if (!id || !title || !prompt) {
+      throw httpError(
+        400,
+        `Worker at index ${i} requires non-empty strings 'id', 'title', and 'prompt'.`,
+      );
+    }
+    const role = parseStrictEnum(w.role, VALID_SWARM_ROLES, `workers[${i}].role`, "researcher");
+    if (w.role === undefined) {
+      throw httpError(400, `Worker '${id}' requires field 'role'.`);
+    }
+    const taskClass =
+      w.taskClass !== undefined
+        ? parseStrictEnum(
+            w.taskClass,
+            VALID_TASK_CLASSES,
+            `workers[${i}].taskClass`,
+            "backend_implementation",
+          )
+        : undefined;
+    const weight =
+      w.weight !== undefined
+        ? parseStrictEnum(w.weight, VALID_WEIGHTS, `workers[${i}].weight`, "medium")
+        : undefined;
+    const preferredProvider =
+      w.preferredProvider !== undefined
+        ? parseStrictEnum(
+            w.preferredProvider,
+            VALID_PROVIDERS,
+            `workers[${i}].preferredProvider`,
+            "openai",
+          )
+        : undefined;
+    let preferredModel: string | undefined;
+    if (w.preferredModel !== undefined) {
+      if (typeof w.preferredModel !== "string" || !w.preferredModel.trim()) {
+        throw httpError(400, `Field 'workers[${i}].preferredModel' must be a non-empty string.`);
+      }
+      try {
+        preferredModel = assertSafeModelId(w.preferredModel.trim());
+      } catch (err) {
+        throw httpError(400, err instanceof Error ? err.message : "Invalid preferredModel.");
+      }
+    }
+    let preferredAccountId: string | undefined;
+    if (w.preferredAccountId !== undefined) {
+      if (typeof w.preferredAccountId !== "string" || !w.preferredAccountId.trim()) {
+        throw httpError(
+          400,
+          `Field 'workers[${i}].preferredAccountId' must be a non-empty string.`,
+        );
+      }
+      try {
+        preferredAccountId = assertSafeAccountId(w.preferredAccountId.trim());
+      } catch (err) {
+        throw httpError(400, err instanceof Error ? err.message : "Invalid preferredAccountId.");
+      }
+    }
+    const effort =
+      w.effort !== undefined
+        ? parseStrictEnum(w.effort, VALID_EFFORT_LEVELS, `workers[${i}].effort`, "medium")
+        : undefined;
+    const dependsOn = parseStrictStringArrayField(w.dependsOn, `workers[${i}].dependsOn`, 16);
+    const readOnly =
+      w.readOnly !== undefined
+        ? parseStrictOptionalBoolField(w.readOnly, `workers[${i}].readOnly`, true)
+        : undefined;
+    const crossFamilyReviewOf = parseStrictOptionalStringField(
+      w.crossFamilyReviewOf,
+      `workers[${i}].crossFamilyReviewOf`,
+      64,
+    );
+    let timeoutSec: number | undefined;
+    if (w.timeoutSec !== undefined) {
+      if (
+        typeof w.timeoutSec !== "number" ||
+        !Number.isInteger(w.timeoutSec) ||
+        w.timeoutSec < 1 ||
+        w.timeoutSec > 600
+      ) {
+        throw httpError(400, `Field 'workers[${i}].timeoutSec' must be an integer in 1..600.`);
+      }
+      timeoutSec = w.timeoutSec;
+    }
+    out.push({
+      id,
+      role,
+      title,
+      prompt,
+      ...(taskClass ? { taskClass } : {}),
+      ...(weight ? { weight } : {}),
+      ...(dependsOn ? { dependsOn } : {}),
+      ...(preferredProvider ? { preferredProvider } : {}),
+      ...(preferredModel ? { preferredModel } : {}),
+      ...(preferredAccountId ? { preferredAccountId } : {}),
+      ...(effort ? { effort } : {}),
+      ...(readOnly !== undefined ? { readOnly } : {}),
+      ...(crossFamilyReviewOf ? { crossFamilyReviewOf } : {}),
+      ...(timeoutSec !== undefined ? { timeoutSec } : {}),
+    });
+  }
+  return out;
+}
+
+function parseSwarmStagesField(raw: unknown): SwarmPipelineStageInput[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 12) {
+    throw httpError(400, "Field 'stages' must be an array of 1..12 pipeline stage definitions.");
+  }
+  const out: SwarmPipelineStageInput[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw httpError(400, `Stage at index ${i} must be a JSON object.`);
+    }
+    const s = item as Record<string, unknown>;
+    if (s.role === undefined) {
+      throw httpError(400, `Stage at index ${i} requires field 'role'.`);
+    }
+    const role = parseStrictEnum(s.role, VALID_SWARM_ROLES, `stages[${i}].role`, "researcher");
+    const id = parseStrictOptionalStringField(s.id, `stages[${i}].id`, 64);
+    const title = parseStrictOptionalStringField(s.title, `stages[${i}].title`, 160);
+    const prompt = parseStrictOptionalStringField(s.prompt, `stages[${i}].prompt`, 16_000);
+    const taskClass =
+      s.taskClass !== undefined
+        ? parseStrictEnum(
+            s.taskClass,
+            VALID_TASK_CLASSES,
+            `stages[${i}].taskClass`,
+            "backend_implementation",
+          )
+        : undefined;
+    const weight =
+      s.weight !== undefined
+        ? parseStrictEnum(s.weight, VALID_WEIGHTS, `stages[${i}].weight`, "medium")
+        : undefined;
+    const preferredProvider =
+      s.preferredProvider !== undefined
+        ? parseStrictEnum(
+            s.preferredProvider,
+            VALID_PROVIDERS,
+            `stages[${i}].preferredProvider`,
+            "openai",
+          )
+        : undefined;
+    let preferredModel: string | undefined;
+    if (s.preferredModel !== undefined) {
+      if (typeof s.preferredModel !== "string" || !s.preferredModel.trim()) {
+        throw httpError(400, `Field 'stages[${i}].preferredModel' must be a non-empty string.`);
+      }
+      try {
+        preferredModel = assertSafeModelId(s.preferredModel.trim());
+      } catch (err) {
+        throw httpError(400, err instanceof Error ? err.message : "Invalid preferredModel.");
+      }
+    }
+    let preferredAccountId: string | undefined;
+    if (s.preferredAccountId !== undefined) {
+      if (typeof s.preferredAccountId !== "string" || !s.preferredAccountId.trim()) {
+        throw httpError(400, `Field 'stages[${i}].preferredAccountId' must be a non-empty string.`);
+      }
+      try {
+        preferredAccountId = assertSafeAccountId(s.preferredAccountId.trim());
+      } catch (err) {
+        throw httpError(400, err instanceof Error ? err.message : "Invalid preferredAccountId.");
+      }
+    }
+    const effort =
+      s.effort !== undefined
+        ? parseStrictEnum(s.effort, VALID_EFFORT_LEVELS, `stages[${i}].effort`, "medium")
+        : undefined;
+    const readOnly =
+      s.readOnly !== undefined
+        ? parseStrictOptionalBoolField(s.readOnly, `stages[${i}].readOnly`, true)
+        : undefined;
+    const crossFamilyReviewOf = parseStrictOptionalStringField(
+      s.crossFamilyReviewOf,
+      `stages[${i}].crossFamilyReviewOf`,
+      64,
+    );
+    let timeoutSec: number | undefined;
+    if (s.timeoutSec !== undefined) {
+      if (
+        typeof s.timeoutSec !== "number" ||
+        !Number.isInteger(s.timeoutSec) ||
+        s.timeoutSec < 1 ||
+        s.timeoutSec > 600
+      ) {
+        throw httpError(400, `Field 'stages[${i}].timeoutSec' must be an integer in 1..600.`);
+      }
+      timeoutSec = s.timeoutSec;
+    }
+    out.push({
+      role,
+      ...(id ? { id } : {}),
+      ...(title ? { title } : {}),
+      ...(prompt ? { prompt } : {}),
+      ...(taskClass ? { taskClass } : {}),
+      ...(weight ? { weight } : {}),
+      ...(preferredProvider ? { preferredProvider } : {}),
+      ...(preferredModel ? { preferredModel } : {}),
+      ...(preferredAccountId ? { preferredAccountId } : {}),
+      ...(effort ? { effort } : {}),
+      ...(readOnly !== undefined ? { readOnly } : {}),
+      ...(crossFamilyReviewOf ? { crossFamilyReviewOf } : {}),
+      ...(timeoutSec !== undefined ? { timeoutSec } : {}),
+    });
+  }
+  return out;
+}
+
+function resolveAutoSyncIntervalMs(options: GatewayOptions): number {
+  if (
+    typeof options.autoSyncIntervalMs === "number" &&
+    Number.isFinite(options.autoSyncIntervalMs) &&
+    options.autoSyncIntervalMs >= 0
+  ) {
+    if (options.autoSyncIntervalMs === 0) return 0;
+    return Math.min(
+      MAX_AUTOSYNC_INTERVAL_MS,
+      Math.max(MIN_AUTOSYNC_INTERVAL_MS, Math.floor(options.autoSyncIntervalMs)),
+    );
+  }
+  const rawEnv = process.env.HEADRACE_AUTOSYNC_INTERVAL_MS?.trim();
+  if (rawEnv && /^\d+$/.test(rawEnv)) {
+    const parsed = Number.parseInt(rawEnv, 10);
+    if (Number.isSafeInteger(parsed) && parsed >= 0) {
+      if (parsed === 0) return 0;
+      return Math.min(MAX_AUTOSYNC_INTERVAL_MS, Math.max(MIN_AUTOSYNC_INTERVAL_MS, parsed));
+    }
+  }
+  const isIsolatedDefault =
+    options.accounts !== undefined || options.demoPool === true || process.env.VITEST === "true";
+  return isIsolatedDefault ? 0 : DEFAULT_AUTOSYNC_INTERVAL_MS;
+}
+
+function scrubAutoSyncError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? "Unknown auto-sync error");
+  const scrubbed = scrubSensitiveTelemetryText(redactLocalPathsInTelemetryText(raw));
+  return (scrubbed || "Auto-sync failed.").slice(0, 240);
 }
 
 function parseStrictHeaderEnum<T extends string>(
@@ -594,13 +1115,18 @@ function sanitizeHeaderValue(value: string): string {
 }
 
 function projectSafeAccount(account: AccountRecord) {
+  const safePlanGroup = normalizePlanGroup(account.planGroup);
   return {
     id: account.id,
     label: account.label,
     provider: account.provider,
     planName: account.planName,
+    ...(safePlanGroup ? { planGroup: safePlanGroup } : {}),
     billingKind: account.billingKind,
     adapterKind: account.adapterKind,
+    ...(account.useHostHome !== undefined ? { useHostHome: account.useHostHome } : {}),
+    ...(account.quotaPools ? { quotaPools: account.quotaPools } : {}),
+    ...(account.effortCap ? { effortCap: account.effortCap } : {}),
     models: account.models,
     unsupportedModels: account.unsupportedModels,
     maxConcurrency: account.maxConcurrency,
@@ -610,6 +1136,7 @@ function projectSafeAccount(account: AccountRecord) {
     health: account.health,
     reliabilityScore: account.reliabilityScore,
     cooldownUntil: account.cooldownUntil,
+    ...(account.lastProbedAt ? { lastProbedAt: account.lastProbedAt } : {}),
     quota: account.quota,
   };
 }
@@ -630,11 +1157,58 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
   const authToken =
     options.authToken?.trim() || (envToken && envToken.length > 0 ? envToken : undefined);
 
+  if (options.adminToken !== undefined && !options.adminToken.trim()) {
+    throw new Error("Gateway adminToken cannot be empty or whitespace-only.");
+  }
+  const envAdminToken = process.env.HEADRACE_ADMIN_TOKEN?.trim();
+  const adminToken =
+    options.adminToken?.trim() ||
+    (envAdminToken && envAdminToken.length > 0 ? envAdminToken : undefined);
+  if (adminToken && authToken && constantTimeSecretEqual(adminToken, authToken)) {
+    throw new Error(
+      "Gateway adminToken must be distinct from inference authToken to preserve pool administration privilege separation.",
+    );
+  }
+
   if (!isLoopbackHost(host) && !authToken) {
     throw new Error(
       `Refusing to bind Headrace gateway to non-loopback host '${host}' without an authToken or HEADRACE_GATEWAY_TOKEN.`,
     );
   }
+
+  const poolAdminMode: PoolAdminMode = adminToken
+    ? "admin_token"
+    : !isLoopbackHost(host) || authToken
+      ? "cli_only"
+      : "open_loopback";
+
+  const assertPoolAdminAuthorized = (req: IncomingMessage): void => {
+    if (adminToken) {
+      const supplied =
+        typeof req.headers["x-headrace-admin-token"] === "string"
+          ? req.headers["x-headrace-admin-token"].trim()
+          : "";
+      if (!supplied || !constantTimeSecretEqual(supplied, adminToken)) {
+        throw httpError(
+          403,
+          "Pool administration requires a valid X-Headrace-Admin-Token header (distinct from inference authToken).",
+        );
+      }
+      return;
+    }
+    if (!isLoopbackHost(host)) {
+      throw httpError(
+        403,
+        "HTTP pool mutations are disabled on non-loopback binds without a dedicated adminToken (configure HEADRACE_ADMIN_TOKEN / --admin-token-file or use the local CLI).",
+      );
+    }
+    if (authToken) {
+      throw httpError(
+        403,
+        "HTTP pool mutations are disabled when gateway authToken is active without a separate adminToken (inference tokens cannot administer the pool; configure HEADRACE_ADMIN_TOKEN / --admin-token-file or use 'headrace pool ...').",
+      );
+    }
+  };
 
   const store = new HeadraceStore(options.headraceHome);
   const hiveStore = new HiveMemoryStore(store);
@@ -653,7 +1227,70 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     loaded.length === 0 && options.demoPool === true ? createDemoPool(nowFn()) : loaded;
   const persistAuthState =
     options.persistAuthState ?? Boolean(options.headraceHome || !options.accounts);
+  const persistPoolState = options.persistPoolState ?? !options.accounts;
   const stickySessions = new Map<string, string>();
+  const inFlightProbeAccountIds = new Set<string>();
+  const deletingAccountIds = new Set<string>();
+  const activeAccountsView = (): AccountRecord[] =>
+    deletingAccountIds.size === 0
+      ? accounts
+      : accounts.filter((a) => !deletingAccountIds.has(a.id));
+  const accountQuotaMutationGen = new Map<string, number>();
+  const bumpQuotaMutationGen = (accountId: string): void => {
+    accountQuotaMutationGen.set(accountId, (accountQuotaMutationGen.get(accountId) ?? 0) + 1);
+  };
+  let lastPoolMutationMs = 0;
+  let poolMutationChain: Promise<void> = Promise.resolve();
+  let poolMutationDepth = 0;
+
+  const fileStamp = (file: string): string => {
+    const stat = fs.statSync(file, { throwIfNoEntry: false });
+    return stat ? `${stat.ino}:${stat.mtimeMs}:${stat.size}` : "";
+  };
+  const followsSavedPool = options.accounts === undefined && accounts === loaded;
+  let lastAuthStateStamp = "";
+  let lastPoolStamp = followsSavedPool ? fileStamp(store.poolPath) : "";
+
+  const withPoolMutation = async <T>(fn: () => Promise<T>): Promise<T> => {
+    if (closingGateway) {
+      throw httpError(503, "Gateway is shutting down.");
+    }
+    const prev = poolMutationChain;
+    let release!: () => void;
+    poolMutationChain = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    poolMutationDepth += 1;
+    try {
+      if (closingGateway) {
+        throw httpError(503, "Gateway is shutting down.");
+      }
+      return await fn();
+    } finally {
+      poolMutationDepth = Math.max(0, poolMutationDepth - 1);
+      release();
+    }
+  };
+
+  const persistPoolSnapshot = async (
+    snapshotAccounts: readonly AccountRecord[] = accounts,
+  ): Promise<void> => {
+    if (!persistPoolState) return;
+    store.initDirs();
+    await withVaultLock(
+      store.locksDir,
+      "pool-state",
+      async () => {
+        // Never persist transient activeTasks counts into pool.json.
+        store.savePool(snapshotAccounts.map((a) => ({ ...a, activeTasks: 0 })));
+        if (followsSavedPool) {
+          lastPoolStamp = fileStamp(store.poolPath);
+        }
+      },
+      { timeoutMs: 5_000 },
+    );
+  };
 
   if (persistAuthState) {
     try {
@@ -710,18 +1347,13 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
 
   // A repaired account (`auth login`, `auth reset`) returns to rotation without a restart. The file
   // is read only after it changed.
-  const fileStamp = (file: string): string => {
-    const stat = fs.statSync(file, { throwIfNoEntry: false });
-    return stat ? `${stat.ino}:${stat.mtimeMs}:${stat.size}` : "";
-  };
-  let lastAuthStateStamp = "";
   const adoptExternalResets = (): void => {
-    if (!persistAuthState) return;
+    if (!persistAuthState || poolMutationDepth > 0) return;
     try {
       const stamp = fileStamp(store.authStatePath);
       if (!stamp || stamp === lastAuthStateStamp) return;
       lastAuthStateStamp = stamp;
-      authBroker.adoptExternalResets(store, accounts, trajectoryTracker, nowFn());
+      authBroker.adoptExternalResets(store, activeAccountsView(), trajectoryTracker, nowFn());
     } catch {
       // An unreadable state file must not stop requests on the remaining accounts.
     }
@@ -729,10 +1361,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
 
   // `pool add` joins a running gateway the same way. Accounts that are already loaded keep their
   // live state, so a changed definition still needs a restart.
-  const followsSavedPool = options.accounts === undefined && accounts === loaded;
-  let lastPoolStamp = "";
   const adoptAddedAccounts = (): void => {
-    if (!followsSavedPool) return;
+    if (!followsSavedPool || poolMutationDepth > 0) return;
     try {
       const stamp = fileStamp(store.poolPath);
       if (!stamp || stamp === lastPoolStamp) return;
@@ -740,7 +1370,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       const known = new Set(accounts.map((a) => a.id));
       const added = store
         .loadPool()
-        .filter((a) => isUsableAccount(a) && !known.has(a.id))
+        .filter((a) => isUsableAccount(a) && !known.has(a.id) && !deletingAccountIds.has(a.id))
         .map((a) => Object.assign({ ...MISSING_ACCOUNT_FIELDS }, a));
       if (added.length === 0) return;
       accounts.push(...added);
@@ -772,141 +1402,169 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       const tickMs = nowFn();
       adoptAddedAccounts();
       adoptExternalResets();
-      const transitions = authBroker.reconcileClock(accounts, tickMs);
+      const visibleAccounts = activeAccountsView();
+      const transitions = authBroker.reconcileClock(visibleAccounts, tickMs);
       let probed = 0;
       let refreshed = 0;
       let authStateChanged = false;
 
-      for (const account of accounts) {
+      const probeSnapshot = [...visibleAccounts];
+      const isCurrentActiveAccount = (target: AccountRecord): boolean =>
+        !closingGateway &&
+        !deletingAccountIds.has(target.id) &&
+        accounts.includes(target) &&
+        !isDisabledHealth(target.health);
+
+      for (const account of probeSnapshot) {
         if (closingGateway) break;
-        if (account.health === "disabled") continue;
+        if (!isCurrentActiveAccount(account)) continue;
 
-        const refreshFn = options.refreshAccountFn;
-        let attemptedProactiveRefresh = false;
-        let refreshDeferred = false;
-        if (
-          refreshFn &&
-          isActiveHealthForProbeError(account.health) &&
-          authBroker.needsProactiveRefresh(account, account.tokenIssuedAt, nowFn())
-        ) {
-          const prevHealth = account.health;
-          attemptedProactiveRefresh = true;
-          const refreshRes = await authBroker.refreshAccount(
-            account,
-            () => refreshFn(account),
-            nowFn,
-          );
-          if (refreshRes.refreshed) {
-            refreshed += 1;
-            authStateChanged = true;
-          } else if (refreshRes.retryable) {
-            refreshDeferred = true;
-          } else {
-            // Persist terminal auth_expired transitions too, not just successes.
-            authStateChanged = true;
-            if (account.health !== prevHealth && !isDisabledHealth(account.health)) {
-              transitions.push(`${account.id}: ${prevHealth} -> ${account.health}`);
-            }
-          }
-          if (closingGateway) break;
-          if (!isActiveHealthForProbeError(account.health)) continue;
-        }
-
-        if (account.billingKind === "api_payg" || account.billingKind === "local_free") continue;
-        if (account.health === "auth_refreshing" || isDisabledHealth(account.health)) continue;
-        // A Codex run may be refreshing the login file that a probe would also read and write.
-        if (account.adapterKind === "codex_cli" && account.activeTasks > 0) continue;
+        inFlightProbeAccountIds.add(account.id);
         try {
-          const quotaRes = await adapters.probeQuota(account, 8_000);
-          if (quotaRes.ok) {
-            const doneMs = nowFn();
-            account.quota = mergeQuotaSnapshot(account.quota, quotaRes.quota);
-            account.lastProbedAt = new Date(doneMs).toISOString();
-            trajectoryTracker.recordSnapshot(account.id, quotaRes.quota, doneMs);
-            probed += 1;
-          } else {
-            if (closingGateway) break;
-            const canActOnProbeAuthErr = isActiveHealthForProbeError(account.health);
-            if (
-              canActOnProbeAuthErr &&
-              classifyProviderError({
-                accountId: account.id,
-                provider: account.provider,
-                message: quotaRes.error,
-              }) === "auth_expired"
-            ) {
-              // Zero-burn probe detected an expired/signed-out session before live traffic hit it:
-              // attempt self-healing refresh once if configured, otherwise quarantine as auth_expired.
-              const prevHealth = account.health;
-              if (refreshFn && !attemptedProactiveRefresh) {
-                const healRes = await authBroker.refreshAccount(
-                  account,
-                  () => refreshFn(account),
-                  nowFn,
-                );
-                if (healRes.refreshed) {
-                  refreshed += 1;
-                  authStateChanged = true;
-                  if (!closingGateway && isActiveHealthForProbeError(account.health)) {
-                    const retryProbe = await adapters.probeQuota(account, 8_000);
-                    if (retryProbe.ok) {
-                      const retryMs = nowFn();
-                      account.quota = mergeQuotaSnapshot(account.quota, retryProbe.quota);
-                      account.lastProbedAt = new Date(retryMs).toISOString();
-                      trajectoryTracker.recordSnapshot(account.id, retryProbe.quota, retryMs);
-                      probed += 1;
-                    } else if (
-                      !closingGateway &&
-                      isActiveHealthForProbeError(account.health) &&
-                      classifyProviderError({
-                        accountId: account.id,
-                        provider: account.provider,
-                        message: retryProbe.error,
-                      }) === "auth_expired"
+          const refreshFn = options.refreshAccountFn;
+          let attemptedProactiveRefresh = false;
+          let refreshDeferred = false;
+          if (
+            refreshFn &&
+            isActiveHealthForProbeError(account.health) &&
+            authBroker.needsProactiveRefresh(account, account.tokenIssuedAt, nowFn())
+          ) {
+            const prevHealth = account.health;
+            attemptedProactiveRefresh = true;
+            const refreshRes = await authBroker.refreshAccount(
+              account,
+              () => refreshFn(account),
+              nowFn,
+            );
+            if (!accounts.includes(account)) continue;
+            if (refreshRes.refreshed) {
+              refreshed += 1;
+              authStateChanged = true;
+            } else if (refreshRes.retryable) {
+              refreshDeferred = true;
+            } else {
+              // Persist terminal auth_expired transitions too, not just successes.
+              authStateChanged = true;
+              if (account.health !== prevHealth && !isDisabledHealth(account.health)) {
+                transitions.push(`${account.id}: ${prevHealth} -> ${account.health}`);
+              }
+            }
+            if (!isCurrentActiveAccount(account)) continue;
+            if (!isActiveHealthForProbeError(account.health)) continue;
+          }
+
+          if (account.billingKind === "api_payg" || account.billingKind === "local_free") continue;
+          if (account.health === "auth_refreshing" || !isCurrentActiveAccount(account)) continue;
+          // A Codex run may be refreshing the login file that a probe would also read and write.
+          if (account.adapterKind === "codex_cli" && account.activeTasks > 0) continue;
+          try {
+            const genBeforeProbe = accountQuotaMutationGen.get(account.id) ?? 0;
+            const quotaRes = await adapters.probeQuota(account, 8_000);
+            if (!isCurrentActiveAccount(account)) continue;
+            if (quotaRes.ok) {
+              if ((accountQuotaMutationGen.get(account.id) ?? 0) !== genBeforeProbe) {
+                continue;
+              }
+              const doneMs = nowFn();
+              account.quota = mergeQuotaSnapshot(account.quota, quotaRes.quota);
+              account.lastProbedAt = new Date(doneMs).toISOString();
+              trajectoryTracker.recordSnapshot(account.id, quotaRes.quota, doneMs);
+              probed += 1;
+            } else {
+              const canActOnProbeAuthErr = isActiveHealthForProbeError(account.health);
+              if (
+                canActOnProbeAuthErr &&
+                classifyProviderError({
+                  accountId: account.id,
+                  provider: account.provider,
+                  message: quotaRes.error,
+                }) === "auth_expired"
+              ) {
+                // Zero-burn probe detected an expired/signed-out session before live traffic hit it:
+                // attempt self-healing refresh once if configured, otherwise quarantine as auth_expired.
+                const prevHealth = account.health;
+                if (refreshFn && !attemptedProactiveRefresh) {
+                  const healRes = await authBroker.refreshAccount(
+                    account,
+                    () => refreshFn(account),
+                    nowFn,
+                  );
+                  if (!accounts.includes(account) || deletingAccountIds.has(account.id)) continue;
+                  if (healRes.refreshed) {
+                    refreshed += 1;
+                    authStateChanged = true;
+                    if (
+                      isCurrentActiveAccount(account) &&
+                      isActiveHealthForProbeError(account.health)
                     ) {
-                      // Refresh resolved ok, yet the provider still rejects the vault as unauthenticated:
-                      // quarantine as auth_expired to prevent infinite refresh loops.
-                      const postHealHealth = account.health;
-                      authBroker.recordError(
-                        account,
-                        {
+                      const genBeforeRetryProbe = accountQuotaMutationGen.get(account.id) ?? 0;
+                      const retryProbe = await adapters.probeQuota(account, 8_000);
+                      if (!isCurrentActiveAccount(account)) continue;
+                      if (retryProbe.ok) {
+                        if (
+                          (accountQuotaMutationGen.get(account.id) ?? 0) !== genBeforeRetryProbe
+                        ) {
+                          continue;
+                        }
+                        const retryMs = nowFn();
+                        account.quota = mergeQuotaSnapshot(account.quota, retryProbe.quota);
+                        account.lastProbedAt = new Date(retryMs).toISOString();
+                        trajectoryTracker.recordSnapshot(account.id, retryProbe.quota, retryMs);
+                        probed += 1;
+                      } else if (
+                        isActiveHealthForProbeError(account.health) &&
+                        classifyProviderError({
                           accountId: account.id,
                           provider: account.provider,
                           message: retryProbe.error,
-                        },
-                        nowFn(),
-                      );
-                      authStateChanged = true;
-                      if (account.health !== postHealHealth) {
-                        transitions.push(`${account.id}: ${postHealHealth} -> ${account.health}`);
+                        }) === "auth_expired"
+                      ) {
+                        // Refresh resolved ok, yet the provider still rejects the vault as unauthenticated:
+                        // quarantine as auth_expired to prevent infinite refresh loops.
+                        const postHealHealth = account.health;
+                        authBroker.recordError(
+                          account,
+                          {
+                            accountId: account.id,
+                            provider: account.provider,
+                            message: retryProbe.error,
+                          },
+                          nowFn(),
+                        );
+                        authStateChanged = true;
+                        if (account.health !== postHealHealth) {
+                          transitions.push(`${account.id}: ${postHealHealth} -> ${account.health}`);
+                        }
                       }
                     }
+                  } else if (!healRes.retryable) {
+                    authStateChanged = true;
+                    if (account.health !== prevHealth && !isDisabledHealth(account.health)) {
+                      transitions.push(`${account.id}: ${prevHealth} -> ${account.health}`);
+                    }
                   }
-                } else if (!healRes.retryable) {
+                } else if (!refreshDeferred) {
+                  authBroker.recordError(
+                    account,
+                    {
+                      accountId: account.id,
+                      provider: account.provider,
+                      message: quotaRes.error,
+                    },
+                    nowFn(),
+                  );
                   authStateChanged = true;
-                  if (account.health !== prevHealth && !isDisabledHealth(account.health)) {
+                  if (account.health !== prevHealth) {
                     transitions.push(`${account.id}: ${prevHealth} -> ${account.health}`);
                   }
                 }
-              } else if (!refreshDeferred) {
-                authBroker.recordError(
-                  account,
-                  {
-                    accountId: account.id,
-                    provider: account.provider,
-                    message: quotaRes.error,
-                  },
-                  nowFn(),
-                );
-                authStateChanged = true;
-                if (account.health !== prevHealth) {
-                  transitions.push(`${account.id}: ${prevHealth} -> ${account.health}`);
-                }
               }
             }
+          } catch {
+            // Zero-burn probe errors are non-fatal; account keeps last known snapshot.
           }
-        } catch {
-          // Zero-burn probe errors are non-fatal; account keeps last known snapshot.
+        } finally {
+          inFlightProbeAccountIds.delete(account.id);
         }
       }
 
@@ -1104,31 +1762,43 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     signal,
   ) => {
     const account = accounts.find((a) => a.id === accountId);
-    if (!account) {
+    if (!account || deletingAccountIds.has(account.id)) {
       return { ok: false, error: `Account '${accountId}' not found.` };
     }
     if (account.activeTasks >= account.maxConcurrency) {
       return { ok: false, error: `Account '${accountId}' is at concurrency capacity.` };
     }
+    const poolId = resolveModelQuotaPool(account, modelId);
     account.activeTasks += 1;
     const consolidationRes =
       account.quota.windows.length > 0
-        ? quotaReservations.reserveForTaskWeight(account.id, "light", 300_000, nowFn())
+        ? quotaReservations.reserveForTaskWeight(account.id, "light", 300_000, nowFn(), poolId)
         : null;
     try {
       await pacer.waitForSlot(account, signal);
-      if (isAccountUnavailable(account, accounts, nowFn())) {
+      if (
+        !accounts.includes(account) ||
+        deletingAccountIds.has(account.id) ||
+        isAccountUnavailable(account, activeAccountsView(), nowFn(), { modelId, poolId })
+      ) {
         return { ok: false, error: `Account '${accountId}' became unavailable.` };
       }
+      const genBeforeDispatch = accountQuotaMutationGen.get(account.id) ?? 0;
       const res = await adapters.complete(account, { model: modelId, messages }, signal);
       const doneMs = nowFn();
+      const stillActiveInPool = accounts.includes(account) && !deletingAccountIds.has(account.id);
       if (res.ok) {
-        authBroker.recordSuccess(account, doneMs);
-        if (res.response.updatedQuota) {
-          account.quota = mergeQuotaSnapshot(account.quota, res.response.updatedQuota);
-          trajectoryTracker.recordSnapshot(account.id, res.response.updatedQuota, doneMs);
+        if (stillActiveInPool) {
+          authBroker.recordSuccess(account, doneMs);
+          if (
+            res.response.updatedQuota &&
+            (accountQuotaMutationGen.get(account.id) ?? 0) === genBeforeDispatch
+          ) {
+            account.quota = mergeQuotaSnapshot(account.quota, res.response.updatedQuota);
+            trajectoryTracker.recordSnapshot(account.id, res.response.updatedQuota, doneMs);
+          }
+          scheduleAuthStatePersist();
         }
-        scheduleAuthStatePersist();
         return {
           ok: true,
           content: res.response.content,
@@ -1136,12 +1806,18 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           completionTokens: res.response.usage.completionTokens,
         };
       }
-      authBroker.recordError(
-        account,
-        { ...res.error, modelId: res.error.modelId ?? modelId },
-        doneMs,
-      );
-      scheduleAuthStatePersist();
+      if (stillActiveInPool) {
+        recordFailoverWithDualPoolAwareness({
+          authBroker,
+          account,
+          error: { ...res.error, modelId: res.error.modelId ?? modelId },
+          modelId,
+          weight: "light",
+          nowMs: doneMs,
+          trajectoryTracker,
+        });
+        scheduleAuthStatePersist();
+      }
       return { ok: false, error: res.error.message };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -1155,7 +1831,912 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
   let probeInFlight: Promise<HostCapabilities> | null = null;
   let cachedRadar: { value: RadarReport; expiresAt: number } | null = null;
   let cachedHeadroom: { value: SanitizedHostHeadroomReport; expiresAt: number } | null = null;
+  let cachedLocalTelemetry: { value: LocalTelemetrySnapshot; expiresAt: number } | null = null;
+  let localTelemetryInFlight: Promise<LocalTelemetrySnapshot> | null = null;
+  let localTelemetryRefreshInFlight: Promise<LocalTelemetrySnapshot> | null = null;
+  let cachedInfraHealth: { value: HostInfraHealthSnapshot; expiresAt: number } | null = null;
+  let infraHealthInFlight: Promise<HostInfraHealthSnapshot> | null = null;
+  let infraHealthRefreshInFlight: Promise<HostInfraHealthSnapshot> | null = null;
   let actualPort = port;
+
+  const collectLocalTelemetryImpl = options.collectLocalTelemetryFn ?? collectLocalTelemetry;
+  const collectHostInfraImpl = options.collectHostInfraHealthFn ?? collectHostInfraHealth;
+
+  const getCachedLocalTelemetry = async (
+    atMs: number,
+    opts?: { forceRefresh?: boolean; windowHours?: number },
+  ): Promise<LocalTelemetrySnapshot> => {
+    const forceRefresh = opts?.forceRefresh === true;
+    const windowHours = opts?.windowHours;
+    const useDefaultCache = windowHours === undefined || windowHours === 24;
+
+    if (
+      useDefaultCache &&
+      !forceRefresh &&
+      cachedLocalTelemetry &&
+      cachedLocalTelemetry.expiresAt > atMs
+    ) {
+      return cachedLocalTelemetry.value;
+    }
+
+    const runCollect = async (): Promise<LocalTelemetrySnapshot> => {
+      const snap = await collectLocalTelemetryImpl({
+        nowMs: atMs,
+        pool: activeAccountsView(),
+        ...(options.ollamaBaseUrl ? { ollamaBaseUrl: options.ollamaBaseUrl } : {}),
+        ...(windowHours !== undefined ? { windowHours } : {}),
+      });
+      if (useDefaultCache) {
+        cachedLocalTelemetry = {
+          value: snap,
+          expiresAt: nowFn() + LOCAL_TELEMETRY_CACHE_TTL_MS,
+        };
+      }
+      return snap;
+    };
+
+    if (!useDefaultCache) {
+      return runCollect();
+    }
+    if (forceRefresh) {
+      // Coalesce concurrent `?refresh=1` calls so telemetry storms never stampede local CLIs/FS.
+      if (!localTelemetryRefreshInFlight) {
+        localTelemetryRefreshInFlight = runCollect().finally(() => {
+          localTelemetryRefreshInFlight = null;
+        });
+      }
+      return localTelemetryRefreshInFlight;
+    }
+    if (localTelemetryRefreshInFlight) {
+      return localTelemetryRefreshInFlight;
+    }
+    if (!localTelemetryInFlight) {
+      localTelemetryInFlight = runCollect().finally(() => {
+        localTelemetryInFlight = null;
+      });
+    }
+    return localTelemetryInFlight;
+  };
+
+  const getCachedInfraHealth = async (
+    atMs: number,
+    opts?: { forceRefresh?: boolean },
+  ): Promise<HostInfraHealthSnapshot> => {
+    const forceRefresh = opts?.forceRefresh === true;
+    if (!forceRefresh && cachedInfraHealth && cachedInfraHealth.expiresAt > atMs) {
+      return cachedInfraHealth.value;
+    }
+    const runCollect = async (): Promise<HostInfraHealthSnapshot> => {
+      const snap = await collectHostInfraImpl({ nowMs: atMs });
+      cachedInfraHealth = {
+        value: snap,
+        expiresAt: nowFn() + INFRA_CACHE_TTL_MS,
+      };
+      return snap;
+    };
+    if (forceRefresh) {
+      if (!infraHealthRefreshInFlight) {
+        infraHealthRefreshInFlight = runCollect().finally(() => {
+          infraHealthRefreshInFlight = null;
+        });
+      }
+      return infraHealthRefreshInFlight;
+    }
+    if (infraHealthRefreshInFlight) {
+      return infraHealthRefreshInFlight;
+    }
+    if (!infraHealthInFlight) {
+      infraHealthInFlight = runCollect().finally(() => {
+        infraHealthInFlight = null;
+      });
+    }
+    return infraHealthInFlight;
+  };
+
+  interface LocalTelemetrySyncResultPayload {
+    syncedAt: string;
+    addedAccountIds: string[];
+    updatedAccountIds: string[];
+    skippedAccountIds: string[];
+    totalPoolAccounts: number;
+    accounts: ReturnType<typeof projectSafeAccount>[];
+    telemetry: LocalTelemetrySnapshot;
+  }
+
+  const performLocalTelemetrySync = async (syncOpts: {
+    discoverNewAccounts: boolean;
+    includeUnauthenticated: boolean;
+    bailOnClose?: boolean;
+  }): Promise<LocalTelemetrySyncResultPayload | null> => {
+    if (closingGateway) {
+      if (syncOpts.bailOnClose) return null;
+      throw httpError(503, "Gateway is shutting down.");
+    }
+
+    // Collect local telemetry BEFORE entering withPoolMutation / flushing auth state so
+    // slow CLI/filesystem scans never stall pool mutations or clobber concurrent failovers.
+    const rawSnapshot = await getCachedLocalTelemetry(nowFn(), { forceRefresh: true });
+    if (closingGateway) {
+      if (syncOpts.bailOnClose) return null;
+      throw httpError(503, "Gateway is shutting down.");
+    }
+    const snapshotCapturedMs = Date.parse(rawSnapshot.capturedAt);
+
+    return withPoolMutation(async () => {
+      const mutNow = Math.max(nowFn(), lastPoolMutationMs);
+      // Bump quota mutation gen BEFORE disk sync so any concurrent probePoolNow() that
+      // started before this sync cannot overwrite synced telemetry quotas on resolution.
+      for (const existing of accounts) {
+        bumpQuotaMutationGen(existing.id);
+      }
+      // Flush any pending debounced auth/trajectory writes right before disk merge so
+      // syncLocalTelemetryToPool merges on top of the latest live FSM state.
+      await persistAuthStateNow();
+      // If an in-memory test pool was supplied without a pre-existing pool.json, seed it
+      // before syncing so existing accounts are preserved alongside discovered telemetry.
+      if (!followsSavedPool && accounts.length > 0 && !fs.existsSync(store.poolPath)) {
+        store.initDirs();
+        await withVaultLock(
+          store.locksDir,
+          "pool-state",
+          async () => {
+            if (!fs.existsSync(store.poolPath)) {
+              store.savePool(accounts.map((a) => ({ ...a, activeTasks: 0 })));
+            }
+          },
+          { timeoutMs: 5_000 },
+        );
+      }
+
+      // Pass ONLY trajectoryTracker (additively updated inside syncLocalTelemetryToPool);
+      // do NOT pass live authBroker to loadFromStore() so in-memory counters/failovers are never wiped.
+      const syncRes = await syncLocalTelemetryToPool(store, rawSnapshot, {
+        nowMs: mutNow,
+        trajectoryTracker,
+        discoverNewAccounts: syncOpts.discoverNewAccounts,
+        includeUnauthenticated: syncOpts.includeUnauthenticated,
+        ...(options.ollamaBaseUrl ? { ollamaBaseUrl: options.ollamaBaseUrl } : {}),
+      });
+
+      const authenticatedIds = new Set(syncRes.authenticatedAccountIds);
+
+      // Selectively merge ONLY durable config, additive quotas, and eligible auth_expired
+      // recoveries onto live accounts — never overwrite concurrent in-memory failovers,
+      // cooldowns, unsupportedModels, or activeTasks via Object.assign().
+      for (const synced of syncRes.accounts) {
+        if (deletingAccountIds.has(synced.id)) continue;
+        const live = accounts.find((a) => a.id === synced.id);
+        if (live) {
+          if (synced.models.length > 0) {
+            live.models = [...new Set([...synced.models, ...live.models])];
+          }
+          if (synced.quotaPools && Object.keys(synced.quotaPools).length > 0) {
+            live.quotaPools = {
+              ...synced.quotaPools,
+              ...(live.quotaPools ?? {}),
+            };
+          }
+          if (synced.configDir && !live.configDir) {
+            live.configDir = synced.configDir;
+          }
+          if (synced.useHostHome !== undefined && live.useHostHome === undefined) {
+            live.useHostHome = synced.useHostHome;
+          }
+          if (synced.planName && (!live.planName || live.planName === "local-subscription")) {
+            live.planName = synced.planName;
+          }
+          const safeSyncedPlanGroup = normalizePlanGroup(synced.planGroup);
+          if (safeSyncedPlanGroup) {
+            live.planGroup = safeSyncedPlanGroup;
+          }
+          if (synced.tokenExpiresAt) {
+            const newExp = Date.parse(synced.tokenExpiresAt);
+            const curExp = live.tokenExpiresAt ? Date.parse(live.tokenExpiresAt) : 0;
+            if (Number.isFinite(newExp) && newExp > curExp) {
+              live.tokenExpiresAt = synced.tokenExpiresAt;
+            }
+          }
+          if (synced.quota.windows.length > 0) {
+            live.quota = mergeQuotaSnapshot(live.quota, synced.quota);
+          }
+          if (synced.lastProbedAt) {
+            const curProbe = live.lastProbedAt ? Date.parse(live.lastProbedAt) : 0;
+            const nextProbe = Date.parse(synced.lastProbedAt);
+            if (Number.isFinite(nextProbe) && nextProbe >= curProbe) {
+              live.lastProbedAt = synced.lastProbedAt;
+            }
+          }
+          // Only recover live `auth_expired` -> `healthy` if telemetry confirmed auth for
+          // this matched account and no strictly newer failure occurred after snapshot capture.
+          if (
+            live.health === "auth_expired" &&
+            synced.health === "healthy" &&
+            authenticatedIds.has(live.id)
+          ) {
+            const liveUpdatedAt = authBroker.getAccountStateUpdatedAtMs?.(live.id) ?? 0;
+            const snapMs = Number.isFinite(snapshotCapturedMs) ? snapshotCapturedMs : mutNow;
+            if (liveUpdatedAt <= snapMs) {
+              live.health = "healthy";
+              live.cooldownUntil = undefined;
+              live.lastHealthMessage = "Recovered via live local telemetry probe.";
+              authBroker.markAccountMutated(live.id, snapMs);
+            }
+          }
+        } else {
+          accounts.push({ ...synced, activeTasks: 0 });
+        }
+      }
+      for (const id of [...syncRes.addedAccountIds, ...syncRes.updatedAccountIds]) {
+        bumpQuotaMutationGen(id);
+      }
+      lastPoolMutationMs = mutNow + 1;
+      if (followsSavedPool) {
+        lastPoolStamp = fileStamp(store.poolPath);
+      }
+      if (persistAuthState) {
+        lastAuthStateStamp = fileStamp(store.authStatePath);
+      }
+
+      return {
+        syncedAt: syncRes.syncedAt,
+        addedAccountIds: syncRes.addedAccountIds,
+        updatedAccountIds: syncRes.updatedAccountIds,
+        skippedAccountIds: syncRes.skippedAccountIds,
+        totalPoolAccounts: accounts.length,
+        accounts: accounts.map((a) => projectSafeAccount(a)),
+        telemetry: projectSafeLocalTelemetry(rawSnapshot),
+      };
+    });
+  };
+
+  // Single-flight background local subscription auto-sync supervisor.
+  const resolvedAutoSyncIntervalMs = resolveAutoSyncIntervalMs(options);
+  const autoSyncState: AutoSyncStatus = {
+    enabled: resolvedAutoSyncIntervalMs > 0,
+    intervalMs: resolvedAutoSyncIntervalMs,
+    running: false,
+    lastRunAt: null,
+    lastSuccessAt: null,
+    lastError: null,
+    runsTotal: 0,
+  };
+  let autoSyncTimer: ReturnType<typeof setTimeout> | null = null;
+  let autoSyncInFlight: Promise<AutoSyncStatus> | null = null;
+
+  const getAutoSyncStatus = (): AutoSyncStatus => ({ ...autoSyncState });
+
+  const autoSyncNow = async (): Promise<AutoSyncStatus> => {
+    if (autoSyncInFlight) return autoSyncInFlight;
+    if (closingGateway) return { ...autoSyncState };
+
+    const runPromise = (async (): Promise<AutoSyncStatus> => {
+      autoSyncState.running = true;
+      autoSyncState.lastRunAt = new Date(nowFn()).toISOString();
+      autoSyncState.runsTotal += 1;
+      try {
+        const result = await performLocalTelemetrySync({
+          discoverNewAccounts: true,
+          includeUnauthenticated: false,
+          bailOnClose: true,
+        });
+        if (result !== null) {
+          autoSyncState.lastSuccessAt = result.syncedAt;
+          autoSyncState.lastError = null;
+          autoSyncState.lastAddedCount = result.addedAccountIds.length;
+          autoSyncState.lastUpdatedCount = result.updatedAccountIds.length;
+        }
+      } catch (err) {
+        if (!closingGateway) {
+          autoSyncState.lastError = scrubAutoSyncError(err);
+        }
+      } finally {
+        autoSyncState.running = false;
+      }
+      return { ...autoSyncState };
+    })().finally(() => {
+      autoSyncInFlight = null;
+    });
+
+    autoSyncInFlight = runPromise;
+    return runPromise;
+  };
+
+  const scheduleNextAutoSync = (delayMs: number): void => {
+    if (closingGateway || resolvedAutoSyncIntervalMs <= 0) return;
+    if (autoSyncTimer) {
+      clearTimeout(autoSyncTimer);
+      autoSyncTimer = null;
+    }
+    autoSyncTimer = setTimeout(() => {
+      autoSyncTimer = null;
+      if (closingGateway) return;
+      void autoSyncNow()
+        .catch(() => {})
+        .finally(() => {
+          if (!closingGateway) {
+            scheduleNextAutoSync(resolvedAutoSyncIntervalMs);
+          }
+        });
+    }, delayMs);
+    autoSyncTimer.unref();
+  };
+
+  const getUsageReport = async (
+    atMs: number,
+    usageOpts?: { refresh?: boolean; windowHours?: number; provider?: ProviderKind },
+  ) => {
+    const effectiveWindowHours = usageOpts?.windowHours ?? 24;
+    const visibleAccounts = activeAccountsView();
+    authBroker.reconcileClock(visibleAccounts, atMs);
+    const rawSnapshot = await getCachedLocalTelemetry(atMs, {
+      forceRefresh: usageOpts?.refresh,
+      windowHours: effectiveWindowHours,
+    });
+    const safeTelemetry = projectSafeLocalTelemetry(rawSnapshot);
+    const savings = summarizeStoreLedger(store, atMs);
+    const trajectories = trajectoryTracker.forecastPool(visibleAccounts, atMs);
+    const runway = computePoolRunwayReport({
+      accounts: visibleAccounts,
+      telemetry: rawSnapshot,
+      trajectories,
+      windowHours: effectiveWindowHours,
+      nowMs: atMs,
+    });
+    return buildUsageReportPayload({
+      safeTelemetry,
+      savings,
+      runway,
+      windowHours: effectiveWindowHours,
+      ...(usageOpts?.provider ? { providerFilter: usageOpts.provider } : {}),
+    });
+  };
+
+  // Multi-model Swarm runtime registry & real-time SSE hub.
+  interface SwarmSseSubscriber {
+    res: ServerResponse;
+    swarmId: string;
+  }
+  interface BufferedSwarmEvent {
+    seq: number;
+    event: SwarmEvent;
+  }
+  interface ManagedSwarmState {
+    swarmId: string;
+    controller: AbortController;
+    record: SwarmRunRecord;
+    events: BufferedSwarmEvent[];
+    nextSeq: number;
+    outputCountsByWorker: Map<string, number>;
+    active: boolean;
+    terminalEmitted: boolean;
+    promise: Promise<void>;
+    subscribers: Set<SwarmSseSubscriber>;
+  }
+
+  const managedSwarms = new Map<string, ManagedSwarmState>();
+  const swarmSseSubscribers = new Set<SwarmSseSubscriber>();
+  let swarmSseHeartbeat: ReturnType<typeof setInterval> | null = null;
+
+  const countActiveSwarms = (): number => {
+    let count = 0;
+    for (const s of managedSwarms.values()) {
+      if (s.active) count += 1;
+    }
+    return count;
+  };
+
+  const dropSwarmSseSubscriber = (sub: SwarmSseSubscriber, destroy = false): void => {
+    swarmSseSubscribers.delete(sub);
+    const managed = managedSwarms.get(sub.swarmId);
+    managed?.subscribers.delete(sub);
+    if (destroy) {
+      try {
+        sub.res.destroy();
+      } catch {
+        // Ignore teardown errors.
+      }
+    }
+    if (swarmSseSubscribers.size === 0 && swarmSseHeartbeat) {
+      clearInterval(swarmSseHeartbeat);
+      swarmSseHeartbeat = null;
+    }
+  };
+
+  const safeWriteSwarmSse = (sub: SwarmSseSubscriber, payload: string): boolean => {
+    if (sub.res.writableEnded || sub.res.destroyed) {
+      dropSwarmSseSubscriber(sub);
+      return false;
+    }
+    if (sub.res.writableLength > MAX_SSE_BUFFER_BYTES) {
+      dropSwarmSseSubscriber(sub, true);
+      return false;
+    }
+    try {
+      sub.res.write(payload);
+      return true;
+    } catch {
+      dropSwarmSseSubscriber(sub, true);
+      return false;
+    }
+  };
+
+  const ensureSwarmSseHeartbeat = (): void => {
+    if (swarmSseHeartbeat || swarmSseSubscribers.size === 0) return;
+    swarmSseHeartbeat = setInterval(() => {
+      for (const sub of [...swarmSseSubscribers]) {
+        safeWriteSwarmSse(sub, ": keepalive\n\n");
+      }
+    }, SWARM_SSE_HEARTBEAT_MS);
+    swarmSseHeartbeat.unref();
+  };
+
+  const closeSwarmSubscribers = (managed: ManagedSwarmState, sendSnapshot: boolean): void => {
+    const safeRec = projectSafeSwarmRecord(managed.record);
+    const snapshotFrame = `event: swarm_snapshot\ndata: ${JSON.stringify(safeRec)}\n\n`;
+    for (const sub of [...managed.subscribers]) {
+      if (sendSnapshot) {
+        safeWriteSwarmSse(sub, snapshotFrame);
+      }
+      managed.subscribers.delete(sub);
+      swarmSseSubscribers.delete(sub);
+      try {
+        if (!sub.res.writableEnded) sub.res.end();
+      } catch {
+        // Ignore write errors during stream teardown.
+      }
+    }
+    if (swarmSseSubscribers.size === 0 && swarmSseHeartbeat) {
+      clearInterval(swarmSseHeartbeat);
+      swarmSseHeartbeat = null;
+    }
+  };
+
+  const pruneInactiveManagedSwarms = (): void => {
+    if (managedSwarms.size <= MAX_RECENT_MANAGED_SWARMS) return;
+    for (const [id, state] of managedSwarms.entries()) {
+      if (managedSwarms.size <= MAX_RECENT_MANAGED_SWARMS) break;
+      if (!state.active && state.subscribers.size === 0) {
+        managedSwarms.delete(id);
+      }
+    }
+  };
+
+  const recordAndBroadcastSwarmEvent = (managed: ManagedSwarmState, ev: SwarmEvent): void => {
+    managed.record.updatedAt = ev.timestamp;
+    if (ev.kind === "swarm_started") {
+      managed.record.status = "running";
+    } else if (ev.kind === "swarm_completed") {
+      managed.record.status = "completed";
+    } else if (ev.kind === "swarm_failed") {
+      managed.record.status = "failed";
+    } else if (ev.kind === "swarm_cancelled") {
+      managed.record.status = "cancelled";
+    }
+    if (SWARM_TERMINAL_EVENTS.has(ev.kind)) {
+      managed.terminalEmitted = true;
+    } else if (ev.workerId) {
+      const target = managed.record.results.find((r) => r.workerId === ev.workerId);
+      if (target) {
+        if (ev.accountId) target.accountId = ev.accountId;
+        if (ev.modelId) target.modelId = ev.modelId;
+        const dataFamily = ev.data?.family;
+        if (typeof dataFamily === "string" && VALID_MODEL_FAMILIES.has(dataFamily as ModelFamily)) {
+          target.family = dataFamily as ModelFamily;
+        }
+        if (ev.kind === "worker_started") target.status = "running";
+        else if (ev.kind === "worker_completed") target.status = "completed";
+        else if (ev.kind === "worker_failed") {
+          target.status = "failed";
+          target.error = ev.message;
+        }
+      }
+    }
+
+    const seq = managed.nextSeq;
+    managed.nextSeq += 1;
+
+    if (ev.kind === "worker_output") {
+      if (managed.events.length < MAX_SWARM_BUFFERED_EVENTS) {
+        const key = ev.workerId ?? "_";
+        const prevCount = managed.outputCountsByWorker.get(key) ?? 0;
+        if (prevCount < MAX_SWARM_OUTPUT_EVENTS_PER_WORKER) {
+          managed.outputCountsByWorker.set(key, prevCount + 1);
+          managed.events.push({ seq, event: ev });
+        }
+      }
+    } else {
+      // Always preserve lifecycle and terminal swarm events in SSE replay by evicting
+      // the oldest worker_output delta if the 500-event ring is full.
+      if (managed.events.length >= MAX_SWARM_BUFFERED_EVENTS) {
+        const oldestOutputIdx = managed.events.findIndex((e) => e.event.kind === "worker_output");
+        if (oldestOutputIdx >= 0) {
+          managed.events.splice(oldestOutputIdx, 1);
+        }
+      }
+      managed.events.push({ seq, event: ev });
+    }
+
+    const frame = `id: ${seq}\nevent: ${ev.kind}\ndata: ${JSON.stringify(ev)}\n\n`;
+    for (const sub of [...managed.subscribers]) {
+      safeWriteSwarmSse(sub, frame);
+    }
+  };
+
+  const listSwarmSummaries = (limit = 50) => {
+    const safeLimit = Math.max(1, Math.min(limit, 100));
+    const byId = new Map<string, SwarmRunRecord>();
+    for (const persisted of store.listSwarmRuns(safeLimit)) {
+      byId.set(persisted.swarmId, persisted);
+    }
+    for (const [id, state] of managedSwarms.entries()) {
+      // Live in-memory state takes precedence over disk snapshot while active or newer.
+      const existing = byId.get(id);
+      if (
+        state.active ||
+        !existing ||
+        Date.parse(state.record.updatedAt) >= Date.parse(existing.updatedAt)
+      ) {
+        byId.set(id, state.record);
+      }
+    }
+    const sorted = [...byId.values()]
+      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+      .slice(0, safeLimit);
+
+    return {
+      activeCount: countActiveSwarms(),
+      maxActiveSwarms: MAX_ACTIVE_SWARMS,
+      swarms: sorted.map((r) => ({
+        swarmId: r.swarmId,
+        goal: r.goal,
+        topology: r.topology,
+        status: r.status,
+        preset: r.preset,
+        ...(r.workspaceId ? { workspaceId: r.workspaceId } : {}),
+        createdAt: r.createdAt,
+        updatedAt: r.updatedAt,
+        ...(r.completedAt ? { completedAt: r.completedAt } : {}),
+        workerCount: r.results.length,
+        completedWorkers: r.results.filter((w) => w.status === "completed").length,
+        failedWorkers: r.results.filter((w) => w.status === "failed").length,
+        active: managedSwarms.get(r.swarmId)?.active === true,
+        hasSynthesis: Boolean(r.synthesis?.output),
+        ...(r.summary ? { summary: r.summary.slice(0, 240) } : {}),
+        ...(r.error ? { error: r.error } : {}),
+      })),
+    };
+  };
+
+  const getSwarmStatusView = (swarmId: string): Record<string, unknown> | null => {
+    const managed = managedSwarms.get(swarmId);
+    if (managed) {
+      return {
+        ...projectSafeSwarmRecord(managed.record),
+        active: managed.active,
+      };
+    }
+    const persisted = store.loadSwarmRun(swarmId);
+    if (!persisted) return null;
+    return {
+      ...projectSafeSwarmRecord(persisted),
+      active: false,
+    };
+  };
+
+  interface LaunchSwarmParams {
+    swarmId?: string;
+    goal: string;
+    topology: SwarmTopology;
+    preset: RoutingPreset;
+    workspaceId?: string;
+    packId?: WorkflowPackId;
+    maxParallel?: number;
+    fanoutCount?: number;
+    tasks?: string[];
+    workers?: SwarmWorkerSpec[];
+    stages?: SwarmPipelineStageInput[];
+    models?: string[];
+    crossFamily: boolean;
+    runSynthesizer: boolean;
+    judgeModel?: string;
+    judgeAccountId?: string;
+    trustTier: TrustTier;
+    requireZeroDataRetention: boolean;
+    timeoutSec?: number;
+    consolidateOnComplete?: boolean | "local" | "spillover" | "auto";
+    dryRun: boolean;
+    assertAuthorizedLive: () => void;
+  }
+
+  const launchOrSimulateSwarm = async (
+    params: LaunchSwarmParams,
+  ): Promise<{ statusCode: number; body: Record<string, unknown> }> => {
+    const atMs = nowFn();
+    const visibleAccounts = activeAccountsView();
+    authBroker.reconcileClock(visibleAccounts, atMs);
+
+    const requestedModels = params.models && params.models.length > 0 ? params.models : undefined;
+    const effectiveWorkers: SwarmWorkerSpec[] | undefined =
+      params.workers ??
+      (params.topology === "fanout" && requestedModels
+        ? requestedModels.map((modelId, idx) => ({
+            id: `model-${idx + 1}`,
+            role: "researcher" as const,
+            title: `Independent Analysis (${modelId})`,
+            prompt: `Independently analyze and solve the following goal. Be concrete, identify trade-offs, edge cases, and recommendations:\n\n${params.goal}`,
+            taskClass: "architecture_planning" as const,
+            weight: "medium" as const,
+            preferredModel: modelId,
+            readOnly: true,
+          }))
+        : undefined);
+    const effectiveStages: SwarmPipelineStageInput[] | undefined =
+      params.stages ??
+      (params.topology === "pipeline" && requestedModels
+        ? (
+            [
+              {
+                id: "architect",
+                role: "architect" as const,
+                title: "Architecture & Contract Design",
+                prompt: `Design the architecture, contracts, and implementation plan for:\n\n${params.goal}`,
+                readOnly: true,
+              },
+              {
+                id: "implementer",
+                role: "implementer" as const,
+                title: "Implementation",
+                prompt: `Implement the design cleanly with edge-case coverage for:\n\n${params.goal}`,
+                readOnly: false,
+              },
+              {
+                id: "reviewer",
+                role: "reviewer" as const,
+                title: "Cross-Family Adversarial Review",
+                prompt: `Review the implementation for bugs, security issues, and test gaps:\n\n${params.goal}`,
+                crossFamilyReviewOf: "implementer",
+                readOnly: true,
+              },
+              {
+                id: "verifier",
+                role: "verifier" as const,
+                title: "Final Verification",
+                prompt: `Verify all requirements and review findings are resolved for:\n\n${params.goal}`,
+                readOnly: true,
+              },
+            ] satisfies SwarmPipelineStageInput[]
+          ).map((stage, idx) => ({
+            ...stage,
+            preferredModel: requestedModels[idx % requestedModels.length],
+          }))
+        : undefined);
+    const allowedModelsForDag =
+      params.topology === "dag" && requestedModels ? requestedModels : undefined;
+
+    const specInput: SwarmSpecInput = {
+      ...(params.swarmId ? { swarmId: params.swarmId } : {}),
+      goal: params.goal,
+      topology: params.topology,
+      preset: params.preset,
+      ...(params.workspaceId ? { workspaceId: params.workspaceId } : {}),
+      trustTier: params.trustTier,
+      requireZeroDataRetention: params.requireZeroDataRetention,
+      ...(params.maxParallel !== undefined ? { maxConcurrency: params.maxParallel } : {}),
+      ...(params.timeoutSec !== undefined ? { timeoutSec: params.timeoutSec } : {}),
+      ...(effectiveWorkers ? { workers: effectiveWorkers } : {}),
+    };
+
+    if (params.dryRun) {
+      let dryRes: Awaited<ReturnType<typeof executeSwarm>>;
+      try {
+        dryRes = await executeSwarm(specInput, {
+          accounts: visibleAccounts,
+          getAccounts: () => activeAccountsView(),
+          isAccountActive: (acc) => accounts.includes(acc) && !deletingAccountIds.has(acc.id),
+          store,
+          authBroker,
+          pacer,
+          quotaReservations,
+          trajectoryTracker,
+          hiveStore,
+          coordinationStore: coordStore,
+          workspaceId: params.workspaceId,
+          dryRun: true,
+          maxParallel: params.maxParallel,
+          fanoutCount: params.fanoutCount,
+          tasks: params.tasks,
+          crossFamily: params.crossFamily,
+          runSynthesizer: params.runSynthesizer,
+          judgeModel: params.judgeModel,
+          judgeAccountId: params.judgeAccountId,
+          stages: effectiveStages,
+          packId: params.packId,
+          ...(allowedModelsForDag ? { allowedModels: allowedModelsForDag } : {}),
+          nowMs: nowFn,
+        });
+      } catch (err) {
+        throw httpError(400, err instanceof Error ? err.message : "Invalid swarm specification.");
+      }
+
+      const safeRecord = projectSafeSwarmRecord(dryRes.record);
+      return {
+        statusCode: 200,
+        body: {
+          swarmId: safeRecord.swarmId,
+          dryRun: true,
+          status: safeRecord.status,
+          topology: safeRecord.topology,
+          preset: safeRecord.preset,
+          summary: safeRecord.summary,
+          plan: dryRes.dryRunPlan ? projectSafeSwarmDryRunPlan(dryRes.dryRunPlan) : undefined,
+          record: safeRecord,
+        },
+      };
+    }
+
+    // Live swarm execution gates: admin privilege check, shutdown check, pool check, concurrency cap.
+    params.assertAuthorizedLive();
+    if (closingGateway) {
+      throw httpError(503, "Gateway is shutting down.");
+    }
+    if (visibleAccounts.length === 0) {
+      throw httpError(
+        503,
+        "No accounts are connected. Add an account before launching a live swarm.",
+      );
+    }
+    if (countActiveSwarms() >= MAX_ACTIVE_SWARMS) {
+      throw httpError(
+        429,
+        `Too many concurrent active swarms (limit ${MAX_ACTIVE_SWARMS}). Cancel or wait for an active swarm to complete.`,
+      );
+    }
+
+    let built: ReturnType<typeof buildSwarmSpec>;
+    try {
+      built = buildSwarmSpec(
+        {
+          ...specInput,
+          swarmId: params.swarmId ?? `swarm-${randomUUID().slice(0, 12)}`,
+        },
+        {
+          accounts: visibleAccounts,
+          fanoutCount: params.fanoutCount,
+          tasks: params.tasks,
+          stages: effectiveStages,
+          packId: params.packId,
+          ...(allowedModelsForDag ? { allowedModels: allowedModelsForDag } : {}),
+          nowMs: nowFn,
+        },
+      );
+    } catch (err) {
+      throw httpError(400, err instanceof Error ? err.message : "Invalid swarm specification.");
+    }
+
+    const swarmId = assertSafeSwarmId(built.spec.swarmId ?? "");
+    if (params.swarmId && (managedSwarms.has(swarmId) || store.loadSwarmRun(swarmId) !== null)) {
+      throw httpError(409, `Swarm '${swarmId}' already exists.`);
+    }
+
+    const createdIso = new Date(nowFn()).toISOString();
+    const initialRecord: SwarmRunRecord = {
+      schemaVersion: 1,
+      swarmId,
+      goal: built.spec.goal,
+      topology: built.spec.topology,
+      status: "pending",
+      ...(built.spec.workspaceId ? { workspaceId: built.spec.workspaceId } : {}),
+      preset: built.spec.preset ?? params.preset,
+      createdAt: createdIso,
+      updatedAt: createdIso,
+      spec: built.spec,
+      results: built.spec.workers.map((w) => ({
+        workerId: w.id,
+        role: w.role,
+        title: w.title,
+        status: "pending",
+        attempts: 0,
+      })),
+      events: [],
+    };
+
+    const controller = new AbortController();
+    const managed: ManagedSwarmState = {
+      swarmId,
+      controller,
+      record: initialRecord,
+      events: [],
+      nextSeq: 1,
+      outputCountsByWorker: new Map(),
+      active: true,
+      terminalEmitted: false,
+      promise: Promise.resolve(),
+      subscribers: new Set(),
+    };
+    managedSwarms.set(swarmId, managed);
+
+    managed.promise = executeSwarm(
+      {
+        ...specInput,
+        swarmId,
+      },
+      {
+        accounts: activeAccountsView(),
+        getAccounts: () => activeAccountsView(),
+        isAccountActive: (acc) => accounts.includes(acc) && !deletingAccountIds.has(acc.id),
+        adapters,
+        store,
+        authBroker,
+        pacer,
+        quotaReservations,
+        trajectoryTracker,
+        hiveStore,
+        coordinationStore: coordStore,
+        workspaceId: built.spec.workspaceId,
+        dryRun: false,
+        maxParallel: params.maxParallel,
+        fanoutCount: params.fanoutCount,
+        tasks: params.tasks,
+        stages: effectiveStages,
+        crossFamily: params.crossFamily,
+        runSynthesizer: params.runSynthesizer,
+        judgeModel: params.judgeModel,
+        judgeAccountId: params.judgeAccountId,
+        packId: params.packId,
+        ...(allowedModelsForDag ? { allowedModels: allowedModelsForDag } : {}),
+        consolidateOnComplete: params.consolidateOnComplete,
+        signal: controller.signal,
+        nowMs: nowFn,
+        onEvent: (ev) => {
+          recordAndBroadcastSwarmEvent(managed, ev);
+        },
+      },
+    )
+      .then((res) => {
+        managed.record = projectSafeSwarmRecord(res.record);
+        scheduleAuthStatePersist();
+      })
+      .catch((err) => {
+        const errMsg = scrubSensitiveTelemetryText(
+          err instanceof Error ? err.message : String(err),
+        );
+        managed.record.status = controller.signal.aborted ? "cancelled" : "failed";
+        managed.record.error = errMsg;
+        managed.record.updatedAt = new Date(nowFn()).toISOString();
+        managed.record.completedAt = managed.record.updatedAt;
+        if (!managed.terminalEmitted) {
+          recordAndBroadcastSwarmEvent(managed, {
+            timestamp: managed.record.updatedAt,
+            swarmId,
+            kind: controller.signal.aborted ? "swarm_cancelled" : "swarm_failed",
+            message: errMsg || "Swarm execution failed.",
+          });
+        }
+        try {
+          store.saveSwarmRun(managed.record);
+        } catch {
+          // Best-effort failure record persistence.
+        }
+      })
+      .finally(() => {
+        managed.active = false;
+        closeSwarmSubscribers(managed, true);
+        pruneInactiveManagedSwarms();
+      });
+
+    return {
+      statusCode: 202,
+      body: {
+        swarmId,
+        dryRun: false,
+        status: managed.record.status,
+        topology: built.spec.topology,
+        preset: built.spec.preset ?? params.preset,
+        eventsUrl: `/api/swarms/${encodeURIComponent(swarmId)}/events`,
+        record: projectSafeSwarmRecord(managed.record),
+      },
+    };
+  };
 
   const getCachedHostHeadroom = (nowMs: number): SanitizedHostHeadroomReport => {
     if (cachedHeadroom && cachedHeadroom.expiresAt > nowMs) {
@@ -1196,8 +2777,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     if (cachedRadar && cachedRadar.expiresAt > nowMs) {
       return cachedRadar.value;
     }
-    authBroker.reconcileClock(accounts, nowMs);
-    const report = scanStalledSessions(accounts, {
+    const visibleAccounts = activeAccountsView();
+    authBroker.reconcileClock(visibleAccounts, nowMs);
+    const report = scanStalledSessions(visibleAccounts, {
       nowMs,
       scanRoots: options.radarScanRoots,
       routerOptions: {
@@ -1222,7 +2804,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
   }): Promise<void> {
     const { req, res, protocol, body, includeUsageInStream = false } = params;
     const toolNames: ToolNames = params.toolNames ?? new Map();
-    const { requestedModel, stream } = body;
+    const { requestedModel, virtualPreset, virtualTaskClass, isVirtualModel, stream } = body;
     let { messages } = body;
     let needsVision = hasImages(messages);
     // Tools, response formats and images all need an account that exchanges more than text.
@@ -1237,13 +2819,13 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       req.headers["x-headrace-task-class"],
       VALID_TASK_CLASSES,
       "x-headrace-task-class",
-      inferTaskClassFromMessages(messages),
+      virtualTaskClass ?? inferTaskClassFromMessages(messages),
     );
     const preset = parseStrictHeaderEnum(
       req.headers["x-headrace-preset"],
       VALID_PRESETS,
       "x-headrace-preset",
-      "balanced",
+      virtualPreset ?? "balanced",
     );
     const weight = parseStrictHeaderEnum(
       req.headers["x-headrace-weight"],
@@ -1265,6 +2847,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       req.headers["x-headrace-require-model"],
       "x-headrace-require-model",
     );
+    if (requireModel && isVirtualModel) {
+      throw httpError(
+        400,
+        "Header 'x-headrace-require-model: true' requires a concrete model ID, not a virtual routing alias.",
+      );
+    }
 
     const sessionHeader = req.headers["x-headrace-session-id"];
     const sessionId = (typeof sessionHeader === "string" ? sessionHeader : params.cacheKey)?.slice(
@@ -1280,17 +2868,29 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     };
     res.once("close", onClientClose);
 
+    const attemptedAccounts: string[] = [];
+    const excludedAccountPools = new Set<string>();
+    const initialAccounts = activeAccountsView();
+    const totalModels = initialAccounts.reduce((acc, a) => acc + Math.max(1, a.models.length), 0);
+    let maxAttempts = Math.max(1, Math.min(totalModels, 10));
+    let lastErrorMessage = "No eligible account available in pool.";
+    let imageRefusal: string | undefined;
+    const needZeroRetention = requireZeroDataRetention === true || trustTier === "regulated";
     /** Models that refused this request's image, by account. Nothing outlasts the request. */
     const blindModels = new Map<string, string[]>();
-    /** Whether a connected account has a model that can do all the request needs, busy or not. */
+    /** Whether a connected eligible account has a model that can do all the request needs, busy or not. */
     const hasCapableModel = (): boolean => {
       const { models: catalog } = store.loadCustomModels();
-      return accounts.some(
+      return activeAccountsView().some(
         (a) =>
           a.health !== "disabled" &&
+          a.allowedTrustTiers.includes(trustTier) &&
+          (!needZeroRetention || a.zeroDataRetention) &&
           adapters.supportsClientTools(a) &&
           a.models.some((m) => {
-            if (blindModels.get(a.id)?.includes(m)) return false;
+            if (a.unsupportedModels?.includes(m) || blindModels.get(a.id)?.includes(m)) {
+              return false;
+            }
             const { capabilities } = lookupModelSpec(m, catalog);
             return (
               requiredCapabilities.every((c) => capabilities.includes(c)) &&
@@ -1300,13 +2900,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       );
     };
 
-    const attemptedAccounts: string[] = [];
-    const totalModels = accounts.reduce((acc, a) => acc + Math.max(1, a.models.length), 0);
-    let maxAttempts = Math.max(1, Math.min(totalModels, 10));
-    let lastErrorMessage = "No eligible account available in pool.";
-    let imageRefusal: string | undefined;
-
-    if (accounts.length === 0) {
+    if (initialAccounts.length === 0) {
       res.removeListener("close", onClientClose);
       const message =
         "No accounts are connected. Add one with 'headrace pool add', or try 'headrace serve --demo' for synthetic answers.";
@@ -1325,7 +2919,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     };
     if (needsVision && !asksAboutImage(messages) && !hasCapableModel()) dropImages();
 
-    if (needsClientTools && !accounts.some((a) => adapters.supportsClientTools(a))) {
+    if (needsClientTools && !initialAccounts.some((a) => adapters.supportsClientTools(a))) {
       res.removeListener("close", onClientClose);
       // Answering in plain text would look like success to an agent that waits for a tool call.
       throw httpError(
@@ -1352,14 +2946,26 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           return;
         }
         const tickNow = nowFn();
-        authBroker.reconcileClock(accounts, tickNow);
+        const visibleAccounts = activeAccountsView();
+        authBroker.reconcileClock(visibleAccounts, tickNow);
 
         const customModels = store.loadCustomModels();
         const decision = routeTask(
-          accounts.map((a) => {
+          visibleAccounts.map((a) => {
             const blind = blindModels.get(a.id);
-            return blind
-              ? { ...a, unsupportedModels: [...(a.unsupportedModels ?? []), ...blind] }
+            const blockedPoolModels =
+              excludedAccountPools.size > 0
+                ? a.models.filter((m) => {
+                    const pid = resolveModelQuotaPool(a, m);
+                    return Boolean(pid && excludedAccountPools.has(`${a.id}:${pid}`));
+                  })
+                : [];
+            const extraUnsupported =
+              blind || blockedPoolModels.length > 0
+                ? [...(blind ?? []), ...blockedPoolModels]
+                : undefined;
+            return extraUnsupported
+              ? { ...a, unsupportedModels: [...(a.unsupportedModels ?? []), ...extraUnsupported] }
               : a;
           }),
           {
@@ -1373,7 +2979,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             requireModel,
             sessionId,
             stickyAccountId: sessionId ? stickySessions.get(sessionId) : undefined,
-            excludeAccountIds: attemptedAccounts,
+            excludeAccountIds:
+              deletingAccountIds.size > 0
+                ? [...attemptedAccounts, ...deletingAccountIds]
+                : attemptedAccounts,
             requireClientTools: needsClientTools,
             requiredCapabilities,
           },
@@ -1383,7 +2992,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             observations: store.loadObservations(),
             customModelCatalog: customModels.models,
             customBenchmarkPriors: customModels.benchmarkPriors,
-            trajectories: trajectoryTracker.forecastPool(accounts, tickNow),
+            trajectories: trajectoryTracker.forecastPool(visibleAccounts, tickNow),
             providerHealthMultipliers: authBroker.getProviderHealthMultipliers(tickNow),
             quotaReservations,
           },
@@ -1402,15 +3011,23 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
 
         const selected = decision.selected;
         const account = accounts.find((a) => a.id === selected.accountId);
-        if (!account) break;
+        if (!account || deletingAccountIds.has(account.id)) break;
+        const selectedPoolId = selected.poolId ?? resolveModelQuotaPool(account, selected.modelId);
 
         // Reserve concurrency slot and estimated fractional quota synchronously BEFORE awaiting
         // RequestPacer so concurrent bursts never bypass maxConcurrency or thundering-herd a near-empty burst window.
         account.activeTasks += 1;
         const quotaRes =
           account.quota.windows.length > 0
-            ? quotaReservations.reserveForTaskWeight(account.id, weight, 300_000, tickNow)
+            ? quotaReservations.reserveForTaskWeight(
+                account.id,
+                weight,
+                300_000,
+                tickNow,
+                selectedPoolId,
+              )
             : null;
+        let completedNow = tickNow;
         let result: AdapterExecutionResult | null = null;
         let skippedAfterWake = false;
         let sseCommitted = false;
@@ -1420,8 +3037,11 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         const attemptHeadraceHeaders = {
           "x-headrace-account": sanitizeHeaderValue(account.id),
           "x-headrace-model": sanitizeHeaderValue(selected.modelId),
+          "x-headrace-preset": preset,
+          "x-headrace-task-class": taskClass,
           "x-headrace-attempts": String(attempt),
           "x-headrace-score": selected.breakdown.totalScore.toFixed(3),
+          "x-headrace-spillover-urgency": selected.breakdown.spilloverUrgency.toFixed(2),
           "x-headrace-reason": sanitizeHeaderValue(decision.explanation),
         };
 
@@ -1505,13 +3125,30 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           }
 
           const wakeNow = nowFn();
+          let genBeforeDispatch = accountQuotaMutationGen.get(account.id) ?? 0;
           if (pacingFailure !== null) {
             skippedAfterWake = true;
             lastErrorMessage = `Pacing slot unavailable for account '${account.id}': ${pacingFailure}`;
-          } else if (isAccountUnavailable(account, accounts, wakeNow)) {
+          } else if (
+            !accounts.includes(account) ||
+            deletingAccountIds.has(account.id) ||
+            isAccountUnavailable(account, activeAccountsView(), wakeNow, {
+              modelId: selected.modelId,
+              poolId: selectedPoolId,
+            })
+          ) {
             skippedAfterWake = true;
-            attemptedAccounts.push(account.id);
+            if (
+              !accounts.includes(account) ||
+              deletingAccountIds.has(account.id) ||
+              !selectedPoolId
+            ) {
+              attemptedAccounts.push(account.id);
+            } else {
+              excludedAccountPools.add(`${account.id}:${selectedPoolId}`);
+            }
           } else {
+            genBeforeDispatch = accountQuotaMutationGen.get(account.id) ?? 0;
             try {
               const reqPayload = {
                 model: selected.modelId,
@@ -1562,6 +3199,29 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
               };
             }
           }
+          if (result?.ok) {
+            completedNow = nowFn();
+            const stillActiveInPool =
+              accounts.includes(account) && !deletingAccountIds.has(account.id);
+            if (stillActiveInPool) {
+              authBroker.recordSuccess(account, completedNow);
+              if (
+                result.response.updatedQuota &&
+                (accountQuotaMutationGen.get(account.id) ?? 0) === genBeforeDispatch
+              ) {
+                account.quota = mergeQuotaSnapshot(account.quota, result.response.updatedQuota);
+                trajectoryTracker.recordSnapshot(
+                  account.id,
+                  result.response.updatedQuota,
+                  completedNow,
+                );
+              }
+              scheduleAuthStatePersist();
+              if (sessionId) {
+                setStickySession(stickySessions, sessionId, account.id);
+              }
+            }
+          }
         } finally {
           if (quotaRes) quotaReservations.release(quotaRes.id);
           account.activeTasks = Math.max(0, account.activeTasks - 1);
@@ -1571,22 +3231,11 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           continue;
         }
 
-        const completedNow = nowFn();
+        if (!result.ok) {
+          completedNow = nowFn();
+        }
 
         if (result.ok) {
-          authBroker.recordSuccess(account, completedNow);
-          if (result.response.updatedQuota) {
-            account.quota = mergeQuotaSnapshot(account.quota, result.response.updatedQuota);
-            trajectoryTracker.recordSnapshot(
-              account.id,
-              result.response.updatedQuota,
-              completedNow,
-            );
-          }
-          scheduleAuthStatePersist();
-          if (sessionId) {
-            setStickySession(stickySessions, sessionId, account.id);
-          }
           try {
             store.appendAudit({
               timestamp: new Date(completedNow).toISOString(),
@@ -1756,12 +3405,30 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           return;
         }
 
-        const failover = authBroker.recordError(
-          account,
-          { ...result.error, modelId: result.error.modelId ?? selected.modelId },
-          completedNow,
-        );
-        scheduleAuthStatePersist();
+        const stillActiveInPool = accounts.includes(account) && !deletingAccountIds.has(account.id);
+        const { failover, failedPoolId, poolScopedOnly } = stillActiveInPool
+          ? recordFailoverWithDualPoolAwareness({
+              authBroker,
+              account,
+              error: { ...result.error, modelId: result.error.modelId ?? selected.modelId },
+              modelId: selected.modelId,
+              weight,
+              nowMs: completedNow,
+              trajectoryTracker,
+            })
+          : {
+              failover: {
+                errorClass: "unknown" as const,
+                action: "failover_account" as const,
+                nextAccountState: account.health,
+                summary: `Account '${account.id}' was removed during request.`,
+              },
+              failedPoolId: selectedPoolId,
+              poolScopedOnly: false,
+            };
+        if (stillActiveInPool) {
+          scheduleAuthStatePersist();
+        }
         lastErrorMessage = failover.summary;
         try {
           store.appendAudit({
@@ -1773,6 +3440,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
               stream,
               midStream: sseCommitted,
               accountId: account.id,
+              ...(failedPoolId ? { poolId: failedPoolId } : {}),
+              poolScopedOnly,
               errorClass: failover.errorClass,
               action: failover.action,
               attempt,
@@ -1835,7 +3504,11 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         }
 
         if (failover.action !== "reroute_capable_model") {
-          attemptedAccounts.push(account.id);
+          if (poolScopedOnly && failedPoolId) {
+            excludedAccountPools.add(`${account.id}:${failedPoolId}`);
+          } else {
+            attemptedAccounts.push(account.id);
+          }
         }
       }
     } finally {
@@ -1851,11 +3524,19 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     }
 
     // Without this a client only learns that nothing was left, not why.
-    const problems = accounts.filter(
-      (a) => a.lastHealthMessage && a.health !== "healthy" && a.health !== "disabled",
+    const problems = activeAccountsView().filter(
+      (a) =>
+        Boolean(a.lastHealthMessage) &&
+        a.health !== "healthy" &&
+        a.health !== "disabled" &&
+        (attemptedAccounts.includes(a.id) ||
+          (a.allowedTrustTiers.includes(trustTier) &&
+            (!needZeroRetention || a.zeroDataRetention) &&
+            (!needsClientTools || adapters.supportsClientTools(a)))),
     );
     for (const a of problems.slice(0, 3)) {
-      lastErrorMessage += ` ${a.label}: ${redactPotentialSecrets(a.lastHealthMessage ?? "")}`;
+      const detail = scrubSensitiveTelemetryText(a.lastHealthMessage ?? "");
+      if (detail) lastErrorMessage += ` ${a.label}: ${detail}`;
     }
     sendJson(res, 503, {
       type: "error",
@@ -1880,11 +3561,24 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       isAnthropicPath = url.pathname === "/v1/messages" || url.pathname.startsWith("/v1/messages/");
       isOpenAiPath = url.pathname.startsWith("/v1/") && !isAnthropicPath;
 
-      assertLoopbackAndOriginSafety(req, host, actualPort, authToken);
-      adoptAddedAccounts();
-      adoptExternalResets();
-
       const method = (req.method ?? "GET").toUpperCase();
+      // On loopback hosts only, `GET /` serves the zero-data static Dashboard shell so
+      // local browsers can enter a Bearer token in-memory when `--require-auth` is active.
+      // DNS-rebinding Host/Origin/Sec-Fetch-Site guards still apply, non-loopback binds
+      // still require auth on `GET /`, and all API/MCP/v1/health routes always require auth.
+      const allowLoopbackDashboardShell =
+        method === "GET" && url.pathname === "/" && isLoopbackHost(host);
+      assertLoopbackAndOriginSafety(
+        req,
+        host,
+        actualPort,
+        allowLoopbackDashboardShell ? undefined : authToken,
+      );
+      if (!allowLoopbackDashboardShell) {
+        adoptAddedAccounts();
+        adoptExternalResets();
+      }
+
       const nowMs = nowFn();
 
       if (method === "GET" && url.pathname === "/") {
@@ -1904,22 +3598,27 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       }
 
       if (method === "GET" && url.pathname === "/health") {
-        authBroker.reconcileClock(accounts, nowMs);
+        const visibleAccounts = activeAccountsView();
+        authBroker.reconcileClock(visibleAccounts, nowMs);
         sendJson(res, 200, {
           status: "ok",
           service: "headrace-gateway",
           version: HEADRACE_VERSION,
-          accounts: accounts.length,
+          accounts: visibleAccounts.length,
           hiveWorkspaces: hiveStore.listWorkspaces(50).length,
-          summary: summarizePoolSpillover(accounts, nowMs),
+          summary: summarizePoolSpillover(visibleAccounts, nowMs),
+          autoSync: getAutoSyncStatus(),
         });
         return;
       }
 
       if (method === "GET" && url.pathname === "/v1/models") {
-        authBroker.reconcileClock(accounts, nowMs);
-        const modelIds = new Set<string>(["auto"]);
-        for (const acc of accounts) {
+        const visibleAccounts = activeAccountsView();
+        authBroker.reconcileClock(visibleAccounts, nowMs);
+        const virtualSet = new Set<string>(HEADRACE_VIRTUAL_MODELS);
+        const modelIds = new Set<string>(HEADRACE_VIRTUAL_MODELS);
+        for (const acc of visibleAccounts) {
+          if (acc.health === "disabled") continue;
           const unsupported = new Set(acc.unsupportedModels ?? []);
           for (const m of acc.models) {
             if (!unsupported.has(m)) modelIds.add(m);
@@ -1930,16 +3629,17 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           data: [...modelIds].map((id) => ({
             id,
             object: "model",
-            owned_by: id === "auto" ? "headrace" : "pooled-provider",
+            owned_by: virtualSet.has(id) ? "headrace" : "pooled-provider",
           })),
         });
         return;
       }
 
       if (method === "GET" && url.pathname === "/api/pool/status") {
-        const transitions = authBroker.reconcileClock(accounts, nowMs);
-        const trajectories = trajectoryTracker.forecastPool(accounts, nowMs);
-        const enriched = accounts.map((account) => {
+        const visibleAccounts = activeAccountsView();
+        const transitions = authBroker.reconcileClock(visibleAccounts, nowMs);
+        const trajectories = trajectoryTracker.forecastPool(visibleAccounts, nowMs);
+        const enriched = visibleAccounts.map((account) => {
           const spillover = computeAccountSpilloverUrgency(
             account,
             nowMs,
@@ -1954,9 +3654,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         });
         sendJson(res, 200, {
           transitions,
-          summary: summarizePoolSpillover(accounts, nowMs, trajectories),
+          poolAdminMode,
+          summary: summarizePoolSpillover(visibleAccounts, nowMs, trajectories),
           providerHealthMultipliers: authBroker.getProviderHealthMultipliers(nowMs),
-          authDiagnostics: authBroker.getDiagnostics(accounts, nowMs),
+          authDiagnostics: authBroker.getDiagnostics(visibleAccounts, nowMs),
           trajectories,
           accounts: enriched,
           hive: summarizeHiveStatus(nowMs),
@@ -1964,13 +3665,574 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         return;
       }
 
+      if (method === "POST" && url.pathname === "/api/pool/accounts") {
+        assertPoolAdminAuthorized(req);
+        const body = await readJsonBody(req);
+        for (const key of Object.keys(body)) {
+          if (FORBIDDEN_RAW_SECRET_FIELDS.has(key)) {
+            throw httpError(400, `Field '${key}' is forbidden over HTTP: never send raw secrets.`);
+          }
+          if (FORBIDDEN_HTTP_POOL_PRIVILEGED_FIELDS.has(key)) {
+            throw httpError(
+              403,
+              `Field '${key}' cannot be configured over HTTP (prevents credential exfiltration and SSRF); use the local CLI 'headrace pool add'.`,
+            );
+          }
+        }
+
+        let id: string;
+        try {
+          id = assertSafeAccountId(typeof body.id === "string" ? body.id : "");
+        } catch (err) {
+          throw httpError(400, err instanceof Error ? err.message : "Invalid account ID.");
+        }
+
+        const provider = parseStrictEnum(body.provider, VALID_PROVIDERS, "provider", "openai");
+        const defaultAdapter: AdapterKind =
+          provider === "antigravity"
+            ? "agy_cli"
+            : provider === "local"
+              ? "ollama"
+              : provider === "anthropic"
+                ? "claude_cli"
+                : provider === "google"
+                  ? "gemini_cli"
+                  : provider === "openai"
+                    ? "codex_cli"
+                    : "openai_compat";
+        const adapterKind = parseStrictEnum(
+          body.adapterKind,
+          VALID_ADAPTERS,
+          "adapterKind",
+          defaultAdapter,
+        );
+        if (adapterKind === "openai_compat") {
+          throw httpError(
+            403,
+            "Registering 'openai_compat' accounts over HTTP is forbidden (prevents host env/vault exfiltration and SSRF); use the local CLI 'headrace pool add'.",
+          );
+        }
+
+        const zeroDataRetention = parseStrictOptionalBoolField(
+          body.zeroDataRetention,
+          "zeroDataRetention",
+          false,
+        );
+        if (zeroDataRetention) {
+          throw httpError(
+            403,
+            "Enabling 'zeroDataRetention' (regulated trust tier) over HTTP is forbidden; register ZDR accounts via the local CLI 'headrace pool add --zero-retention'.",
+          );
+        }
+
+        if (!Array.isArray(body.models) || body.models.length === 0 || body.models.length > 32) {
+          throw httpError(400, "Field 'models' must be an array of 1..32 model ID strings.");
+        }
+        const models: string[] = [];
+        for (const rawM of body.models) {
+          if (typeof rawM !== "string" || !rawM.trim()) {
+            throw httpError(400, "Every entry in 'models' must be a non-empty string.");
+          }
+          const m = rawM.trim();
+          try {
+            assertSafeModelId(m);
+          } catch (err) {
+            throw httpError(400, err instanceof Error ? err.message : `Invalid model ID '${m}'.`);
+          }
+          if (!models.includes(m)) models.push(m);
+        }
+
+        const quotaPools = parseOptionalQuotaPools(body.quotaPools);
+        const effortCap = parseOptionalEffortCap(body.effortCap, false) ?? undefined;
+        // HTTP Pool CRUD always isolates CLI accounts inside the Headrace vault; host-home
+        // profile enrollment is restricted to local CLI (`headrace pool add` / `discover --apply`)
+        // and admin-gated `POST /api/telemetry/sync`.
+        const useHostHome: boolean | undefined = adapterKind === "agy_cli" ? false : undefined;
+
+        const isCli =
+          adapterKind === "codex_cli" ||
+          adapterKind === "claude_cli" ||
+          adapterKind === "gemini_cli" ||
+          adapterKind === "agy_cli";
+        const isOllama = adapterKind === "ollama";
+        const defaultBilling: AccountBillingKind =
+          provider === "local" || isOllama ? "local_free" : isCli ? "subscription" : "api_payg";
+        const billingKind = parseStrictEnum(
+          body.billingKind,
+          VALID_BILLING_KINDS,
+          "billingKind",
+          defaultBilling,
+        );
+        const label = parseStrictOptionalStringField(body.label, "label", 120) ?? id;
+        const planName =
+          parseStrictOptionalStringField(body.planName, "planName", 80) ??
+          (isOllama ? "ollama-local" : isCli ? `${provider}-subscription` : billingKind);
+
+        // Codex refreshes one auth.json per login; OpenAI advises against sharing it across jobs.
+        let maxConcurrency = adapterKind === "codex_cli" ? 1 : isOllama ? 4 : 2;
+        if (body.maxConcurrency !== undefined) {
+          if (
+            typeof body.maxConcurrency !== "number" ||
+            !Number.isInteger(body.maxConcurrency) ||
+            body.maxConcurrency < 1 ||
+            body.maxConcurrency > 32
+          ) {
+            throw httpError(400, "Field 'maxConcurrency' must be an integer in 1..32.");
+          }
+          maxConcurrency = body.maxConcurrency;
+        }
+        let minPacingMs = isCli ? 1200 : 0;
+        if (body.minPacingMs !== undefined) {
+          if (
+            typeof body.minPacingMs !== "number" ||
+            !Number.isInteger(body.minPacingMs) ||
+            body.minPacingMs < 0 ||
+            body.minPacingMs > 600_000
+          ) {
+            throw httpError(400, "Field 'minPacingMs' must be an integer in 0..600000.");
+          }
+          minPacingMs = body.minPacingMs;
+        }
+
+        const result = await withPoolMutation(async () => {
+          const mutNow = Math.max(nowFn(), lastPoolMutationMs);
+          const existingClash = accounts.find((a) => a.id.toLowerCase() === id.toLowerCase());
+          if (existingClash) {
+            throw httpError(
+              409,
+              existingClash.id === id
+                ? `Account '${id}' already exists; use PATCH to update or DELETE to remove it first.`
+                : `Account '${existingClash.id}' already exists; choose an id that differs by more than case.`,
+            );
+          }
+          if (accounts.length >= MAX_POOL_ACCOUNTS) {
+            throw httpError(
+              400,
+              `Pool has reached maximum limit of ${MAX_POOL_ACCOUNTS} accounts.`,
+            );
+          }
+
+          const record: AccountRecord = {
+            id,
+            label,
+            provider,
+            planName,
+            billingKind,
+            adapterKind,
+            vaultDir: isCli && !useHostHome ? id : undefined,
+            ...(useHostHome !== undefined ? { useHostHome } : {}),
+            ...(quotaPools ? { quotaPools } : {}),
+            ...(effortCap ? { effortCap } : {}),
+            models,
+            maxConcurrency,
+            activeTasks: 0,
+            minPacingMs,
+            zeroDataRetention: false,
+            allowedTrustTiers: ["public", "private"],
+            health: "healthy",
+            reliabilityScore: 0.98,
+            quota: {
+              capturedAt: new Date(mutNow).toISOString(),
+              source: adapterKind === "mock" ? "mock" : isCli ? "cli_rpc" : "manual",
+              windows: [],
+            },
+          };
+
+          const nextAccounts = [...accounts, record];
+          await persistPoolSnapshot(nextAccounts);
+
+          accounts.push(record);
+          lastPoolMutationMs = mutNow + 1;
+          trajectoryTracker.clearAccount(record.id);
+          if (persistAuthState) {
+            await authBroker.resetAccountsInStore(store, [record.id], mutNow);
+          } else {
+            authBroker.resetAccountHealth(record, mutNow, false);
+          }
+          return { record, replaced: false, totalAccounts: accounts.length };
+        });
+
+        sendJson(res, 201, {
+          account: projectSafeAccount(result.record),
+          replaced: result.replaced,
+          totalAccounts: result.totalAccounts,
+        });
+        return;
+      }
+
+      if (
+        (method === "PATCH" || method === "DELETE") &&
+        url.pathname.startsWith("/api/pool/accounts/")
+      ) {
+        assertPoolAdminAuthorized(req);
+        let rawAccId: string;
+        try {
+          rawAccId = decodeURIComponent(url.pathname.slice("/api/pool/accounts/".length));
+        } catch {
+          throw httpError(400, "Invalid URL encoding in account ID.");
+        }
+        let accountId: string;
+        try {
+          accountId = assertSafeAccountId(rawAccId);
+        } catch (err) {
+          throw httpError(400, err instanceof Error ? err.message : "Invalid account ID.");
+        }
+
+        if (method === "DELETE") {
+          const delResult = await withPoolMutation(async () => {
+            const mutNow = Math.max(nowFn(), lastPoolMutationMs);
+            const idx = accounts.findIndex((a) => a.id === accountId);
+            const target = idx >= 0 ? accounts[idx] : undefined;
+            if (!target) {
+              throw httpError(404, `Account '${accountId}' not found.`);
+            }
+            if (
+              target.activeTasks > 0 ||
+              quotaReservations.activeCount(target.id, mutNow) > 0 ||
+              inFlightProbeAccountIds.has(target.id)
+            ) {
+              throw httpError(
+                409,
+                `Account '${accountId}' has active in-flight tasks, probes, or reservations; cannot remove right now.`,
+              );
+            }
+            const nextAccounts = accounts.filter((_, i) => i !== idx);
+            // Synchronously block new dispatch/probes BEFORE yielding at persistPoolSnapshot so
+            // no in-flight task or probe can start on `target` during disk I/O (TOCTOU guard).
+            deletingAccountIds.add(target.id);
+            try {
+              await persistPoolSnapshot(nextAccounts);
+
+              const liveIdx = accounts.indexOf(target);
+              if (liveIdx >= 0) {
+                accounts.splice(liveIdx, 1);
+              }
+              lastPoolMutationMs = mutNow + 1;
+              for (const [sid, aid] of stickySessions.entries()) {
+                if (aid === accountId) stickySessions.delete(sid);
+              }
+              accountQuotaMutationGen.delete(accountId);
+              trajectoryTracker.clearAccount(accountId);
+              authBroker.clearAccountInMemory(accountId);
+              if (persistAuthState) {
+                await authBroker.resetAccountsInStore(store, [accountId], mutNow);
+              }
+              return { deleted: accountId, totalAccounts: accounts.length };
+            } finally {
+              deletingAccountIds.delete(target.id);
+            }
+          });
+          sendJson(res, 200, delResult);
+          return;
+        }
+
+        // PATCH /api/pool/accounts/:id
+        const body = await readJsonBody(req);
+        for (const key of Object.keys(body)) {
+          if (FORBIDDEN_RAW_SECRET_FIELDS.has(key)) {
+            throw httpError(400, `Field '${key}' is forbidden over HTTP: never send raw secrets.`);
+          }
+          if (
+            FORBIDDEN_HTTP_POOL_PRIVILEGED_FIELDS.has(key) ||
+            key === "zeroDataRetention" ||
+            key === "adapterKind"
+          ) {
+            throw httpError(
+              403,
+              `Field '${key}' cannot be modified over HTTP; use the local CLI 'headrace pool add'.`,
+            );
+          }
+        }
+        if (
+          body.enabled === undefined &&
+          body.resetHealth === undefined &&
+          body.quotaUpdate === undefined &&
+          body.clearWindow === undefined &&
+          body.quotaPools === undefined &&
+          body.effortCap === undefined
+        ) {
+          throw httpError(
+            400,
+            "PATCH requires at least one of: 'enabled', 'resetHealth', 'quotaUpdate', 'clearWindow', 'quotaPools', or 'effortCap'.",
+          );
+        }
+        if (body.enabled !== undefined && typeof body.enabled !== "boolean") {
+          throw httpError(400, "Field 'enabled' must be a boolean.");
+        }
+        if (body.resetHealth !== undefined && typeof body.resetHealth !== "boolean") {
+          throw httpError(400, "Field 'resetHealth' must be a boolean.");
+        }
+        const patchedQuotaPools = parseOptionalQuotaPools(body.quotaPools);
+        const patchedEffortCap = parseOptionalEffortCap(body.effortCap, true);
+        if (body.clearWindow !== undefined) {
+          if (
+            typeof body.clearWindow !== "string" ||
+            !VALID_QUOTA_WINDOW_KINDS.has(body.clearWindow as QuotaWindowKind)
+          ) {
+            throw httpError(
+              400,
+              `Field 'clearWindow' must be one of: ${[...VALID_QUOTA_WINDOW_KINDS].join(", ")}.`,
+            );
+          }
+        }
+        let clearWindowPoolId: string | undefined;
+        if (body.clearWindowPoolId !== undefined) {
+          if (typeof body.clearWindowPoolId !== "string") {
+            throw httpError(400, "Field 'clearWindowPoolId' must be a string.");
+          }
+          try {
+            clearWindowPoolId = assertSafePoolId(body.clearWindowPoolId);
+          } catch (err) {
+            throw httpError(
+              400,
+              err instanceof Error ? err.message : "Invalid 'clearWindowPoolId'.",
+            );
+          }
+        }
+        let validatedQuotaUpdate:
+          | {
+              kind: QuotaWindowKind;
+              poolId?: string;
+              remainingPercent?: number;
+              remainingFraction?: number;
+              resetsIn?: string;
+              resetsAt?: string;
+              windowDurationMs?: number;
+            }
+          | undefined;
+        if (body.quotaUpdate !== undefined) {
+          if (
+            !body.quotaUpdate ||
+            typeof body.quotaUpdate !== "object" ||
+            Array.isArray(body.quotaUpdate)
+          ) {
+            throw httpError(400, "Field 'quotaUpdate' must be a JSON object.");
+          }
+          const qu = body.quotaUpdate as Record<string, unknown>;
+          let quPoolId: string | undefined;
+          if (qu.poolId !== undefined) {
+            if (typeof qu.poolId !== "string") {
+              throw httpError(400, "Field 'quotaUpdate.poolId' must be a string.");
+            }
+            try {
+              quPoolId = assertSafePoolId(qu.poolId);
+            } catch (err) {
+              throw httpError(
+                400,
+                err instanceof Error ? err.message : "Invalid 'quotaUpdate.poolId'.",
+              );
+            }
+          }
+          if (qu.remainingPercent !== undefined && typeof qu.remainingPercent !== "number") {
+            throw httpError(400, "Field 'quotaUpdate.remainingPercent' must be a number.");
+          }
+          if (qu.remainingFraction !== undefined && typeof qu.remainingFraction !== "number") {
+            throw httpError(400, "Field 'quotaUpdate.remainingFraction' must be a number.");
+          }
+          if (qu.resetsIn !== undefined && typeof qu.resetsIn !== "string") {
+            throw httpError(400, "Field 'quotaUpdate.resetsIn' must be a string.");
+          }
+          if (qu.resetsAt !== undefined && typeof qu.resetsAt !== "string") {
+            throw httpError(400, "Field 'quotaUpdate.resetsAt' must be a string.");
+          }
+          if (qu.windowDurationMs !== undefined && typeof qu.windowDurationMs !== "number") {
+            throw httpError(400, "Field 'quotaUpdate.windowDurationMs' must be a number.");
+          }
+          validatedQuotaUpdate = {
+            kind: qu.kind as QuotaWindowKind,
+            ...(quPoolId ? { poolId: quPoolId } : {}),
+            remainingPercent: qu.remainingPercent,
+            remainingFraction: qu.remainingFraction,
+            resetsIn: qu.resetsIn,
+            resetsAt: qu.resetsAt,
+            windowDurationMs: qu.windowDurationMs,
+          };
+        }
+
+        const patchResult = await withPoolMutation(async () => {
+          const baseNow = Math.max(nowFn(), lastPoolMutationMs);
+          const account = accounts.find((a) => a.id === accountId);
+          if (!account) {
+            throw httpError(404, `Account '${accountId}' not found.`);
+          }
+
+          const needsStoreReset = body.enabled === true || body.resetHealth === true;
+          const mutNow = baseNow;
+          const postResetNow = needsStoreReset ? baseNow + 1 : baseNow;
+
+          // Pure candidate computation & validation BEFORE any live mutation or disk write.
+          const candidate: AccountRecord = structuredClone(account);
+          if (patchedQuotaPools !== undefined) {
+            candidate.quotaPools = patchedQuotaPools;
+          }
+          if (patchedEffortCap === null) {
+            candidate.effortCap = undefined;
+          } else if (patchedEffortCap !== undefined) {
+            candidate.effortCap = patchedEffortCap;
+          }
+          if (body.enabled === false) {
+            candidate.health = "disabled";
+            candidate.cooldownUntil = undefined;
+            candidate.lastHealthMessage = "Disabled by operator";
+          } else if (body.enabled === true) {
+            candidate.health = "healthy";
+            candidate.cooldownUntil = undefined;
+            candidate.lastHealthMessage = undefined;
+            candidate.unsupportedModels = undefined;
+            candidate.reliabilityScore = Math.max(
+              Number.isFinite(candidate.reliabilityScore) ? candidate.reliabilityScore : 0.98,
+              0.95,
+            );
+          }
+
+          if (body.resetHealth === true) {
+            if (body.enabled === true || candidate.health !== "disabled") {
+              candidate.health = "healthy";
+            }
+            candidate.cooldownUntil = undefined;
+            if (body.enabled !== false) {
+              candidate.lastHealthMessage = undefined;
+            }
+            candidate.unsupportedModels = undefined;
+            candidate.reliabilityScore = Math.max(
+              Number.isFinite(candidate.reliabilityScore) ? candidate.reliabilityScore : 0.98,
+              0.95,
+            );
+          }
+
+          if (typeof body.clearWindow === "string") {
+            const cleared = removeAccountQuotaWindow(
+              candidate,
+              body.clearWindow as QuotaWindowKind,
+              postResetNow,
+              clearWindowPoolId,
+            );
+            candidate.quota = cleared.snapshot;
+          }
+
+          if (validatedQuotaUpdate) {
+            try {
+              candidate.quota = upsertAccountQuotaWindow(
+                candidate,
+                validatedQuotaUpdate,
+                postResetNow,
+              );
+            } catch (err) {
+              throw httpError(400, err instanceof Error ? err.message : "Invalid 'quotaUpdate'.");
+            }
+          }
+
+          // Bump quota mutation generation BEFORE awaiting pool.json persistence so any
+          // concurrent probe/completion resolving during the lock await cannot merge stale
+          // quota or overwrite a patched window in auth-state.json.
+          if (typeof body.clearWindow === "string" || validatedQuotaUpdate || needsStoreReset) {
+            bumpQuotaMutationGen(account.id);
+          }
+
+          // Persist pool.json FIRST so a lock timeout or I/O error never diverges in-memory state.
+          const nextAccounts = accounts.map((a) => (a.id === accountId ? candidate : a));
+          await persistPoolSnapshot(nextAccounts);
+
+          // Commit ALL in-memory transitions synchronously BEFORE any auth-state disk awaits
+          // so live state never diverges from pool.json and `{ enabled: false, resetHealth: true }`
+          // never transiently exposes `health: "healthy"` to concurrent requests or probes.
+          lastPoolMutationMs = postResetNow + 1;
+
+          if (patchedQuotaPools !== undefined) {
+            account.quotaPools = patchedQuotaPools;
+          }
+          if (patchedEffortCap === null) {
+            account.effortCap = undefined;
+          } else if (patchedEffortCap !== undefined) {
+            account.effortCap = patchedEffortCap;
+          }
+
+          if (body.enabled === false) {
+            account.health = "disabled";
+            account.cooldownUntil = undefined;
+            account.lastHealthMessage = "Disabled by operator";
+            if (needsStoreReset) {
+              authBroker.resetAccountHealth(account, mutNow, true);
+              trajectoryTracker.clearAccount(account.id);
+            }
+            authBroker.markAccountDisabled(account, postResetNow);
+          } else if (needsStoreReset) {
+            authBroker.resetAccountHealth(account, mutNow, body.enabled !== true);
+            trajectoryTracker.clearAccount(account.id);
+          }
+
+          if (typeof body.clearWindow === "string") {
+            const clearKind = body.clearWindow as QuotaWindowKind;
+            account.quota = removeAccountQuotaWindow(
+              account,
+              clearKind,
+              postResetNow,
+              clearWindowPoolId,
+            ).snapshot;
+            trajectoryTracker.clearWindow(account.id, clearKind, clearWindowPoolId);
+            bumpQuotaMutationGen(account.id);
+          }
+          if (validatedQuotaUpdate) {
+            account.quota = upsertAccountQuotaWindow(account, validatedQuotaUpdate, postResetNow);
+            const targetPool = normalizePoolId(validatedQuotaUpdate.poolId);
+            const updatedWin = account.quota.windows.find(
+              (w) =>
+                w.kind === validatedQuotaUpdate.kind && normalizePoolId(w.poolId) === targetPool,
+            );
+            if (updatedWin) {
+              trajectoryTracker.recordSnapshot(
+                account.id,
+                { ...account.quota, windows: [{ ...updatedWin }] },
+                postResetNow,
+              );
+            }
+            bumpQuotaMutationGen(account.id);
+          }
+
+          if (persistAuthState) {
+            if (needsStoreReset) {
+              try {
+                await authBroker.resetAccountsInStore(store, [account.id], mutNow);
+              } finally {
+                if (body.enabled === false) {
+                  authBroker.markAccountDisabled(account, postResetNow);
+                }
+              }
+            }
+            if (typeof body.clearWindow === "string") {
+              await authBroker.clearQuotaWindowInStore(
+                store,
+                account.id,
+                body.clearWindow as QuotaWindowKind,
+                postResetNow,
+                clearWindowPoolId,
+              );
+            }
+            await persistAuthStateNow();
+          }
+
+          const traj = trajectoryTracker.forecastPool(accounts, postResetNow)[account.id];
+          const spillover = computeAccountSpilloverUrgency(account, postResetNow, traj);
+          return {
+            account: projectSafeAccount(account),
+            spilloverUrgency: spillover.score,
+            windowUrgencies: spillover.metrics,
+            trajectory: traj,
+          };
+        });
+
+        sendJson(res, 200, patchResult);
+        return;
+      }
+
       if (method === "GET" && url.pathname === "/api/auth/health") {
-        const transitions = authBroker.reconcileClock(accounts, nowMs);
+        const visibleAccounts = activeAccountsView();
+        const transitions = authBroker.reconcileClock(visibleAccounts, nowMs);
         sendJson(res, 200, {
           persisted: persistAuthState,
           transitions,
           providerHealthMultipliers: authBroker.getProviderHealthMultipliers(nowMs),
-          diagnostics: authBroker.getDiagnostics(accounts, nowMs),
+          diagnostics: authBroker.getDiagnostics(visibleAccounts, nowMs),
         });
         return;
       }
@@ -1979,20 +4241,23 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         await readJsonBody(req);
         const probeResult = await probePoolNow();
         await persistAuthStateNow();
+        const visibleAccounts = activeAccountsView();
+        const postProbeNow = nowFn();
         sendJson(res, 200, {
           ...probeResult,
-          diagnostics: authBroker.getDiagnostics(accounts, nowFn()),
-          trajectories: trajectoryTracker.forecastPool(accounts, nowFn()),
+          diagnostics: authBroker.getDiagnostics(visibleAccounts, postProbeNow),
+          trajectories: trajectoryTracker.forecastPool(visibleAccounts, postProbeNow),
         });
         return;
       }
 
       if (method === "GET" && url.pathname === "/api/routing/trajectories") {
-        authBroker.reconcileClock(accounts, nowMs);
-        const trajectories = trajectoryTracker.forecastPool(accounts, nowMs);
+        const visibleAccounts = activeAccountsView();
+        authBroker.reconcileClock(visibleAccounts, nowMs);
+        const trajectories = trajectoryTracker.forecastPool(visibleAccounts, nowMs);
         sendJson(res, 200, {
           capturedAt: new Date(nowMs).toISOString(),
-          summary: summarizePoolSpillover(accounts, nowMs, trajectories),
+          summary: summarizePoolSpillover(visibleAccounts, nowMs, trajectories),
           trajectories,
         });
         return;
@@ -2132,6 +4397,456 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         return;
       }
 
+      if (method === "GET" && url.pathname === "/api/telemetry/local") {
+        const forceRefresh = parseRefreshQueryParam(url.searchParams.get("refresh"));
+        const windowHours = parseOptionalWindowHoursQuery(url.searchParams.get("windowHours"));
+        const rawSnapshot = await getCachedLocalTelemetry(nowMs, { forceRefresh, windowHours });
+        sendJson(res, 200, {
+          ...projectSafeLocalTelemetry(rawSnapshot),
+          autoSync: getAutoSyncStatus(),
+        });
+        return;
+      }
+
+      if (method === "POST" && url.pathname === "/api/telemetry/sync") {
+        assertPoolAdminAuthorized(req);
+        const body = await readOptionalJsonBody(req);
+        const discoverNewAccounts = parseStrictOptionalBoolField(
+          body.discoverNewAccounts,
+          "discoverNewAccounts",
+          true,
+        );
+        const includeUnauthenticated = parseStrictOptionalBoolField(
+          body.includeUnauthenticated,
+          "includeUnauthenticated",
+          false,
+        );
+
+        const syncPayload = await performLocalTelemetrySync({
+          discoverNewAccounts,
+          includeUnauthenticated,
+        });
+        if (!syncPayload) {
+          throw httpError(503, "Gateway is shutting down.");
+        }
+        sendJson(res, 200, {
+          ...syncPayload,
+          autoSync: getAutoSyncStatus(),
+        });
+        return;
+      }
+
+      if (method === "GET" && url.pathname === "/api/usage") {
+        const forceRefresh = parseRefreshQueryParam(url.searchParams.get("refresh"));
+        const windowHours = parseOptionalWindowHoursQuery(url.searchParams.get("windowHours"));
+        const rawProvider = url.searchParams.get("provider");
+        let providerFilter: ProviderKind | undefined;
+        if (rawProvider !== null && rawProvider !== "") {
+          if (!VALID_PROVIDERS.has(rawProvider as ProviderKind)) {
+            throw httpError(
+              400,
+              `Query parameter 'provider' must be one of [${[...VALID_PROVIDERS].join(", ")}].`,
+            );
+          }
+          providerFilter = rawProvider as ProviderKind;
+        }
+        const usagePayload = await getUsageReport(nowMs, {
+          refresh: forceRefresh,
+          windowHours,
+          provider: providerFilter,
+        });
+        sendJson(res, 200, usagePayload);
+        return;
+      }
+
+      if (method === "GET" && url.pathname === "/api/infra") {
+        const forceRefresh = parseRefreshQueryParam(url.searchParams.get("refresh"));
+        const infra = await getCachedInfraHealth(nowMs, { forceRefresh });
+        sendJson(res, 200, projectSafeInfraHealth(infra));
+        return;
+      }
+
+      if (method === "GET" && url.pathname === "/api/swarms") {
+        const rawLimit = url.searchParams.get("limit");
+        let limit = 50;
+        if (rawLimit !== null && rawLimit !== "") {
+          const parsedLimit = Number(rawLimit);
+          if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 100) {
+            throw httpError(400, "Query parameter 'limit' must be an integer between 1 and 100.");
+          }
+          limit = parsedLimit;
+        }
+        sendJson(res, 200, listSwarmSummaries(limit));
+        return;
+      }
+
+      if (method === "POST" && url.pathname === "/api/swarms") {
+        const body = await readJsonBody(req);
+        assertNoHostPathFields(body);
+
+        const goal = typeof body.goal === "string" ? body.goal.trim() : "";
+        if (!goal || goal.length > 16_000) {
+          throw httpError(400, "Field 'goal' is required and must be 1..16000 characters.");
+        }
+        const topology = parseStrictEnum(
+          body.topology,
+          VALID_SWARM_TOPOLOGIES,
+          "topology",
+          "fanout",
+        );
+        const preset = parseStrictEnum(body.preset, VALID_PRESETS, "preset", "balanced");
+        const trustTier = parseStrictEnum(
+          body.trustTier,
+          VALID_TRUST_TIERS,
+          "trustTier",
+          "private",
+        );
+        const requireZeroDataRetention = parseStrictOptionalBoolField(
+          body.requireZeroDataRetention,
+          "requireZeroDataRetention",
+          false,
+        );
+        const dryRun = parseStrictOptionalBoolField(body.dryRun, "dryRun", false);
+        const crossFamily = parseStrictOptionalBoolField(body.crossFamily, "crossFamily", true);
+        const runSynthesizer = parseStrictOptionalBoolField(
+          body.runSynthesizer,
+          "runSynthesizer",
+          true,
+        );
+
+        let swarmId: string | undefined;
+        if (body.swarmId !== undefined) {
+          if (typeof body.swarmId !== "string") {
+            throw httpError(400, "Field 'swarmId' must be a string.");
+          }
+          try {
+            swarmId = assertSafeSwarmId(body.swarmId);
+          } catch (err) {
+            throw httpError(400, err instanceof Error ? err.message : "Invalid 'swarmId'.");
+          }
+        }
+
+        const wsField = parseSafeHttpWorkspaceField(body.workspaceId, "workspaceId");
+        const repoField = parseSafeHttpWorkspaceField(body.repoId, "repoId");
+        const workspaceId = wsField ?? repoField;
+
+        let packId: WorkflowPackId | undefined;
+        if (body.packId !== undefined) {
+          if (typeof body.packId !== "string" || !Object.hasOwn(WORKFLOW_PACKS, body.packId)) {
+            throw httpError(400, `Unknown workflow pack '${String(body.packId)}'.`);
+          }
+          packId = body.packId as WorkflowPackId;
+        }
+
+        const rawParallel = body.maxParallel ?? body.maxConcurrency;
+        let maxParallel: number | undefined;
+        if (rawParallel !== undefined) {
+          if (
+            typeof rawParallel !== "number" ||
+            !Number.isInteger(rawParallel) ||
+            rawParallel < 1 ||
+            rawParallel > 8
+          ) {
+            throw httpError(400, "Field 'maxParallel' must be an integer between 1 and 8.");
+          }
+          maxParallel = rawParallel;
+        }
+
+        let fanoutCount: number | undefined;
+        if (body.fanoutCount !== undefined) {
+          if (
+            typeof body.fanoutCount !== "number" ||
+            !Number.isInteger(body.fanoutCount) ||
+            body.fanoutCount < 1 ||
+            body.fanoutCount > 8
+          ) {
+            throw httpError(400, "Field 'fanoutCount' must be an integer between 1 and 8.");
+          }
+          fanoutCount = body.fanoutCount;
+        }
+
+        const rawTasks = parseStrictStringArrayField(body.tasks, "tasks", 16);
+        const tasks = rawTasks?.map((t) => t.trim().slice(0, 8_000)).filter((t) => t.length > 0);
+        if (rawTasks !== undefined && (!tasks || tasks.length === 0)) {
+          throw httpError(400, "Field 'tasks' must contain non-empty strings.");
+        }
+
+        let judgeModel: string | undefined;
+        if (body.judgeModel !== undefined) {
+          if (typeof body.judgeModel !== "string" || !body.judgeModel.trim()) {
+            throw httpError(400, "Field 'judgeModel' must be a non-empty string.");
+          }
+          try {
+            judgeModel = assertSafeModelId(body.judgeModel.trim());
+          } catch (err) {
+            throw httpError(400, err instanceof Error ? err.message : "Invalid 'judgeModel'.");
+          }
+        }
+
+        let judgeAccountId: string | undefined;
+        if (body.judgeAccountId !== undefined) {
+          if (typeof body.judgeAccountId !== "string" || !body.judgeAccountId.trim()) {
+            throw httpError(400, "Field 'judgeAccountId' must be a non-empty string.");
+          }
+          try {
+            judgeAccountId = assertSafeAccountId(body.judgeAccountId.trim());
+          } catch (err) {
+            throw httpError(400, err instanceof Error ? err.message : "Invalid 'judgeAccountId'.");
+          }
+        }
+
+        let timeoutSec: number | undefined;
+        if (body.timeoutSec !== undefined) {
+          if (
+            typeof body.timeoutSec !== "number" ||
+            !Number.isInteger(body.timeoutSec) ||
+            body.timeoutSec < 1 ||
+            body.timeoutSec > 1800
+          ) {
+            throw httpError(400, "Field 'timeoutSec' must be an integer between 1 and 1800.");
+          }
+          timeoutSec = body.timeoutSec;
+        }
+
+        let consolidateOnComplete: boolean | "local" | "spillover" | "auto" | undefined;
+        if (body.consolidateOnComplete !== undefined) {
+          if (typeof body.consolidateOnComplete === "boolean") {
+            consolidateOnComplete = body.consolidateOnComplete;
+          } else {
+            consolidateOnComplete = parseStrictEnum(
+              body.consolidateOnComplete,
+              VALID_CONSOLIDATE_MODES,
+              "consolidateOnComplete",
+              "auto",
+            );
+          }
+        }
+
+        const workers = parseSwarmWorkersField(body.workers);
+        const stages = parseSwarmStagesField(body.stages);
+
+        let models: string[] | undefined;
+        if (body.models !== undefined) {
+          const rawModels = parseStrictStringArrayField(body.models, "models", 16);
+          if (!rawModels || rawModels.length === 0) {
+            throw httpError(400, "Field 'models' must be a non-empty array of model IDs.");
+          }
+          const validated: string[] = [];
+          for (const rawM of rawModels) {
+            const trimmed = rawM.trim();
+            if (!trimmed) {
+              throw httpError(400, "Every entry in 'models' must be a non-empty string.");
+            }
+            try {
+              const safeM = assertSafeModelId(trimmed);
+              if (!validated.includes(safeM)) validated.push(safeM);
+            } catch (err) {
+              throw httpError(
+                400,
+                err instanceof Error ? err.message : `Invalid model '${trimmed}'.`,
+              );
+            }
+          }
+          models = validated;
+        }
+
+        const launched = await launchOrSimulateSwarm({
+          swarmId,
+          goal,
+          topology,
+          preset,
+          workspaceId,
+          packId,
+          maxParallel,
+          fanoutCount,
+          tasks,
+          workers,
+          stages,
+          models,
+          crossFamily,
+          runSynthesizer,
+          judgeModel,
+          judgeAccountId,
+          trustTier,
+          requireZeroDataRetention,
+          timeoutSec,
+          consolidateOnComplete,
+          dryRun,
+          assertAuthorizedLive: () => assertPoolAdminAuthorized(req),
+        });
+        sendJson(res, launched.statusCode, launched.body);
+        return;
+      }
+
+      const swarmCancelMatch = /^\/api\/swarms\/([^/]+)\/cancel$/.exec(url.pathname);
+      if (method === "POST" && swarmCancelMatch) {
+        assertPoolAdminAuthorized(req);
+        await readOptionalJsonBody(req);
+        let decodedId: string;
+        try {
+          decodedId = decodeURIComponent(swarmCancelMatch[1] ?? "");
+        } catch {
+          throw httpError(400, "Invalid URL encoding in swarm ID.");
+        }
+        let swarmId: string;
+        try {
+          swarmId = assertSafeSwarmId(decodedId);
+        } catch (err) {
+          throw httpError(400, err instanceof Error ? err.message : "Invalid swarm ID.");
+        }
+
+        const managed = managedSwarms.get(swarmId);
+        if (!managed) {
+          const persisted = store.loadSwarmRun(swarmId);
+          if (!persisted) {
+            sendJson(res, 404, { error: `Swarm '${swarmId}' not found.` });
+            return;
+          }
+          sendJson(res, 200, {
+            swarmId,
+            cancelled: false,
+            status: persisted.status,
+            message: "Swarm is already in a terminal state.",
+          });
+          return;
+        }
+        if (!managed.active) {
+          sendJson(res, 200, {
+            swarmId,
+            cancelled: false,
+            status: managed.record.status,
+            message: "Swarm is already in a terminal state.",
+          });
+          return;
+        }
+        managed.controller.abort();
+        sendJson(res, 200, {
+          swarmId,
+          cancelled: true,
+          status: "cancelling",
+        });
+        return;
+      }
+
+      const swarmEventsMatch = /^\/api\/swarms\/([^/]+)\/events$/.exec(url.pathname);
+      if (method === "GET" && swarmEventsMatch) {
+        if (closingGateway) {
+          sendJson(res, 503, { error: "Gateway is shutting down." });
+          return;
+        }
+        if (swarmSseSubscribers.size >= MAX_SWARM_SSE_SUBSCRIBERS) {
+          sendJson(res, 429, {
+            error: `Too many concurrent Swarm SSE subscribers (limit ${MAX_SWARM_SSE_SUBSCRIBERS}).`,
+          });
+          return;
+        }
+        let decodedId: string;
+        try {
+          decodedId = decodeURIComponent(swarmEventsMatch[1] ?? "");
+        } catch {
+          throw httpError(400, "Invalid URL encoding in swarm ID.");
+        }
+        let swarmId: string;
+        try {
+          swarmId = assertSafeSwarmId(decodedId);
+        } catch (err) {
+          throw httpError(400, err instanceof Error ? err.message : "Invalid swarm ID.");
+        }
+
+        const parseNonNegSeq = (raw: string | null, label: string): number | null => {
+          if (raw === null || raw === "") return null;
+          const parsed = Number(raw);
+          if (!Number.isInteger(parsed) || parsed < 0) {
+            throw httpError(400, `${label} must be a non-negative integer.`);
+          }
+          return parsed;
+        };
+        const urlSince = parseNonNegSeq(url.searchParams.get("sinceSeq"), "sinceSeq");
+        const headerSince = parseNonNegSeq(
+          typeof req.headers["last-event-id"] === "string"
+            ? req.headers["last-event-id"].trim()
+            : null,
+          "Last-Event-ID",
+        );
+        const sinceSeq = Math.max(urlSince ?? 0, headerSince ?? 0);
+
+        const managed = managedSwarms.get(swarmId);
+        const persisted = managed ? null : store.loadSwarmRun(swarmId);
+        if (!managed && !persisted) {
+          sendJson(res, 404, { error: `Swarm '${swarmId}' not found.` });
+          return;
+        }
+
+        res.writeHead(200, {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-cache, no-transform",
+          connection: "keep-alive",
+          "x-content-type-options": "nosniff",
+        });
+
+        const sub: SwarmSseSubscriber = { res, swarmId };
+        const cleanup = () => {
+          dropSwarmSseSubscriber(sub);
+        };
+        req.once("close", cleanup);
+        res.once("close", cleanup);
+        res.once("error", cleanup);
+
+        if (!safeWriteSwarmSse(sub, `: connected swarmId=${swarmId}\n\n`)) return;
+
+        const replayList: BufferedSwarmEvent[] = managed
+          ? managed.events
+          : (persisted?.events ?? []).map((event, idx) => ({ seq: idx + 1, event }));
+        for (const item of replayList) {
+          if (item.seq <= sinceSeq) continue;
+          if (
+            !safeWriteSwarmSse(
+              sub,
+              `id: ${item.seq}\nevent: ${item.event.kind}\ndata: ${JSON.stringify(item.event)}\n\n`,
+            )
+          ) {
+            return;
+          }
+        }
+
+        if (!managed || !managed.active) {
+          const finalRecord = projectSafeSwarmRecord(
+            managed ? managed.record : (persisted as SwarmRunRecord),
+          );
+          safeWriteSwarmSse(sub, `event: swarm_snapshot\ndata: ${JSON.stringify(finalRecord)}\n\n`);
+          if (!res.writableEnded) res.end();
+          return;
+        }
+
+        managed.subscribers.add(sub);
+        swarmSseSubscribers.add(sub);
+        ensureSwarmSseHeartbeat();
+        return;
+      }
+
+      const swarmGetMatch = /^\/api\/swarms\/([^/]+)$/.exec(url.pathname);
+      if (method === "GET" && swarmGetMatch) {
+        let decodedId: string;
+        try {
+          decodedId = decodeURIComponent(swarmGetMatch[1] ?? "");
+        } catch {
+          throw httpError(400, "Invalid URL encoding in swarm ID.");
+        }
+        let swarmId: string;
+        try {
+          swarmId = assertSafeSwarmId(decodedId);
+        } catch (err) {
+          throw httpError(400, err instanceof Error ? err.message : "Invalid swarm ID.");
+        }
+        const found = getSwarmStatusView(swarmId);
+        if (!found) {
+          sendJson(res, 404, { error: `Swarm '${swarmId}' not found.` });
+          return;
+        }
+        sendJson(res, 200, found);
+        return;
+      }
+
       if (method === "GET" && url.pathname === "/api/runs") {
         const runs = store.listDagRuns(50).map((r) => ({
           runId: r.runId,
@@ -2223,7 +4938,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           return;
         }
         const mcpRes = await handleMcpJsonRpcRequest(body, {
-          accounts,
+          accounts: activeAccountsView(),
           authBroker,
           store,
           hiveStore,
@@ -2238,6 +4953,37 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           nowMs,
           getCachedRadar,
           getCachedHostHeadroom,
+          getLocalTelemetry: (opts) =>
+            getCachedLocalTelemetry(nowMs, {
+              forceRefresh: opts?.refresh,
+              windowHours: opts?.windowHours,
+            }),
+          getUsageReport: (opts) => getUsageReport(nowMs, opts),
+          getAutoSyncStatus,
+          getInfraHealth: (opts) => getCachedInfraHealth(nowMs, { forceRefresh: opts?.refresh }),
+          startSwarm: async (input: McpSwarmStartInput) => {
+            const res = await launchOrSimulateSwarm({
+              goal: input.goal,
+              topology: input.topology,
+              preset: input.preset,
+              workspaceId: input.workspaceId,
+              packId: input.packId,
+              maxParallel: input.maxParallel,
+              fanoutCount: input.fanoutCount,
+              tasks: input.tasks,
+              crossFamily: input.crossFamily,
+              runSynthesizer: input.runSynthesizer,
+              judgeModel: input.judgeModel,
+              judgeAccountId: input.judgeAccountId,
+              trustTier: input.trustTier,
+              requireZeroDataRetention: input.requireZeroDataRetention,
+              dryRun: input.dryRun,
+              assertAuthorizedLive: () => assertPoolAdminAuthorized(req),
+            });
+            return res.body;
+          },
+          getSwarmStatus: getSwarmStatusView,
+          listSwarms: listSwarmSummaries,
           projectSafeAccount,
         });
         if (mcpRes.response === null) {
@@ -2251,15 +4997,31 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
 
       if (method === "POST" && url.pathname === "/api/route/explain") {
         const body = await readJsonBody(req);
-        authBroker.reconcileClock(accounts, nowMs);
+        const visibleAccounts = activeAccountsView();
+        authBroker.reconcileClock(visibleAccounts, nowMs);
+
+        if (body.preferredModel !== undefined && typeof body.preferredModel !== "string") {
+          throw httpError(400, "Field 'preferredModel' must be a string.");
+        }
+        let parsedPreferred: ReturnType<typeof parseVirtualModelAlias>;
+        try {
+          parsedPreferred = parseVirtualModelAlias(body.preferredModel);
+        } catch (err) {
+          throw httpError(400, err instanceof Error ? err.message : "Invalid 'preferredModel'.");
+        }
 
         const taskClass = parseStrictEnum(
           body.taskClass,
           VALID_TASK_CLASSES,
           "taskClass",
-          "backend_implementation",
+          parsedPreferred.taskClass ?? "backend_implementation",
         );
-        const preset = parseStrictEnum(body.preset, VALID_PRESETS, "preset", "balanced");
+        const preset = parseStrictEnum(
+          body.preset,
+          VALID_PRESETS,
+          "preset",
+          parsedPreferred.preset ?? "balanced",
+        );
         const weight = parseStrictEnum(body.weight, VALID_WEIGHTS, "weight", "medium");
         const trustTier = parseStrictEnum(
           body.trustTier,
@@ -2272,6 +5034,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           "requireZeroDataRetention",
         );
         const requireModel = parseStrictOptionalBoolField(body.requireModel, "requireModel");
+        if (requireModel && parsedPreferred.isVirtual) {
+          throw httpError(
+            400,
+            "Field 'requireModel: true' requires a concrete model ID, not a virtual routing alias.",
+          );
+        }
 
         const routingRequest: RoutingRequest = {
           promptSummary:
@@ -2280,21 +5048,18 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           preset,
           weight,
           trustTier,
-          preferredModel:
-            typeof body.preferredModel === "string" && body.preferredModel !== "auto"
-              ? body.preferredModel
-              : undefined,
+          preferredModel: parsedPreferred.concreteModel,
           requireModel,
           requireZeroDataRetention,
         };
 
         const customModels = store.loadCustomModels();
-        const decision = routeTask(accounts, routingRequest, {
+        const decision = routeTask(visibleAccounts, routingRequest, {
           nowMs,
           observations: store.loadObservations(),
           customModelCatalog: customModels.models,
           customBenchmarkPriors: customModels.benchmarkPriors,
-          trajectories: trajectoryTracker.forecastPool(accounts, nowMs),
+          trajectories: trajectoryTracker.forecastPool(visibleAccounts, nowMs),
           providerHealthMultipliers: authBroker.getProviderHealthMultipliers(nowMs),
           quotaReservations,
         });
@@ -2329,9 +5094,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           "requireZeroDataRetention",
         );
 
-        authBroker.reconcileClock(accounts, nowMs);
+        const visibleAccounts = activeAccountsView();
+        authBroker.reconcileClock(visibleAccounts, nowMs);
         const customModels = store.loadCustomModels();
-        const plan = composeGoal(goal, accounts, {
+        const plan = composeGoal(goal, visibleAccounts, {
           nowMs,
           packId,
           preset,
@@ -2341,7 +5107,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           observations: store.loadObservations(),
           customModelCatalog: customModels.models,
           customBenchmarkPriors: customModels.benchmarkPriors,
-          trajectories: trajectoryTracker.forecastPool(accounts, nowMs),
+          trajectories: trajectoryTracker.forecastPool(visibleAccounts, nowMs),
           providerHealthMultipliers: authBroker.getProviderHealthMultipliers(nowMs),
           quotaReservations,
         });
@@ -3371,14 +6137,15 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         const goalOverride =
           typeof body.goal === "string" && body.goal.trim() ? body.goal.trim() : undefined;
 
-        authBroker.reconcileClock(accounts, nowMs);
+        const visibleAccounts = activeAccountsView();
+        authBroker.reconcileClock(visibleAccounts, nowMs);
         const capsule = await buildHandoffCapsule({
           workspaceId,
           sessionId,
           transcriptText: body.transcriptText as string | undefined,
           fromTool,
           goalOverride,
-          pool: accounts,
+          pool: visibleAccounts,
           hiveStore,
           maxTrustTier,
           requireZeroDataRetention,
@@ -3441,7 +6208,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           store,
           mode,
           dryRun,
-          accounts,
+          accounts: activeAccountsView(),
           authBroker,
           quotaReservations,
           completer: consolidationCompleter,
@@ -3520,7 +6287,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         message = err.message;
       } else if (err instanceof VaultLockTimeoutError) {
         statusCode = 503;
-        message = "Hive workspace is temporarily busy; retry shortly.";
+        message = "Gateway state store is temporarily busy; retry shortly.";
       }
 
       if (isAnthropicPath) {
@@ -3556,6 +6323,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
   const baseUrl = `http://${formatHostForUrl(host)}:${actualPort}`;
   let closePromise: Promise<void> | null = null;
 
+  if (resolvedAutoSyncIntervalMs > 0) {
+    scheduleNextAutoSync(Math.min(AUTOSYNC_INITIAL_DELAY_MAX_MS, resolvedAutoSyncIntervalMs));
+  }
+
   return {
     server,
     url: baseUrl,
@@ -3569,6 +6340,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     quotaReservations,
     persistAuthStateNow,
     probePoolNow,
+    autoSyncNow,
+    getAutoSyncStatus,
     async close() {
       if (closePromise) return closePromise;
       closingGateway = true;
@@ -3576,6 +6349,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         if (backgroundProbeTimer) {
           clearInterval(backgroundProbeTimer);
           backgroundProbeTimer = null;
+        }
+        if (autoSyncTimer) {
+          clearTimeout(autoSyncTimer);
+          autoSyncTimer = null;
         }
         if (authPersistTimer) {
           clearTimeout(authPersistTimer);
@@ -3585,6 +6362,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           clearInterval(hiveSseHeartbeat);
           hiveSseHeartbeat = null;
         }
+        if (swarmSseHeartbeat) {
+          clearInterval(swarmSseHeartbeat);
+          swarmSseHeartbeat = null;
+        }
         for (const sub of [...hiveSseSubscribers]) {
           hiveSseSubscribers.delete(sub);
           try {
@@ -3593,6 +6374,31 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             // Ignore write errors during shutdown.
           }
         }
+        const activeSwarmPromises: Promise<void>[] = [];
+        for (const managed of managedSwarms.values()) {
+          if (managed.active) {
+            managed.controller.abort();
+            activeSwarmPromises.push(managed.promise);
+          }
+          closeSwarmSubscribers(managed, false);
+        }
+        for (const sub of [...swarmSseSubscribers]) {
+          swarmSseSubscribers.delete(sub);
+          try {
+            if (!sub.res.writableEnded) sub.res.end();
+          } catch {
+            // Ignore write errors during shutdown.
+          }
+        }
+        if (activeSwarmPromises.length > 0) {
+          await Promise.race([
+            Promise.allSettled(activeSwarmPromises),
+            new Promise<void>((resolve) => {
+              const t = setTimeout(resolve, 3_000);
+              t.unref();
+            }),
+          ]);
+        }
         if (probePoolInFlight) {
           try {
             await probePoolInFlight;
@@ -3600,6 +6406,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             // Best-effort wait so in-flight probes finish before final auth-state persistence.
           }
         }
+        if (autoSyncInFlight) {
+          await autoSyncInFlight.catch(() => {});
+        }
+        await poolMutationChain.catch(() => {});
         await persistAuthStateNow();
         server.closeIdleConnections();
         await new Promise<void>((resolve, reject) => {

@@ -5,6 +5,7 @@ import {
   AdapterRegistry,
   assertSafeModelId,
   buildVaultLoginPlan,
+  resolveOllamaBaseUrl,
   runInteractiveVaultLogin,
   validateUpstreamBaseUrl,
 } from "@headrace/adapters";
@@ -13,6 +14,7 @@ import {
   type AccountRecord,
   type AdapterKind,
   AuthBroker,
+  type ClientConnectTarget,
   HEADRACE_VERSION,
   HIVE_LEASE_MODES,
   HIVE_MEMORY_KINDS,
@@ -29,7 +31,9 @@ import {
   type HiveSourceOrigin,
   MAX_SECRET_PLAINTEXT_BYTES,
   type ProviderKind,
+  QuotaReservationBook,
   QuotaTrajectoryTracker,
+  type QuotaWindowKind,
   RequestPacer,
   type RoutingPreset,
   SPILLOVER_LEDGER_CSV_HEADER,
@@ -37,16 +41,23 @@ import {
   type TaskClass,
   type TaskWeight,
   type TrustTier,
+  VALID_CONNECT_TARGETS,
+  VALID_QUOTA_WINDOW_KINDS,
   WORKFLOW_PACKS,
   type WorkflowPackId,
   assertNotSymlink,
+  assertSafeAccountId,
+  assertSafeApiKeyEnvVarName,
   assertSafeRecordId,
   assertSafeSecretName,
   assertSafeWorkspaceId,
   auditStoreLedger,
+  buildClientConnectSnippets,
   buildHandoffCapsule,
+  buildSpilloverLedgerEntry,
   buildSpilloverTimeSeries,
   classifyProviderError,
+  compileStageContext,
   composeGoal,
   computeAccountSpilloverUrgency,
   consolidateHiveMemory,
@@ -58,13 +69,16 @@ import {
   listVaultSecrets,
   listWorkflowPacks,
   mergeQuotaSnapshot,
-  probeHostCapabilities,
+  parseVirtualModelAlias,
+  removeAccountQuotaWindow,
+  resolveHeadraceHome,
   resolveWorkspaceId,
   routeTask,
   saveVaultSecret,
   scanStalledSessions,
   summarizePoolSpillover,
   summarizeStoreLedger,
+  upsertAccountQuotaWindow,
   withVaultLock,
 } from "@headrace/core";
 import { startGateway } from "@headrace/gateway";
@@ -87,16 +101,98 @@ import {
   startPersistedDagRun,
   verifyEvidencePack,
 } from "@headrace/sandboxes";
+import { DEFAULT_DAEMON_AUTOSYNC_INTERVAL_MS, readGatewayTokenFile } from "./daemon.js";
+import { runMcpCommand } from "./mcpStdio.js";
+import {
+  type CliRuntimeDeps,
+  collectDoctorExtras,
+  runDaemonCommand,
+  runDiscoverCommand,
+  runInfraCommand,
+  runOpenCommand,
+  runSwarmCommand,
+  runUsageCommand,
+} from "./v09Commands.js";
+import { runWatchCommand } from "./watchCommand.js";
+
+export {
+  DEFAULT_DAEMON_AUTOSYNC_INTERVAL_MS,
+  DEFAULT_DAEMON_AUTOSYNC_INTERVAL_SEC,
+  DEFAULT_DAEMON_HOST,
+  DEFAULT_DAEMON_PORT,
+  DEFAULT_DAEMON_PROBE_INTERVAL_SEC,
+  LAUNCH_AGENT_FILENAME,
+  LAUNCH_AGENT_LABEL,
+  type DaemonActionResult,
+  type DaemonDeps,
+  type DaemonExecFileFn,
+  type DaemonFetchFn,
+  type DaemonInstallResult,
+  type DaemonLifecycleOptions,
+  type DaemonLogsResult,
+  type DaemonPlistConfig,
+  type DaemonStatusResult,
+  type DaemonTokenFilesResult,
+  type LaunchAgentPlistOptions,
+  ensureDaemonTokenFiles,
+  generateLaunchAgentPlist,
+  getDaemonStatus,
+  installDaemon,
+  parseAutoSyncStatus,
+  readDaemonLogs,
+  readDaemonPlistConfig,
+  readGatewayTokenFile,
+  resolveCliBinPath,
+  resolveDaemonLogPath,
+  resolveDefaultLaunchPath,
+  resolvePlistPath,
+  restartDaemon,
+  startDaemon,
+  stopDaemon,
+  uninstallDaemon,
+} from "./daemon.js";
+export {
+  MAX_STDIO_MESSAGE_BYTES,
+  type AdminHeaderScope,
+  type McpBridgeMode,
+  type ResolveLocalGatewayBridgeTargetOptions,
+  type ResolvedGatewayBridgeTarget,
+  type StdioMcpBridgeHandle,
+  type StdioMcpBridgeOptions,
+  type StdioMcpBridgeStats,
+  createStdioMcpBridge,
+  resolveLocalGatewayBridgeTarget,
+  runMcpCommand,
+  shouldAttachAdminHeader,
+} from "./mcpStdio.js";
+export { type CliRuntimeDeps, findExecutableOnPath, runOpenCommand } from "./v09Commands.js";
+export {
+  WATCH_CORE_TASK_CLASSES,
+  type CollectWatchSnapshotOptions,
+  type RenderWatchFrameOptions,
+  type WatchBestModelEntry,
+  type WatchPoolRow,
+  type WatchRecentEvent,
+  type WatchSnapshot,
+  collectWatchSnapshot,
+  renderWatchFrame,
+  runWatchCommand,
+} from "./watchCommand.js";
 
 export interface CliIo {
   stdout: (line: string) => void;
   stderr: (line: string) => void;
+  stdoutRaw?: (chunk: string) => void;
   stdin?: () => Promise<string>;
+  signal?: AbortSignal;
 }
 
 const DEFAULT_IO: CliIo = {
   stdout: (line) => console.log(line),
   stderr: (line) => console.error(line),
+  stdoutRaw: (chunk) => {
+    process.stdout.write(chunk);
+  },
 };
 
 const BOOLEAN_FLAGS = new Set([
@@ -117,53 +213,78 @@ const BOOLEAN_FLAGS = new Set([
   "require-signed",
   "require-auth",
   "demo",
+  "with-hive",
+  "stream",
+  "apply",
+  "cross-family",
+  "once",
+  "standalone",
+  "allow-live-swarms",
+  "allow-admin",
+  "print-only",
 ]);
-/**
- * Reads a gateway token from a file (first line, trimmed). Refuses symlinks, non-regular
- * files, empty tokens, and files readable by group/other on POSIX systems.
- */
-export function readGatewayTokenFile(filePath: string): string {
-  // O_NONBLOCK: a FIFO (or other special file) must not hang `headrace serve` at startup;
-  // it is rejected below as not a regular file.
-  const fd = fs.openSync(
-    filePath,
-    fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
-  );
+
+async function readBoundedResponseText(res: Response, maxBytes: number): Promise<string> {
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
   try {
-    const st = fs.fstatSync(fd);
-    if (!st.isFile()) {
-      throw new Error(`Gateway token file '${filePath}' is not a regular file.`);
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error(`Response body exceeded ${maxBytes}-byte limit.`);
+        }
+        chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+      }
     }
-    if (process.platform !== "win32" && (st.mode & 0o077) !== 0) {
-      throw new Error(
-        `Gateway token file '${filePath}' must not be readable by group or others (chmod 600).`,
-      );
-    }
-    if (st.size > 4096) {
-      throw new Error(`Gateway token file '${filePath}' is too large.`);
-    }
-    const token = fs.readFileSync(fd, "utf8").split(/\r?\n/)[0]?.trim() ?? "";
-    if (!token) {
-      throw new Error(`Gateway token file '${filePath}' is empty.`);
-    }
-    return token;
   } finally {
-    fs.closeSync(fd);
+    reader.releaseLock();
   }
+  return Buffer.concat(chunks, total).toString("utf8");
+}
+
+function readBoundedUtf8FromFd(fd: number, maxBytes: number, filePath: string): string {
+  const chunks: Buffer[] = [];
+  const buf = Buffer.allocUnsafe(Math.min(8192, Math.max(1, maxBytes)));
+  let total = 0;
+  while (true) {
+    const n = fs.readSync(fd, buf, 0, buf.length, null);
+    if (n <= 0) break;
+    total += n;
+    if (total > maxBytes) {
+      throw new Error(`File '${filePath}' exceeds ${maxBytes}-byte limit.`);
+    }
+    chunks.push(Buffer.from(buf.subarray(0, n)));
+  }
+  return Buffer.concat(chunks, total).toString("utf8");
 }
 
 /**
  * Runs a DAG operation with Ctrl-C wired to an AbortSignal, so an interrupted run is persisted
  * as failed (and resumable with `headrace runs resume`) instead of being abandoned mid-write.
  */
-async function withSigintAbort<T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
+async function withSigintAbort<T>(
+  fn: (signal: AbortSignal) => Promise<T>,
+  callerSignal?: AbortSignal,
+): Promise<T> {
   const controller = new AbortController();
-  const onSigint = () => controller.abort();
-  process.once("SIGINT", onSigint);
+  const onAbort = () => controller.abort();
+  if (callerSignal?.aborted) {
+    controller.abort();
+  } else if (callerSignal) {
+    callerSignal.addEventListener("abort", onAbort, { once: true });
+  }
+  process.once("SIGINT", onAbort);
   try {
     return await fn(controller.signal);
   } finally {
-    process.removeListener("SIGINT", onSigint);
+    process.removeListener("SIGINT", onAbort);
+    callerSignal?.removeEventListener("abort", onAbort);
   }
 }
 
@@ -178,6 +299,7 @@ const VALUE_FLAGS = new Set([
   "host",
   "auth-token",
   "auth-token-file",
+  "admin-token-file",
   "id",
   "label",
   "provider",
@@ -246,6 +368,22 @@ const VALUE_FLAGS = new Set([
   "task",
   "min-recall",
   "max-fp",
+  "window",
+  "remaining",
+  "resets-in",
+  "resets-at",
+  "clear-window",
+  "model",
+  "gateway",
+  "url",
+  "billing",
+  "ollama-url",
+  "watch",
+  "hours",
+  "plist-dir",
+  "lines",
+  "interval",
+  "autosync-interval",
 ]);
 
 const VALID_TASK_CLASSES = new Set<TaskClass>([
@@ -275,6 +413,7 @@ const VALID_PROVIDERS = new Set<ProviderKind>([
   "openai",
   "anthropic",
   "google",
+  "antigravity",
   "openrouter",
   "local",
   "custom",
@@ -284,7 +423,15 @@ const VALID_ADAPTERS = new Set<AdapterKind>([
   "codex_cli",
   "claude_cli",
   "gemini_cli",
+  "agy_cli",
+  "ollama",
   "mock",
+]);
+const VALID_BILLING_KINDS = new Set<AccountBillingKind>([
+  "subscription",
+  "prepaid_credits",
+  "api_payg",
+  "local_free",
 ]);
 
 export interface ParsedArgs {
@@ -450,7 +597,7 @@ function resolveCliWorkspace(flags: Record<string, string | boolean>): string {
 }
 
 function printHelp(io: CliIo): void {
-  io.stdout(`Headrace v${HEADRACE_VERSION} — Zero-Spillover AI Subscription Router, Auto-Composer, Hive Memory & QA Sandboxes
+  io.stdout(`Headrace v${HEADRACE_VERSION} — Model & Subscription Orchestrator, Multi-Model Swarms, Live Telemetry, Hive Memory & QA Sandboxes
 
 Usage:
   headrace demo [--class <taskClass>] [--json]
@@ -462,18 +609,73 @@ Usage:
   headrace pool status [--home <dir>] [--json]
       Display connected reservoirs, reset countdowns, and spillover drain urgency.
 
-  headrace pool add --id <id> --provider <openai|anthropic|google|openrouter|local>
-                    --adapter <codex_cli|claude_cli|gemini_cli|openai_compat>
-                    --models <m1,m2> [--plan <name>] [--base-url <url>]
-                    [--api-key-env <ENV> | --api-key-secret <vaultName>]
+  headrace pool add --id <id> --provider <openai|anthropic|google|antigravity|openrouter|local>
+                    --adapter <codex_cli|claude_cli|gemini_cli|agy_cli|ollama|openai_compat>
+                    --models <m1,m2> [--plan <name>] [--billing <subscription|prepaid_credits|api_payg|local_free>]
+                    [--base-url <url>] [--api-key-env <ENV> | --api-key-secret <vaultName>]
                     [--zero-retention] [--home <dir>] [--json]
-      Register a subscription CLI vault or API account into pool.json.
+      Register a subscription CLI vault, Ollama local daemon, or API account into pool.json.
+
+  headrace discover [--apply] [--ollama-url <url>] [--home <dir>] [--json]
+  headrace sync-local [--apply] [--dry-run] [--watch <sec>] [--ollama-url <url>] [--home <dir>] [--json]
+      Discover local subscriptions (Antigravity dual-pool, Claude Max, Codex, Gemini CLI, Ollama) and optionally sync into pool.json.
+
+  headrace usage [--provider <p>] [--hours <n>] [--ollama-url <url>] [--home <dir>] [--json]
+      Show live ASCII quota bars, quota runway forecasts & pace badges, reset countdowns, token & USD burn, spillover savings ledger, and active sessions radar.
+
+  headrace watch [--interval <sec>] [--once] [--gateway <url>] [--auth-token-file <path>]
+                 [--preset <p>] [--hours <n>] [--home <dir>] [--json]
+  headrace top   (alias for watch)
+      Interactive 6-panel live terminal dashboard showing subscriptions, dual-pool quotas, runway advisories, best model matrix, host infra, and recent events.
+
+  headrace mcp [--mode auto|gateway|direct] [--standalone] [--gateway <url>] [--auth-token-file <path>]
+               [--allow-live-swarms] [--allow-admin] [--admin-token-file <path>] [--home <dir>]
+      Zero-secret-leak local stdio MCP bridge (NDJSON) with automatic loopback gateway auth, token rotation retry, and offline direct fallback.
+
+  headrace open [--gateway <url>] [--print-only] [--home <dir>]
+      Open the local Headrace Cockpit in your browser (or print the resolved URL and auth requirement with --print-only).
+
+  headrace swarm run "<goal>" [--mode dag|fanout|pipeline] [--pack <id>] [--preset <p>] [--parallel <1..8>]
+                              [--models <csv>] [--cross-family] [--dry-run] [--gateway <url>]
+                              [--auth-token-file <path>] [--admin-token-file <path>] [--home <dir>] [--json]
+  headrace swarm list [--gateway <url>] [--auth-token-file <path>] [--home <dir>] [--json]
+  headrace swarm show <id> [--gateway <url>] [--auth-token-file <path>] [--home <dir>] [--json]
+  headrace swarm cancel <id> [--gateway <url>] [--auth-token-file <path>] [--admin-token-file <path>] [--home <dir>] [--json]
+      Launch, stream, inspect, and cancel multi-model DAG, cross-family fanout, or pipeline swarms.
+
+  headrace infra [--home <dir>] [--json]
+      Display host infrastructure matrix across AI CLIs, agswitch, work-radar, agent-sync, LaunchAgent, and RAM/disk/swap headroom.
+
+  headrace daemon <install|uninstall|status|start|stop|restart|logs>
+                  [--port 7842] [--host 127.0.0.1] [--require-auth] [--probe-interval 300]
+                  [--autosync-interval 300] [--lines 50] [--home <dir>] [--plist-dir <dir>] [--json]
+      Install and manage the macOS LaunchAgent (com.headrace.gateway) with 0600 file-based auth/admin tokens and background auto-sync.
+
+  headrace pool remove <accountId> [--home <dir>] [--json]
+  headrace pool <enable|disable|reset-health> <accountId> [--home <dir>] [--json]
+  headrace pool quota <accountId> --window <burst_5h|daily|weekly|monthly|credits>
+                      --remaining <0..100> [--resets-in <e.g. 3d|4h30m> | --resets-at <iso>]
+                      [--clear-window <kind>] [--home <dir>] [--json]
+      Manage pool lifecycle, pause/resume accounts, clear tripped lockouts, and update quota windows.
 
   headrace pool probe [--home <dir>] [--json]
       Run zero-burn CLI quota probes across configured accounts and refresh pool & trajectories.
 
   headrace pool trajectories [--home <dir>] [--json]
       Show per-account burn velocity, projected spillover at reset, and early exhaustion ETAs.
+
+  headrace ask "<prompt>" [--class <taskClass>] [--preset <preset>] [--weight light|medium|heavy]
+                          [--model <id|auto|headrace/...>] [--trust <tier>] [--zero-retention]
+                          [--with-hive] [--workspace <id>] [--cwd <dir>] [--stream]
+                          [--gateway <url>] [--auth-token-file <path>] [--home <dir>] [--json]
+      Dispatch a prompt directly through the spillover router (locally or via a running gateway) with automatic failover.
+
+  headrace connect [all|env|openai|anthropic|claude-code|codex|cursor|mcp|mcp-stdio]
+                   [--url <http://127.0.0.1:7842>] [--require-auth] [--home <dir>] [--json]
+      Print ready-to-paste client integration snippets for OpenAI/Anthropic SDKs, Claude Code, Codex, Cursor, and MCP (HTTP & zero-token stdio).
+
+  headrace ping [--url <http://127.0.0.1:7842>] [--auth-token-file <path>] [--json]
+      Check health, latency, and pool summary of a running local Headrace gateway.
 
   headrace auth login <accountId> [--dry-run] [--home <dir>] [--json]
       Launch official CLI OAuth sign-in inside an isolated 0700 vault home for <accountId>.
@@ -528,8 +730,8 @@ Usage:
   headrace workflows [--json]
       List built-in Workflow Packs.
 
-  headrace doctor [--json]
-      Probe local container, MicroVM, mobile simulator, browser, media, and AI CLI runtimes.
+  headrace doctor [--ollama-url <url>] [--plist-dir <dir>] [--home <dir>] [--json]
+      Probe local container, MicroVM, mobile simulator, browser, media, AI CLIs (including agy), live Ollama, global CLI, and LaunchAgent status.
 
   headrace evidence keygen [--home <dir>] [--json]
   headrace evidence verify <packDir> [--require-signed] [--pubkey <pemPath>] [--home <dir>] [--json]
@@ -544,8 +746,8 @@ Usage:
   headrace savings [--audit] [--series hour|day|week] [--export csv|ndjson] [--out <file>] [--home <dir>] [--json]
       Inspect, audit, trend-bucket, or export the Spillover-Rescue Savings Ledger.
 
-  headrace serve [--port 7842] [--host 127.0.0.1] [--probe-interval 300] [--require-auth | --auth-token-file <path> | --auth-token <token>] [--demo] [--home <dir>]
-      Start the local OpenAI + Anthropic SSE gateway, 17-tool MCP endpoint (/mcp), Hive API (/v1/hive/*), & Reservoir Dashboard.
+  headrace serve [--port 7842] [--host 127.0.0.1] [--probe-interval 300] [--autosync-interval 300] [--require-auth | --auth-token-file <path> | --auth-token <token>] [--admin-token-file <path>] [--demo] [--home <dir>]
+      Start the local OpenAI + Anthropic SSE gateway, 22-tool MCP endpoint (/mcp), Swarm SSE & Telemetry APIs, Hive API (/v1/hive/*), & Unified Cockpit Dashboard.
 `);
 }
 
@@ -591,7 +793,11 @@ function runDemo({ positionals, afterDoubleDash, flags }: ParsedArgs, io: CliIo,
   return retry.selected ? 0 : 1;
 }
 
-export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<number> {
+export async function runCli(
+  argv: string[],
+  io: CliIo = DEFAULT_IO,
+  deps?: CliRuntimeDeps,
+): Promise<number> {
   const parsed = parseArgs(argv);
   if (parsed.error) {
     io.stderr(parsed.error);
@@ -601,7 +807,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
   const { positionals, afterDoubleDash, flags } = parsed;
   const cmd = positionals[0];
   const asJson = flags.json === true;
-  const nowMs = Date.now();
+  const nowMs = deps?.nowMs ? deps.nowMs() : Date.now();
 
   if (cmd === "version" || flags.version === true) {
     if (asJson) {
@@ -635,46 +841,53 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       }
       const demo = createDemoPool(nowMs);
       store.initDirs();
-      const saved = await withVaultLock(
-        store.locksDir,
-        "pool-state",
-        async () => {
-          // Check under the same lock as pool add and other demo writers.
-          if (
-            flags.force !== true &&
-            (fs.lstatSync(store.poolPath, { throwIfNoEntry: false }) ||
-              fs.lstatSync(store.authStatePath, { throwIfNoEntry: false }))
-          ) {
-            return false;
-          }
-          try {
-            store.savePool(demo, { createOnly: flags.force !== true });
-          } catch (err) {
-            if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
-            throw err;
-          }
-          return true;
-        },
-        { timeoutMs: 5_000 },
-      );
-      if (!saved) {
-        io.stderr(
-          "Found a saved pool or account state. Use 'headrace demo' for an offline preview, " +
-            "choose an empty --home, or pass --force to replace the pool and reset account state.",
+      try {
+        const saved = await withVaultLock(
+          store.locksDir,
+          "pool-state",
+          async () => {
+            // Check under the same lock as pool add and other demo writers.
+            if (
+              flags.force !== true &&
+              (fs.lstatSync(store.poolPath, { throwIfNoEntry: false }) ||
+                fs.lstatSync(store.authStatePath, { throwIfNoEntry: false }))
+            ) {
+              return false;
+            }
+            try {
+              store.savePool(demo, { createOnly: flags.force !== true });
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
+              throw err;
+            }
+            return true;
+          },
+          { timeoutMs: 5_000 },
         );
+        if (!saved) {
+          io.stderr(
+            "Found a saved pool or account state. Use 'headrace demo' for an offline preview, " +
+              "choose an empty --home, or pass --force to replace the pool and reset account state.",
+          );
+          return 1;
+        }
+        // A fresh seed has nothing to clear. Don't reset state another writer just created.
+        if (flags.force === true) {
+          const existingAuth = store.loadAuthState();
+          const idsToReset = [
+            ...new Set([...demo.map((a) => a.id), ...Object.keys(existingAuth?.accounts ?? {})]),
+          ];
+          if (idsToReset.length > 0) {
+            await new AuthBroker({ lockDir: store.locksDir }).resetAccountsInStore(
+              store,
+              idsToReset,
+              Date.now(),
+            );
+          }
+        }
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
         return 1;
-      }
-      // A fresh seed has nothing to clear. Don't reset state another writer just created.
-      if (flags.force === true) {
-        const existingAuth = store.loadAuthState();
-        const idsToReset = [
-          ...new Set([...demo.map((a) => a.id), ...Object.keys(existingAuth?.accounts ?? {})]),
-        ];
-        await new AuthBroker({ lockDir: store.locksDir }).resetAccountsInStore(
-          store,
-          idsToReset,
-          Date.now(),
-        );
       }
       if (asJson) {
         io.stdout(JSON.stringify({ saved: store.poolPath, accounts: demo.length }, null, 2));
@@ -685,11 +898,11 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
     }
 
     if (sub === "add") {
-      const id = typeof flags.id === "string" ? flags.id.trim() : "";
-      if (!id || id === "." || id === ".." || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/.test(id)) {
-        io.stderr(
-          "Flag '--id' is required and must start with an alphanumeric char and be 1-80 chars matching [a-zA-Z0-9._-].",
-        );
+      let id: string;
+      try {
+        id = assertSafeAccountId(typeof flags.id === "string" ? flags.id : "");
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : "Flag '--id' is required.");
         return 1;
       }
       const providerRes = validateEnumFlag(flags.provider, VALID_PROVIDERS, "provider", "openai");
@@ -702,19 +915,27 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           ? "claude_cli"
           : providerRes.value === "google"
             ? "gemini_cli"
-            : providerRes.value === "openai"
-              ? "codex_cli"
-              : "openai_compat";
+            : providerRes.value === "antigravity"
+              ? "agy_cli"
+              : providerRes.value === "local"
+                ? "ollama"
+                : providerRes.value === "openai"
+                  ? "codex_cli"
+                  : "openai_compat";
       const adapterRes = validateEnumFlag(flags.adapter, VALID_ADAPTERS, "adapter", defaultAdapter);
       if (!adapterRes.ok) {
         io.stderr(adapterRes.error);
         return 1;
       }
       const modelsRaw = typeof flags.models === "string" ? flags.models : "";
-      const models = modelsRaw
-        .split(",")
-        .map((m) => m.trim())
-        .filter(Boolean);
+      const models = Array.from(
+        new Set(
+          modelsRaw
+            .split(",")
+            .map((m) => m.trim())
+            .filter(Boolean),
+        ),
+      );
       if (models.length === 0) {
         io.stderr("Flag '--models' is required (comma-separated model IDs).");
         return 1;
@@ -731,7 +952,9 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       const isCli =
         adapterRes.value === "codex_cli" ||
         adapterRes.value === "claude_cli" ||
-        adapterRes.value === "gemini_cli";
+        adapterRes.value === "gemini_cli" ||
+        adapterRes.value === "agy_cli";
+      const isOllama = adapterRes.value === "ollama";
       const rawBaseUrl =
         typeof flags["base-url"] === "string" ? flags["base-url"].trim() : undefined;
       let validatedBaseUrl: string | undefined;
@@ -741,37 +964,56 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           return 1;
         }
         try {
-          validatedBaseUrl = validateUpstreamBaseUrl(rawBaseUrl).toString().replace(/\/+$/, "");
+          const parsedUrl = validateUpstreamBaseUrl(rawBaseUrl);
+          validatedBaseUrl = `${parsedUrl.origin}${parsedUrl.pathname.replace(/\/+$/, "")}`;
         } catch (err) {
           io.stderr(err instanceof Error ? err.message : "Invalid '--base-url'.");
           return 1;
         }
+      } else if (isOllama) {
+        try {
+          validatedBaseUrl = resolveOllamaBaseUrl(rawBaseUrl);
+        } catch (err) {
+          io.stderr(err instanceof Error ? err.message : "Invalid '--base-url' for Ollama.");
+          return 1;
+        }
       } else if (rawBaseUrl) {
         io.stderr(
-          `Flag '--base-url' is only valid with '--adapter openai_compat' (not '${adapterRes.value}').`,
+          `Flag '--base-url' is only valid with '--adapter openai_compat' or '--adapter ollama' (not '${adapterRes.value}').`,
         );
         return 1;
       }
 
       let rawApiKeyEnv: string | undefined;
       if (flags["api-key-env"] !== undefined) {
+        if (adapterRes.value !== "openai_compat") {
+          io.stderr(
+            `Flag '--api-key-env' is only valid with '--adapter openai_compat' (not '${adapterRes.value}').`,
+          );
+          return 1;
+        }
         if (typeof flags["api-key-env"] !== "string" || !flags["api-key-env"].trim()) {
           io.stderr(
             "Flag '--api-key-env' must be an environment variable name matching ^[A-Za-z_][A-Za-z0-9_]*$ (never pass a raw API key).",
           );
           return 1;
         }
-        rawApiKeyEnv = flags["api-key-env"].trim();
-        if (!/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(rawApiKeyEnv)) {
-          io.stderr(
-            "Flag '--api-key-env' must be an environment variable name matching ^[A-Za-z_][A-Za-z0-9_]*$ (never pass a raw API key).",
-          );
+        try {
+          rawApiKeyEnv = assertSafeApiKeyEnvVarName(flags["api-key-env"]);
+        } catch (err) {
+          io.stderr(err instanceof Error ? err.message : String(err));
           return 1;
         }
       }
 
       let apiKeySecretRef: string | undefined;
       if (flags["api-key-secret"] !== undefined) {
+        if (adapterRes.value !== "openai_compat") {
+          io.stderr(
+            `Flag '--api-key-secret' is only valid with '--adapter openai_compat' (not '${adapterRes.value}').`,
+          );
+          return 1;
+        }
         if (typeof flags["api-key-secret"] !== "string" || !flags["api-key-secret"].trim()) {
           io.stderr("Flag '--api-key-secret' must be a non-empty vault secret name.");
           return 1;
@@ -789,9 +1031,25 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         return 1;
       }
 
-      const billingKind: AccountBillingKind =
-        providerRes.value === "local" ? "local_free" : isCli ? "subscription" : "api_payg";
-      const zdr = flags["zero-retention"] === true;
+      const defaultBilling: AccountBillingKind =
+        providerRes.value === "local" || isOllama
+          ? "local_free"
+          : isCli
+            ? "subscription"
+            : "api_payg";
+      const billingRes = validateEnumFlag(
+        flags.billing,
+        VALID_BILLING_KINDS,
+        "billing",
+        defaultBilling,
+      );
+      if (!billingRes.ok) {
+        io.stderr(billingRes.error);
+        return 1;
+      }
+      const billingKind = billingRes.value;
+      const zdr = flags["zero-retention"] === true || isOllama;
+      const isAntigravity = providerRes.value === "antigravity" || adapterRes.value === "agy_cli";
 
       const record: AccountRecord = {
         id,
@@ -800,18 +1058,28 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         planName:
           typeof flags.plan === "string"
             ? flags.plan
-            : isCli
-              ? `${providerRes.value}-subscription`
-              : billingKind,
+            : isOllama
+              ? "ollama-local"
+              : isCli
+                ? `${providerRes.value}-subscription`
+                : billingKind,
         billingKind,
         adapterKind: adapterRes.value,
         vaultDir: isCli ? id : undefined,
+        ...(isAntigravity
+          ? {
+              quotaPools: {
+                gemini: { label: "Gemini Models", modelPatterns: ["gemini-*"] },
+                "3p": { label: "Claude and GPT models", modelPatterns: ["claude-*", "gpt-*"] },
+              },
+            }
+          : {}),
         baseUrl: validatedBaseUrl,
         apiKeyEnvVar: rawApiKeyEnv,
         ...(apiKeySecretRef ? { apiKeySecretRef } : {}),
         models,
         // Codex refreshes one auth.json per login; OpenAI advises against sharing it across jobs.
-        maxConcurrency: adapterRes.value === "codex_cli" ? 1 : 2,
+        maxConcurrency: adapterRes.value === "codex_cli" ? 1 : isOllama ? 4 : 2,
         activeTasks: 0,
         minPacingMs: isCli ? 1200 : 0,
         zeroDataRetention: zdr,
@@ -820,7 +1088,14 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         reliabilityScore: 0.98,
         quota: {
           capturedAt: new Date(nowMs).toISOString(),
-          source: isCli ? "cli_rpc" : "manual",
+          source:
+            adapterRes.value === "mock"
+              ? "mock"
+              : isOllama
+                ? "local_telemetry"
+                : isCli
+                  ? "cli_rpc"
+                  : "manual",
           windows: [],
         },
       };
@@ -828,40 +1103,393 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       store.initDirs();
       let totalAccounts = 0;
       let caseClash: string | undefined;
-      await withVaultLock(
-        store.locksDir,
-        "pool-state",
-        async () => {
-          const saved = store.loadPool();
-          // On a case-insensitive disk "Work" and "work" would share one login directory.
-          caseClash = saved.some((a) => a.id === id)
-            ? undefined
-            : saved.find((a) => a.id.toLowerCase() === id.toLowerCase())?.id;
-          if (caseClash) return;
-          const pool = saved.filter((a) => a.id !== id);
-          pool.push(record);
-          totalAccounts = pool.length;
-          store.savePool(pool);
-        },
-        { timeoutMs: 5_000 },
-      );
-      if (caseClash) {
-        io.stderr(
-          `Account '${caseClash}' already exists. Choose an id that differs by more than case.`,
+      try {
+        await withVaultLock(
+          store.locksDir,
+          "pool-state",
+          async () => {
+            const saved = store.loadPool();
+            // On a case-insensitive disk "Work" and "work" would share one login directory.
+            caseClash = saved.some((a) => a.id === id)
+              ? undefined
+              : saved.find((a) => a.id.toLowerCase() === id.toLowerCase())?.id;
+            if (caseClash) return;
+            const pool = saved.filter((a) => a.id !== id);
+            pool.push(record);
+            totalAccounts = pool.length;
+            store.savePool(pool);
+          },
+          { timeoutMs: 5_000 },
         );
+        if (caseClash) {
+          io.stderr(
+            `Account '${caseClash}' already exists. Choose an id that differs by more than case.`,
+          );
+          return 1;
+        }
+        await new AuthBroker({ lockDir: store.locksDir }).resetAccountsInStore(
+          store,
+          [record.id],
+          Date.now(),
+        );
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
         return 1;
       }
-      await new AuthBroker({ lockDir: store.locksDir }).resetAccountsInStore(
-        store,
-        [record.id],
-        Date.now(),
-      );
 
       if (asJson) {
         io.stdout(JSON.stringify({ added: record, totalAccounts }, null, 2));
       } else {
         io.stdout(
           `Registered account '${record.id}' (${record.adapterKind}, models=${record.models.join(",")}, zdr=${String(record.zeroDataRetention)}) in ${store.poolPath}`,
+        );
+      }
+      return 0;
+    }
+
+    if (sub === "remove") {
+      const rawId = positionals[2] ?? (typeof flags.id === "string" ? flags.id : "");
+      let accountId: string;
+      try {
+        accountId = assertSafeAccountId(rawId);
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : "Usage: headrace pool remove <accountId>");
+        return 1;
+      }
+      store.initDirs();
+      let removed = false;
+      let remaining = 0;
+      try {
+        await withVaultLock(
+          store.locksDir,
+          "pool-state",
+          async () => {
+            const pool = store.loadPool();
+            const next = pool.filter((a) => a.id !== accountId);
+            removed = next.length < pool.length;
+            remaining = next.length;
+            if (removed) {
+              store.savePool(next);
+            }
+          },
+          { timeoutMs: 5_000 },
+        );
+        if (!removed) {
+          io.stderr(`Account '${accountId}' not found in ${store.poolPath}.`);
+          return 1;
+        }
+        await new AuthBroker({ lockDir: store.locksDir }).resetAccountsInStore(
+          store,
+          [accountId],
+          Date.now(),
+        );
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+      if (asJson) {
+        io.stdout(JSON.stringify({ removed: accountId, remainingAccounts: remaining }, null, 2));
+      } else {
+        io.stdout(
+          `Removed account '${accountId}' from ${store.poolPath} (${remaining} remaining).`,
+        );
+      }
+      return 0;
+    }
+
+    if (sub === "enable" || sub === "disable" || sub === "reset-health") {
+      const rawId = positionals[2] ?? (typeof flags.id === "string" ? flags.id : "");
+      let accountId: string;
+      try {
+        accountId = assertSafeAccountId(rawId);
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : `Usage: headrace pool ${sub} <accountId>`);
+        return 1;
+      }
+      store.initDirs();
+      let updatedAccount: AccountRecord | undefined;
+      let updatedPool: AccountRecord[] = [];
+      try {
+        await withVaultLock(
+          store.locksDir,
+          "pool-state",
+          async () => {
+            const pool = store.loadPool();
+            const target = pool.find((a) => a.id === accountId);
+            if (!target) return;
+            if (sub === "disable") {
+              target.health = "disabled";
+              target.cooldownUntil = undefined;
+              target.lastHealthMessage = "Disabled by operator";
+            } else if (sub === "enable") {
+              target.health = "healthy";
+              target.cooldownUntil = undefined;
+              target.lastHealthMessage = undefined;
+              target.unsupportedModels = undefined;
+              target.reliabilityScore = Math.max(
+                Number.isFinite(target.reliabilityScore) ? target.reliabilityScore : 0.98,
+                0.95,
+              );
+            } else if (sub === "reset-health") {
+              if (target.health !== "disabled") {
+                target.health = "healthy";
+              }
+              target.cooldownUntil = undefined;
+              target.lastHealthMessage = undefined;
+              target.unsupportedModels = undefined;
+              target.reliabilityScore = Math.max(
+                Number.isFinite(target.reliabilityScore) ? target.reliabilityScore : 0.98,
+                0.95,
+              );
+            }
+            store.savePool(pool);
+            updatedAccount = target;
+            updatedPool = pool;
+          },
+          { timeoutMs: 5_000 },
+        );
+        if (!updatedAccount) {
+          io.stderr(`Account '${accountId}' not found in ${store.poolPath}.`);
+          return 1;
+        }
+        if (sub === "enable" || sub === "reset-health") {
+          await new AuthBroker({ lockDir: store.locksDir }).resetAccountsInStore(
+            store,
+            [accountId],
+            Date.now(),
+          );
+        } else if (sub === "disable") {
+          try {
+            const syncNow = Date.now();
+            const syncPool = structuredClone(updatedPool);
+            const syncBroker = new AuthBroker({ lockDir: store.locksDir });
+            const syncTraj = new QuotaTrajectoryTracker();
+            try {
+              syncBroker.loadFromStore(store, syncPool, syncTraj, syncNow);
+            } catch {
+              // Ignore unreadable auth-state.
+            }
+            const syncTarget = syncPool.find((a) => a.id === accountId);
+            if (syncTarget) {
+              syncBroker.markAccountDisabled(syncTarget, syncNow);
+              await syncBroker.saveToStore(store, syncPool, syncTraj, syncNow);
+            }
+          } catch {
+            // Best-effort auth-state sync; pool.json already persisted disabled state.
+          }
+        }
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+      if (asJson) {
+        io.stdout(
+          JSON.stringify(
+            { action: sub, accountId, health: updatedAccount.health, poolPath: store.poolPath },
+            null,
+            2,
+          ),
+        );
+      } else {
+        io.stdout(`Account '${accountId}' updated via '${sub}' (health=${updatedAccount.health}).`);
+      }
+      return 0;
+    }
+
+    if (sub === "quota") {
+      const rawId = positionals[2] ?? (typeof flags.id === "string" ? flags.id : "");
+      let accountId: string;
+      try {
+        accountId = assertSafeAccountId(rawId);
+      } catch (err) {
+        io.stderr(
+          err instanceof Error
+            ? err.message
+            : "Usage: headrace pool quota <accountId> --window <kind> --remaining <0..100> [--resets-in <3d|4h30m>]",
+        );
+        return 1;
+      }
+      const hasClearWindowFlag = flags["clear-window"] !== undefined;
+      const clearWindowRaw =
+        typeof flags["clear-window"] === "string" ? flags["clear-window"].trim() : "";
+      if (hasClearWindowFlag) {
+        if (!clearWindowRaw || !VALID_QUOTA_WINDOW_KINDS.has(clearWindowRaw as QuotaWindowKind)) {
+          io.stderr(
+            `Invalid '--clear-window' value '${String(flags["clear-window"])}'. Allowed: ${[...VALID_QUOTA_WINDOW_KINDS].join(", ")}.`,
+          );
+          return 1;
+        }
+        if (
+          flags.window !== undefined ||
+          flags.remaining !== undefined ||
+          flags["resets-in"] !== undefined ||
+          flags["resets-at"] !== undefined
+        ) {
+          io.stderr("Do not combine '--clear-window' with '--window'/'--remaining'/'--resets-*'.");
+          return 1;
+        }
+      } else {
+        if (
+          typeof flags.window !== "string" ||
+          !VALID_QUOTA_WINDOW_KINDS.has(flags.window.trim() as QuotaWindowKind)
+        ) {
+          io.stderr(`Flag '--window' is required (${[...VALID_QUOTA_WINDOW_KINDS].join(", ")}).`);
+          return 1;
+        }
+        if (
+          typeof flags.remaining !== "string" ||
+          !/^\d+(?:\.\d+)?$/.test(flags.remaining.trim())
+        ) {
+          io.stderr("Flag '--remaining' is required and must be a percentage in 0..100.");
+          return 1;
+        }
+      }
+
+      const remainingPercent =
+        typeof flags.remaining === "string" ? Number(flags.remaining.trim()) : undefined;
+      if (
+        remainingPercent !== undefined &&
+        (!Number.isFinite(remainingPercent) || remainingPercent < 0 || remainingPercent > 100)
+      ) {
+        io.stderr("Flag '--remaining' must be a number in 0..100.");
+        return 1;
+      }
+
+      store.initDirs();
+      let updatedAccount: AccountRecord | undefined;
+      let updatedPool: AccountRecord[] = [];
+      let cleared = false;
+      let effectiveUpdateNow = Date.now();
+      try {
+        const diskAuth = store.loadAuthState();
+        const diskResetTs = diskAuth?.resetAtMs?.[accountId];
+        effectiveUpdateNow =
+          typeof diskResetTs === "number" && Number.isFinite(diskResetTs)
+            ? Math.max(Date.now(), diskResetTs + 1)
+            : Date.now();
+      } catch {
+        // Ignore unreadable auth-state before lock.
+      }
+      try {
+        await withVaultLock(
+          store.locksDir,
+          "pool-state",
+          async () => {
+            const pool = store.loadPool();
+            const target = pool.find((a) => a.id === accountId);
+            if (!target) return;
+            const updateNow = Math.max(Date.now(), effectiveUpdateNow);
+            effectiveUpdateNow = updateNow;
+            if (hasClearWindowFlag) {
+              const res = removeAccountQuotaWindow(
+                target,
+                clearWindowRaw as QuotaWindowKind,
+                updateNow,
+              );
+              target.quota = res.snapshot;
+              cleared = res.removed;
+            } else {
+              target.quota = upsertAccountQuotaWindow(
+                target,
+                {
+                  kind: (flags.window as string).trim() as QuotaWindowKind,
+                  remainingPercent,
+                  resetsIn:
+                    typeof flags["resets-in"] === "string" ? flags["resets-in"].trim() : undefined,
+                  resetsAt:
+                    typeof flags["resets-at"] === "string" ? flags["resets-at"].trim() : undefined,
+                },
+                updateNow,
+              );
+            }
+            store.savePool(pool);
+            updatedAccount = structuredClone(target);
+            updatedPool = structuredClone(pool);
+          },
+          { timeoutMs: 5_000 },
+        );
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+
+      if (!updatedAccount) {
+        io.stderr(`Account '${accountId}' not found in ${store.poolPath}.`);
+        return 1;
+      }
+
+      if (hasClearWindowFlag) {
+        try {
+          const authBroker = new AuthBroker({ lockDir: store.locksDir });
+          const authCleared = await authBroker.clearQuotaWindowInStore(
+            store,
+            accountId,
+            clearWindowRaw as QuotaWindowKind,
+            effectiveUpdateNow,
+          );
+          if (authCleared) cleared = true;
+        } catch (err) {
+          io.stderr(err instanceof Error ? err.message : String(err));
+          return 1;
+        }
+      } else {
+        try {
+          const authBroker = new AuthBroker({ lockDir: store.locksDir });
+          const trajectoryTracker = new QuotaTrajectoryTracker();
+          const syncPool = structuredClone(updatedPool);
+          try {
+            authBroker.loadFromStore(store, syncPool, trajectoryTracker, effectiveUpdateNow);
+          } catch {
+            // Ignore unreadable auth-state.
+          }
+          const targetKind = (flags.window as string).trim() as QuotaWindowKind;
+          const freshWin = updatedAccount.quota.windows.find((w) => w.kind === targetKind);
+          const syncTarget = syncPool.find((a) => a.id === accountId);
+          if (syncTarget && freshWin) {
+            syncTarget.quota = {
+              ...syncTarget.quota,
+              capturedAt: updatedAccount.quota.capturedAt,
+              windows: [
+                ...syncTarget.quota.windows.filter((w) => w.kind !== targetKind),
+                { ...freshWin },
+              ],
+            };
+            trajectoryTracker.recordSnapshot(
+              accountId,
+              { ...updatedAccount.quota, windows: [{ ...freshWin }] },
+              effectiveUpdateNow,
+            );
+          }
+          await authBroker.saveToStore(store, syncPool, trajectoryTracker, effectiveUpdateNow);
+        } catch {
+          // Best-effort trajectory persistence.
+        }
+      }
+
+      const urgency = computeAccountSpilloverUrgency(updatedAccount, effectiveUpdateNow);
+      if (asJson) {
+        io.stdout(
+          JSON.stringify(
+            {
+              accountId,
+              ...(hasClearWindowFlag ? { clearedWindow: clearWindowRaw, removed: cleared } : {}),
+              quota: updatedAccount.quota,
+              spilloverUrgency: urgency.score,
+              windowUrgencies: urgency.metrics,
+            },
+            null,
+            2,
+          ),
+        );
+      } else if (hasClearWindowFlag) {
+        io.stdout(
+          cleared
+            ? `Cleared '${clearWindowRaw}' quota window on '${accountId}'.`
+            : `Account '${accountId}' had no '${clearWindowRaw}' quota window.`,
+        );
+      } else {
+        io.stdout(
+          `Updated '${accountId}' quota (${String(flags.window)}: ${remainingPercent}% remaining, spilloverUrgency=${urgency.score.toFixed(2)}).`,
         );
       }
       return 0;
@@ -1094,6 +1722,722 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
 
     io.stderr(`Unknown pool subcommand: ${sub}`);
     return 1;
+  }
+
+  if (cmd === "connect") {
+    const rawTarget = (positionals[1] ?? "all").trim().toLowerCase();
+    if (!VALID_CONNECT_TARGETS.has(rawTarget as ClientConnectTarget)) {
+      io.stderr(
+        `Invalid connect target '${rawTarget}'. Allowed: ${[...VALID_CONNECT_TARGETS].join(", ")}.`,
+      );
+      return 1;
+    }
+    const rawUrl = typeof flags.url === "string" ? flags.url.trim() : "http://127.0.0.1:7842";
+    let safeUrl: string;
+    try {
+      const parsedUrl = validateUpstreamBaseUrl(rawUrl);
+      safeUrl = `${parsedUrl.origin}${parsedUrl.pathname.replace(/\/+$/, "")}`;
+    } catch (err) {
+      io.stderr(err instanceof Error ? err.message : "Invalid '--url'.");
+      return 1;
+    }
+    const explicitRequireAuth =
+      flags["require-auth"] === true ? true : flags["require-auth"] === false ? false : undefined;
+    const effectiveHome = resolveHeadraceHome(homeOverride);
+    const explicitHome = homeOverride ?? process.env.HEADRACE_HOME;
+    const snippets = buildClientConnectSnippets({
+      gatewayUrl: safeUrl,
+      target: rawTarget as ClientConnectTarget,
+      requireAuth: explicitRequireAuth,
+      headraceHome: effectiveHome,
+      ...(explicitHome &&
+      !fs.existsSync(path.join(path.resolve(explicitHome), "vault", "gateway-auth.token")) &&
+      !fs.existsSync(path.join(path.resolve(explicitHome), "vault", "gateway.token"))
+        ? { tokenFilePath: path.join(path.resolve(explicitHome), "vault", "gateway.token") }
+        : {}),
+    });
+    const requireAuth = snippets[0]?.requireAuth ?? explicitRequireAuth === true;
+    if (asJson) {
+      io.stdout(JSON.stringify({ gatewayUrl: safeUrl, requireAuth, snippets }, null, 2));
+      return 0;
+    }
+    for (const s of snippets) {
+      io.stdout(`=== ${s.title} ===`);
+      io.stdout(s.snippet);
+      io.stdout(`# ${s.notes}`);
+      io.stdout("");
+    }
+    return 0;
+  }
+
+  if (cmd === "ping") {
+    const rawUrl = typeof flags.url === "string" ? flags.url.trim() : "http://127.0.0.1:7842";
+    let baseUrl: string;
+    try {
+      const parsedUrl = validateUpstreamBaseUrl(rawUrl);
+      baseUrl = `${parsedUrl.origin}${parsedUrl.pathname.replace(/\/+$/, "")}`;
+    } catch (err) {
+      io.stderr(err instanceof Error ? err.message : "Invalid '--url'.");
+      return 1;
+    }
+    let bearerToken: string | undefined;
+    if (typeof flags["auth-token-file"] === "string") {
+      try {
+        bearerToken = readGatewayTokenFile(flags["auth-token-file"]);
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+    } else if (process.env.HEADRACE_GATEWAY_TOKEN?.trim()) {
+      bearerToken = process.env.HEADRACE_GATEWAY_TOKEN.trim();
+    }
+    if (bearerToken && !/^[\x21-\x7e]+$/.test(bearerToken)) {
+      io.stderr("Gateway auth token contains invalid header characters.");
+      return 1;
+    }
+    const scrubBearer = (text: string): string =>
+      bearerToken ? text.split(bearerToken).join("[REDACTED]") : text;
+
+    const started = Date.now();
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5_000);
+      let res: Response;
+      let rawHealthText: string;
+      try {
+        res = await fetch(`${baseUrl}/health`, {
+          method: "GET",
+          headers: {
+            accept: "application/json",
+            ...(bearerToken ? { authorization: `Bearer ${bearerToken}` } : {}),
+          },
+          redirect: "error",
+          signal: controller.signal,
+        });
+        rawHealthText = await readBoundedResponseText(res, 64 * 1024);
+      } finally {
+        clearTimeout(timer);
+      }
+      const latencyMs = Date.now() - started;
+      let body: Record<string, unknown> | null = null;
+      try {
+        const parsedBody = JSON.parse(rawHealthText) as unknown;
+        if (parsedBody && typeof parsedBody === "object" && !Array.isArray(parsedBody)) {
+          body = parsedBody as Record<string, unknown>;
+        }
+      } catch {
+        body = null;
+      }
+      if (!res.ok) {
+        const errMsg = scrubBearer(
+          body && typeof body.error === "string" ? body.error : `HTTP ${res.status}`,
+        );
+        if (asJson) {
+          io.stdout(
+            JSON.stringify(
+              { ok: false, url: baseUrl, status: res.status, latencyMs, error: errMsg },
+              null,
+              2,
+            ),
+          );
+        } else {
+          io.stderr(`Gateway ping failed (${baseUrl}, HTTP ${res.status}): ${errMsg}`);
+        }
+        return 1;
+      }
+      if (!body || body.service !== "headrace-gateway" || body.status !== "ok") {
+        const errMsg = `Endpoint at ${baseUrl}/health did not return a valid Headrace gateway health payload.`;
+        if (asJson) {
+          io.stdout(
+            JSON.stringify(
+              { ok: false, url: baseUrl, status: res.status, latencyMs, error: errMsg },
+              null,
+              2,
+            ),
+          );
+        } else {
+          io.stderr(errMsg);
+        }
+        return 1;
+      }
+      if (asJson) {
+        io.stdout(JSON.stringify({ ok: true, url: baseUrl, latencyMs, health: body }, null, 2));
+      } else {
+        const ver = typeof body?.version === "string" ? body.version : "unknown";
+        const accs = typeof body?.accounts === "number" ? body.accounts : 0;
+        const ws = typeof body?.hiveWorkspaces === "number" ? body.hiveWorkspaces : 0;
+        io.stdout(
+          `Headrace gateway OK (${baseUrl}, v${ver}, ${latencyMs}ms, accounts=${accs}, hiveWorkspaces=${ws})`,
+        );
+      }
+      return 0;
+    } catch (err) {
+      const msg = scrubBearer(err instanceof Error ? err.message : String(err));
+      if (asJson) {
+        io.stdout(JSON.stringify({ ok: false, url: baseUrl, error: msg }, null, 2));
+      } else {
+        io.stderr(`Failed to reach Headrace gateway at ${baseUrl}: ${msg}`);
+      }
+      return 1;
+    }
+  }
+
+  if (cmd === "ask") {
+    const prompt = positionals.slice(1).join(" ").trim();
+    if (!prompt) {
+      io.stderr('Please provide a prompt: headrace ask "<prompt>" [--preset drain_first]');
+      return 1;
+    }
+
+    const explicitClass = flags.class !== undefined;
+    const explicitPreset = flags.preset !== undefined;
+    const taskClassRes = validateEnumFlag(
+      flags.class,
+      VALID_TASK_CLASSES,
+      "class",
+      "backend_implementation",
+    );
+    if (!taskClassRes.ok) {
+      io.stderr(taskClassRes.error);
+      return 1;
+    }
+    const presetRes = validateEnumFlag(flags.preset, VALID_PRESETS, "preset", "balanced");
+    if (!presetRes.ok) {
+      io.stderr(presetRes.error);
+      return 1;
+    }
+    const weightRes = validateEnumFlag(flags.weight, VALID_WEIGHTS, "weight", "medium");
+    if (!weightRes.ok) {
+      io.stderr(weightRes.error);
+      return 1;
+    }
+    const trustRes = validateEnumFlag(flags.trust, VALID_TRUST_TIERS, "trust", "private");
+    if (!trustRes.ok) {
+      io.stderr(trustRes.error);
+      return 1;
+    }
+
+    let parsedModel: ReturnType<typeof parseVirtualModelAlias>;
+    try {
+      parsedModel = parseVirtualModelAlias(
+        typeof flags.model === "string" ? flags.model : undefined,
+      );
+    } catch (err) {
+      io.stderr(err instanceof Error ? err.message : "Invalid '--model'.");
+      return 1;
+    }
+
+    const effectiveTaskClass = explicitClass
+      ? taskClassRes.value
+      : (parsedModel.taskClass ?? taskClassRes.value);
+    const effectivePreset = explicitPreset
+      ? presetRes.value
+      : (parsedModel.preset ?? presetRes.value);
+    const requireZeroDataRetention = flags["zero-retention"] === true;
+    const stream = flags.stream === true;
+
+    let compiledPrompt = prompt;
+    let hiveContextRecordIds: string[] = [];
+    if (flags["with-hive"] === true) {
+      let wsId: string;
+      try {
+        wsId = resolveCliWorkspace(flags);
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+      const hiveStore = new HiveMemoryStore(store);
+      const allowZdrRecords = requireZeroDataRetention || trustRes.value === "regulated";
+      const hits = hiveStore.query({
+        workspaceId: wsId,
+        query: prompt,
+        maxTrustTier: trustRes.value,
+        allowZeroDataRetention: allowZdrRecords,
+        includeQuarantined: false,
+        limit: 8,
+      });
+      if (hits.length > 0) {
+        const packet = compileStageContext({
+          goal: prompt,
+          stage: {
+            id: "ask",
+            title: "Direct CLI Prompt",
+            description: prompt,
+            taskClass: effectiveTaskClass,
+          },
+          trustTier: trustRes.value,
+          accountZeroDataRetention: allowZdrRecords,
+          dependencies: [],
+          hiveHits: hits,
+        });
+        compiledPrompt = packet.prompt;
+        hiveContextRecordIds = packet.includedRecordIds;
+      }
+    }
+
+    // Gateway dispatch mode (`--gateway <url>`)
+    if (typeof flags.gateway === "string") {
+      let gwUrl: string;
+      try {
+        const parsedUrl = validateUpstreamBaseUrl(flags.gateway.trim());
+        gwUrl = `${parsedUrl.origin}${parsedUrl.pathname.replace(/\/+$/, "")}`;
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : "Invalid '--gateway' URL.");
+        return 1;
+      }
+      let bearerToken: string | undefined;
+      if (typeof flags["auth-token-file"] === "string") {
+        try {
+          bearerToken = readGatewayTokenFile(flags["auth-token-file"]);
+        } catch (err) {
+          io.stderr(err instanceof Error ? err.message : String(err));
+          return 1;
+        }
+      } else if (process.env.HEADRACE_GATEWAY_TOKEN?.trim()) {
+        bearerToken = process.env.HEADRACE_GATEWAY_TOKEN.trim();
+      }
+      if (bearerToken && !/^[\x21-\x7e]+$/.test(bearerToken)) {
+        io.stderr("Gateway auth token contains invalid header characters.");
+        return 1;
+      }
+      const scrubBearer = (text: string): string =>
+        bearerToken ? text.split(bearerToken).join("[REDACTED]") : text;
+
+      const modelToSend =
+        typeof flags.model === "string" && flags.model.trim()
+          ? flags.model.trim()
+          : `headrace/${effectivePreset}`;
+      const explicitTaskClassHeader = explicitClass ? taskClassRes.value : parsedModel.taskClass;
+
+      try {
+        const gwResult = await withSigintAbort(async (signal) => {
+          const res = await fetch(`${gwUrl}/v1/chat/completions`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              ...(explicitTaskClassHeader
+                ? { "x-headrace-task-class": explicitTaskClassHeader }
+                : {}),
+              "x-headrace-preset": effectivePreset,
+              "x-headrace-weight": weightRes.value,
+              "x-headrace-trust-tier": trustRes.value,
+              "x-headrace-zero-retention": String(requireZeroDataRetention),
+              ...(bearerToken ? { authorization: `Bearer ${bearerToken}` } : {}),
+            },
+            body: JSON.stringify({
+              model: modelToSend,
+              stream,
+              messages: [{ role: "user", content: compiledPrompt }],
+            }),
+            redirect: "error",
+            signal,
+          });
+
+          const accountId = res.headers.get("x-headrace-account") ?? undefined;
+          const modelId = res.headers.get("x-headrace-model") ?? undefined;
+          const responseTaskClass = res.headers.get("x-headrace-task-class") ?? effectiveTaskClass;
+          const score = res.headers.get("x-headrace-score") ?? undefined;
+          const spilloverUrgency = res.headers.get("x-headrace-spillover-urgency") ?? undefined;
+
+          if (!res.ok) {
+            const errText = scrubBearer(
+              (await readBoundedResponseText(res, 16 * 1024).catch(() => "")).slice(0, 500),
+            );
+            return { ok: false as const, error: `Gateway error (HTTP ${res.status}): ${errText}` };
+          }
+
+          let content = "";
+          let streamedToStdout = false;
+          const writeStreamChunk = io.stdoutRaw;
+          if (stream && res.body) {
+            const reader = res.body.getReader();
+            const decoder = new TextDecoder();
+            let buf = "";
+            let totalBytes = 0;
+            let currentEvent = "";
+            let streamError: string | undefined;
+            let lastChunkEndedWithNewline = false;
+            const MAX_GW_STREAM_BYTES = 8 * 1024 * 1024;
+            const handleLine = (rawLine: string) => {
+              const line = rawLine.trim();
+              if (!line) {
+                currentEvent = "";
+                return;
+              }
+              if (line.startsWith("event:")) {
+                currentEvent = line.slice(6).trim();
+                return;
+              }
+              if (!line.startsWith("data:")) return;
+              const payload = line.slice(5).trim();
+              if (!payload || payload === "[DONE]") return;
+              try {
+                const chunk = JSON.parse(payload) as {
+                  type?: unknown;
+                  error?: { message?: unknown } | string;
+                  choices?: Array<{ delta?: { content?: unknown } }>;
+                };
+                if (currentEvent === "error" || chunk.type === "error" || chunk.error) {
+                  const errMsg =
+                    typeof chunk.error === "string"
+                      ? chunk.error
+                      : chunk.error && typeof chunk.error.message === "string"
+                        ? chunk.error.message
+                        : payload;
+                  streamError = scrubBearer(String(errMsg || "Gateway stream interrupted."));
+                  return;
+                }
+                const delta = chunk.choices?.[0]?.delta?.content;
+                if (typeof delta === "string" && delta) {
+                  content += delta;
+                  if (!asJson && writeStreamChunk) {
+                    streamedToStdout = true;
+                    lastChunkEndedWithNewline = delta.endsWith("\n");
+                    writeStreamChunk(delta);
+                  }
+                }
+              } catch {
+                if (currentEvent === "error") {
+                  streamError = scrubBearer(payload);
+                }
+              }
+            };
+            try {
+              while (true) {
+                if (signal.aborted) {
+                  await reader.cancel().catch(() => {});
+                  return { ok: false as const, error: "Aborted by caller." };
+                }
+                const { value, done } = await reader.read();
+                if (done) break;
+                if (value) {
+                  totalBytes += value.byteLength;
+                  if (totalBytes > MAX_GW_STREAM_BYTES) {
+                    await reader.cancel().catch(() => {});
+                    throw new Error("Gateway stream exceeded 8 MiB limit.");
+                  }
+                  buf += decoder.decode(value, { stream: true });
+                  const lines = buf.split("\n");
+                  buf = lines.pop() ?? "";
+                  for (const line of lines) handleLine(line);
+                }
+              }
+              buf += decoder.decode();
+              if (buf.trim()) handleLine(buf);
+            } catch (err) {
+              if (signal.aborted) {
+                await reader.cancel().catch(() => {});
+                return { ok: false as const, error: "Aborted by caller." };
+              }
+              throw err;
+            } finally {
+              reader.releaseLock();
+              if (streamedToStdout && !lastChunkEndedWithNewline && writeStreamChunk) {
+                writeStreamChunk("\n");
+              }
+            }
+            if (streamError) {
+              return { ok: false as const, error: `Gateway stream error: ${streamError}` };
+            }
+          } else {
+            const rawText = await readBoundedResponseText(res, 8 * 1024 * 1024);
+            const json = JSON.parse(rawText) as {
+              choices?: Array<{ message?: { content?: string } }>;
+            };
+            content = json.choices?.[0]?.message?.content ?? "";
+          }
+
+          return {
+            ok: true as const,
+            accountId,
+            modelId,
+            responseTaskClass,
+            score,
+            spilloverUrgency,
+            content,
+            streamedToStdout,
+          };
+        }, io.signal);
+
+        if (!gwResult.ok) {
+          io.stderr(gwResult.error);
+          return 1;
+        }
+
+        if (asJson) {
+          io.stdout(
+            JSON.stringify(
+              {
+                viaGateway: gwUrl,
+                streamed: stream,
+                accountId: gwResult.accountId,
+                modelId: gwResult.modelId,
+                preset: effectivePreset,
+                taskClass: gwResult.responseTaskClass,
+                score: gwResult.score,
+                spilloverUrgency: gwResult.spilloverUrgency,
+                hiveContextRecordIds,
+                content: gwResult.content,
+              },
+              null,
+              2,
+            ),
+          );
+        } else {
+          if (!gwResult.streamedToStdout) {
+            io.stdout(gwResult.content);
+          }
+          io.stdout(
+            `[headrace gateway: ${gwResult.accountId ?? "?"}/${gwResult.modelId ?? "?"} · preset=${effectivePreset} · class=${gwResult.responseTaskClass}${gwResult.score ? ` · score=${gwResult.score}` : ""}${gwResult.spilloverUrgency ? ` · spillover=${gwResult.spilloverUrgency}` : ""}]`,
+          );
+        }
+        return 0;
+      } catch (err) {
+        io.stderr(scrubBearer(err instanceof Error ? err.message : String(err)));
+        return 1;
+      }
+    }
+
+    // Direct local pool dispatch mode
+    const { pool, authBroker, trajectoryTracker, customModels } = loadHydratedPoolContext(
+      store,
+      nowMs,
+    );
+    const adapters = new AdapterRegistry(undefined, { headraceHome: homeOverride });
+    const pacer = new RequestPacer();
+    const quotaReservations = new QuotaReservationBook();
+    const attemptedAccounts: string[] = [];
+    const maxAttempts = Math.max(1, Math.min(pool.length + 2, 10));
+    let lastError = "No eligible account available in pool.";
+
+    try {
+      const outcome = await withSigintAbort(async (signal) => {
+        for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+          const tickNow = Date.now();
+          authBroker.reconcileClock(pool, tickNow);
+          const decision = routeTask(
+            pool,
+            {
+              promptSummary: prompt.slice(0, 120),
+              taskClass: effectiveTaskClass,
+              preset: effectivePreset,
+              weight: weightRes.value,
+              trustTier: trustRes.value,
+              requireZeroDataRetention,
+              preferredModel: parsedModel.concreteModel,
+              excludeAccountIds: attemptedAccounts,
+            },
+            {
+              nowMs: tickNow,
+              observations: store.loadObservations(),
+              customModelCatalog: customModels.models,
+              customBenchmarkPriors: customModels.benchmarkPriors,
+              trajectories: trajectoryTracker.forecastPool(pool, tickNow),
+              providerHealthMultipliers: authBroker.getProviderHealthMultipliers(tickNow),
+              quotaReservations,
+            },
+          );
+          if (!decision.selected) {
+            lastError = decision.explanation;
+            return null;
+          }
+          const selected = decision.selected;
+          const account = pool.find((a) => a.id === selected.accountId);
+          if (!account) return null;
+
+          account.activeTasks += 1;
+          const reservation =
+            account.quota.windows.length > 0
+              ? quotaReservations.reserveForTaskWeight(
+                  account.id,
+                  weightRes.value,
+                  300_000,
+                  tickNow,
+                )
+              : null;
+          let result: Awaited<ReturnType<AdapterRegistry["complete"]>> | null = null;
+          let emittedStdoutDelta = false;
+          let lastStdoutEndedWithNewline = false;
+          const writeStreamChunk = io.stdoutRaw;
+          try {
+            await pacer.waitForSlot(account, signal);
+            if (isAccountUnavailable(account, pool, Date.now())) {
+              attemptedAccounts.push(account.id);
+              continue;
+            }
+            if (stream) {
+              result = await adapters.completeStream(
+                account,
+                {
+                  model: selected.modelId,
+                  messages: [{ role: "user", content: compiledPrompt }],
+                },
+                {
+                  onDelta: (chunk) => {
+                    if (!asJson && writeStreamChunk && chunk) {
+                      emittedStdoutDelta = true;
+                      lastStdoutEndedWithNewline = chunk.endsWith("\n");
+                      writeStreamChunk(chunk);
+                    }
+                  },
+                },
+                signal,
+              );
+            } else {
+              result = await adapters.complete(
+                account,
+                {
+                  model: selected.modelId,
+                  messages: [{ role: "user", content: compiledPrompt }],
+                },
+                signal,
+              );
+            }
+          } catch (err) {
+            if (signal.aborted) {
+              lastError = "Aborted by caller.";
+              return null;
+            }
+            const errMsg = err instanceof Error ? err.message : String(err);
+            const isUnsupportedAdapter = errMsg.includes("No provider adapter available");
+            result = {
+              ok: false,
+              error: {
+                accountId: account.id,
+                provider: account.provider,
+                modelId: selected.modelId,
+                ...(isUnsupportedAdapter ? { localCode: "account_misconfigured" as const } : {}),
+                message: errMsg,
+              },
+            };
+          } finally {
+            if (reservation) quotaReservations.release(reservation.id);
+            account.activeTasks = Math.max(0, account.activeTasks - 1);
+            if (emittedStdoutDelta && !lastStdoutEndedWithNewline && writeStreamChunk) {
+              writeStreamChunk("\n");
+            }
+          }
+
+          const completedNow = Date.now();
+          if (result?.ok) {
+            authBroker.recordSuccess(account, completedNow);
+            if (result.response.updatedQuota) {
+              account.quota = mergeQuotaSnapshot(account.quota, result.response.updatedQuota);
+              trajectoryTracker.recordSnapshot(
+                account.id,
+                result.response.updatedQuota,
+                completedNow,
+              );
+            }
+            const ledgerEntry = buildSpilloverLedgerEntry({
+              account,
+              modelId: selected.modelId,
+              taskClass: effectiveTaskClass,
+              promptTokens: result.response.usage.promptTokens,
+              completionTokens: result.response.usage.completionTokens,
+              nowMs: completedNow,
+            });
+            try {
+              store.appendLedgerEntry(ledgerEntry);
+              store.appendAudit({
+                timestamp: new Date(completedNow).toISOString(),
+                kind: "route",
+                summary: `CLI ask routed to ${account.id}/${selected.modelId} (attempt ${attempt})`,
+                payload: {
+                  accountId: account.id,
+                  modelId: selected.modelId,
+                  taskClass: effectiveTaskClass,
+                  preset: effectivePreset,
+                  score: selected.breakdown.totalScore,
+                },
+              });
+            } catch {
+              // Telemetry failure should not mask a successful response.
+            }
+            return {
+              account,
+              selected,
+              decision,
+              response: result.response,
+              attempts: attempt,
+              ledgerEntry,
+              streamedToStdout: emittedStdoutDelta,
+            };
+          }
+
+          if (result && !result.ok) {
+            if (result.error.aborted || signal.aborted) {
+              lastError = "Aborted by caller.";
+              return null;
+            }
+            const failover = authBroker.recordError(
+              account,
+              { ...result.error, modelId: result.error.modelId ?? selected.modelId },
+              completedNow,
+            );
+            lastError = failover.summary;
+            if (emittedStdoutDelta) {
+              // Never silently concatenate a failover response after partial stdout chunks were printed.
+              return null;
+            }
+            if (failover.action === "compact_or_fail_fast") {
+              return null;
+            }
+            if (failover.action !== "reroute_capable_model") {
+              attemptedAccounts.push(account.id);
+            }
+          }
+        }
+        return null;
+      }, io.signal);
+
+      if (!outcome) {
+        io.stderr(`Headrace ask failed: ${lastError}`);
+        return 1;
+      }
+
+      if (asJson) {
+        io.stdout(
+          JSON.stringify(
+            {
+              accountId: outcome.account.id,
+              accountLabel: outcome.account.label,
+              provider: outcome.account.provider,
+              modelId: outcome.selected.modelId,
+              preset: effectivePreset,
+              taskClass: effectiveTaskClass,
+              attempts: outcome.attempts,
+              streamed: stream,
+              score: outcome.selected.breakdown,
+              usage: outcome.response.usage,
+              rescuedSpillover: outcome.ledgerEntry.rescuedSpillover,
+              estimatedAvoidedPaygUsd: outcome.ledgerEntry.estimatedAvoidedPaygUsd,
+              hiveContextRecordIds,
+              content: outcome.response.content,
+            },
+            null,
+            2,
+          ),
+        );
+      } else {
+        if (!outcome.streamedToStdout) {
+          io.stdout(outcome.response.content);
+        }
+        io.stdout(
+          `[headrace: ${outcome.account.id}/${outcome.selected.modelId} · preset=${effectivePreset} · class=${effectiveTaskClass} · score=${outcome.selected.breakdown.totalScore.toFixed(3)} · spillover=${outcome.selected.breakdown.spilloverUrgency.toFixed(2)} · attempts=${outcome.attempts}]`,
+        );
+      }
+      return 0;
+    } catch (err) {
+      io.stderr(err instanceof Error ? err.message : String(err));
+      return 1;
+    } finally {
+      try {
+        await authBroker.saveToStore(store, pool, trajectoryTracker, Date.now());
+      } catch {
+        // Best-effort auth-state persistence.
+      }
+    }
   }
 
   if (cmd === "route") {
@@ -2893,20 +4237,16 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         }
       }
       try {
-        const lines: string[] = [];
         if (rawFormat === "csv") {
-          lines.push(SPILLOVER_LEDGER_CSV_HEADER);
+          io.stdout(SPILLOVER_LEDGER_CSV_HEADER);
         }
         for (const entry of store.iterateLedgerEntries()) {
           if (rawFormat === "csv") {
             const row = formatSpilloverLedgerCsvRow(entry);
-            if (row !== null) lines.push(row);
+            if (row !== null) io.stdout(row);
           } else {
-            lines.push(JSON.stringify(entry));
+            io.stdout(JSON.stringify(entry));
           }
-        }
-        if (lines.length > 0) {
-          io.stdout(lines.join(rawFormat === "csv" ? "\r\n" : "\n"));
         }
         return 0;
       } catch (err) {
@@ -3179,7 +4519,11 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
             if (!st.isFile() || st.size === 0 || st.size > 8192) {
               throw new Error(`Invalid public key PEM file '${pemPath}'.`);
             }
-            trustedPublicKeysPem = [fs.readFileSync(fd, "utf8")];
+            const pemText = readBoundedUtf8FromFd(fd, 8192, pemPath);
+            if (!pemText.trim()) {
+              throw new Error(`Invalid public key PEM file '${pemPath}'.`);
+            }
+            trustedPublicKeysPem = [pemText];
           } finally {
             fs.closeSync(fd);
           }
@@ -3403,11 +4747,135 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
     }
   }
 
+  const v09Helpers = {
+    validProviders: VALID_PROVIDERS,
+    validPresets: VALID_PRESETS,
+    validTrustTiers: VALID_TRUST_TIERS,
+    parseStrictIntFlag,
+    validateEnumFlag,
+    readGatewayTokenFile,
+    withSigintAbort,
+    loadHydratedPoolContext,
+    resolveCliWorkspace,
+  };
+
+  if (cmd === "discover" || cmd === "sync-local") {
+    return runDiscoverCommand({
+      commandName: cmd,
+      flags,
+      store,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "usage") {
+    return runUsageCommand({
+      flags,
+      store,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "swarm") {
+    return runSwarmCommand({
+      positionals,
+      flags,
+      store,
+      homeOverride,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "infra") {
+    return runInfraCommand({
+      flags,
+      io,
+      deps,
+    });
+  }
+
+  if (cmd === "daemon") {
+    return runDaemonCommand({
+      positionals,
+      flags,
+      homeOverride,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "mcp") {
+    return runMcpCommand({
+      flags,
+      homeOverride,
+      stderr: io.stderr,
+      signal: io.signal,
+      deps: {
+        input: deps?.mcpInput,
+        output: deps?.mcpOutput,
+        errorOutput: deps?.mcpError,
+        fetch: deps?.fetch,
+        nowMs: deps?.nowMs,
+        collectLocalTelemetry: deps?.collectLocalTelemetry,
+        collectHostInfraHealth: deps?.collectHostInfraHealth,
+        radarScanRoots: deps?.radarScanRoots,
+        env: deps?.mcpEnv,
+      },
+    });
+  }
+
+  if (cmd === "watch" || cmd === "top") {
+    return runWatchCommand({
+      flags,
+      store,
+      homeOverride,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "open") {
+    return runOpenCommand({
+      flags,
+      homeOverride,
+      io,
+      deps,
+    });
+  }
+
   if (cmd === "doctor") {
-    const caps = await probeHostCapabilities();
+    const plistDir = typeof flags["plist-dir"] === "string" ? flags["plist-dir"] : undefined;
+    const ollamaUrl = typeof flags["ollama-url"] === "string" ? flags["ollama-url"] : undefined;
+    const extras = await collectDoctorExtras({
+      homeOverride,
+      plistDir,
+      ollamaUrl,
+      deps,
+    });
+    const caps = extras.caps;
     const headroom = probeHostHeadroom(store.homeDir, nowMs);
     if (asJson) {
-      io.stdout(JSON.stringify({ ...caps, headroom }, null, 2));
+      io.stdout(
+        JSON.stringify(
+          {
+            ...caps,
+            headroom,
+            ollama: extras.ollama,
+            globalBinary: extras.globalBinary,
+            launchAgent: extras.launchAgent,
+          },
+          null,
+          2,
+        ),
+      );
       return 0;
     }
     io.stdout(`Headrace Host Doctor (${caps.platform}/${caps.arch}, Node ${caps.nodeVersion})`);
@@ -3429,6 +4897,30 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
     for (const [k, v] of Object.entries(caps.clis)) {
       io.stdout(`  ${v ? "✓" : "·"} ${k}`);
     }
+    io.stdout(
+      `Ollama Daemon: ${
+        extras.ollama.reachable
+          ? `✓ ONLINE at ${extras.ollama.baseUrl} (${extras.ollama.installedModels} model(s), ${extras.ollama.loadedModels} in VRAM)`
+          : `· OFFLINE at ${extras.ollama.baseUrl}${extras.ollama.error ? ` (${extras.ollama.error})` : ""}`
+      }`,
+    );
+    io.stdout(
+      `Global CLI:    ${
+        extras.globalBinary.found
+          ? `✓ headrace on PATH (${extras.globalBinary.path})`
+          : "· headrace not found on PATH"
+      }`,
+    );
+    const la = extras.launchAgent;
+    io.stdout(
+      `LaunchAgent:   ${
+        la.running
+          ? `✓ ${la.label} running${la.pid ? ` (PID ${la.pid})` : ""}${la.healthReachable ? ", gateway healthy" : ", gateway unreachable"}`
+          : la.plistInstalled
+            ? `· ${la.label} installed (${la.loaded ? "loaded, not running" : "not loaded"})`
+            : `· ${la.label} not installed`
+      }`,
+    );
     return 0;
   }
 
@@ -3475,6 +4967,16 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       );
     }
 
+    let adminToken: string | undefined;
+    if (typeof flags["admin-token-file"] === "string") {
+      try {
+        adminToken = readGatewayTokenFile(flags["admin-token-file"]);
+      } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+    }
+
     let probeIntervalSec = 300;
     if (flags["probe-interval"] !== undefined) {
       const probeRes = parseStrictIntFlag(flags["probe-interval"], "probe-interval", 0, 86_400);
@@ -3485,15 +4987,35 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       probeIntervalSec = probeRes.value;
     }
 
+    let autoSyncIntervalMs: number | undefined;
+    if (flags["autosync-interval"] !== undefined) {
+      const autoSyncRes = parseStrictIntFlag(
+        flags["autosync-interval"],
+        "autosync-interval",
+        0,
+        86_400,
+      );
+      if (!autoSyncRes.ok) {
+        io.stderr(autoSyncRes.error);
+        return 1;
+      }
+      autoSyncIntervalMs = autoSyncRes.value * 1000;
+    }
+
     try {
-      const gw = await startGateway({
+      const gatewayOpts: Parameters<typeof startGateway>[0] & {
+        autoSyncIntervalMs?: number;
+      } = {
         host,
         port,
         authToken,
+        adminToken,
         headraceHome: homeOverride,
         demoPool: flags.demo === true,
         probeIntervalMs: probeIntervalSec > 0 ? probeIntervalSec * 1000 : 0,
-      });
+        ...(autoSyncIntervalMs !== undefined ? { autoSyncIntervalMs } : {}),
+      };
+      const gw = await startGateway(gatewayOpts);
       if (gw.accounts.length === 0) {
         io.stderr(
           "Warning: no accounts are connected, so completions return 503. Add one with 'headrace pool add', or use '--demo' for synthetic answers.",
@@ -3520,6 +5042,23 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       }
       io.stdout(`  DAG Runs API:      ${gw.url}/api/runs`);
       io.stdout(`  Session Radar API: ${gw.url}/api/radar`);
+      const runtimeAutoSync =
+        "getAutoSyncStatus" in gw && typeof gw.getAutoSyncStatus === "function"
+          ? gw.getAutoSyncStatus()
+          : undefined;
+      const envAutoSyncRaw = process.env.HEADRACE_AUTOSYNC_INTERVAL_MS?.trim();
+      const effectiveAutoSyncMs =
+        runtimeAutoSync !== undefined
+          ? runtimeAutoSync.enabled
+            ? runtimeAutoSync.intervalMs
+            : 0
+          : (autoSyncIntervalMs ??
+            (envAutoSyncRaw !== undefined && /^\d+$/.test(envAutoSyncRaw)
+              ? Number(envAutoSyncRaw)
+              : DEFAULT_DAEMON_AUTOSYNC_INTERVAL_MS));
+      io.stdout(
+        `  Auto-Sync:         ${effectiveAutoSyncMs > 0 ? `enabled (every ${Math.round(effectiveAutoSyncMs / 1000)}s)` : "disabled"}`,
+      );
       io.stdout(
         `  Auth Persistence:  enabled (background zero-burn probe: ${probeIntervalSec > 0 ? `every ${probeIntervalSec}s` : "disabled"})`,
       );

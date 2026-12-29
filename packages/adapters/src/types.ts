@@ -1,4 +1,4 @@
-import type { AccountRecord, AuthErrorSignal, QuotaSnapshot } from "@headrace/core";
+import type { AccountRecord, AuthErrorSignal, EffortLevel, QuotaSnapshot } from "@headrace/core";
 
 /** A tool the client runs itself, described to the model. */
 export interface ToolDefinition {
@@ -63,6 +63,8 @@ export interface CompletionRequest {
   looseOrder?: boolean;
   temperature?: number;
   maxTokens?: number;
+  /** Optional reasoning effort level for CLIs/adapters supporting effort controls. */
+  effort?: EffortLevel;
   /** Send these only to an adapter whose `supportsClientTools` accepts the account. */
   tools?: ToolDefinition[];
   toolChoice?: ToolChoice;
@@ -86,11 +88,27 @@ export interface CompletionResponse {
   updatedQuota?: QuotaSnapshot;
 }
 
+export type AdapterErrorSignal = AuthErrorSignal & {
+  /** Optional quota pool identifier (e.g. "gemini" or "3p") when distinguishable on dual-pool providers. */
+  poolId?: string;
+};
+
 export type AdapterExecutionResult =
   | { ok: true; response: CompletionResponse }
-  | { ok: false; error: AuthErrorSignal };
+  | { ok: false; error: AdapterErrorSignal };
 
-export type QuotaProbeResult = { ok: true; quota: QuotaSnapshot } | { ok: false; error: string };
+export type QuotaProbeResult =
+  | {
+      ok: true;
+      quota: QuotaSnapshot;
+      /** Optional token/login expiry timestamp extracted from zero-burn auth probes (ISO-8601). */
+      tokenExpiresAt?: string;
+      /** Optional discovered installed models (e.g. Ollama `/api/tags`). */
+      models?: string[];
+      /** Optional currently loaded models (e.g. Ollama `/api/ps`). */
+      loadedModels?: string[];
+    }
+  | { ok: false; error: string };
 
 export interface CompletionStreamCallbacks {
   /** Invoked once upstream headers/first event confirm a stream is starting (failover boundary). */
@@ -99,6 +117,8 @@ export interface CompletionStreamCallbacks {
   onDelta: (delta: string) => void;
   /** Invoked for each piece of a tool call. */
   onToolCallDelta?: (delta: ToolCallDelta) => void;
+  /** Invoked once the stream completes cleanly with the finalized completion response. */
+  onDone?: (response: CompletionResponse) => void;
 }
 
 export interface ProviderAdapter {

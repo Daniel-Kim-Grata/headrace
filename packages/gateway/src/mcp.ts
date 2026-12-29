@@ -1,8 +1,10 @@
 import os from "node:os";
 import path from "node:path";
+import { assertSafeModelId } from "@headrace/adapters";
 import {
   type AccountRecord,
   type AuthBroker,
+  type AutoSyncStatus,
   type ComposedPlan,
   type ConsolidationCompleter,
   type CustomModelCatalogConfig,
@@ -25,32 +27,50 @@ import {
   type HiveSourceOrigin,
   HiveValidationError,
   type HiveVerificationStatus,
+  type HostInfraHealthSnapshot,
+  type LocalTelemetrySnapshot,
   type ModelFamily,
+  type ProviderKind,
   type QuotaReservationBook,
   QuotaTrajectoryTracker,
   type RadarReport,
   type RoutingPreset,
+  type SwarmRunRecord,
+  type SwarmTopology,
   type TaskClass,
   type TaskWeight,
   type TrustTier,
   VaultLockTimeoutError,
   WORKFLOW_PACKS,
   type WorkflowPackId,
+  assertSafeAccountId,
   assertSafeRecordId,
   assertSafeWorkspaceId,
   auditStoreLedger,
   buildHandoffCapsule,
+  buildUsageReportPayload,
+  collectHostInfraHealth,
+  collectLocalTelemetry,
   composeGoal,
   computeAccountSpilloverUrgency,
+  computePoolRunwayReport,
   consolidateHiveMemory,
   lookupModelSpec,
+  normalizePlanGroup,
+  parseVirtualModelAlias,
+  projectSafeInfraHealth,
+  redactLocalPathsInTelemetryText,
   routeTask,
+  scrubSensitiveTelemetryText,
   summarizePoolSpillover,
   summarizeStoreLedger,
 } from "@headrace/core";
 import {
   type HostHeadroomSnapshot,
+  type SwarmDryRunPlan,
+  assertSafeSwarmId,
   evaluateHostHeadroom,
+  executeSwarm,
   probeHostHeadroom,
 } from "@headrace/sandboxes";
 
@@ -87,6 +107,24 @@ export interface McpToolDefinition {
   inputSchema: Record<string, unknown>;
 }
 
+export interface McpSwarmStartInput {
+  goal: string;
+  topology: SwarmTopology;
+  preset: RoutingPreset;
+  workspaceId?: string;
+  packId?: WorkflowPackId;
+  maxParallel?: number;
+  fanoutCount?: number;
+  tasks?: string[];
+  crossFamily: boolean;
+  runSynthesizer: boolean;
+  judgeModel?: string;
+  judgeAccountId?: string;
+  trustTier: TrustTier;
+  requireZeroDataRetention: boolean;
+  dryRun: boolean;
+}
+
 export interface McpContext {
   accounts: AccountRecord[];
   authBroker: AuthBroker;
@@ -103,6 +141,20 @@ export interface McpContext {
   nowMs: number;
   getCachedRadar: (nowMs: number) => RadarReport;
   getCachedHostHeadroom?: (nowMs: number) => SanitizedHostHeadroomReport;
+  getLocalTelemetry?: (options?: {
+    refresh?: boolean;
+    windowHours?: number;
+  }) => Promise<LocalTelemetrySnapshot>;
+  getUsageReport?: (opts: {
+    refresh?: boolean;
+    windowHours?: number;
+    provider?: ProviderKind;
+  }) => Promise<unknown>;
+  getAutoSyncStatus?: () => AutoSyncStatus;
+  getInfraHealth?: (options?: { refresh?: boolean }) => Promise<HostInfraHealthSnapshot>;
+  startSwarm?: (input: McpSwarmStartInput) => Promise<Record<string, unknown>>;
+  getSwarmStatus?: (swarmId: string) => Record<string, unknown> | null;
+  listSwarms?: (limit: number) => Record<string, unknown>;
   projectSafeAccount: (account: AccountRecord) => Record<string, unknown>;
 }
 
@@ -153,6 +205,16 @@ const VALID_CONSOLIDATE_MODES = new Set<"auto" | "local" | "spillover">([
   "auto",
   "local",
   "spillover",
+]);
+const VALID_SWARM_TOPOLOGIES = new Set<SwarmTopology>(["dag", "fanout", "pipeline"]);
+const VALID_PROVIDERS = new Set<ProviderKind>([
+  "openai",
+  "anthropic",
+  "google",
+  "antigravity",
+  "openrouter",
+  "local",
+  "custom",
 ]);
 
 class McpParamError extends Error {
@@ -476,6 +538,120 @@ export const HEADRACE_MCP_TOOLS: McpToolDefinition[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: "headrace_local_telemetry",
+    description:
+      "Return live local subscription quotas (Antigravity dual-pool, Claude Max profiles, Codex, Gemini CLI, Ollama), active/stalled sessions, and usage summary with zero secrets or PII.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        refresh: {
+          type: "boolean",
+          description: "Bypass the short 10s cache and run a fresh local telemetry probe.",
+        },
+        windowHours: {
+          type: "integer",
+          minimum: 1,
+          maximum: 720,
+          description: "Usage aggregation window in hours (default 24).",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "headrace_infra_health",
+    description:
+      "Return cross-harness agentic infrastructure health across installed CLIs (agy, claude, codex, gemini, ollama), agswitch, work-radar, agent-sync, LaunchAgent daemon, and host RAM/disk/swap headroom.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        refresh: {
+          type: "boolean",
+          description: "Bypass the short 15s cache and run a fresh host infra health probe.",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "headrace_swarm_start",
+    description:
+      "Launch or dry-run a multi-model swarm (fanout, dag, or pipeline topology) across pooled accounts with cross-family diversity, dual-pool failover, and synthesis; returns swarmId and summary/plan.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        goal: { type: "string", description: "Goal for the multi-model swarm." },
+        topology: { type: "string", enum: ["fanout", "dag", "pipeline"] },
+        preset: { type: "string", enum: [...VALID_PRESETS] },
+        workspaceId: { type: "string" },
+        repoId: { type: "string" },
+        packId: { type: "string", enum: Object.keys(WORKFLOW_PACKS) },
+        maxParallel: { type: "integer", minimum: 1, maximum: 8 },
+        fanoutCount: { type: "integer", minimum: 1, maximum: 8 },
+        tasks: { type: "array", items: { type: "string" } },
+        crossFamily: { type: "boolean" },
+        runSynthesizer: { type: "boolean" },
+        judgeModel: { type: "string" },
+        judgeAccountId: { type: "string" },
+        trustTier: { type: "string", enum: [...VALID_TRUST_TIERS] },
+        requireZeroDataRetention: { type: "boolean" },
+        dryRun: {
+          type: "boolean",
+          description: "Simulate routing, families, and cost/spillover without invoking providers.",
+        },
+      },
+      required: ["goal"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "headrace_swarm_status",
+    description:
+      "Retrieve full status, per-worker results, and synthesis of a swarm run by swarmId, or list recent persisted and active swarm runs when swarmId is omitted.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        swarmId: {
+          type: "string",
+          description: "Swarm run ID to inspect; omit to list recent swarms.",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 100,
+          description: "Max recent swarms to return when swarmId is omitted (default 20).",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "headrace_usage",
+    description:
+      "Return combined local subscription/CLI token usage, Spillover-Rescue savings ledger, live quotas, active/stalled sessions, and per-account quota runway forecasts with pace classification and shift recommendations.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        refresh: {
+          type: "boolean",
+          description: "Bypass the short 10s cache and run a fresh local telemetry probe.",
+        },
+        windowHours: {
+          type: "integer",
+          minimum: 1,
+          maximum: 720,
+          description: "Usage aggregation window in hours (default 24).",
+        },
+        provider: {
+          type: "string",
+          enum: [...VALID_PROVIDERS],
+          description: "Optional provider filter to narrow usage, quotas, sessions, and runway.",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
 ];
 
 function jsonRpcError(id: unknown, code: number, message: string): Record<string, unknown> {
@@ -597,6 +773,93 @@ export function projectSafeComposedPlan(plan: ComposedPlan): ComposedPlan {
           : node.sandbox.proxySocketPath,
       },
     })),
+  };
+}
+
+/**
+ * Redacts absolute host paths inside a `SwarmDryRunPlan` (such as `composedPlan.nodes[].sandbox.proxySocketPath`)
+ * before returning over HTTP or MCP.
+ */
+export function projectSafeSwarmDryRunPlan(plan: SwarmDryRunPlan): SwarmDryRunPlan {
+  return {
+    ...plan,
+    ...(plan.composedPlan ? { composedPlan: projectSafeComposedPlan(plan.composedPlan) } : {}),
+  };
+}
+
+/**
+ * Strips absolute host paths (`configDir`, full `cwd`) and scrubs any residual
+ * sensitive strings from a `LocalTelemetrySnapshot` before returning over HTTP or MCP.
+ */
+export function projectSafeLocalTelemetry(
+  snapshot: LocalTelemetrySnapshot,
+): LocalTelemetrySnapshot {
+  return {
+    capturedAt: snapshot.capturedAt,
+    providers: snapshot.providers.map((p) => {
+      const { configDir: _omittedConfigDir, planGroup: rawPlanGroup, ...rest } = p;
+      const safePlanGroup = normalizePlanGroup(rawPlanGroup);
+      return {
+        ...rest,
+        ...(safePlanGroup ? { planGroup: safePlanGroup } : {}),
+        label: scrubSensitiveTelemetryText(p.label) || p.accountId,
+        activeSessions: p.activeSessions.map((s) => ({
+          ...s,
+          accountLabel: scrubSensitiveTelemetryText(s.accountLabel) || p.accountId,
+          ...(s.cwd ? { cwd: path.basename(s.cwd) } : {}),
+        })),
+        usage: p.usage.map((u) => ({
+          ...u,
+          accountLabel: scrubSensitiveTelemetryText(u.accountLabel) || p.accountId,
+        })),
+        advisories: p.advisories.map((a) => redactLocalPathsInTelemetryText(a)),
+      };
+    }),
+    activeSessions: snapshot.activeSessions.map((s) => ({
+      ...s,
+      accountLabel: scrubSensitiveTelemetryText(s.accountLabel) || s.provider,
+      ...(s.cwd ? { cwd: path.basename(s.cwd) } : {}),
+    })),
+    stalledSessions: snapshot.stalledSessions.map((s) => ({
+      ...s,
+      ...(s.cwd ? { cwd: path.basename(s.cwd) } : {}),
+      detail: redactLocalPathsInTelemetryText(s.detail),
+    })),
+    usageByModel: snapshot.usageByModel.map((u) => ({
+      ...u,
+      accountLabel: scrubSensitiveTelemetryText(u.accountLabel) || u.provider,
+    })),
+    totalEstimatedCostUsd: snapshot.totalEstimatedCostUsd,
+    ollamaModels: snapshot.ollamaModels,
+    ollamaLoadedModels: snapshot.ollamaLoadedModels,
+    advisories: snapshot.advisories.map((a) => redactLocalPathsInTelemetryText(a)),
+  };
+}
+
+/**
+ * Strips absolute host workspace/worktree paths from a `SwarmRunRecord` before
+ * returning over HTTP or MCP.
+ */
+export function projectSafeSwarmRecord(record: SwarmRunRecord): SwarmRunRecord {
+  const { workspacePath: _omittedWsPath, ...restRecord } = record;
+  const { workspacePath: _omittedSpecWsPath, ...restSpec } = record.spec;
+  return {
+    ...restRecord,
+    spec: restSpec,
+    results: record.results.map((r) => ({
+      ...r,
+      ...(r.worktreePath ? { worktreePath: path.basename(r.worktreePath) } : {}),
+    })),
+    ...(record.synthesis
+      ? {
+          synthesis: {
+            ...record.synthesis,
+            ...(record.synthesis.worktreePath
+              ? { worktreePath: path.basename(record.synthesis.worktreePath) }
+              : {}),
+          },
+        }
+      : {}),
   };
 }
 
@@ -758,13 +1021,26 @@ export async function handleMcpJsonRpcRequest(
         if (args.preferredModel !== undefined && typeof args.preferredModel !== "string") {
           throw new McpParamError("MCP parameter 'preferredModel' must be a string.");
         }
+        let parsedPreferred: ReturnType<typeof parseVirtualModelAlias>;
+        try {
+          parsedPreferred = parseVirtualModelAlias(args.preferredModel);
+        } catch (err) {
+          throw new McpParamError(
+            err instanceof Error ? err.message : "Invalid MCP parameter 'preferredModel'.",
+          );
+        }
         const taskClass = parseOptionalEnum(
           args.taskClass,
           VALID_TASK_CLASSES,
           "taskClass",
-          "backend_implementation",
+          parsedPreferred.taskClass ?? "backend_implementation",
         );
-        const preset = parseOptionalEnum(args.preset, VALID_PRESETS, "preset", "balanced");
+        const preset = parseOptionalEnum(
+          args.preset,
+          VALID_PRESETS,
+          "preset",
+          parsedPreferred.preset ?? "balanced",
+        );
         const weight = parseOptionalEnum(args.weight, VALID_WEIGHTS, "weight", "medium");
         const trustTier = parseOptionalEnum(
           args.trustTier,
@@ -787,10 +1063,7 @@ export async function handleMcpJsonRpcRequest(
             weight,
             trustTier,
             requireZeroDataRetention: args.requireZeroDataRetention as boolean | undefined,
-            preferredModel:
-              typeof args.preferredModel === "string" && args.preferredModel !== "auto"
-                ? args.preferredModel
-                : undefined,
+            preferredModel: parsedPreferred.concreteModel,
           },
           {
             nowMs: ctx.nowMs,
@@ -1454,6 +1727,259 @@ export async function handleMcpJsonRpcRequest(
           limit,
           nowMs: ctx.nowMs,
         });
+      } else if (toolName === "headrace_local_telemetry") {
+        const refresh = parseMcpOptionalBool(args.refresh, "refresh", false);
+        const windowHours = parseMcpOptionalInt(args.windowHours, "windowHours", 1, 720);
+        const rawSnapshot = ctx.getLocalTelemetry
+          ? await ctx.getLocalTelemetry({ refresh, windowHours })
+          : await collectLocalTelemetry({
+              nowMs: ctx.nowMs,
+              pool: ctx.accounts,
+              ...(windowHours !== undefined ? { windowHours } : {}),
+            });
+        const safeSnapshot = projectSafeLocalTelemetry(rawSnapshot);
+        const spilloverSavings = summarizeStoreLedger(ctx.store, ctx.nowMs);
+        payload = {
+          ...safeSnapshot,
+          spilloverSavings,
+          ...(ctx.getAutoSyncStatus ? { autoSync: ctx.getAutoSyncStatus() } : {}),
+        };
+      } else if (toolName === "headrace_usage") {
+        const refresh = parseMcpOptionalBool(args.refresh, "refresh", false);
+        const windowHours = parseMcpOptionalInt(args.windowHours, "windowHours", 1, 720) ?? 24;
+        const provider =
+          args.provider !== undefined
+            ? parseOptionalEnum(args.provider, VALID_PROVIDERS, "provider", "openai")
+            : undefined;
+        if (ctx.getUsageReport) {
+          payload = await ctx.getUsageReport({
+            refresh,
+            windowHours,
+            ...(provider ? { provider } : {}),
+          });
+        } else {
+          const rawSnapshot = ctx.getLocalTelemetry
+            ? await ctx.getLocalTelemetry({ refresh, windowHours })
+            : await collectLocalTelemetry({
+                nowMs: ctx.nowMs,
+                pool: ctx.accounts,
+                windowHours,
+              });
+          const safeTelemetry = projectSafeLocalTelemetry(rawSnapshot);
+          const savings = summarizeStoreLedger(ctx.store, ctx.nowMs);
+          const runway = computePoolRunwayReport({
+            accounts: ctx.accounts,
+            telemetry: rawSnapshot,
+            trajectories,
+            windowHours,
+            nowMs: ctx.nowMs,
+          });
+          payload = buildUsageReportPayload({
+            safeTelemetry,
+            savings,
+            runway,
+            windowHours,
+            ...(provider ? { providerFilter: provider } : {}),
+          });
+        }
+      } else if (toolName === "headrace_infra_health") {
+        const refresh = parseMcpOptionalBool(args.refresh, "refresh", false);
+        const rawInfra = ctx.getInfraHealth
+          ? await ctx.getInfraHealth({ refresh })
+          : await collectHostInfraHealth({ nowMs: ctx.nowMs });
+        payload = projectSafeInfraHealth(rawInfra);
+      } else if (toolName === "headrace_swarm_start") {
+        if (
+          Object.hasOwn(args, "cwd") ||
+          Object.hasOwn(args, "repoDir") ||
+          Object.hasOwn(args, "workspacePath")
+        ) {
+          throw new McpParamError("Host filesystem paths are not accepted over MCP.");
+        }
+        const goal = typeof args.goal === "string" ? args.goal.trim() : "";
+        if (!goal || goal.length > 16_000) {
+          throw new McpParamError(
+            "Tool 'headrace_swarm_start' requires non-empty string 'goal' (<= 16000 chars).",
+          );
+        }
+        const topology = parseOptionalEnum(
+          args.topology,
+          VALID_SWARM_TOPOLOGIES,
+          "topology",
+          "fanout",
+        );
+        const preset = parseOptionalEnum(args.preset, VALID_PRESETS, "preset", "balanced");
+        const trustTier = parseOptionalEnum(
+          args.trustTier,
+          VALID_TRUST_TIERS,
+          "trustTier",
+          "private",
+        );
+        const requireZeroDataRetention = parseMcpOptionalBool(
+          args.requireZeroDataRetention,
+          "requireZeroDataRetention",
+          false,
+        );
+        const dryRun = parseMcpOptionalBool(args.dryRun, "dryRun", false);
+        const ws = parseMcpWorkspaceField(args.workspaceId, "workspaceId");
+        const repo = parseMcpWorkspaceField(args.repoId, "repoId");
+        const workspaceId = ws ?? repo;
+        let packId: WorkflowPackId | undefined;
+        if (args.packId !== undefined) {
+          if (typeof args.packId !== "string" || !Object.hasOwn(WORKFLOW_PACKS, args.packId)) {
+            throw new McpParamError(`Unknown workflow pack '${String(args.packId)}'.`);
+          }
+          packId = args.packId as WorkflowPackId;
+        }
+        const maxParallel = parseMcpOptionalInt(args.maxParallel, "maxParallel", 1, 8);
+        const fanoutCount = parseMcpOptionalInt(args.fanoutCount, "fanoutCount", 1, 8);
+        const rawTasks = parseMcpStringArray(args.tasks, "tasks", 16);
+        const tasks = rawTasks?.map((t) => t.trim().slice(0, 8_000)).filter((t) => t.length > 0);
+        if (rawTasks !== undefined && (!tasks || tasks.length === 0)) {
+          throw new McpParamError("MCP parameter 'tasks' must contain non-empty strings.");
+        }
+        const crossFamily = parseMcpOptionalBool(args.crossFamily, "crossFamily", true);
+        const runSynthesizer = parseMcpOptionalBool(args.runSynthesizer, "runSynthesizer", true);
+        let judgeModel: string | undefined;
+        if (args.judgeModel !== undefined) {
+          if (typeof args.judgeModel !== "string" || !args.judgeModel.trim()) {
+            throw new McpParamError("MCP parameter 'judgeModel' must be a non-empty string.");
+          }
+          try {
+            judgeModel = assertSafeModelId(args.judgeModel.trim());
+          } catch (e) {
+            throw new McpParamError(e instanceof Error ? e.message : "Invalid judgeModel.");
+          }
+        }
+        let judgeAccountId: string | undefined;
+        if (args.judgeAccountId !== undefined) {
+          if (typeof args.judgeAccountId !== "string" || !args.judgeAccountId.trim()) {
+            throw new McpParamError("MCP parameter 'judgeAccountId' must be a non-empty string.");
+          }
+          try {
+            judgeAccountId = assertSafeAccountId(args.judgeAccountId.trim());
+          } catch (e) {
+            throw new McpParamError(e instanceof Error ? e.message : "Invalid judgeAccountId.");
+          }
+        }
+
+        const startInput: McpSwarmStartInput = {
+          goal,
+          topology,
+          preset,
+          ...(workspaceId ? { workspaceId } : {}),
+          ...(packId ? { packId } : {}),
+          ...(maxParallel !== undefined ? { maxParallel } : {}),
+          ...(fanoutCount !== undefined ? { fanoutCount } : {}),
+          ...(tasks ? { tasks } : {}),
+          crossFamily,
+          runSynthesizer,
+          ...(judgeModel ? { judgeModel } : {}),
+          ...(judgeAccountId ? { judgeAccountId } : {}),
+          trustTier,
+          requireZeroDataRetention,
+          dryRun,
+        };
+
+        if (ctx.startSwarm) {
+          payload = await ctx.startSwarm(startInput);
+        } else if (dryRun) {
+          const dryRes = await executeSwarm(
+            {
+              goal,
+              topology,
+              preset,
+              ...(workspaceId ? { workspaceId } : {}),
+              trustTier,
+              requireZeroDataRetention,
+            },
+            {
+              accounts: ctx.accounts,
+              store: ctx.store,
+              authBroker: ctx.authBroker,
+              quotaReservations: ctx.quotaReservations,
+              trajectoryTracker: ctx.trajectoryTracker,
+              hiveStore: ctx.hiveStore,
+              coordinationStore: coordStore,
+              workspaceId,
+              dryRun: true,
+              maxParallel,
+              fanoutCount,
+              tasks,
+              crossFamily,
+              runSynthesizer,
+              judgeModel,
+              judgeAccountId,
+              packId,
+              nowMs: () => ctx.nowMs,
+            },
+          );
+          payload = {
+            swarmId: dryRes.record.swarmId,
+            dryRun: true,
+            status: dryRes.record.status,
+            topology: dryRes.record.topology,
+            preset: dryRes.record.preset,
+            summary: dryRes.record.summary,
+            plan: dryRes.dryRunPlan ? projectSafeSwarmDryRunPlan(dryRes.dryRunPlan) : undefined,
+            record: projectSafeSwarmRecord(dryRes.record),
+          };
+        } else {
+          throw new McpParamError(
+            "Live swarm execution requires a running Headrace gateway runtime; pass dryRun: true for simulation.",
+          );
+        }
+      } else if (toolName === "headrace_swarm_status") {
+        if (args.swarmId !== undefined) {
+          if (typeof args.swarmId !== "string" || !args.swarmId.trim()) {
+            throw new McpParamError("MCP parameter 'swarmId' must be a non-empty string.");
+          }
+          let safeId: string;
+          try {
+            safeId = assertSafeSwarmId(args.swarmId);
+          } catch (e) {
+            throw new McpParamError(e instanceof Error ? e.message : "Invalid swarmId.");
+          }
+          const found = ctx.getSwarmStatus
+            ? ctx.getSwarmStatus(safeId)
+            : (() => {
+                const persisted = ctx.store.loadSwarmRun(safeId);
+                return persisted ? { ...projectSafeSwarmRecord(persisted), active: false } : null;
+              })();
+          if (!found) {
+            throw new McpParamError(`Swarm '${safeId}' not found.`);
+          }
+          payload = found;
+        } else {
+          const limit = parseMcpOptionalInt(args.limit, "limit", 1, 100) ?? 20;
+          if (ctx.listSwarms) {
+            payload = ctx.listSwarms(limit);
+          } else {
+            const runs = ctx.store.listSwarmRuns(limit);
+            payload = {
+              activeCount: 0,
+              maxActiveSwarms: 4,
+              swarms: runs.map((r) => ({
+                swarmId: r.swarmId,
+                goal: r.goal,
+                topology: r.topology,
+                status: r.status,
+                preset: r.preset,
+                workspaceId: r.workspaceId,
+                createdAt: r.createdAt,
+                updatedAt: r.updatedAt,
+                completedAt: r.completedAt,
+                workerCount: r.results.length,
+                completedWorkers: r.results.filter((w) => w.status === "completed").length,
+                failedWorkers: r.results.filter((w) => w.status === "failed").length,
+                active: false,
+                hasSynthesis: Boolean(r.synthesis?.output),
+                summary: r.summary ? r.summary.slice(0, 240) : undefined,
+                error: r.error,
+              })),
+            };
+          }
+        }
       } else {
         return {
           statusCode: 200,
@@ -1484,6 +2010,15 @@ export async function handleMcpJsonRpcRequest(
         return {
           statusCode: 200,
           response: jsonRpcError(id, -32000, "Hive workspace is temporarily busy; retry shortly."),
+        };
+      }
+      const httpStatus = (err as { statusCode?: unknown }).statusCode;
+      if (typeof httpStatus === "number" && err instanceof Error) {
+        const rpcCode =
+          httpStatus === 400 || httpStatus === 404 || httpStatus === 409 ? -32602 : -32000;
+        return {
+          statusCode: 200,
+          response: jsonRpcError(id, rpcCode, err.message),
         };
       }
       return {

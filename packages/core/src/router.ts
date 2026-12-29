@@ -1,6 +1,14 @@
 import { computeEvalScore, lookupModelSpec } from "./benchmarks.js";
+import { normalizePlanGroup } from "./poolOps.js";
 import type { QuotaReservationBook } from "./quotaReservation.js";
-import { getQuotaWindowDurationMs } from "./quotaWindow.js";
+import {
+  filterWindowsForPool,
+  getQuotaWindowDurationMs,
+  hasPoolScopedQuota,
+  normalizePoolId,
+  quotaWindowKey,
+  resolveModelQuotaPool,
+} from "./quotaWindow.js";
 import type {
   AccountHealthState,
   AccountRecord,
@@ -81,6 +89,8 @@ export interface RouterOptions {
    * provider, an API key or a local model. On unless `HEADRACE_RESPECT_PLAN_LIMITS=false`.
    */
   respectPlanLimits?: boolean;
+  /** Optional allowlist restricting candidate selection to specific model IDs. */
+  allowedModels?: readonly string[];
   /** Which accounts can carry a request with `requireClientTools`. All of them when left out. */
   supportsClientTools?: (account: AccountRecord) => boolean;
   /** Minimum headroom fraction before session stickiness yields. */
@@ -131,6 +141,7 @@ export function computeWindowUrgency(
   reservedFraction = 0,
 ): WindowUrgencyMetric {
   const durationMs = getQuotaWindowDurationMs(window);
+  const poolId = normalizePoolId(window.poolId);
   const safeReserved =
     Number.isFinite(reservedFraction) && reservedFraction > 0 ? clamp(reservedFraction, 0, 1) : 0;
 
@@ -139,6 +150,7 @@ export function computeWindowUrgency(
   if (rolledOver && safeReserved <= 0) {
     return {
       kind: window.kind,
+      ...(poolId ? { poolId } : {}),
       remainingFraction: 1,
       timeRemainingFraction: 1,
       timeToResetMs: durationMs,
@@ -166,6 +178,7 @@ export function computeWindowUrgency(
   if (remainingFraction <= BURST_HARD_FLOOR) {
     return {
       kind: window.kind,
+      ...(poolId ? { poolId } : {}),
       remainingFraction: round4(remainingFraction),
       timeRemainingFraction: round4(rawTimeFraction),
       timeToResetMs,
@@ -214,6 +227,7 @@ export function computeWindowUrgency(
 
   return {
     kind: window.kind,
+    ...(poolId ? { poolId } : {}),
     remainingFraction: round4(remainingFraction),
     timeRemainingFraction: round4(rawTimeFraction),
     timeToResetMs,
@@ -236,13 +250,15 @@ export function computeWindowUrgency(
 }
 
 /**
- * Combines multi-horizon windows into a single spillover urgency score in [0, 1].
+ * Combines multi-horizon windows (optionally scoped to `poolId`) into a single spillover urgency score in [0, 1].
  */
 export function computeAccountSpilloverUrgency(
   account: AccountRecord,
   nowMs = Date.now(),
   accountForecast?: AccountTrajectoryForecast,
   quotaReservations?: QuotaReservationBook,
+  poolId?: string,
+  strictUnscoped = false,
 ): { score: number; metrics: WindowUrgencyMetric[] } {
   if (account.billingKind === "api_payg") {
     return { score: 0, metrics: [] };
@@ -251,18 +267,25 @@ export function computeAccountSpilloverUrgency(
     return { score: 0.2, metrics: [] };
   }
 
-  const metrics = account.quota.windows.map((w) => {
+  const scopedWindows = filterWindowsForPool(account.quota.windows, poolId, strictUnscoped);
+  const metrics = scopedWindows.map((w) => {
     const resetMs = Date.parse(w.resetsAt);
     const rolledOver = Number.isFinite(resetMs) && resetMs <= nowMs;
+    const effectivePool = normalizePoolId(w.poolId) ?? normalizePoolId(poolId);
     const reserved = quotaReservations
       ? quotaReservations.getReservedFraction(
           account.id,
           w.kind,
           nowMs,
           rolledOver ? resetMs : undefined,
+          effectivePool,
         )
       : 0;
-    return computeWindowUrgency(w, nowMs, accountForecast?.windows[w.kind], reserved);
+    const trajKey = quotaWindowKey(w.kind, w.poolId);
+    const forecast =
+      accountForecast?.windows[trajKey] ??
+      (!w.poolId ? accountForecast?.windows[w.kind] : undefined);
+    return computeWindowUrgency(w, nowMs, forecast, reserved);
   });
   if (metrics.length === 0) {
     return { score: 0.5, metrics: [] };
@@ -272,7 +295,11 @@ export function computeAccountSpilloverUrgency(
     (m) =>
       m.kind === "weekly" || m.kind === "monthly" || m.kind === "credits" || m.kind === "daily",
   );
-  const burst = metrics.find((m) => m.kind === "burst_5h");
+  const burstWindows = metrics.filter((m) => m.kind === "burst_5h");
+  const burst =
+    burstWindows.length > 0
+      ? burstWindows.reduce((best, cur) => (cur.urgencyScore > best.urgencyScore ? cur : best))
+      : undefined;
 
   const longScore =
     longHorizon.length > 0
@@ -295,9 +322,10 @@ export function computeAccountSpilloverUrgency(
 }
 
 /**
- * Computes safety headroom across ALL active quota windows (`burst_5h`, `daily`,
- * `weekly`, `monthly`, `credits`) so exhaustion on any horizon disqualifies cleanly
- * and sticky affinity yields whenever the tightest active window drops below floor.
+ * Computes safety headroom across active quota windows (`burst_5h`, `daily`,
+ * `weekly`, `monthly`, `credits`), optionally scoped to `poolId`, so exhaustion on
+ * any horizon disqualifies cleanly and sticky affinity yields whenever the tightest
+ * active window drops below floor.
  */
 export function computeBurstHeadroomScore(
   account: AccountRecord,
@@ -305,6 +333,8 @@ export function computeBurstHeadroomScore(
   nowMs = Date.now(),
   accountForecast?: AccountTrajectoryForecast,
   quotaReservations?: QuotaReservationBook,
+  poolId?: string,
+  strictUnscoped = false,
 ): { score: number; exhausted: boolean; burstRemaining: number; reservedOnTightest?: number } {
   const needed = Object.hasOwn(TASK_WEIGHT_BURST_NEED, weight)
     ? TASK_WEIGHT_BURST_NEED[weight]
@@ -313,9 +343,11 @@ export function computeBurstHeadroomScore(
     throw new Error(`Unsupported task weight: '${String(weight)}'`);
   }
 
+  const scopedWindows = filterWindowsForPool(account.quota.windows, poolId, strictUnscoped);
+  const normalizedPool = normalizePoolId(poolId);
   let minWindow = 1;
   let reservedOnTightest = 0;
-  for (const w of account.quota.windows) {
+  for (const w of scopedWindows) {
     const resetMs = Date.parse(w.resetsAt);
     const rolledOver = Number.isFinite(resetMs) && resetMs <= nowMs;
     const baseRemaining = rolledOver
@@ -323,12 +355,14 @@ export function computeBurstHeadroomScore(
       : Number.isFinite(w.remainingFraction)
         ? clamp(w.remainingFraction, 0, 1)
         : 0;
+    const effectivePool = normalizePoolId(w.poolId) ?? normalizedPool;
     const reserved = quotaReservations
       ? quotaReservations.getReservedFraction(
           account.id,
           w.kind,
           nowMs,
           rolledOver ? resetMs : undefined,
+          effectivePool,
         )
       : 0;
     const remaining = round4(clamp(baseRemaining - reserved, 0, 1));
@@ -353,7 +387,10 @@ export function computeBurstHeadroomScore(
 
   // Velocity-aware burst protection: discount headroom if rapid burn is about to trip the 5h cap.
   let velocityFactor = 1;
-  const burstForecast = accountForecast?.windows.burst_5h;
+  const burstForecast =
+    (normalizedPool
+      ? accountForecast?.windows[quotaWindowKey("burst_5h", normalizedPool)]
+      : undefined) ?? accountForecast?.windows.burst_5h;
   if (
     burstForecast &&
     burstForecast.sampleCount >= 2 &&
@@ -399,44 +436,157 @@ export function respectPlanLimitsByDefault(): boolean {
 }
 
 /**
- * Providers where a subscription is at its limit right now, by reported cooldown or by a quota
- * window that has run out, mapped to that account. Empty when plan limits are not respected.
+ * Collision-proof scope key for plan-limited subscriptions:
+ * - Grouped accounts (explicit `planGroup`):
+ *   - account-wide: `"group/${provider}/${planGroup}"`
+ *   - pool-scoped:  `"group/${provider}/${planGroup}/${poolId}"`
+ *   Because `/` is forbidden in `ProviderKind`, `SAFE_PLAN_GROUP_REGEX`, and `SAFE_POOL_ID_REGEX`,
+ *   grouped keys can never collide with ungrouped provider or `provider:poolId` keys.
+ * - Ungrouped accounts (no `planGroup`, 100% backwards-compatible with v0.9.0):
+ *   - account-wide: `"${provider}"`
+ *   - pool-scoped:  `"${provider}:${poolId}"`
+ */
+export type PlanLimitScopeKey = string;
+
+/**
+ * Resolves the collision-proof plan-limit scope key for an account (and optional `poolId`).
+ * Explicit `planGroup` values are namespaced under `group/${provider}/${planGroup}[/${poolId}]`
+ * so an ungrouped account exhausting an attacker-controlled `poolId` can never collide with a
+ * grouped subscription's `planGroup`.
+ */
+export function resolvePlanLimitScopeKey(
+  account: Pick<AccountRecord, "provider" | "planGroup">,
+  poolId?: string,
+): PlanLimitScopeKey {
+  const explicitGroup = normalizePlanGroup(account.planGroup);
+  const safePool = normalizePoolId(poolId);
+  if (explicitGroup) {
+    return safePool
+      ? `group/${account.provider}/${explicitGroup}/${safePool}`
+      : `group/${account.provider}/${explicitGroup}`;
+  }
+  return safePool ? `${account.provider}:${safePool}` : account.provider;
+}
+
+/**
+ * Resolves the account-wide subscription plan-limit grouping key for an account.
+ * Delegates to `resolvePlanLimitScopeKey(account)` so all callers share one canonical key format.
+ */
+export function resolvePlanGroupScope(
+  account: Pick<AccountRecord, "provider" | "planGroup">,
+): PlanLimitScopeKey {
+  return resolvePlanLimitScopeKey(account);
+}
+
+function extractPoolIdFromPlanLimitScopeKey(
+  account: Pick<AccountRecord, "provider" | "planGroup">,
+  scopeKey: PlanLimitScopeKey,
+): string | undefined {
+  const baseScope = resolvePlanLimitScopeKey(account);
+  if (scopeKey === baseScope) return undefined;
+  const separator = normalizePlanGroup(account.planGroup) ? "/" : ":";
+  const prefix = `${baseScope}${separator}`;
+  if (scopeKey.startsWith(prefix)) {
+    return normalizePoolId(scopeKey.slice(prefix.length));
+  }
+  return undefined;
+}
+
+function collectAccountPoolIds(account: AccountRecord): string[] {
+  const ids = new Set<string>();
+  if (account.quotaPools && typeof account.quotaPools === "object") {
+    for (const k of Object.keys(account.quotaPools)) {
+      const safe = normalizePoolId(k);
+      if (safe) ids.add(safe);
+    }
+  }
+  for (const w of account.quota.windows) {
+    const safe = normalizePoolId(w.poolId);
+    if (safe) ids.add(safe);
+  }
+  for (const m of account.models) {
+    const resolved = resolveModelQuotaPool(account, m);
+    if (resolved) ids.add(resolved);
+  }
+  return [...ids];
+}
+
+/**
+ * Subscription plan scopes (`planGroup ?? provider`, or `(${planGroup ?? provider}, poolId)` for
+ * dual-pool providers such as Antigravity) where a subscription is at its limit right now, by
+ * reported cooldown or by a quota window that has run out, mapped to that account. Empty when
+ * plan limits are not respected.
+ *
+ * Distinct subscription orgs carrying different `planGroup` hashes stay isolated so spillover
+ * routing can move cleanly to an independent subscription, while multiple directories sharing
+ * the same `planGroup` (or legacy accounts without `planGroup` on the same provider) continue
+ * to respect shared plan limits.
+ *
+ * Crucially, exhausting a pool-scoped window (e.g. `antigravity:3p`) records only that
+ * `(scope, poolId)` key so sibling pools (e.g. `antigravity:gemini`) remain eligible.
  */
 export function findPlanLimitedProviders(
   pool: readonly AccountRecord[],
   nowMs: number,
   respectPlanLimits = respectPlanLimitsByDefault(),
-): Map<ProviderKind, AccountRecord> {
-  const limited = new Map<ProviderKind, AccountRecord>();
+): Map<PlanLimitScopeKey, AccountRecord> {
+  const limited = new Map<PlanLimitScopeKey, AccountRecord>();
   if (!respectPlanLimits) return limited;
   for (const account of pool) {
-    if (account.billingKind !== "subscription" || limited.has(account.provider)) continue;
-    // "custom" is not one provider: two such accounts can belong to unrelated services.
-    if (account.provider === "custom") continue;
+    if (account.billingKind !== "subscription") continue;
+    const explicitPlanGroup = normalizePlanGroup(account.planGroup);
+    // "custom" is not one provider: two such accounts without an explicit planGroup can belong to unrelated services.
+    if (account.provider === "custom" && !explicitPlanGroup) continue;
     const health = effectiveHealthState(account, nowMs);
     if (health === "disabled") continue;
-    const windowSpent = account.quota.windows.some(
-      (w) => Date.parse(w.resetsAt) > nowMs && w.remainingFraction <= BURST_HARD_FLOOR,
+
+    const baseScope = resolvePlanLimitScopeKey(account);
+    const accountWideThrottled = health === "throttled_burst" || health === "throttled_weekly";
+    const unscopedSpent = account.quota.windows.some(
+      (w) =>
+        !normalizePoolId(w.poolId) &&
+        Date.parse(w.resetsAt) > nowMs &&
+        w.remainingFraction <= BURST_HARD_FLOOR,
     );
-    if (health === "throttled_burst" || health === "throttled_weekly" || windowSpent) {
-      limited.set(account.provider, account);
+    if (accountWideThrottled || unscopedSpent) {
+      if (!limited.has(baseScope)) {
+        limited.set(baseScope, account);
+      }
+      continue;
+    }
+
+    for (const w of account.quota.windows) {
+      const pid = normalizePoolId(w.poolId);
+      if (!pid) continue;
+      if (Date.parse(w.resetsAt) > nowMs && w.remainingFraction <= BURST_HARD_FLOOR) {
+        const scopeKey = resolvePlanLimitScopeKey(account, pid);
+        if (!limited.has(scopeKey)) {
+          limited.set(scopeKey, account);
+        }
+      }
     }
   }
   return limited;
 }
 
-/** When the last plan limit at a provider ends, if known. */
+/** When the last plan limit in a plan scope (or `(scope, poolId)`) ends, if known. */
 function planLimitEndsAt(
   pool: readonly AccountRecord[],
-  provider: ProviderKind,
+  baseScope: PlanLimitScopeKey,
   nowMs: number,
+  poolId?: string,
 ): string | undefined {
+  const safePool = normalizePoolId(poolId);
   const ends = pool
-    .filter((a) => a.provider === provider && a.billingKind === "subscription")
+    .filter((a) => resolvePlanLimitScopeKey(a) === baseScope && a.billingKind === "subscription")
     .filter((a) => a.health !== "disabled")
     .flatMap((a) => [
       ...a.quota.windows
-        .filter((w) => w.remainingFraction <= BURST_HARD_FLOOR)
+        .filter((w) => {
+          if (w.remainingFraction > BURST_HARD_FLOOR) return false;
+          const winPool = normalizePoolId(w.poolId);
+          return safePool !== undefined ? winPool === safePool || !winPool : !winPool;
+        })
         .map((w) => Date.parse(w.resetsAt)),
       a.health === "throttled_burst" || a.health === "throttled_weekly"
         ? Date.parse(a.cooldownUntil ?? "")
@@ -446,20 +596,45 @@ function planLimitEndsAt(
   return ends.length > 0 ? new Date(Math.max(...ends)).toISOString() : undefined;
 }
 
+export interface AccountAvailabilityOptions {
+  /** Optional model identifier to resolve its quota pool on dual-pool accounts. */
+  modelId?: string;
+  /** Optional explicit quota pool identifier (takes precedence over `modelId`). */
+  poolId?: string;
+  respectPlanLimits?: boolean;
+  /** Optional allowlist restricting candidate selection to specific model IDs. */
+  allowedModels?: readonly string[];
+}
+
 /**
- * True when an account that was already chosen must not be used after all: its own health changed,
- * or another subscription at its provider reached the plan limit in the meantime.
+ * True when an account (or a specific `(account, poolId / modelId)` scope on a dual-pool account)
+ * must not be used: its own health changed, or another subscription sharing its plan group
+ * (and pool) reached the plan limit in the meantime.
  */
 export function isAccountUnavailable(
   account: AccountRecord,
   pool: readonly AccountRecord[],
   nowMs: number,
+  options?: AccountAvailabilityOptions,
 ): boolean {
   if (UNAVAILABLE_HEALTH_STATES.has(effectiveHealthState(account, nowMs))) return true;
-  return (
-    account.billingKind === "subscription" &&
-    findPlanLimitedProviders(pool, nowMs).has(account.provider)
-  );
+  if (account.billingKind !== "subscription") return false;
+  const planLimited = findPlanLimitedProviders(pool, nowMs, options?.respectPlanLimits);
+  const baseScope = resolvePlanLimitScopeKey(account);
+  if (planLimited.has(baseScope)) return true;
+
+  const targetPool =
+    normalizePoolId(options?.poolId) ??
+    (options?.modelId ? resolveModelQuotaPool(account, options.modelId) : undefined);
+  if (targetPool) {
+    return planLimited.has(resolvePlanLimitScopeKey(account, targetPool));
+  }
+
+  const poolIds = collectAccountPoolIds(account);
+  if (poolIds.length === 0) return false;
+  const hasUnscopedModel = account.models.some((m) => !resolveModelQuotaPool(account, m));
+  if (hasUnscopedModel) return false;
+  return poolIds.every((pid) => planLimited.has(resolvePlanLimitScopeKey(account, pid)));
 }
 
 function computeMarginalCostPenalty(account: AccountRecord, model: ModelSpec): number {
@@ -549,15 +724,16 @@ export function routeTask(
       continue;
     }
 
+    const accountPlanScope = resolvePlanLimitScopeKey(account);
     const limitedBy =
-      account.billingKind === "subscription" ? planLimited.get(account.provider) : undefined;
+      account.billingKind === "subscription" ? planLimited.get(accountPlanScope) : undefined;
     // The account that ran out is reported as `burst_exhausted` below, not as its own sibling.
     if (limitedBy && limitedBy !== account) {
       disqualified.push({
         accountId: account.id,
         accountLabel: account.label,
         reasonCode: "plan_limit_reached",
-        detail: `${limitedBy.label} reached its ${account.provider} plan limit, so no other ${account.provider} subscription is used until it resets.`,
+        detail: `${limitedBy.label} reached its ${account.provider} plan limit, so no other ${account.provider} subscription in the same plan is used until it resets.`,
       });
       continue;
     }
@@ -593,29 +769,48 @@ export function routeTask(
     }
 
     const accountForecast = options.trajectories?.[account.id];
-    const headroom = computeBurstHeadroomScore(
-      account,
-      weight,
-      nowMs,
-      accountForecast,
-      options.quotaReservations,
-    );
-    if (headroom.exhausted) {
-      const resNote =
-        headroom.reservedOnTightest && headroom.reservedOnTightest > 0
-          ? `, including ${(headroom.reservedOnTightest * 100).toFixed(1)}% reserved in-flight`
-          : "";
-      disqualified.push({
-        accountId: account.id,
-        accountLabel: account.label,
-        reasonCode: "burst_exhausted",
-        detail: `Quota floor breached (remaining ${(headroom.burstRemaining * 100).toFixed(1)}%${resNote}).`,
-      });
-      continue;
+    const dualPoolAccount = hasPoolScopedQuota(account);
+
+    let legacyHeadroom: ReturnType<typeof computeBurstHeadroomScore> | undefined;
+    let legacySpillover: ReturnType<typeof computeAccountSpilloverUrgency> | undefined;
+
+    if (!dualPoolAccount) {
+      legacyHeadroom = computeBurstHeadroomScore(
+        account,
+        weight,
+        nowMs,
+        accountForecast,
+        options.quotaReservations,
+      );
+      if (legacyHeadroom.exhausted) {
+        const resNote =
+          legacyHeadroom.reservedOnTightest && legacyHeadroom.reservedOnTightest > 0
+            ? `, including ${(legacyHeadroom.reservedOnTightest * 100).toFixed(1)}% reserved in-flight`
+            : "";
+        disqualified.push({
+          accountId: account.id,
+          accountLabel: account.label,
+          reasonCode: "burst_exhausted",
+          detail: `Quota floor breached (remaining ${(legacyHeadroom.burstRemaining * 100).toFixed(1)}%${resNote}).`,
+        });
+        continue;
+      }
+      legacySpillover = computeAccountSpilloverUrgency(
+        account,
+        nowMs,
+        accountForecast,
+        options.quotaReservations,
+      );
     }
 
     const unsupported = new Set(account.unsupportedModels ?? []);
-    const candidateModels = account.models.filter((m) => !unsupported.has(m));
+    const allowedModelsSet =
+      options.allowedModels && options.allowedModels.length > 0
+        ? new Set(options.allowedModels)
+        : undefined;
+    const candidateModels = account.models.filter(
+      (m) => !unsupported.has(m) && (!allowedModelsSet || allowedModelsSet.has(m)),
+    );
     const filteredModels =
       request.preferredModel && request.requireModel
         ? candidateModels.filter((m) => m === request.preferredModel)
@@ -634,35 +829,89 @@ export function routeTask(
       continue;
     }
 
-    const spillover = computeAccountSpilloverUrgency(
-      account,
-      nowMs,
-      accountForecast,
-      options.quotaReservations,
-    );
     const providerMult = options.providerHealthMultipliers?.[account.provider] ?? 1;
     const baseHealth =
       (healthState === "degraded" ? 0.6 : 1) *
       clamp(account.reliabilityScore, 0.1, 1) *
       providerMult;
-
-    const isSticky =
-      Boolean(request.stickyAccountId && request.stickyAccountId === account.id) &&
-      headroom.burstRemaining >= stickyFloor;
     const isPreferredAccount = Boolean(
       request.preferredAccountId && request.preferredAccountId === account.id,
     );
 
-    const longMetrics = spillover.metrics.filter(
-      (m) =>
-        m.kind === "weekly" || m.kind === "monthly" || m.kind === "credits" || m.kind === "daily",
-    );
-    const primaryUrgent =
-      longMetrics.length > 0
-        ? longMetrics.reduce((best, cur) => (cur.urgencyScore > best.urgencyScore ? cur : best))
-        : undefined;
+    const poolCache = new Map<
+      string,
+      {
+        headroom: ReturnType<typeof computeBurstHeadroomScore>;
+        spillover: ReturnType<typeof computeAccountSpilloverUrgency>;
+      }
+    >();
 
     for (const modelId of filteredModels) {
+      const modelPoolId = resolveModelQuotaPool(account, modelId);
+
+      if (modelPoolId && account.billingKind === "subscription") {
+        const poolLimitedBy = planLimited.get(resolvePlanLimitScopeKey(account, modelPoolId));
+        if (poolLimitedBy && poolLimitedBy !== account) {
+          disqualified.push({
+            accountId: account.id,
+            accountLabel: account.label,
+            modelId,
+            reasonCode: "plan_limit_reached",
+            detail: `${poolLimitedBy.label} reached its ${account.provider} (${modelPoolId} pool) plan limit, so no other ${account.provider} subscription in the same plan uses the '${modelPoolId}' pool until it resets.`,
+          });
+          continue;
+        }
+      }
+
+      let headroom: ReturnType<typeof computeBurstHeadroomScore>;
+      let spillover: ReturnType<typeof computeAccountSpilloverUrgency>;
+      if (dualPoolAccount) {
+        const cacheKey = modelPoolId ?? "__default__";
+        let cached = poolCache.get(cacheKey);
+        if (!cached) {
+          const strictUnscoped = modelPoolId === undefined;
+          cached = {
+            headroom: computeBurstHeadroomScore(
+              account,
+              weight,
+              nowMs,
+              accountForecast,
+              options.quotaReservations,
+              modelPoolId,
+              strictUnscoped,
+            ),
+            spillover: computeAccountSpilloverUrgency(
+              account,
+              nowMs,
+              accountForecast,
+              options.quotaReservations,
+              modelPoolId,
+              strictUnscoped,
+            ),
+          };
+          poolCache.set(cacheKey, cached);
+        }
+        headroom = cached.headroom;
+        spillover = cached.spillover;
+        if (headroom.exhausted) {
+          const resNote =
+            headroom.reservedOnTightest && headroom.reservedOnTightest > 0
+              ? `, including ${(headroom.reservedOnTightest * 100).toFixed(1)}% reserved in-flight`
+              : "";
+          disqualified.push({
+            accountId: account.id,
+            accountLabel: account.label,
+            modelId,
+            reasonCode: "burst_exhausted",
+            detail: `Quota floor breached${modelPoolId ? ` on '${modelPoolId}' pool` : ""} (remaining ${(headroom.burstRemaining * 100).toFixed(1)}%${resNote}).`,
+          });
+          continue;
+        }
+      } else {
+        headroom = legacyHeadroom as ReturnType<typeof computeBurstHeadroomScore>;
+        spillover = legacySpillover as ReturnType<typeof computeAccountSpilloverUrgency>;
+      }
+
       const spec = lookupModelSpec(modelId, options.customModelCatalog);
 
       if (excludedFamilies.has(spec.family)) {
@@ -699,6 +948,19 @@ export function routeTask(
         continue;
       }
 
+      const isSticky =
+        Boolean(request.stickyAccountId && request.stickyAccountId === account.id) &&
+        headroom.burstRemaining >= stickyFloor;
+
+      const longMetrics = spillover.metrics.filter(
+        (m) =>
+          m.kind === "weekly" || m.kind === "monthly" || m.kind === "credits" || m.kind === "daily",
+      );
+      const primaryUrgent =
+        longMetrics.length > 0
+          ? longMetrics.reduce((best, cur) => (cur.urgencyScore > best.urgencyScore ? cur : best))
+          : undefined;
+
       const evalScore = round4(
         computeEvalScore(modelId, request.taskClass, options.observations ?? [], {
           customBenchmarkPriors: options.customBenchmarkPriors,
@@ -731,8 +993,9 @@ export function routeTask(
           primaryUrgent.projectedRemainingAtReset !== undefined
             ? `, projected ${Math.round(primaryUrgent.projectedRemainingAtReset * 100)}% unused at reset`
             : "";
+        const poolLabel = primaryUrgent.poolId ? `${primaryUrgent.poolId} ` : "";
         reasons.push(
-          `${Math.round(primaryUrgent.remainingFraction * 100)}% ${primaryUrgent.kind} quota resets in ${formatDurationShort(primaryUrgent.timeToResetMs)} (${primaryUrgent.paceRatio.toFixed(2)}x drain urgency${spilloverNote})`,
+          `${Math.round(primaryUrgent.remainingFraction * 100)}% ${poolLabel}${primaryUrgent.kind} quota resets in ${formatDurationShort(primaryUrgent.timeToResetMs)} (${primaryUrgent.paceRatio.toFixed(2)}x drain urgency${spilloverNote})`,
         );
       } else if (primaryUrgent && primaryUrgent.riskLevel === "conserve") {
         const exhaustNote =
@@ -741,8 +1004,9 @@ export function routeTask(
           primaryUrgent.projectedExhaustionHours !== undefined
             ? `, burn trajectory ~${primaryUrgent.projectedExhaustionHours.toFixed(1)}h to exhaustion`
             : "";
+        const poolLabel = primaryUrgent.poolId ? `${primaryUrgent.poolId} ` : "";
         reasons.push(
-          `conserving ${primaryUrgent.kind} pool (${Math.round(primaryUrgent.remainingFraction * 100)}% left, ${formatDurationShort(primaryUrgent.timeToResetMs)} until reset${exhaustNote})`,
+          `conserving ${poolLabel}${primaryUrgent.kind} pool (${Math.round(primaryUrgent.remainingFraction * 100)}% left, ${formatDurationShort(primaryUrgent.timeToResetMs)} until reset${exhaustNote})`,
         );
       }
       reasons.push(`eval(${request.taskClass})=${evalScore.toFixed(2)}`);
@@ -759,6 +1023,7 @@ export function routeTask(
         provider: account.provider,
         family: spec.family,
         modelId,
+        ...(modelPoolId ? { poolId: modelPoolId } : {}),
         billingKind: account.billingKind,
         breakdown: {
           evalScore,
@@ -807,11 +1072,20 @@ export function routeTask(
 
   let explanation: string;
   if (!selected) {
-    // Names the provider, not the account: this text also reaches notes that sandboxes can read.
-    const limits = [...planLimited.keys()].map((provider) => {
-      const until = planLimitEndsAt(pool, provider, nowMs);
-      return ` The ${provider} subscriptions are at a plan limit${until ? ` until ${until}` : ""}.`;
-    });
+    // Names the provider (and pool when pool-scoped), not the account: this text also reaches notes that sandboxes can read.
+    const limits = [
+      ...new Set(
+        [...planLimited.entries()].map(([scopeKey, limitedAccount]) => {
+          const baseScope = resolvePlanLimitScopeKey(limitedAccount);
+          const poolId = extractPoolIdFromPlanLimitScopeKey(limitedAccount, scopeKey);
+          const until = planLimitEndsAt(pool, baseScope, nowMs, poolId);
+          const label = poolId
+            ? `${limitedAccount.provider} (${poolId} pool)`
+            : limitedAccount.provider;
+          return ` The ${label} subscriptions are at a plan limit${until ? ` until ${until}` : ""}.`;
+        }),
+      ),
+    ];
     explanation = `No eligible account found for ${request.taskClass} (${disqualified.length} disqualified).${limits.join("")}`;
   } else {
     const runnerUp = ordered[1];
@@ -861,30 +1135,41 @@ export function summarizePoolSpillover(
       (m) =>
         m.kind === "weekly" || m.kind === "monthly" || m.kind === "credits" || m.kind === "daily",
     );
+    const accountPlanScope = resolvePlanLimitScopeKey(account);
+    const eligibleLongWindows = longWindows.filter((m) => {
+      if (account.billingKind !== "subscription") return true;
+      if (planLimited.has(accountPlanScope)) return false;
+      if (m.poolId && planLimited.has(resolvePlanLimitScopeKey(account, m.poolId))) return false;
+      return true;
+    });
     const primaryLong =
       longWindows.length > 0
         ? longWindows.reduce((best, cur) => (cur.urgencyScore > best.urgencyScore ? cur : best))
         : undefined;
+    const primaryEligibleLong =
+      eligibleLongWindows.length > 0
+        ? eligibleLongWindows.reduce((best, cur) =>
+            cur.urgencyScore > best.urgencyScore ? cur : best,
+          )
+        : undefined;
 
-    if (primaryLong) {
-      if (primaryLong.kind === "weekly" || primaryLong.kind === "monthly") {
-        weeklyRemainings.push(primaryLong.remainingFraction * 100);
-      }
-      if (
-        (state === "healthy" || state === "degraded") &&
-        !(account.billingKind === "subscription" && planLimited.has(account.provider)) &&
-        (primaryLong.riskLevel === "critical" || primaryLong.riskLevel === "high")
-      ) {
-        urgentDrainAccounts.push({
-          accountId: account.id,
-          label: account.label,
-          provider: account.provider,
-          remainingPercent: Math.round(primaryLong.remainingFraction * 100),
-          timeToResetHours: round4(primaryLong.timeToResetMs / 3_600_000),
-          paceRatio: primaryLong.paceRatio,
-          urgencyScore: primaryLong.urgencyScore,
-        });
-      }
+    if (primaryLong && (primaryLong.kind === "weekly" || primaryLong.kind === "monthly")) {
+      weeklyRemainings.push(primaryLong.remainingFraction * 100);
+    }
+    if (
+      primaryEligibleLong &&
+      (state === "healthy" || state === "degraded") &&
+      (primaryEligibleLong.riskLevel === "critical" || primaryEligibleLong.riskLevel === "high")
+    ) {
+      urgentDrainAccounts.push({
+        accountId: account.id,
+        label: account.label,
+        provider: account.provider,
+        remainingPercent: Math.round(primaryEligibleLong.remainingFraction * 100),
+        timeToResetHours: round4(primaryEligibleLong.timeToResetMs / 3_600_000),
+        paceRatio: primaryEligibleLong.paceRatio,
+        urgencyScore: primaryEligibleLong.urgencyScore,
+      });
     }
   }
 

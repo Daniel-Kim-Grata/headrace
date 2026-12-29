@@ -1,13 +1,13 @@
 {
   "name": "@headrace/sandboxes",
-  "version": "0.8.0",
-  "description": "Tier 0-5 sandbox execution drivers, scoped Unix-socket broker proxy with Hive isolation and quota reservations, Ed25519-signed QA Evidence Packs, host headroom gate, blind-eval harness, and parallel resumable Auto-Composer DAG execution.",
+  "version": "1.0.0",
+  "description": "Tier 0-5 sandbox execution drivers, scoped Unix-socket broker proxy with Hive isolation and quota reservations, Ed25519-signed QA Evidence Packs, host headroom gate, blind-eval harness, parallel resumable Auto-Composer DAG runner, and multi-model swarm orchestrator.",
   "license": "Apache-2.0",
   "author": "Daniel Kim",
   "homepage": "https://github.com/Daniel-Kim-Grata/headrace#readme",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Daniel-Kim-Grata/headrace.git",
+    "url": "git+https://github.com/Daniel-Kim-Grata/headrace.git",
     "directory": "packages/sandboxes"
   },
   "bugs": {
@@ -26,8 +26,8 @@
     }
   },
   "dependencies": {
-    "@headrace/core": "0.8.0",
-    "@headrace/adapters": "0.8.0"
+    "@headrace/core": "1.0.0",
+    "@headrace/adapters": "1.0.0"
   },
   "files": ["dist", "LICENSE", "NOTICE"]
 }

@@ -1,8 +1,17 @@
-export type ProviderKind = "openai" | "anthropic" | "google" | "openrouter" | "local" | "custom";
+export type ProviderKind =
+  | "openai"
+  | "anthropic"
+  | "google"
+  | "antigravity"
+  | "openrouter"
+  | "local"
+  | "custom";
 
 export type ModelFamily = "openai" | "anthropic" | "google" | "open_weights";
 
 export type AccountBillingKind = "subscription" | "prepaid_credits" | "api_payg" | "local_free";
+
+export type BillingKind = AccountBillingKind;
 
 export type AccountHealthState =
   | "healthy"
@@ -18,6 +27,8 @@ export type QuotaWindowKind = "burst_5h" | "daily" | "weekly" | "monthly" | "cre
 
 export interface QuotaWindow {
   kind: QuotaWindowKind;
+  /** Optional quota pool identifier (e.g. "gemini" or "3p" for dual-pool providers). Defaults to account-wide when omitted. */
+  poolId?: string;
   /** Fraction remaining in [0, 1]. */
   remainingFraction: number;
   /** Total duration of the rolling/fixed window in milliseconds. */
@@ -34,7 +45,7 @@ export interface QuotaWindow {
 
 export interface QuotaSnapshot {
   capturedAt: string;
-  source: "cli_rpc" | "http_headers" | "rate_limit_event" | "manual" | "mock";
+  source: "cli_rpc" | "http_headers" | "rate_limit_event" | "local_telemetry" | "manual" | "mock";
   windows: QuotaWindow[];
   limitReached?: string;
 }
@@ -63,18 +74,43 @@ export interface ModelSpec {
 
 export type TrustTier = "public" | "private" | "regulated";
 
-export type AdapterKind = "openai_compat" | "codex_cli" | "claude_cli" | "gemini_cli" | "mock";
+export type AdapterKind =
+  | "openai_compat"
+  | "codex_cli"
+  | "claude_cli"
+  | "gemini_cli"
+  | "agy_cli"
+  | "ollama"
+  | "mock";
+
+export type EffortLevel = "none" | "low" | "medium" | "high" | "xhigh" | "max";
+
+export interface AccountQuotaPoolConfig {
+  label?: string;
+  models?: string[];
+  modelPatterns?: string[];
+}
 
 export interface AccountRecord {
   id: string;
   label: string;
   provider: ProviderKind;
   planName: string;
+  /** Optional opaque non-PII grouping key identifying which accounts share a single vendor subscription plan. */
+  planGroup?: string;
   billingKind: AccountBillingKind;
   /** Optional explicit runtime adapter kind. */
   adapterKind?: AdapterKind;
   /** Isolated credential home directory name under $HEADRACE_HOME/vault/accounts/<id>. */
   vaultDir?: string;
+  /** Validated safe local CLI profile directory (e.g. ~/.claude-account2), distinct from vaultDir. */
+  configDir?: string;
+  /** Use host home / OS Keychain credentials for host-bound CLIs (e.g. agy or host ~/.claude / ~/.codex). */
+  useHostHome?: boolean;
+  /** Optional per-pool quota partition metadata (e.g. Antigravity "gemini" vs "3p" pools). */
+  quotaPools?: Record<string, AccountQuotaPoolConfig>;
+  /** Optional reasoning effort cap for CLIs/adapters supporting effort controls. */
+  effortCap?: EffortLevel;
   /** Optional API base URL for OpenAI-compatible or local providers. */
   baseUrl?: string;
   /** Environment variable name holding an API key (never persisted inline in pool.json). */
@@ -179,8 +215,12 @@ export interface QuotaTrajectorySample {
   resetsAt: string;
 }
 
+/** Trajectory window map key: either a legacy `QuotaWindowKind` (un-scoped) or `${poolId}:${QuotaWindowKind}`. */
+export type QuotaTrajectoryKey = QuotaWindowKind | `${string}:${QuotaWindowKind}`;
+
 export interface WindowTrajectoryForecast {
   kind: QuotaWindowKind;
+  poolId?: string;
   sampleCount: number;
   /** Observed burn velocity as fraction of window per hour (in [0, 1]). */
   burnRateFractionPerHour: number;
@@ -194,7 +234,7 @@ export interface WindowTrajectoryForecast {
 export interface AccountTrajectoryForecast {
   accountId: string;
   capturedAt: string;
-  windows: Partial<Record<QuotaWindowKind, WindowTrajectoryForecast>>;
+  windows: Partial<Record<QuotaTrajectoryKey, WindowTrajectoryForecast>>;
 }
 
 export interface PersistedAccountAuthState {
@@ -226,7 +266,7 @@ export interface PersistedAuthState {
   updatedAt: string;
   accounts: Record<string, PersistedAccountAuthState>;
   providerOutages: Partial<Record<ProviderKind, PersistedProviderOutageEvent[]>>;
-  trajectories?: Record<string, Partial<Record<QuotaWindowKind, QuotaTrajectorySample[]>>>;
+  trajectories?: Record<string, Partial<Record<QuotaTrajectoryKey, QuotaTrajectorySample[]>>>;
   /** Per-account reset watermarks (epoch ms) written by `resetAccountsInStore` to prevent stale sibling processes from resurrecting cleared lockouts. */
   resetAtMs?: Record<string, number>;
 }
@@ -257,6 +297,7 @@ export interface CustomModelCatalogConfig {
 
 export interface WindowUrgencyMetric {
   kind: QuotaWindowKind;
+  poolId?: string;
   remainingFraction: number;
   timeRemainingFraction: number;
   timeToResetMs: number;
@@ -286,6 +327,7 @@ export interface CandidateEvaluation {
   provider: ProviderKind;
   family: ModelFamily;
   modelId: string;
+  poolId?: string;
   billingKind: AccountBillingKind;
   breakdown: CandidateScoreBreakdown;
   windowUrgencies: WindowUrgencyMetric[];
@@ -468,6 +510,7 @@ export interface HostCapabilities {
     codex: boolean;
     claude: boolean;
     gemini: boolean;
+    agy: boolean;
     ollama: boolean;
   };
   supportedTiers: SandboxTier[];
@@ -676,6 +719,332 @@ export interface PersistedDagRun {
    * injected `nowMs`), used to prove a recorded PID was later reused.
    */
   ownerSinceMs?: number;
+}
+
+export type SwarmTopology = "dag" | "fanout" | "pipeline";
+
+export type SwarmAgentRole =
+  | "architect"
+  | "implementer"
+  | "reviewer"
+  | "qa"
+  | "researcher"
+  | "verifier"
+  | "synthesizer";
+
+export interface SwarmWorkerSpec {
+  id: string;
+  role: SwarmAgentRole;
+  title: string;
+  prompt: string;
+  taskClass?: TaskClass;
+  weight?: TaskWeight;
+  dependsOn?: string[];
+  preferredProvider?: ProviderKind;
+  preferredModel?: string;
+  preferredAccountId?: string;
+  effort?: EffortLevel;
+  sandboxTier?: SandboxTier;
+  readOnly?: boolean;
+  crossFamilyReviewOf?: string;
+  timeoutSec?: number;
+  maxTurns?: number;
+}
+
+export interface SwarmSpec {
+  swarmId?: string;
+  goal: string;
+  topology: SwarmTopology;
+  workspacePath?: string;
+  workspaceId?: string;
+  preset?: RoutingPreset;
+  trustTier?: TrustTier;
+  requireZeroDataRetention?: boolean;
+  maxConcurrency?: number;
+  timeoutSec?: number;
+  workers: SwarmWorkerSpec[];
+  synthesizer?: Omit<SwarmWorkerSpec, "id" | "role"> & {
+    id?: string;
+    role?: SwarmAgentRole;
+  };
+  metadata?: Record<string, string>;
+}
+
+export type SwarmWorkerStatus =
+  | "pending"
+  | "running"
+  | "completed"
+  | "failed"
+  | "skipped"
+  | "cancelled";
+
+export interface SwarmWorkerResult {
+  workerId: string;
+  role: SwarmAgentRole;
+  title: string;
+  status: SwarmWorkerStatus;
+  accountId?: string;
+  accountLabel?: string;
+  provider?: ProviderKind;
+  modelId?: string;
+  family?: ModelFamily;
+  worktreePath?: string;
+  branchName?: string;
+  startedAt?: string;
+  completedAt?: string;
+  durationMs?: number;
+  attempts: number;
+  output?: string;
+  error?: string;
+  usage?: {
+    inputTokens?: number;
+    outputTokens?: number;
+    thinkingTokens?: number;
+    cacheReadTokens?: number;
+    totalTokens?: number;
+    estimatedCostUsd?: number;
+  };
+  modifiedFiles?: string[];
+}
+
+export type SwarmEventKind =
+  | "swarm_started"
+  | "wave_started"
+  | "worker_routed"
+  | "worker_started"
+  | "worker_output"
+  | "worker_completed"
+  | "worker_failed"
+  | "worker_failover"
+  | "synthesizer_started"
+  | "synthesizer_completed"
+  | "swarm_completed"
+  | "swarm_failed"
+  | "swarm_cancelled";
+
+export interface SwarmEvent {
+  timestamp: string;
+  swarmId: string;
+  kind: SwarmEventKind;
+  workerId?: string;
+  role?: SwarmAgentRole;
+  accountId?: string;
+  modelId?: string;
+  message: string;
+  data?: Record<string, unknown>;
+}
+
+export type SwarmRunStatus = "pending" | "running" | "completed" | "failed" | "cancelled";
+
+export interface SwarmRunRecord {
+  schemaVersion: 1;
+  swarmId: string;
+  goal: string;
+  topology: SwarmTopology;
+  status: SwarmRunStatus;
+  workspacePath?: string;
+  workspaceId?: string;
+  preset: RoutingPreset;
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string;
+  spec: SwarmSpec;
+  results: SwarmWorkerResult[];
+  synthesis?: SwarmWorkerResult;
+  events: SwarmEvent[];
+  summary?: string;
+  error?: string;
+}
+
+export type ActiveSessionStatus = "active" | "idle" | "running" | "waiting" | "stalled";
+
+export interface ActiveSessionRecord {
+  provider: ProviderKind;
+  accountLabel: string;
+  sessionId: string;
+  pid?: number;
+  cwd?: string;
+  model?: string;
+  status: ActiveSessionStatus;
+  startedAt?: string;
+  updatedAt: string;
+  source: string;
+}
+
+export interface LocalUsageBreakdown {
+  provider: ProviderKind;
+  accountLabel: string;
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  thinkingTokens?: number;
+  cacheReadTokens?: number;
+  cacheCreationTokens?: number;
+  estimatedCostUsd: number;
+  turns: number;
+  windowHours?: number;
+}
+
+export interface OllamaModelInfo {
+  name: string;
+  model?: string;
+  sizeBytes?: number;
+  parameterSize?: string;
+  quantizationLevel?: string;
+  family?: string;
+  modifiedAt?: string;
+}
+
+export interface OllamaLoadedModelInfo {
+  name: string;
+  model?: string;
+  sizeBytes?: number;
+  sizeVramBytes?: number;
+  expiresAt?: string;
+}
+
+export interface LocalProviderTelemetry {
+  provider: ProviderKind;
+  adapterKind: AdapterKind;
+  accountId: string;
+  label: string;
+  installed: boolean;
+  authenticated: boolean;
+  planTier?: string;
+  subscriptionType?: string;
+  /** Optional opaque non-PII grouping key identifying which accounts share a single vendor subscription plan. */
+  planGroup?: string;
+  loginExpiresAt?: string;
+  models: string[];
+  quotaPools?: Record<string, AccountQuotaPoolConfig>;
+  windows: QuotaWindow[];
+  activeSessions: ActiveSessionRecord[];
+  usage: LocalUsageBreakdown[];
+  configDir?: string;
+  useHostHome?: boolean;
+  advisories: string[];
+}
+
+export interface LocalTelemetrySnapshot {
+  capturedAt: string;
+  providers: LocalProviderTelemetry[];
+  activeSessions: ActiveSessionRecord[];
+  stalledSessions: StalledSessionRecord[];
+  usageByModel: LocalUsageBreakdown[];
+  totalEstimatedCostUsd: number;
+  ollamaModels: OllamaModelInfo[];
+  ollamaLoadedModels: OllamaLoadedModelInfo[];
+  advisories: string[];
+}
+
+export type HostInfraCheckCategory =
+  | "cli"
+  | "account_switch"
+  | "worktrees"
+  | "sync"
+  | "daemon"
+  | "resources";
+
+export interface HostInfraCheck {
+  name: string;
+  category: HostInfraCheckCategory | string;
+  status: "ok" | "warn" | "error" | "missing";
+  summary: string;
+  details?: Record<string, unknown>;
+}
+
+export interface HostHeadroomSnapshot {
+  platform: string;
+  arch: string;
+  cpuCount: number;
+  loadAvg1m: number;
+  totalMemoryMb: number;
+  freeMemoryMb: number;
+  usedMemoryPercent: number;
+  diskTotalGb?: number;
+  diskAvailableGb?: number;
+  diskUsedPercent?: number;
+  swapUsedMb?: number;
+  swapTotalMb?: number;
+}
+
+export interface HostInfraHealthSnapshot {
+  capturedAt: string;
+  overallStatus: "ok" | "warn" | "error";
+  checks: HostInfraCheck[];
+  hostHeadroom?: HostHeadroomSnapshot;
+}
+
+export interface AutoSyncStatus {
+  enabled: boolean;
+  intervalMs: number;
+  running: boolean;
+  lastRunAt: string | null;
+  lastSuccessAt: string | null;
+  lastError: string | null;
+  runsTotal: number;
+  lastAddedCount?: number;
+  lastUpdatedCount?: number;
+}
+
+export type RunwayPaceStatus = "surplus_expiring" | "on_pace" | "burning_fast" | "exhausted";
+
+export interface QuotaWindowRunway {
+  kind: QuotaWindowKind;
+  poolId?: string;
+  remainingFraction: number;
+  remainingPercent: number;
+  resetsAt: string;
+  hoursUntilReset: number;
+  windowDurationHours: number;
+  burnRateFractionPerHour: number;
+  burnRateSource: "trajectory" | "window_elapsed" | "idle";
+  projectedHoursToExhaustion: number | null;
+  projectedRemainingAtReset: number;
+  paceRatio: number;
+  paceStatus: RunwayPaceStatus;
+}
+
+export interface AccountRunwayForecast {
+  accountId: string;
+  label: string;
+  provider: ProviderKind;
+  planGroup?: string;
+  poolId?: string;
+  poolLabel?: string;
+  billingKind: BillingKind;
+  health: AccountHealthState;
+  primaryWindowKind?: QuotaWindowKind;
+  remainingFraction: number | null;
+  hoursUntilReset: number | null;
+  projectedHoursToExhaustion: number | null;
+  projectedRemainingAtReset: number | null;
+  burnRateFractionPerHour: number;
+  paceStatus: RunwayPaceStatus;
+  recentUsage: {
+    windowHours: number;
+    turns: number;
+    totalTokens: number;
+    estimatedCostUsd: number;
+    tokensPerHour: number;
+    usdPerHour: number;
+  };
+  windows: QuotaWindowRunway[];
+  recommendedAction: string;
+  shiftTargets?: string[];
+}
+
+export interface PoolRunwayReport {
+  capturedAt: string;
+  windowHours: number;
+  entries: AccountRunwayForecast[];
+  summary: {
+    surplusExpiringCount: number;
+    onPaceCount: number;
+    burningFastCount: number;
+    exhaustedCount: number;
+    topAction: string | null;
+  };
 }
 
 export * from "./hiveTypes.js";

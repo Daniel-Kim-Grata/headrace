@@ -6,11 +6,13 @@ import type { AdapterExecutionResult, AdapterRegistry } from "@headrace/adapters
 import {
   type AccountRecord,
   AuthBroker,
+  type AuthErrorSignal,
   type CompiledContextPacket,
   type ComposedNode,
   type ComposedPlan,
   type ConsolidationReport,
   type EmpiricalObservation,
+  type FailoverAction,
   type HandoffCapsule,
   type HeadraceStore,
   HiveCoordinationStore,
@@ -21,8 +23,12 @@ import {
   type ModelFamily,
   type PersistedDagRun,
   QuotaReservationBook,
+  type QuotaSnapshot,
   QuotaTrajectoryTracker,
+  type QuotaWindow,
+  type QuotaWindowKind,
   RequestPacer,
+  type TaskWeight,
   VaultLockTimeoutError,
   assertSafeWorkspaceId,
   buildHandoffCapsule,
@@ -31,18 +37,225 @@ import {
   computeBurstHeadroomScore,
   computeTopologicalDepths,
   consolidateHiveMemory,
+  hasPoolScopedQuota,
   isAccountUnavailable,
   isIsolatedFromAdversarialReview,
   lookupModelSpec,
   mergeQuotaSnapshot,
+  normalizePoolId,
   peekVaultLockRecord,
   reclaimVaultLockIf,
   recordEmpiricalOutcome,
   redactPotentialSecrets,
   replanRemainingNodes,
+  resolveModelQuotaPool,
   resolveWorkspaceId,
   withVaultLock,
 } from "@headrace/core";
+
+export interface PoolAwareFailoverResult {
+  failover: FailoverAction;
+  failedPoolId?: string;
+  /** True when the failure only exhausted a single quota pool and sibling pools remain healthy. */
+  poolScopedOnly: boolean;
+}
+
+/**
+ * Records an adapter execution error through `AuthBroker`, preserving sibling
+ * quota pools (e.g. Antigravity `gemini` pool) when a pool-scoped 429/quota limit
+ * exhausts only one pool (e.g. Antigravity `3p` pool) on a dual-pool account.
+ */
+export function recordFailoverWithDualPoolAwareness(params: {
+  authBroker: AuthBroker;
+  account: AccountRecord;
+  error: AuthErrorSignal & { poolId?: string };
+  modelId: string;
+  weight: TaskWeight;
+  nowMs: number;
+  quotaReservations?: QuotaReservationBook;
+  trajectoryTracker?: QuotaTrajectoryTracker;
+  excludedAccountPools?: ReadonlySet<string>;
+}): PoolAwareFailoverResult {
+  const { authBroker, account, error, modelId, weight, nowMs, trajectoryTracker } = params;
+
+  const failedPoolId = normalizePoolId(error.poolId) ?? resolveModelQuotaPool(account, modelId);
+  const prevHealth = account.health;
+  const prevCooldown = account.cooldownUntil;
+
+  const failover = authBroker.recordError(
+    account,
+    { ...error, modelId: error.modelId ?? modelId },
+    nowMs,
+  );
+
+  if (
+    failedPoolId &&
+    (failover.errorClass === "rate_limit_burst" || failover.errorClass === "rate_limit_weekly")
+  ) {
+    const targetKind: QuotaWindowKind =
+      failover.errorClass === "rate_limit_weekly" ? "weekly" : "burst_5h";
+    // Match only windows of the exact same `targetKind` so a burst 429 never overwrites a weekly window.
+    const existingWin = account.quota.windows.find(
+      (w) => normalizePoolId(w.poolId) === failedPoolId && w.kind === targetKind,
+    );
+    const existingCapMs = existingWin?.capturedAt
+      ? Date.parse(existingWin.capturedAt)
+      : Date.parse(account.quota.capturedAt);
+    const effectiveCapMs =
+      Number.isFinite(existingCapMs) && existingCapMs >= nowMs ? existingCapMs + 1 : nowMs;
+    const capIso = new Date(effectiveCapMs).toISOString();
+    const defaultDurationMs = targetKind === "weekly" ? 7 * 24 * 3_600_000 : 5 * 3_600_000;
+    const resetsAt =
+      failover.cooldownUntil ??
+      error.resetsAt ??
+      existingWin?.resetsAt ??
+      new Date(nowMs + (targetKind === "weekly" ? 3_600_000 : 15 * 60_000)).toISOString();
+
+    const exhaustedWin: QuotaWindow = {
+      kind: targetKind,
+      poolId: failedPoolId,
+      remainingFraction: 0,
+      windowDurationMs: existingWin?.windowDurationMs ?? defaultDurationMs,
+      resetsAt,
+      capturedAt: capIso,
+    };
+
+    const rateLimitSnap: QuotaSnapshot = {
+      capturedAt: capIso,
+      source: "rate_limit_event",
+      windows: [exhaustedWin],
+    };
+    account.quota = mergeQuotaSnapshot(account.quota, rateLimitSnap);
+    trajectoryTracker?.recordSnapshot(account.id, rateLimitSnap, nowMs);
+
+    const allPools = new Set<string>();
+    if (account.quotaPools) {
+      for (const k of Object.keys(account.quotaPools)) {
+        const safe = normalizePoolId(k);
+        if (safe) allPools.add(safe);
+      }
+    }
+    for (const w of account.quota.windows) {
+      const safe = normalizePoolId(w.poolId);
+      if (safe) allPools.add(safe);
+    }
+    for (const m of account.models) {
+      const resolved = resolveModelQuotaPool(account, m);
+      if (resolved) allPools.add(resolved);
+    }
+
+    // Decide account-wide lockout strictly from durable quota state (never transient
+    // in-flight quotaReservations or caller-local excludedAccountPools).
+    let hasHealthySiblingPool = false;
+    for (const siblingPool of allPools) {
+      if (siblingPool === failedPoolId) continue;
+      const siblingModels = account.models.filter(
+        (m) =>
+          resolveModelQuotaPool(account, m) === siblingPool &&
+          account.unsupportedModels?.includes(m) !== true,
+      );
+      if (siblingModels.length === 0) continue;
+      const siblingHeadroom = computeBurstHeadroomScore(
+        account,
+        weight,
+        nowMs,
+        undefined,
+        undefined,
+        siblingPool,
+      );
+      if (!siblingHeadroom.exhausted) {
+        hasHealthySiblingPool = true;
+        break;
+      }
+    }
+
+    if (hasHealthySiblingPool && prevHealth !== "disabled" && prevHealth !== "auth_expired") {
+      account.health = prevHealth;
+      account.cooldownUntil = prevCooldown;
+      account.lastHealthMessage = `Pool '${failedPoolId}' throttled until ${resetsAt}; sibling pool(s) remain active.`;
+      authBroker.markAccountMutated(account.id, nowMs);
+      return {
+        failover: {
+          ...failover,
+          nextAccountState: account.health,
+          summary: `${account.label} pool '${failedPoolId}' hit ${failover.errorClass} (resets ${resetsAt}); sibling pool(s) remain eligible.`,
+        },
+        failedPoolId,
+        poolScopedOnly: true,
+      };
+    }
+  }
+
+  return {
+    failover,
+    failedPoolId,
+    poolScopedOnly: false,
+  };
+}
+
+export type DagStageLifecycleEvent =
+  | {
+      kind: "wave_started";
+      wave: number;
+      nodeIds: string[];
+    }
+  | {
+      kind: "stage_routed";
+      node: ComposedNode;
+      account: AccountRecord;
+      modelId: string;
+      family: ModelFamily;
+      poolId?: string;
+      attempt: number;
+    }
+  | {
+      kind: "stage_started";
+      node: ComposedNode;
+      account: AccountRecord;
+      modelId: string;
+      family: ModelFamily;
+      poolId?: string;
+      attempt: number;
+    }
+  | {
+      kind: "stage_delta";
+      node: ComposedNode;
+      account: AccountRecord;
+      modelId: string;
+      delta: string;
+      chunkIndex: number;
+    }
+  | {
+      kind: "stage_failover";
+      node: ComposedNode;
+      account: AccountRecord;
+      modelId: string;
+      poolId?: string;
+      errorClass: string;
+      reason: string;
+      attempt: number;
+    }
+  | {
+      kind: "stage_completed";
+      node: ComposedNode;
+      account: AccountRecord;
+      modelId: string;
+      family: ModelFamily;
+      poolId?: string;
+      output: string;
+      usage: { promptTokens: number; completionTokens: number; totalTokens: number };
+      durationMs: number;
+      attempts: number;
+    }
+  | {
+      kind: "stage_failed";
+      node: ComposedNode;
+      accountId?: string;
+      modelId?: string;
+      error: string;
+      attempts: number;
+      aborted: boolean;
+    };
 
 export type StageCompiledContextMeta = Pick<
   CompiledContextPacket,
@@ -109,6 +322,10 @@ export interface ExecuteDagOptions {
   /** Optional HeadraceStore for crash-safe stage-by-stage persistence and ledger recording. */
   store?: HeadraceStore;
   accounts: AccountRecord[];
+  /** Optional live pool getter so concurrent DELETE mutations take effect immediately (TOCTOU guard). */
+  getAccounts?: () => AccountRecord[];
+  /** Optional live account-membership guard checked before dispatch and before mutating auth/quota state. */
+  isAccountActive?: (account: AccountRecord) => boolean;
   adapters: AdapterRegistry;
   authBroker?: AuthBroker;
   pacer?: RequestPacer;
@@ -119,6 +336,30 @@ export interface ExecuteDagOptions {
   approvedDigests?: ReadonlySet<string>;
   /** Optional deterministic verifier callback per stage to drive empirical recalibration. */
   verifyStage?: (node: ComposedNode, output: string) => Promise<boolean>;
+  /** Optional real-time stage lifecycle observer (used by Swarm Orchestrator / SSE streaming). */
+  onStageEvent?: (event: DagStageLifecycleEvent) => void;
+  /** Optional async hook called right before dispatching a stage attempt (e.g. claiming Hive scope leases). */
+  onBeforeStageDispatch?: (ctx: {
+    node: ComposedNode;
+    account: AccountRecord;
+    modelId: string;
+    family: ModelFamily;
+    poolId?: string;
+    attempt: number;
+  }) => Promise<void>;
+  /** Optional async cleanup hook called in `finally` after every stage attempt (e.g. releasing Hive scope leases). */
+  onAfterStageDispatch?: (ctx: {
+    node: ComposedNode;
+    account: AccountRecord;
+    modelId: string;
+    family: ModelFamily;
+    poolId?: string;
+    attempt: number;
+  }) => Promise<void>;
+  /** Whether to respect provider plan limits during dynamic replanning (defaults to router default). */
+  respectPlanLimits?: boolean;
+  /** Optional model ID allowlist applied during dynamic replanning. */
+  allowedModels?: readonly string[];
   nowMs?: () => number;
   signal?: AbortSignal;
   /** Original creation time to keep when resuming a persisted run. */
@@ -165,6 +406,12 @@ export async function executeComposedPlan(
   const authBroker = options.authBroker ?? new AuthBroker();
   const pacer = options.pacer ?? new RequestPacer();
   const nowFn = options.nowMs ?? (() => Date.now());
+  const getLiveAccounts = (): AccountRecord[] =>
+    options.getAccounts ? options.getAccounts() : options.accounts;
+  const isAccountActive = (account: AccountRecord): boolean =>
+    options.isAccountActive
+      ? options.isAccountActive(account)
+      : getLiveAccounts().includes(account);
   const runId = options.runId ?? `dag-${randomUUID().slice(0, 10)}`;
   const createdAt = options.createdAt ?? new Date(nowFn()).toISOString();
   // Real wall clock, deliberately not `nowFn`: `resumeDagRun --force` compares it with the
@@ -196,7 +443,7 @@ export async function executeComposedPlan(
     throw new Error("Invalid ExecuteDagOptions.maxParallelStages: must be an integer in [1, 16].");
   }
   const customModels = options.store?.loadCustomModels() ?? {};
-  trajectoryTracker.recordPool(options.accounts, nowFn());
+  trajectoryTracker.recordPool(getLiveAccounts(), nowFn());
   const captureToBlackboard = options.captureToBlackboard !== false && Boolean(hiveStore);
   const captureHandoffOnFailure = options.captureHandoffOnFailure !== false && Boolean(hiveStore);
   // Track coordination signal cursors per (stageRole, allowZdr) so role-directed, ZDR-only,
@@ -304,7 +551,7 @@ export async function executeComposedPlan(
         fromTool: "dag",
         sessionId: runId,
         goalOverride: `${currentPlan.goal} — failed at stage '${params.node.id}': ${redactPotentialSecrets(params.error).slice(0, 140)}`,
-        pool: options.accounts,
+        pool: getLiveAccounts(),
         hiveStore,
         maxTrustTier: effectiveTrustTier,
         requireZeroDataRetention: planRequireZdr,
@@ -449,7 +696,7 @@ export async function executeComposedPlan(
       let lastModelId: string | undefined;
       const excludedAccountIds: string[] = [];
       const upstreamZdrTainted = node.dependsOn.some((dep) => zdrTaintedNodes.has(dep));
-      const totalModels = options.accounts.reduce(
+      const totalModels = getLiveAccounts().reduce(
         (sum, a) => sum + Math.max(1, a.models.length),
         0,
       );
@@ -476,14 +723,17 @@ export async function executeComposedPlan(
           return { ok: false };
         }
         const tickNow = nowFn();
-        authBroker.reconcileClock(options.accounts, tickNow);
+        const liveAccounts = getLiveAccounts();
+        authBroker.reconcileClock(liveAccounts, tickNow);
 
         let liveNode = currentPlan.nodes.find((n) => n.id === nodeId);
         let selected = liveNode?.routing.selected ?? null;
-        let account = selected
-          ? options.accounts.find((a) => a.id === selected?.accountId)
-          : undefined;
+        let account = selected ? liveAccounts.find((a) => a.id === selected?.accountId) : undefined;
 
+        const selectedPoolId =
+          account && selected
+            ? (selected.poolId ?? resolveModelQuotaPool(account, selected.modelId))
+            : undefined;
         const quotaExhausted =
           account && liveNode
             ? computeBurstHeadroomScore(
@@ -492,6 +742,7 @@ export async function executeComposedPlan(
                 tickNow,
                 undefined,
                 quotaReservations,
+                selectedPoolId,
               ).exhausted
             : false;
         const effectiveTrustTier = currentPlan.trustTier ?? "private";
@@ -507,12 +758,17 @@ export async function executeComposedPlan(
         const needsFreshPlan =
           !selected ||
           !account ||
+          !isAccountActive(account) ||
           excludedAccountIds.includes(account.id) ||
           !account.models.includes(selected.modelId) ||
           account.unsupportedModels?.includes(selected.modelId) === true ||
           policyViolated ||
           quotaExhausted ||
-          isAccountUnavailable(account, options.accounts, tickNow) ||
+          isAccountUnavailable(account, liveAccounts, tickNow, {
+            modelId: selected.modelId,
+            poolId: selectedPoolId,
+            respectPlanLimits: options.respectPlanLimits,
+          }) ||
           account.activeTasks >= account.maxConcurrency;
 
         if (needsFreshPlan) {
@@ -523,27 +779,27 @@ export async function executeComposedPlan(
           currentPlan = replanRemainingNodes(
             planForReplan,
             buildPreserveIdsForReplan(nodeId),
-            options.accounts,
+            liveAccounts,
             {
               nowMs: tickNow,
               observations,
               customModelCatalog: customModels.models,
               customBenchmarkPriors: customModels.benchmarkPriors,
               workspaceId: resolvedWorkspaceId,
-              trajectories: trajectoryTracker.forecastPool(options.accounts, tickNow),
+              trajectories: trajectoryTracker.forecastPool(liveAccounts, tickNow),
               providerHealthMultipliers: authBroker.getProviderHealthMultipliers(tickNow),
               quotaReservations,
+              respectPlanLimits: options.respectPlanLimits,
+              ...(options.allowedModels ? { allowedModels: options.allowedModels } : {}),
               excludeAccountIdsByStage: { [nodeId]: excludedAccountIds },
             },
           );
           liveNode = currentPlan.nodes.find((n) => n.id === nodeId);
           selected = liveNode?.routing.selected ?? null;
-          account = selected
-            ? options.accounts.find((a) => a.id === selected?.accountId)
-            : undefined;
+          account = selected ? liveAccounts.find((a) => a.id === selected?.accountId) : undefined;
         }
 
-        if (!liveNode || !selected || !account) {
+        if (!liveNode || !selected || !account || !isAccountActive(account)) {
           const tempContention =
             activeDispatchedCount > 0 &&
             !waveAborted &&
@@ -722,6 +978,25 @@ export async function executeComposedPlan(
 
         account.activeTasks += 1;
         activeDispatchedCount += 1;
+        const dispatchPoolId = selected.poolId ?? resolveModelQuotaPool(account, selected.modelId);
+        const dispatchFamily = lookupModelSpec(selected.modelId, customModels.models).family;
+        const emitStageEvent = (ev: DagStageLifecycleEvent) => {
+          if (!options.onStageEvent) return;
+          try {
+            options.onStageEvent(ev);
+          } catch {
+            // Observer errors must never break DAG execution.
+          }
+        };
+        emitStageEvent({
+          kind: "stage_routed",
+          node: liveNode,
+          account,
+          modelId: selected.modelId,
+          family: dispatchFamily,
+          poolId: dispatchPoolId,
+          attempt: dispatchAttempts + 1,
+        });
         let stageReservation: ReturnType<QuotaReservationBook["reserveForTaskWeight"]> | null =
           null;
         let result: AdapterExecutionResult | null = null;
@@ -729,6 +1004,15 @@ export async function executeComposedPlan(
         let cancelledByWaveAbort = false;
         let skippedAfterWake = false;
         let dispatchStartedMs = 0;
+        let beforeHookRan = false;
+        const hookCtx = {
+          node: liveNode,
+          account,
+          modelId: selected.modelId,
+          family: dispatchFamily,
+          poolId: dispatchPoolId,
+          attempt: dispatchAttempts + 1,
+        };
 
         try {
           stageReservation =
@@ -738,42 +1022,95 @@ export async function executeComposedPlan(
                   liveNode.weight,
                   300_000,
                   tickNow,
+                  dispatchPoolId,
                 )
               : null;
           let pacingFailed = false;
           try {
             await pacer.waitForSlot(account, wavePacingSignal);
           } catch (err) {
-            lastError = err instanceof Error ? err.message : String(err);
             if (options.signal?.aborted) {
+              lastError = err instanceof Error ? err.message : String(err);
               abortedDuringPacing = true;
             } else if (waveAborted) {
               cancelledByWaveAbort = true;
             } else {
               // Pacer reset (not a caller or wave abort): retry the stage within its attempt budget,
               // matching the gateway, instead of failing the whole run.
+              lastError = err instanceof Error ? err.message : String(err);
               pacingFailed = true;
             }
           }
 
           if (!abortedDuringPacing && !cancelledByWaveAbort && !pacingFailed && !waveAborted) {
             const wakeNow = nowFn();
-            if (isAccountUnavailable(account, options.accounts, wakeNow)) {
+            if (
+              !isAccountActive(account) ||
+              isAccountUnavailable(account, getLiveAccounts(), wakeNow, {
+                modelId: selected.modelId,
+                poolId: dispatchPoolId,
+                respectPlanLimits: options.respectPlanLimits,
+              })
+            ) {
               skippedAfterWake = true;
-              excludedAccountIds.push(account.id);
+              if (!isAccountActive(account) || !dispatchPoolId) {
+                excludedAccountIds.push(account.id);
+              }
               lastError = `Account '${account.id}' became unavailable while waiting for pacing slot.`;
             } else {
               dispatchAttempts += 1;
+              hookCtx.attempt = dispatchAttempts;
               dispatchStartedMs = wakeNow;
+              if (options.onBeforeStageDispatch) {
+                await options.onBeforeStageDispatch(hookCtx);
+                beforeHookRan = true;
+              }
+              emitStageEvent({
+                kind: "stage_started",
+                node: liveNode,
+                account,
+                modelId: selected.modelId,
+                family: dispatchFamily,
+                poolId: dispatchPoolId,
+                attempt: dispatchAttempts,
+              });
               try {
-                result = await options.adapters.complete(
-                  account,
-                  {
-                    model: selected.modelId,
-                    messages: [{ role: "user", content: stagePrompt }],
-                  },
-                  options.signal,
-                );
+                if (options.onStageEvent) {
+                  let chunkIndex = 0;
+                  const stageNodeRef = liveNode;
+                  const stageAccRef = account;
+                  const stageModelRef = selected.modelId;
+                  result = await options.adapters.completeStream(
+                    account,
+                    {
+                      model: selected.modelId,
+                      messages: [{ role: "user", content: stagePrompt }],
+                    },
+                    {
+                      onDelta: (delta) => {
+                        emitStageEvent({
+                          kind: "stage_delta",
+                          node: stageNodeRef,
+                          account: stageAccRef,
+                          modelId: stageModelRef,
+                          delta,
+                          chunkIndex,
+                        });
+                        chunkIndex += 1;
+                      },
+                    },
+                    options.signal,
+                  );
+                } else {
+                  result = await options.adapters.complete(
+                    account,
+                    {
+                      model: selected.modelId,
+                      messages: [{ role: "user", content: stagePrompt }],
+                    },
+                    options.signal,
+                  );
+                }
               } catch (err) {
                 result = {
                   ok: false,
@@ -781,6 +1118,7 @@ export async function executeComposedPlan(
                     accountId: account.id,
                     provider: account.provider,
                     modelId: selected.modelId,
+                    aborted: options.signal?.aborted === true,
                     message: err instanceof Error ? err.message : String(err),
                   },
                 };
@@ -790,6 +1128,13 @@ export async function executeComposedPlan(
             cancelledByWaveAbort = true;
           }
         } finally {
+          if (beforeHookRan && options.onAfterStageDispatch) {
+            try {
+              await options.onAfterStageDispatch(hookCtx);
+            } catch {
+              // Cleanup hook errors must never leak reservations or activeTasks.
+            }
+          }
           if (stageReservation) quotaReservations.release(stageReservation.id);
           account.activeTasks = Math.max(0, account.activeTasks - 1);
           activeDispatchedCount = Math.max(0, activeDispatchedCount - 1);
@@ -797,6 +1142,15 @@ export async function executeComposedPlan(
 
         if (abortedDuringPacing) {
           abortWave();
+          emitStageEvent({
+            kind: "stage_failed",
+            node: liveNode,
+            accountId: account.id,
+            modelId: selected.modelId,
+            error: lastError,
+            attempts: dispatchAttempts,
+            aborted: true,
+          });
           outcomes.push({
             nodeId,
             status: "failed",
@@ -837,14 +1191,16 @@ export async function executeComposedPlan(
               coordCursorByScope.set(coordScopeKey, consumedCursor);
             }
           }
-          authBroker.recordSuccess(account, completedNow);
-          if (result.response.updatedQuota) {
-            account.quota = mergeQuotaSnapshot(account.quota, result.response.updatedQuota);
-            trajectoryTracker.recordSnapshot(
-              account.id,
-              result.response.updatedQuota,
-              completedNow,
-            );
+          if (isAccountActive(account)) {
+            authBroker.recordSuccess(account, completedNow);
+            if (result.response.updatedQuota) {
+              account.quota = mergeQuotaSnapshot(account.quota, result.response.updatedQuota);
+              trajectoryTracker.recordSnapshot(
+                account.id,
+                result.response.updatedQuota,
+                completedNow,
+              );
+            }
           }
           if (options.store) {
             try {
@@ -885,6 +1241,15 @@ export async function executeComposedPlan(
           if (!verified) {
             abortWave();
             lastError = `Stage '${nodeId}' output failed verification check.`;
+            emitStageEvent({
+              kind: "stage_failed",
+              node: liveNode,
+              accountId: account.id,
+              modelId: selected.modelId,
+              error: lastError,
+              attempts: dispatchAttempts,
+              aborted: false,
+            });
             outcomes.push({
               nodeId,
               status: "failed",
@@ -919,6 +1284,18 @@ export async function executeComposedPlan(
             attempts: dispatchAttempts,
             output: result.response.content,
             ...(lastCompiledMeta ? { compiledContext: lastCompiledMeta } : {}),
+          });
+          emitStageEvent({
+            kind: "stage_completed",
+            node: liveNode,
+            account,
+            modelId: selected.modelId,
+            family: dispatchFamily,
+            poolId: dispatchPoolId,
+            output: result.response.content,
+            usage: result.response.usage,
+            durationMs: Math.max(0, completedNow - dispatchStartedMs),
+            attempts: dispatchAttempts,
           });
           if (!waveAborted) {
             persistRun("running");
@@ -985,6 +1362,15 @@ export async function executeComposedPlan(
 
         if (result.error.aborted || options.signal?.aborted) {
           abortWave();
+          emitStageEvent({
+            kind: "stage_failed",
+            node: liveNode,
+            accountId: account.id,
+            modelId: selected.modelId,
+            error: result.error.message,
+            attempts: dispatchAttempts,
+            aborted: true,
+          });
           outcomes.push({
             nodeId,
             status: "failed",
@@ -995,18 +1381,45 @@ export async function executeComposedPlan(
           return { ok: false };
         }
 
-        const failover = authBroker.recordError(
-          account,
-          { ...result.error, modelId: result.error.modelId ?? selected.modelId },
-          completedNow,
-        );
+        const stillActive = isAccountActive(account);
+        const { failover, failedPoolId, poolScopedOnly } = stillActive
+          ? recordFailoverWithDualPoolAwareness({
+              authBroker,
+              account,
+              error: result.error,
+              modelId: selected.modelId,
+              weight: liveNode.weight,
+              nowMs: completedNow,
+              trajectoryTracker,
+            })
+          : {
+              failover: {
+                errorClass: "unknown" as const,
+                action: "failover_account" as const,
+                nextAccountState: account.health,
+                summary: `Account '${account.id}' was removed during execution.`,
+              },
+              failedPoolId: dispatchPoolId,
+              poolScopedOnly: false,
+            };
         lastError = failover.summary;
 
         if (waveAborted || failover.action === "compact_or_fail_fast") {
           break;
         }
 
-        if (failover.action !== "reroute_capable_model") {
+        emitStageEvent({
+          kind: "stage_failover",
+          node: liveNode,
+          account,
+          modelId: selected.modelId,
+          poolId: failedPoolId ?? dispatchPoolId,
+          errorClass: failover.errorClass,
+          reason: failover.summary,
+          attempt: dispatchAttempts,
+        });
+
+        if (failover.action !== "reroute_capable_model" && !poolScopedOnly) {
           excludedAccountIds.push(account.id);
         }
 
@@ -1015,19 +1428,22 @@ export async function executeComposedPlan(
             (requireZdr || stageZdrTainted) && !currentPlan.requireZeroDataRetention
               ? { ...currentPlan, requireZeroDataRetention: true }
               : currentPlan;
+          const replanPool = getLiveAccounts();
           currentPlan = replanRemainingNodes(
             planForErrorReplan,
             buildPreserveIdsForReplan(nodeId),
-            options.accounts,
+            replanPool,
             {
               nowMs: completedNow,
               observations,
               customModelCatalog: customModels.models,
               customBenchmarkPriors: customModels.benchmarkPriors,
               workspaceId: resolvedWorkspaceId,
-              trajectories: trajectoryTracker.forecastPool(options.accounts, completedNow),
+              trajectories: trajectoryTracker.forecastPool(replanPool, completedNow),
               providerHealthMultipliers: authBroker.getProviderHealthMultipliers(completedNow),
               quotaReservations,
+              respectPlanLimits: options.respectPlanLimits,
+              ...(options.allowedModels ? { allowedModels: options.allowedModels } : {}),
               excludeAccountIdsByStage: { [nodeId]: excludedAccountIds },
             },
           );
@@ -1040,6 +1456,21 @@ export async function executeComposedPlan(
           return { ok: false };
         }
         abortWave();
+        if (options.onStageEvent) {
+          try {
+            options.onStageEvent({
+              kind: "stage_failed",
+              node,
+              accountId: lastAccountId,
+              modelId: lastModelId,
+              error: lastError,
+              attempts: dispatchAttempts,
+              aborted: options.signal?.aborted === true,
+            });
+          } catch {
+            // Observer errors must never mask stage outcomes.
+          }
+        }
         outcomes.push({
           nodeId,
           status: dispatchAttempts === 0 ? "unassigned" : "failed",
@@ -1101,6 +1532,17 @@ export async function executeComposedPlan(
       }
 
       const workerCount = Math.min(maxParallelStages, pendingWaveNodeIds.length);
+      if (options.onStageEvent) {
+        try {
+          options.onStageEvent({
+            kind: "wave_started",
+            wave,
+            nodeIds: [...pendingWaveNodeIds],
+          });
+        } catch {
+          // Observer errors must never break wave execution.
+        }
+      }
       let cursor = 0;
       let waveFailed = false;
       let firstThrownError: unknown;
@@ -1207,36 +1649,48 @@ export async function executeComposedPlan(
         mode,
         maxTrustTier: finalTrustTier,
         requireZeroDataRetention: finalRequireZdr,
-        accounts: options.accounts,
+        accounts: getLiveAccounts(),
         authBroker,
         quotaReservations,
         nowMs: nowFn(),
         signal: options.signal,
         completer: async (accountId, modelId, messages, sig) => {
-          const acc = options.accounts.find((a) => a.id === accountId);
-          if (!acc) return { ok: false, error: `Account '${accountId}' not found.` };
+          const acc = getLiveAccounts().find((a) => a.id === accountId);
+          if (!acc || !isAccountActive(acc)) {
+            return { ok: false, error: `Account '${accountId}' not found.` };
+          }
           if (acc.activeTasks >= acc.maxConcurrency) {
             return { ok: false, error: `Account '${accountId}' is at concurrency capacity.` };
           }
           const startMs = nowFn();
+          const poolId = resolveModelQuotaPool(acc, modelId);
           acc.activeTasks += 1;
           let consRes: ReturnType<QuotaReservationBook["reserveForTaskWeight"]> | null = null;
           try {
             consRes =
               acc.quota.windows.length > 0
-                ? quotaReservations.reserveForTaskWeight(acc.id, "light", 300_000, startMs)
+                ? quotaReservations.reserveForTaskWeight(acc.id, "light", 300_000, startMs, poolId)
                 : null;
             await pacer.waitForSlot(acc, sig);
-            if (isAccountUnavailable(acc, options.accounts, nowFn())) {
+            if (
+              !isAccountActive(acc) ||
+              isAccountUnavailable(acc, getLiveAccounts(), nowFn(), {
+                modelId,
+                poolId,
+                respectPlanLimits: options.respectPlanLimits,
+              })
+            ) {
               return { ok: false, error: `Account '${accountId}' became unavailable.` };
             }
             const res = await options.adapters.complete(acc, { model: modelId, messages }, sig);
             const doneMs = nowFn();
             if (res.ok) {
-              authBroker.recordSuccess(acc, doneMs);
-              if (res.response.updatedQuota) {
-                acc.quota = mergeQuotaSnapshot(acc.quota, res.response.updatedQuota);
-                trajectoryTracker.recordSnapshot(acc.id, res.response.updatedQuota, doneMs);
+              if (isAccountActive(acc)) {
+                authBroker.recordSuccess(acc, doneMs);
+                if (res.response.updatedQuota) {
+                  acc.quota = mergeQuotaSnapshot(acc.quota, res.response.updatedQuota);
+                  trajectoryTracker.recordSnapshot(acc.id, res.response.updatedQuota, doneMs);
+                }
               }
               return {
                 ok: true,
@@ -1245,7 +1699,17 @@ export async function executeComposedPlan(
                 completionTokens: res.response.usage.completionTokens,
               };
             }
-            authBroker.recordError(acc, { ...res.error, modelId }, doneMs);
+            if (isAccountActive(acc)) {
+              recordFailoverWithDualPoolAwareness({
+                authBroker,
+                account: acc,
+                error: { ...res.error, modelId: res.error.modelId ?? modelId },
+                modelId,
+                weight: "light",
+                nowMs: doneMs,
+                trajectoryTracker,
+              });
+            }
             return { ok: false, error: res.error.message };
           } catch (e) {
             return { ok: false, error: e instanceof Error ? e.message : String(e) };
