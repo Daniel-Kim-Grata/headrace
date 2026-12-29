@@ -1,6 +1,7 @@
 import { execFile as nodeExecFile } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import { isIP } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -243,12 +244,45 @@ function resolveUid(deps?: DaemonDeps): number {
   return 501;
 }
 
+const RFC1123_HOSTNAME_REGEX =
+  /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
+
+function isLoopbackDaemonHost(host: string): boolean {
+  const unbracketed =
+    host.startsWith("[") && host.endsWith("]")
+      ? host.slice(1, -1).toLowerCase()
+      : host.toLowerCase();
+  return unbracketed === "127.0.0.1" || unbracketed === "localhost" || unbracketed === "::1";
+}
+
 function resolveSafeHost(rawHost: string | undefined): string {
   const host = (rawHost ?? DEFAULT_DAEMON_HOST).trim();
-  if (!host || /\s/.test(host) || hasControlChars(host)) {
+  if (
+    !host ||
+    host.length > 253 ||
+    /\s/.test(host) ||
+    hasControlChars(host) ||
+    host.startsWith("-") ||
+    /[/?#@\\]/.test(host)
+  ) {
     throw new Error(`Invalid daemon host '${String(rawHost)}'.`);
   }
-  return host;
+  if (host.startsWith("[") && host.endsWith("]")) {
+    const inner = host.slice(1, -1);
+    if (isIP(inner) === 6) {
+      return inner;
+    }
+    throw new Error(`Invalid daemon IPv6 host '${String(rawHost)}'.`);
+  }
+  if (isIP(host) !== 0) {
+    return host;
+  }
+  if (RFC1123_HOSTNAME_REGEX.test(host)) {
+    return host;
+  }
+  throw new Error(
+    `Invalid daemon host '${String(rawHost)}': must be a valid hostname or IP literal without URL metacharacters or port.`,
+  );
 }
 
 function resolveProbeHost(host: string): string {
@@ -259,6 +293,20 @@ function resolveProbeHost(host: string): string {
     return `[${host}]`;
   }
   return host;
+}
+
+function isTokenPathInsideVault(candidatePath: string, headraceHome: string): boolean {
+  try {
+    const st = fs.lstatSync(candidatePath);
+    if (st.isSymbolicLink() || !st.isFile()) return false;
+    const vaultRoot = path.join(headraceHome, "vault");
+    const realVault = fs.realpathSync(vaultRoot);
+    const realCand = fs.realpathSync(candidatePath);
+    const rel = path.relative(realVault, realCand);
+    return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+  } catch {
+    return false;
+  }
 }
 
 function readPrivateTokenFileIfExists(filePath: string): string | null {
@@ -577,12 +625,28 @@ interface ParsedPlistMeta {
 }
 
 function readPlistMetaIfExists(plistPath: string): { exists: boolean; meta: ParsedPlistMeta } {
+  let fd: number;
   try {
-    const st = fs.lstatSync(plistPath);
-    if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_PLIST_FILE_BYTES) {
+    fd = fs.openSync(
+      plistPath,
+      fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
+    );
+  } catch {
+    return { exists: false, meta: {} };
+  }
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size > MAX_PLIST_FILE_BYTES) {
       return { exists: false, meta: {} };
     }
-    const xml = fs.readFileSync(plistPath, "utf8");
+    const buf = Buffer.alloc(st.size);
+    let offset = 0;
+    while (offset < st.size) {
+      const n = fs.readSync(fd, buf, offset, st.size - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    const xml = buf.subarray(0, offset).toString("utf8");
     const strings: string[] = [];
     const argBlock = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/i.exec(xml);
     if (argBlock?.[1]) {
@@ -609,6 +673,12 @@ function readPlistMetaIfExists(plistPath: string): { exists: boolean; meta: Pars
     return { exists: true, meta };
   } catch {
     return { exists: false, meta: {} };
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // Ignore close error.
+    }
   }
 }
 
@@ -651,6 +721,12 @@ export async function installDaemon(
   const host = resolveSafeHost(options.host);
   const probeIntervalSec = options.probeIntervalSec ?? DEFAULT_DAEMON_PROBE_INTERVAL_SEC;
   const requireAuth = options.requireAuth === true;
+
+  if (!isLoopbackDaemonHost(host) && !requireAuth) {
+    throw new Error(
+      `Refusing non-loopback daemon bind '${host}' without '--require-auth' (startGateway requires auth tokens for non-loopback hosts).`,
+    );
+  }
 
   ensurePrivateDir(headraceHome);
   ensurePrivateDir(logDir);
@@ -966,27 +1042,54 @@ export async function getDaemonStatus(
     }
   }
 
-  let bearerToken: string | undefined;
-  const tokenCandidates = [
-    meta.authTokenFile,
-    path.join(headraceHome, "vault", "gateway-auth.token"),
-    path.join(headraceHome, "vault", "gateway.token"),
-  ].filter((p): p is string => Boolean(p));
+  const probeHost = resolveProbeHost(host);
+  const probeIsLoopback = isLoopbackDaemonHost(probeHost);
 
-  for (const candidate of tokenCandidates) {
-    try {
-      const tok = readPrivateTokenFileIfExists(candidate);
-      if (tok) {
-        bearerToken = tok;
-        break;
+  let healthUrl: string;
+  try {
+    const parsedHealthUrl = new URL(`http://${probeHost}:${port}/health`);
+    if (
+      parsedHealthUrl.protocol !== "http:" ||
+      parsedHealthUrl.pathname !== "/health" ||
+      parsedHealthUrl.username !== "" ||
+      parsedHealthUrl.password !== ""
+    ) {
+      throw new Error("Unexpected health URL structure.");
+    }
+    healthUrl = parsedHealthUrl.toString();
+  } catch (err) {
+    throw new Error(
+      `Invalid daemon health probe URL for host '${host}': ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  let bearerToken: string | undefined;
+  // NEVER send private Bearer tokens over plaintext HTTP to non-loopback hosts, and restrict
+  // plist-supplied authTokenFile auto-reads strictly to `$HEADRACE_HOME/vault/`.
+  if (probeIsLoopback) {
+    const safePlistTokenFile =
+      meta.authTokenFile && isTokenPathInsideVault(meta.authTokenFile, headraceHome)
+        ? meta.authTokenFile
+        : undefined;
+    const tokenCandidates = [
+      safePlistTokenFile,
+      path.join(headraceHome, "vault", "gateway-auth.token"),
+      path.join(headraceHome, "vault", "gateway.token"),
+    ].filter((p): p is string => Boolean(p));
+
+    for (const candidate of tokenCandidates) {
+      try {
+        const tok = readPrivateTokenFileIfExists(candidate);
+        if (tok) {
+          bearerToken = tok;
+          break;
+        }
+      } catch {
+        // Ignore unreadable candidate token files during status check.
       }
-    } catch {
-      // Ignore unreadable candidate token files during status check.
     }
   }
 
-  const probeHost = resolveProbeHost(host);
-  const healthUrl = `http://${probeHost}:${port}/health`;
   let healthReachable = false;
   let healthStatus: number | undefined;
   let healthLatencyMs: number | undefined;

@@ -311,25 +311,17 @@ export class ClaudeCliAdapter implements ProviderAdapter {
     const hostHome = process.env.HOME ?? os.homedir();
     const defaultHostClaudeDir = path.resolve(hostHome, ".claude");
 
-    if (account.useHostHome === true) {
+    if (account.useHostHome === true || account.configDir) {
       const claudeDir = account.configDir
         ? assertSafeConfigDir(account.configDir, hostHome)
         : defaultHostClaudeDir;
-      // Leave CLAUDE_CONFIG_DIR unset for the default host ~/.claude profile so Claude Code
-      // matches its un-hashed default macOS Keychain entry; set it for secondary profiles.
+      // Leave CLAUDE_CONFIG_DIR unset whenever targeting the default host ~/.claude profile so
+      // Claude Code matches its un-hashed default macOS Keychain entry; set it for secondary profiles.
       const extra: Record<string, string> =
         path.resolve(claudeDir) === defaultHostClaudeDir ? {} : { CLAUDE_CONFIG_DIR: claudeDir };
       return {
         configDir: claudeDir,
         env: buildScrubbedCliEnv(extra),
-      };
-    }
-
-    if (account.configDir) {
-      const claudeDir = assertSafeConfigDir(account.configDir, hostHome);
-      return {
-        configDir: claudeDir,
-        env: buildScrubbedCliEnv({ CLAUDE_CONFIG_DIR: claudeDir }),
       };
     }
 

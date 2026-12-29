@@ -53,6 +53,7 @@ import {
   consolidateHiveMemory,
   lookupModelSpec,
   parseVirtualModelAlias,
+  projectSafeInfraHealth,
   routeTask,
   scrubSensitiveTelemetryText,
   summarizePoolSpillover,
@@ -60,6 +61,7 @@ import {
 } from "@headrace/core";
 import {
   type HostHeadroomSnapshot,
+  type SwarmDryRunPlan,
   assertSafeSwarmId,
   evaluateHostHeadroom,
   executeSwarm,
@@ -724,6 +726,17 @@ export function projectSafeComposedPlan(plan: ComposedPlan): ComposedPlan {
           : node.sandbox.proxySocketPath,
       },
     })),
+  };
+}
+
+/**
+ * Redacts absolute host paths inside a `SwarmDryRunPlan` (such as `composedPlan.nodes[].sandbox.proxySocketPath`)
+ * before returning over HTTP or MCP.
+ */
+export function projectSafeSwarmDryRunPlan(plan: SwarmDryRunPlan): SwarmDryRunPlan {
+  return {
+    ...plan,
+    ...(plan.composedPlan ? { composedPlan: projectSafeComposedPlan(plan.composedPlan) } : {}),
   };
 }
 
@@ -1683,9 +1696,10 @@ export async function handleMcpJsonRpcRequest(
         };
       } else if (toolName === "headrace_infra_health") {
         const refresh = parseMcpOptionalBool(args.refresh, "refresh", false);
-        payload = ctx.getInfraHealth
+        const rawInfra = ctx.getInfraHealth
           ? await ctx.getInfraHealth({ refresh })
           : await collectHostInfraHealth({ nowMs: ctx.nowMs });
+        payload = projectSafeInfraHealth(rawInfra);
       } else if (toolName === "headrace_swarm_start") {
         if (
           Object.hasOwn(args, "cwd") ||
@@ -1819,7 +1833,7 @@ export async function handleMcpJsonRpcRequest(
             topology: dryRes.record.topology,
             preset: dryRes.record.preset,
             summary: dryRes.record.summary,
-            plan: dryRes.dryRunPlan,
+            plan: dryRes.dryRunPlan ? projectSafeSwarmDryRunPlan(dryRes.dryRunPlan) : undefined,
             record: projectSafeSwarmRecord(dryRes.record),
           };
         } else {

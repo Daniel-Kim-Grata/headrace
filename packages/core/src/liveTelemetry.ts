@@ -1,5 +1,6 @@
 import { execFile as nodeExecFile } from "node:child_process";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -7,7 +8,7 @@ import { AuthBroker, mergeQuotaSnapshot } from "./authBroker.js";
 import { lookupModelSpec } from "./benchmarks.js";
 import { redactPotentialSecrets } from "./hiveMemory.js";
 import { assertSafeAccountId, assertSafeConfigDir } from "./poolOps.js";
-import { scanStalledSessions } from "./sessionRadar.js";
+import { scanStalledSessionsAsync } from "./sessionRadar.js";
 import type { HeadraceStore } from "./store.js";
 import { QuotaTrajectoryTracker } from "./trajectory.js";
 import type {
@@ -255,12 +256,124 @@ function isTimestampWithinWindow(
   return tsMs >= nowMs - windowMs && tsMs <= nowMs + 5 * MINUTE_MS;
 }
 
-function openRegularFileNoFollow(
-  filePath: string,
-): { fd: number; size: number; mtimeMs: number } | null {
-  let fd: number;
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Redacts absolute local home-directory paths (replacing them with `~`) and scrubs
+ * emails/IDs/UUIDs/secrets from free-form text safe for HTTP/MCP/JSON emission.
+ */
+export function redactLocalPathsInTelemetryText(raw: string, homeDir = os.homedir()): string {
+  if (typeof raw !== "string" || !raw) return "";
+  let text = raw;
+  const resolvedHome = path.resolve(homeDir);
+  if (resolvedHome && resolvedHome !== "/" && resolvedHome.length > 1) {
+    text = text.replace(new RegExp(escapeRegex(resolvedHome), "g"), "~");
+  }
+  if (homeDir && homeDir !== resolvedHome && homeDir !== "/" && homeDir.length > 1) {
+    text = text.replace(new RegExp(escapeRegex(homeDir), "g"), "~");
+  }
+  text = text
+    .replace(/(?:\/Users|\/home)\/[^/\s"'`<>|;:,)]+/g, "~")
+    .replace(/[A-Za-z]:\\Users\\[^\\\s"'`<>|;:,)]+/g, "~");
+  return scrubSensitiveTelemetryText(text);
+}
+
+/**
+ * Sanitizes a `HostInfraHealthSnapshot` before emitting over HTTP or MCP by scrubbing
+ * check summaries and string detail values and replacing absolute home-directory paths with `~`.
+ */
+export function projectSafeInfraHealth(
+  snapshot: HostInfraHealthSnapshot,
+  homeDir = os.homedir(),
+): HostInfraHealthSnapshot {
+  const scrubDetails = (
+    details: Record<string, unknown> | undefined,
+  ): Record<string, unknown> | undefined => {
+    if (!details) return undefined;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(details)) {
+      if (typeof v === "string") {
+        out[k] = redactLocalPathsInTelemetryText(v, homeDir);
+      } else {
+        out[k] = v;
+      }
+    }
+    return out;
+  };
+  return {
+    capturedAt: snapshot.capturedAt,
+    overallStatus: snapshot.overallStatus,
+    checks: snapshot.checks.map((c) => ({
+      ...c,
+      summary: redactLocalPathsInTelemetryText(c.summary, homeDir),
+      ...(c.details ? { details: scrubDetails(c.details) } : {}),
+    })),
+    ...(snapshot.hostHeadroom ? { hostHeadroom: { ...snapshot.hostHeadroom } } : {}),
+  };
+}
+
+function isPathWithinRoot(targetReal: string, rootReal: string | null): boolean {
+  if (!rootReal) return false;
+  const rel = path.relative(rootReal, targetReal);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+  const worker = async (): Promise<void> => {
+    while (cursor < items.length) {
+      const idx = cursor;
+      cursor += 1;
+      const item = items[idx] as T;
+      results[idx] = await fn(item, idx);
+    }
+  };
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  return results;
+}
+
+async function isNonSymlinkDirAsync(dirPath: string): Promise<boolean> {
   try {
-    fd = fs.openSync(
+    const st = await fsp.lstat(dirPath);
+    return !st.isSymbolicLink() && st.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+async function safeRealpathAsync(targetPath: string): Promise<string | null> {
+  try {
+    return await fsp.realpath(targetPath);
+  } catch {
+    return null;
+  }
+}
+
+async function statRegularFileNoFollowAsync(filePath: string): Promise<fs.Stats | null> {
+  try {
+    const st = await fsp.lstat(filePath);
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+    return st;
+  } catch {
+    return null;
+  }
+}
+
+async function openRegularFileNoFollowAsync(
+  filePath: string,
+): Promise<{ handle: fsp.FileHandle; size: number; mtimeMs: number } | null> {
+  let handle: fsp.FileHandle;
+  try {
+    handle = await fsp.open(
       filePath,
       fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
     );
@@ -268,34 +381,30 @@ function openRegularFileNoFollow(
     return null;
   }
   try {
-    const stat = fs.fstatSync(fd);
+    const stat = await handle.stat();
     if (!stat.isFile()) {
-      fs.closeSync(fd);
+      await handle.close();
       return null;
     }
-    return { fd, size: stat.size, mtimeMs: stat.mtimeMs };
+    return { handle, size: stat.size, mtimeMs: stat.mtimeMs };
   } catch {
-    try {
-      fs.closeSync(fd);
-    } catch {
-      // Ignore close error.
-    }
+    await handle.close().catch(() => {});
     return null;
   }
 }
 
-function readBoundedTailUtf8(
+async function readBoundedTailUtf8Async(
   filePath: string,
   maxBytes: number,
-): { text: string; size: number; mtimeMs: number } | null {
-  const opened = openRegularFileNoFollow(filePath);
+): Promise<{ text: string; size: number; mtimeMs: number } | null> {
+  const opened = await openRegularFileNoFollowAsync(filePath);
   if (!opened) return null;
   try {
     if (opened.size === 0) return { text: "", size: 0, mtimeMs: opened.mtimeMs };
     const bytesToRead = Math.min(opened.size, maxBytes);
     const offset = opened.size - bytesToRead;
     const buf = Buffer.alloc(bytesToRead);
-    const bytesRead = fs.readSync(opened.fd, buf, 0, bytesToRead, offset);
+    const { bytesRead } = await opened.handle.read(buf, 0, bytesToRead, offset);
     let text = buf.subarray(0, bytesRead).toString("utf8");
     if (offset > 0) {
       const nl = text.indexOf("\n");
@@ -305,65 +414,50 @@ function readBoundedTailUtf8(
   } catch {
     return null;
   } finally {
-    fs.closeSync(opened.fd);
+    await opened.handle.close().catch(() => {});
   }
 }
 
-function readBoundedHeadUtf8(filePath: string, maxBytes: number): string | null {
-  const opened = openRegularFileNoFollow(filePath);
+async function readBoundedHeadUtf8Async(
+  filePath: string,
+  maxBytes: number,
+): Promise<string | null> {
+  const opened = await openRegularFileNoFollowAsync(filePath);
   if (!opened) return null;
   try {
     if (opened.size === 0) return "";
     const bytesToRead = Math.min(opened.size, maxBytes);
     const buf = Buffer.alloc(bytesToRead);
-    const bytesRead = fs.readSync(opened.fd, buf, 0, bytesToRead, 0);
+    const { bytesRead } = await opened.handle.read(buf, 0, bytesToRead, 0);
     return buf.subarray(0, bytesRead).toString("utf8");
   } catch {
     return null;
   } finally {
-    fs.closeSync(opened.fd);
+    await opened.handle.close().catch(() => {});
   }
 }
 
-function readBoundedJsonFile<T = unknown>(
+async function readBoundedJsonFileAsync<T = unknown>(
   filePath: string,
   maxBytes: number,
-): { data: T; mtimeMs: number } | null {
-  const opened = openRegularFileNoFollow(filePath);
+): Promise<{ data: T; mtimeMs: number } | null> {
+  const opened = await openRegularFileNoFollowAsync(filePath);
   if (!opened) return null;
   try {
     if (opened.size === 0 || opened.size > maxBytes) return null;
     const buf = Buffer.alloc(opened.size);
     let offset = 0;
     while (offset < opened.size) {
-      const n = fs.readSync(opened.fd, buf, offset, opened.size - offset, offset);
-      if (n <= 0) break;
-      offset += n;
+      const { bytesRead } = await opened.handle.read(buf, offset, opened.size - offset, offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
     }
     const parsed = JSON.parse(buf.subarray(0, offset).toString("utf8")) as T;
     return { data: parsed, mtimeMs: opened.mtimeMs };
   } catch {
     return null;
   } finally {
-    fs.closeSync(opened.fd);
-  }
-}
-
-function safeRealpath(targetPath: string): string | null {
-  try {
-    return fs.realpathSync(targetPath);
-  } catch {
-    return null;
-  }
-}
-
-function statRegularFileNoFollow(filePath: string): fs.Stats | null {
-  try {
-    const st = fs.lstatSync(filePath);
-    if (st.isSymbolicLink() || !st.isFile()) return null;
-    return st;
-  } catch {
-    return null;
+    await opened.handle.close().catch(() => {});
   }
 }
 
@@ -674,12 +768,12 @@ function parseAgyLoginStatus(rawText: string): boolean | null {
   return null;
 }
 
-function scanAntigravityBrains(
+async function scanAntigravityBrains(
   homeDir: string,
   accountLabel: string,
   nowMs: number,
   windowHours: number,
-): { usage: LocalUsageBreakdown[]; activeSessions: ActiveSessionRecord[] } {
+): Promise<{ usage: LocalUsageBreakdown[]; activeSessions: ActiveSessionRecord[] }> {
   const windowMs = windowHours * HOUR_MS;
   const brainRoots = [
     path.join(homeDir, ".gemini", "antigravity", "brain"),
@@ -693,45 +787,72 @@ function scanAntigravityBrains(
   for (const brainRoot of brainRoots) {
     let entries: fs.Dirent[];
     try {
-      const rootStat = fs.lstatSync(brainRoot);
+      const rootStat = await fsp.lstat(brainRoot);
       if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) continue;
-      entries = fs.readdirSync(brainRoot, { withFileTypes: true });
+      entries = await fsp.readdir(brainRoot, { withFileTypes: true });
     } catch {
       continue;
     }
 
-    for (const entry of entries) {
-      if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+    const dirEntries = entries.filter((e) => !e.isSymbolicLink() && e.isDirectory());
+    const probed = await mapWithConcurrency(dirEntries, 32, async (entry) => {
       const convId = entry.name;
-      if (seenConvIds.has(convId)) continue;
-
       const convDir = path.join(brainRoot, convId);
-      const transcriptPaths = [
-        path.join(convDir, ".system_generated", "logs", "transcript.jsonl"),
-        path.join(convDir, "transcript.jsonl"),
-      ];
+      const sysGenDir = path.join(convDir, ".system_generated");
+      const logsDir = path.join(sysGenDir, "logs");
 
-      for (const candidatePath of transcriptPaths) {
-        const fstat = statRegularFileNoFollow(candidatePath);
-        if (!fstat) continue;
-        if (!isFilePotentiallyRecent(fstat.mtimeMs, nowMs, windowMs)) break;
-        const realPath = safeRealpath(candidatePath);
-        if (realPath && seenRealPaths.has(realPath)) break;
-        if (realPath) seenRealPaths.add(realPath);
-        seenConvIds.add(convId);
-        candidates.push({ convId, filePath: candidatePath, mtimeMs: fstat.mtimeMs });
-        break;
+      // Verify intermediate segments `.system_generated` and `.system_generated/logs` are non-symlink dirs.
+      const sysTranscriptPath = path.join(logsDir, "transcript.jsonl");
+      let fstat: fs.Stats | null = null;
+      let chosenPath: string | null = null;
+
+      if ((await isNonSymlinkDirAsync(sysGenDir)) && (await isNonSymlinkDirAsync(logsDir))) {
+        fstat = await statRegularFileNoFollowAsync(sysTranscriptPath);
+        if (fstat) chosenPath = sysTranscriptPath;
       }
+
+      if (!fstat) {
+        const directPath = path.join(convDir, "transcript.jsonl");
+        fstat = await statRegularFileNoFollowAsync(directPath);
+        if (fstat) chosenPath = directPath;
+      }
+
+      if (!fstat || !chosenPath) return null;
+      if (!isFilePotentiallyRecent(fstat.mtimeMs, nowMs, windowMs)) return null;
+      const realPath = await safeRealpathAsync(chosenPath);
+      return { convId, filePath: chosenPath, mtimeMs: fstat.mtimeMs, realPath };
+    });
+
+    for (const item of probed) {
+      if (!item) continue;
+      if (seenConvIds.has(item.convId)) continue;
+      if (item.realPath && seenRealPaths.has(item.realPath)) continue;
+      if (item.realPath) seenRealPaths.add(item.realPath);
+      seenConvIds.add(item.convId);
+      candidates.push({
+        convId: item.convId,
+        filePath: item.filePath,
+        mtimeMs: item.mtimeMs,
+      });
     }
   }
 
   candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const topCandidates = candidates.slice(0, MAX_BRAIN_FILES);
+  const tails = await mapWithConcurrency(topCandidates, 12, (cand) =>
+    readBoundedTailUtf8Async(cand.filePath, MAX_TRANSCRIPT_TAIL_BYTES),
+  );
+
   const usageMap = new Map<string, UsageAccumulator>();
   const activeSessions: ActiveSessionRecord[] = [];
 
-  for (const cand of candidates.slice(0, MAX_BRAIN_FILES)) {
-    const tail = readBoundedTailUtf8(cand.filePath, MAX_TRANSCRIPT_TAIL_BYTES);
-    if (!tail) continue;
+  for (let i = 0; i < topCandidates.length; i += 1) {
+    const cand = topCandidates[i];
+    const tail = tails[i];
+    if (!cand || !tail) continue;
+    if (i > 0 && i % 16 === 0) {
+      await new Promise<void>((r) => setImmediate(r));
+    }
 
     let latestModel: string | undefined;
     let latestEventMs: number | undefined;
@@ -855,7 +976,7 @@ async function collectAntigravityTelemetry(
     authenticated = usageOk;
   }
 
-  const brain = scanAntigravityBrains(homeDir, label, nowMs, windowHours);
+  const brain = await scanAntigravityBrains(homeDir, label, nowMs, windowHours);
   for (const u of brain.usage) {
     if (!models.includes(u.model)) {
       models.push(u.model);
@@ -883,11 +1004,11 @@ async function collectAntigravityTelemetry(
 // (b) Claude Code (Multi-Account) Telemetry Extractor
 // ============================================================================
 
-function collectClaudeJsonlFiles(
+async function collectClaudeJsonlFiles(
   projectsDir: string,
   nowMs: number,
   windowMs: number,
-): Array<{ filePath: string; mtimeMs: number }> {
+): Promise<Array<{ filePath: string; mtimeMs: number }>> {
   const results: Array<{ filePath: string; mtimeMs: number }> = [];
   const stack: Array<{ dir: string; depth: number }> = [{ dir: projectsDir, depth: 0 }];
   let visitedDirs = 0;
@@ -899,11 +1020,12 @@ function collectClaudeJsonlFiles(
 
     let entries: fs.Dirent[];
     try {
-      entries = fs.readdirSync(next.dir, { withFileTypes: true });
+      entries = await fsp.readdir(next.dir, { withFileTypes: true });
     } catch {
       continue;
     }
 
+    const filePaths: string[] = [];
     for (const entry of entries) {
       if (entry.isSymbolicLink()) continue;
       const fullPath = path.join(next.dir, entry.name);
@@ -912,9 +1034,18 @@ function collectClaudeJsonlFiles(
           stack.push({ dir: fullPath, depth: next.depth + 1 });
         }
       } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
-        const fstat = statRegularFileNoFollow(fullPath);
+        filePaths.push(fullPath);
+      }
+    }
+
+    if (filePaths.length > 0) {
+      const stats = await mapWithConcurrency(filePaths, 24, async (fp) => ({
+        filePath: fp,
+        fstat: await statRegularFileNoFollowAsync(fp),
+      }));
+      for (const { filePath, fstat } of stats) {
         if (fstat && isFilePotentiallyRecent(fstat.mtimeMs, nowMs, windowMs)) {
-          results.push({ filePath: fullPath, mtimeMs: fstat.mtimeMs });
+          results.push({ filePath, mtimeMs: fstat.mtimeMs });
         }
       }
     }
@@ -1009,23 +1140,30 @@ function parseClaudeQuotaLimitsFromObj(
   return out;
 }
 
-function scanClaudeProjects(
+async function scanClaudeProjects(
   projectsDir: string,
   accountLabel: string,
   nowMs: number,
   windowHours: number,
-): { usage: LocalUsageBreakdown[]; windows: QuotaWindow[]; observedModels: string[] } {
+): Promise<{ usage: LocalUsageBreakdown[]; windows: QuotaWindow[]; observedModels: string[] }> {
   const windowMs = windowHours * HOUR_MS;
   // Scan files active within at least 7 days so active 7-day 429 quotaLimits aren't missed
   // when windowHours is shorter (e.g. 24h), while still filtering token usage strictly to windowMs.
-  const files = collectClaudeJsonlFiles(projectsDir, nowMs, Math.max(windowMs, 7 * DAY_MS));
+  const files = await collectClaudeJsonlFiles(projectsDir, nowMs, Math.max(windowMs, 7 * DAY_MS));
+  const tails = await mapWithConcurrency(files, 12, (file) =>
+    readBoundedTailUtf8Async(file.filePath, MAX_TRANSCRIPT_TAIL_BYTES),
+  );
   const usageMap = new Map<string, UsageAccumulator>();
   const bestWindowByKind = new Map<QuotaWindowKind, { capturedMs: number; window: QuotaWindow }>();
   const observedModels = new Set<string>();
 
-  for (const file of files) {
-    const tail = readBoundedTailUtf8(file.filePath, MAX_TRANSCRIPT_TAIL_BYTES);
-    if (!tail) continue;
+  for (let i = 0; i < files.length; i += 1) {
+    const file = files[i];
+    const tail = tails[i];
+    if (!file || !tail) continue;
+    if (i > 0 && i % 12 === 0) {
+      await new Promise<void>((r) => setImmediate(r));
+    }
 
     // Deduplicate streaming blocks by `${message.id}:${requestId}` keeping LAST row per key.
     const dedupedTurns = new Map<
@@ -1301,27 +1439,37 @@ function mapActiveSessionStatus(raw: unknown): ActiveSessionStatus {
   return "active";
 }
 
-function scanClaudeActiveSessions(
+async function scanClaudeActiveSessions(
   sessionsDir: string,
   accountLabel: string,
   isPidAlive: (pid: number) => boolean,
-): ActiveSessionRecord[] {
+): Promise<ActiveSessionRecord[]> {
   let entries: fs.Dirent[];
   try {
-    entries = fs.readdirSync(sessionsDir, { withFileTypes: true });
+    entries = await fsp.readdir(sessionsDir, { withFileTypes: true });
   } catch {
     return [];
   }
 
-  const sessions: ActiveSessionRecord[] = [];
+  const matchingFiles: Array<{ filePid: number; fullPath: string }> = [];
   for (const entry of entries) {
     if (entry.isSymbolicLink() || !entry.isFile()) continue;
     // STRICTLY match `<pid>.json` — NEVER read `.key` files containing peerToken!
     const m = /^(\d+)\.json$/.exec(entry.name);
     if (!m?.[1]) continue;
-    const filePid = Number(m[1]);
-    const fullPath = path.join(sessionsDir, entry.name);
-    const loaded = readBoundedJsonFile<Record<string, unknown>>(fullPath, MAX_SESSION_JSON_BYTES);
+    matchingFiles.push({ filePid: Number(m[1]), fullPath: path.join(sessionsDir, entry.name) });
+  }
+
+  const loadedList = await mapWithConcurrency(matchingFiles, 16, async (item) => ({
+    ...item,
+    loaded: await readBoundedJsonFileAsync<Record<string, unknown>>(
+      item.fullPath,
+      MAX_SESSION_JSON_BYTES,
+    ),
+  }));
+
+  const sessions: ActiveSessionRecord[] = [];
+  for (const { filePid, loaded } of loadedList) {
     if (!loaded || !loaded.data || typeof loaded.data !== "object" || Array.isArray(loaded.data)) {
       continue;
     }
@@ -1384,14 +1532,13 @@ async function collectClaudeCodeTelemetry(
     },
   ];
 
-  // Filter to existing config directories.
+  const realHome = await safeRealpathAsync(homeDir);
+
+  // Filter to existing non-symlink config directories.
   const existingCandidates: ClaudeProfileCandidate[] = [];
   for (const cand of candidates) {
-    try {
-      const st = fs.statSync(cand.dir);
-      if (st.isDirectory()) existingCandidates.push(cand);
-    } catch {
-      // Skip missing profile dir cleanly.
+    if (await isNonSymlinkDirAsync(cand.dir)) {
+      existingCandidates.push(cand);
     }
   }
 
@@ -1482,11 +1629,18 @@ async function collectClaudeCodeTelemetry(
     let windows: QuotaWindow[] = [];
     let observedModels: string[] = [];
 
+    const realCandDir = await safeRealpathAsync(cand.dir);
+    const isAllowedSubdirRealpath = (realPath: string | null): realPath is string => {
+      if (!realPath) return false;
+      if (isPathWithinRoot(realPath, realHome)) return true;
+      return Boolean(explicitCandidates && isPathWithinRoot(realPath, realCandDir));
+    };
+
     const projectsDir = path.join(cand.dir, "projects");
-    const realProjects = safeRealpath(projectsDir);
-    if (realProjects && !seenProjectRealPaths.has(realProjects)) {
+    const realProjects = await safeRealpathAsync(projectsDir);
+    if (isAllowedSubdirRealpath(realProjects) && !seenProjectRealPaths.has(realProjects)) {
       seenProjectRealPaths.add(realProjects);
-      const scanned = scanClaudeProjects(realProjects, cand.label, nowMs, windowHours);
+      const scanned = await scanClaudeProjects(realProjects, cand.label, nowMs, windowHours);
       usage = scanned.usage;
       windows = scanned.windows;
       observedModels = scanned.observedModels;
@@ -1494,10 +1648,10 @@ async function collectClaudeCodeTelemetry(
 
     let activeSessions: ActiveSessionRecord[] = [];
     const sessionsDir = path.join(cand.dir, "sessions");
-    const realSessions = safeRealpath(sessionsDir);
-    if (realSessions && !seenSessionRealPaths.has(realSessions)) {
+    const realSessions = await safeRealpathAsync(sessionsDir);
+    if (isAllowedSubdirRealpath(realSessions) && !seenSessionRealPaths.has(realSessions)) {
       seenSessionRealPaths.add(realSessions);
-      activeSessions = scanClaudeActiveSessions(realSessions, cand.label, isPidAlive);
+      activeSessions = await scanClaudeActiveSessions(realSessions, cand.label, isPidAlive);
     }
 
     const defaultClaudeModels = ["claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"];
@@ -1561,58 +1715,70 @@ function parseCodexRateLimitBucket(rawBucket: unknown, capturedAtIso: string): Q
   };
 }
 
-function collectCodexRolloutFiles(
+async function collectCodexRolloutFiles(
   sessionsRoot: string,
   maxFiles: number,
-): Array<{ filePath: string; mtimeMs: number }> {
+): Promise<Array<{ filePath: string; mtimeMs: number }>> {
   const results: Array<{ filePath: string; mtimeMs: number }> = [];
-  const rootStat = (() => {
-    try {
-      const st = fs.lstatSync(sessionsRoot);
-      return !st.isSymbolicLink() && st.isDirectory() ? st : null;
-    } catch {
-      return null;
-    }
-  })();
-  if (!rootStat) return results;
+  if (!(await isNonSymlinkDirAsync(sessionsRoot))) return results;
 
   // Traverse newest YYYY/MM/DD directories first so 1,500+ old rollouts don't stall startup.
-  const walk = (dir: string, depth: number): void => {
+  const walk = async (dir: string, depth: number): Promise<void> => {
     if (depth > 5 || results.length >= maxFiles * 3) return;
     let entries: fs.Dirent[];
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
+      entries = await fsp.readdir(dir, { withFileTypes: true });
     } catch {
       return;
     }
     entries.sort((a, b) => b.name.localeCompare(a.name));
+    const rolloutPaths: string[] = [];
+    const subdirs: string[] = [];
     for (const entry of entries) {
-      if (results.length >= maxFiles * 3) break;
       if (entry.isSymbolicLink()) continue;
       const fullPath = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        walk(fullPath, depth + 1);
+        subdirs.push(fullPath);
       } else if (
         entry.isFile() &&
         entry.name.startsWith("rollout-") &&
         entry.name.endsWith(".jsonl")
       ) {
-        const fstat = statRegularFileNoFollow(fullPath);
+        rolloutPaths.push(fullPath);
+      }
+    }
+
+    if (rolloutPaths.length > 0 && results.length < maxFiles * 3) {
+      const remaining = maxFiles * 3 - results.length;
+      const slice = rolloutPaths.slice(0, remaining);
+      const stats = await mapWithConcurrency(slice, 24, async (fp) => ({
+        filePath: fp,
+        fstat: await statRegularFileNoFollowAsync(fp),
+      }));
+      for (const { filePath, fstat } of stats) {
         if (fstat) {
-          results.push({ filePath: fullPath, mtimeMs: fstat.mtimeMs });
+          results.push({ filePath, mtimeMs: fstat.mtimeMs });
         }
       }
     }
+
+    for (const sub of subdirs) {
+      if (results.length >= maxFiles * 3) break;
+      await walk(sub, depth + 1);
+    }
   };
 
-  walk(sessionsRoot, 0);
+  await walk(sessionsRoot, 0);
   results.sort((a, b) => b.mtimeMs - a.mtimeMs);
   return results.slice(0, maxFiles);
 }
 
-function readCodexModelsCache(codexDir: string): string[] {
+async function readCodexModelsCache(codexDir: string): Promise<string[]> {
   const cachePath = path.join(codexDir, "models_cache.json");
-  const loaded = readBoundedJsonFile<Record<string, unknown>>(cachePath, MAX_MODELS_CACHE_BYTES);
+  const loaded = await readBoundedJsonFileAsync<Record<string, unknown>>(
+    cachePath,
+    MAX_MODELS_CACHE_BYTES,
+  );
   if (!loaded || !loaded.data || typeof loaded.data !== "object") return [];
   const rawModels = loaded.data.models;
   if (!Array.isArray(rawModels)) return [];
@@ -1628,6 +1794,27 @@ function readCodexModelsCache(codexDir: string): string[] {
     }
   }
   return slugs;
+}
+
+interface CodexTurnSample {
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  thinkingTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+}
+
+function hasAnyCodexTokenField(obj: Record<string, unknown>): boolean {
+  return (
+    typeof obj.input_tokens === "number" ||
+    typeof obj.output_tokens === "number" ||
+    typeof obj.cached_input_tokens === "number" ||
+    typeof obj.cache_read_tokens === "number" ||
+    typeof obj.reasoning_output_tokens === "number" ||
+    typeof obj.thinking_tokens === "number" ||
+    typeof obj.cache_write_input_tokens === "number"
+  );
 }
 
 async function collectCodexTelemetry(
@@ -1647,9 +1834,13 @@ async function collectCodexTelemetry(
   }).catch((err) => ({ error: err as NodeJS.ErrnoException }));
   const installed = !("error" in versionRes && versionRes.error?.code === "ENOENT");
 
-  const cachedModels = readCodexModelsCache(codexDir);
+  // Guard top-level ~/.codex directory against symlink traversal before reading beneath it.
+  const codexDirSafe = await isNonSymlinkDirAsync(codexDir);
+  const cachedModels = codexDirSafe ? await readCodexModelsCache(codexDir) : [];
   const sessionsRoot = path.join(codexDir, "sessions");
-  const rolloutFiles = collectCodexRolloutFiles(sessionsRoot, MAX_CODEX_FILES);
+  const rolloutFiles = codexDirSafe
+    ? await collectCodexRolloutFiles(sessionsRoot, MAX_CODEX_FILES)
+    : [];
 
   let newestRateLimitMs = Number.NEGATIVE_INFINITY;
   let planTier: string | undefined;
@@ -1658,20 +1849,28 @@ async function collectCodexTelemetry(
   const activeSessions: ActiveSessionRecord[] = [];
   const defaultCodexModel = cachedModels[0] ?? "gpt-5.3-codex";
 
-  for (const file of rolloutFiles) {
-    // Bounded reverse-tail (last 256 KiB) — never reads full 500MB rollout files.
-    const tail = readBoundedTailUtf8(file.filePath, MAX_CODEX_TAIL_BYTES);
-    if (!tail) continue;
+  const rolloutData = await mapWithConcurrency(rolloutFiles, 12, async (file) => {
+    const tail = await readBoundedTailUtf8Async(file.filePath, MAX_CODEX_TAIL_BYTES);
+    if (!tail) return null;
+    const headText =
+      tail.size > MAX_CODEX_TAIL_BYTES
+        ? await readBoundedHeadUtf8Async(file.filePath, MAX_CODEX_HEAD_BYTES)
+        : null;
+    return { file, tail, headText };
+  });
+
+  for (let idx = 0; idx < rolloutData.length; idx += 1) {
+    const entry = rolloutData[idx];
+    if (!entry) continue;
+    if (idx > 0 && idx % 10 === 0) {
+      await new Promise<void>((r) => setImmediate(r));
+    }
+    const { file, tail, headText } = entry;
 
     let sessionId = path.basename(file.filePath, ".jsonl");
     let sessionCwd: string | undefined;
     let sessionModel: string | undefined;
 
-    // Inspect bounded 16 KiB head for session_meta (id, cwd, model) if file exceeds tail.
-    const headText =
-      tail.size > MAX_CODEX_TAIL_BYTES
-        ? readBoundedHeadUtf8(file.filePath, MAX_CODEX_HEAD_BYTES)
-        : null;
     if (headText) {
       for (const hLine of headText.split("\n")) {
         if (!hLine.trim()) continue;
@@ -1696,10 +1895,15 @@ async function collectCodexTelemetry(
     }
 
     const lines = tail.text.split("\n");
-    // Forward pass for metadata + per-turn token usage (deduplicating repeated token_count heartbeats).
+    // Forward pass for metadata + per-turn token usage (deduplicating repeated token_count heartbeats
+    // and avoiding double-counting when Codex emits paired token_usage_record + event_msg:token_count).
     let latestEventMs: number | undefined;
     let lastCumulativeTotal: number | undefined;
     const fileIsRecent = isFilePotentiallyRecent(file.mtimeMs, nowMs, windowMs);
+    let sawTokenUsageRecord = false;
+    const seenResponseIds = new Set<string>();
+    const tokenUsageRecordTurns: CodexTurnSample[] = [];
+    const tokenCountTurns: CodexTurnSample[] = [];
 
     for (const line of lines) {
       if (!line.trim()) continue;
@@ -1776,7 +1980,7 @@ async function collectCodexTelemetry(
             cumTotal === lastCumulativeTotal;
           if (cumTotal !== undefined) lastCumulativeTotal = cumTotal;
 
-          if (lastUsage && !isDuplicateHeartbeat) {
+          if (lastUsage && !isDuplicateHeartbeat && hasAnyCodexTokenField(lastUsage)) {
             const turnModel = isValidModelName(payload.model)
               ? payload.model
               : (sessionModel ?? defaultCodexModel);
@@ -1785,37 +1989,78 @@ async function collectCodexTelemetry(
               lastUsage.cached_input_tokens ?? lastUsage.cache_read_tokens,
             );
             const uncachedInput = Math.max(0, rawInput - cachedInput);
-            addUsageBucket(usageMap, "openai", label, turnModel, {
+            tokenCountTurns.push({
+              model: turnModel,
               inputTokens: uncachedInput,
               outputTokens: nonNegInt(lastUsage.output_tokens),
               thinkingTokens: nonNegInt(lastUsage.reasoning_output_tokens),
               cacheReadTokens: cachedInput,
               cacheCreationTokens: nonNegInt(lastUsage.cache_write_input_tokens),
-              turns: 1,
             });
           }
         }
-      } else if (
-        (obj.type === "token_usage_record" || payload?.type === "token_usage_record") &&
-        fileIsRecent &&
-        isTimestampWithinWindow(rowTsMs, nowMs, windowMs)
-      ) {
-        const rec = payload?.type === "token_usage_record" ? payload : obj;
+      } else if (obj.type === "token_usage_record" || payload?.type === "token_usage_record") {
+        // Real Codex rollouts store { type: "token_usage_record", payload: { model, response_id, usage: {...} } }.
+        const rec = obj.type === "token_usage_record" ? (payload ?? obj) : (payload ?? obj);
+        const nestedUsage =
+          rec.usage && typeof rec.usage === "object" && !Array.isArray(rec.usage)
+            ? (rec.usage as Record<string, unknown>)
+            : undefined;
+        const usageSource =
+          nestedUsage && hasAnyCodexTokenField(nestedUsage)
+            ? nestedUsage
+            : hasAnyCodexTokenField(rec)
+              ? rec
+              : undefined;
+        if (!usageSource) continue;
+
+        sawTokenUsageRecord = true;
+        if (!fileIsRecent || !isTimestampWithinWindow(rowTsMs, nowMs, windowMs)) continue;
+
+        const responseId =
+          typeof rec.response_id === "string" && rec.response_id.trim()
+            ? rec.response_id.trim()
+            : typeof obj.response_id === "string" && obj.response_id.trim()
+              ? obj.response_id.trim()
+              : undefined;
+        if (responseId) {
+          if (seenResponseIds.has(responseId)) continue;
+          seenResponseIds.add(responseId);
+        }
+
         const turnModel = isValidModelName(rec.model)
           ? rec.model
-          : (sessionModel ?? defaultCodexModel);
-        const rawInput = nonNegInt(rec.input_tokens);
-        const cachedInput = nonNegInt(rec.cached_input_tokens ?? rec.cache_read_tokens);
+          : isValidModelName(obj.model)
+            ? obj.model
+            : (sessionModel ?? defaultCodexModel);
+        const rawInput = nonNegInt(usageSource.input_tokens);
+        const cachedInput = nonNegInt(
+          usageSource.cached_input_tokens ?? usageSource.cache_read_tokens,
+        );
         const uncachedInput = Math.max(0, rawInput - cachedInput);
-        addUsageBucket(usageMap, "openai", label, turnModel, {
+        tokenUsageRecordTurns.push({
+          model: turnModel,
           inputTokens: uncachedInput,
-          outputTokens: nonNegInt(rec.output_tokens),
-          thinkingTokens: nonNegInt(rec.reasoning_output_tokens ?? rec.thinking_tokens),
+          outputTokens: nonNegInt(usageSource.output_tokens),
+          thinkingTokens: nonNegInt(
+            usageSource.reasoning_output_tokens ?? usageSource.thinking_tokens,
+          ),
           cacheReadTokens: cachedInput,
-          cacheCreationTokens: nonNegInt(rec.cache_write_input_tokens),
-          turns: 1,
+          cacheCreationTokens: nonNegInt(usageSource.cache_write_input_tokens),
         });
       }
+    }
+
+    const turnsToCount = sawTokenUsageRecord ? tokenUsageRecordTurns : tokenCountTurns;
+    for (const turn of turnsToCount) {
+      addUsageBucket(usageMap, "openai", label, turn.model, {
+        inputTokens: turn.inputTokens,
+        outputTokens: turn.outputTokens,
+        thinkingTokens: turn.thinkingTokens,
+        cacheReadTokens: turn.cacheReadTokens,
+        cacheCreationTokens: turn.cacheCreationTokens,
+        turns: 1,
+      });
     }
 
     const activityMs = latestEventMs ?? file.mtimeMs;
@@ -1834,7 +2079,9 @@ async function collectCodexTelemetry(
   }
 
   // Stat-only check for ~/.codex/auth.json — NEVER read its contents!
-  const authFileExists = statRegularFileNoFollow(path.join(codexDir, "auth.json")) !== null;
+  const authFileExists = codexDirSafe
+    ? (await statRegularFileNoFollowAsync(path.join(codexDir, "auth.json"))) !== null
+    : false;
   const windows = [...bestWindowByKind.values()].map((v) => v.window);
   const authenticated = authFileExists || windows.length > 0 || cachedModels.length > 0;
   const models =
@@ -1881,8 +2128,12 @@ async function collectGeminiCliTelemetry(
   }).catch((err) => ({ error: err as NodeJS.ErrnoException }));
   const installed = !("error" in versionRes && versionRes.error?.code === "ENOENT");
 
+  // Guard top-level ~/.gemini directory against symlink traversal before statting/scanning beneath it.
+  const geminiDirSafe = await isNonSymlinkDirAsync(geminiDir);
   // STAT-ONLY check of ~/.gemini/oauth_creds.json — NEVER open or read its contents!
-  const oauthStat = statRegularFileNoFollow(path.join(geminiDir, "oauth_creds.json"));
+  const oauthStat = geminiDirSafe
+    ? await statRegularFileNoFollowAsync(path.join(geminiDir, "oauth_creds.json"))
+    : null;
   const authenticated = oauthStat !== null && oauthStat.size > 0;
 
   const tmpRoot = path.join(geminiDir, "tmp");
@@ -1891,39 +2142,62 @@ async function collectGeminiCliTelemetry(
   const observedModels = new Set<string>();
 
   const chatFiles: Array<{ filePath: string; mtimeMs: number }> = [];
-  try {
-    const tmpStat = fs.lstatSync(tmpRoot);
-    if (!tmpStat.isSymbolicLink() && tmpStat.isDirectory()) {
-      const subdirs = fs.readdirSync(tmpRoot, { withFileTypes: true }).slice(0, MAX_GEMINI_DIRS);
-      for (const sd of subdirs) {
-        if (sd.isSymbolicLink() || !sd.isDirectory()) continue;
+  if (geminiDirSafe && (await isNonSymlinkDirAsync(tmpRoot))) {
+    try {
+      const subdirs = (await fsp.readdir(tmpRoot, { withFileTypes: true })).slice(
+        0,
+        MAX_GEMINI_DIRS,
+      );
+      const validSubdirs = subdirs.filter((sd) => !sd.isSymbolicLink() && sd.isDirectory());
+      const perSubdir = await mapWithConcurrency(validSubdirs, 12, async (sd) => {
         const chatsDir = path.join(tmpRoot, sd.name, "chats");
+        if (!(await isNonSymlinkDirAsync(chatsDir))) return [];
         let files: fs.Dirent[];
         try {
-          const cStat = fs.lstatSync(chatsDir);
-          if (cStat.isSymbolicLink() || !cStat.isDirectory()) continue;
-          files = fs.readdirSync(chatsDir, { withFileTypes: true });
+          files = await fsp.readdir(chatsDir, { withFileTypes: true });
         } catch {
-          continue;
+          return [];
         }
-        for (const f of files) {
-          if (f.isSymbolicLink() || !f.isFile()) continue;
-          if (!f.name.startsWith("session-") || !f.name.endsWith(".json")) continue;
-          const fullPath = path.join(chatsDir, f.name);
-          const fstat = statRegularFileNoFollow(fullPath);
+        const matched = files
+          .filter(
+            (f) =>
+              !f.isSymbolicLink() &&
+              f.isFile() &&
+              f.name.startsWith("session-") &&
+              f.name.endsWith(".json"),
+          )
+          .map((f) => path.join(chatsDir, f.name));
+        const statted = await mapWithConcurrency(matched, 16, async (fp) => ({
+          filePath: fp,
+          fstat: await statRegularFileNoFollowAsync(fp),
+        }));
+        const out: Array<{ filePath: string; mtimeMs: number }> = [];
+        for (const { filePath, fstat } of statted) {
           if (fstat && isFilePotentiallyRecent(fstat.mtimeMs, nowMs, windowMs)) {
-            chatFiles.push({ filePath: fullPath, mtimeMs: fstat.mtimeMs });
+            out.push({ filePath, mtimeMs: fstat.mtimeMs });
           }
         }
+        return out;
+      });
+      for (const batch of perSubdir) {
+        chatFiles.push(...batch);
       }
+    } catch {
+      // ~/.gemini/tmp absent or unreadable — fine.
     }
-  } catch {
-    // ~/.gemini/tmp absent or unreadable — fine.
   }
 
   chatFiles.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  for (const cf of chatFiles.slice(0, MAX_GEMINI_FILES)) {
-    const loaded = readBoundedJsonFile<Record<string, unknown>>(cf.filePath, MAX_GEMINI_CHAT_BYTES);
+  const topChats = chatFiles.slice(0, MAX_GEMINI_FILES);
+  const loadedChats = await mapWithConcurrency(topChats, 12, async (cf) => ({
+    cf,
+    loaded: await readBoundedJsonFileAsync<Record<string, unknown>>(
+      cf.filePath,
+      MAX_GEMINI_CHAT_BYTES,
+    ),
+  }));
+
+  for (const { cf, loaded } of loadedChats) {
     if (!loaded || !loaded.data || typeof loaded.data !== "object" || Array.isArray(loaded.data)) {
       continue;
     }
@@ -2197,25 +2471,38 @@ export async function collectLocalTelemetry(
     ollama.provider,
   ];
 
-  // Collect stalled sessions across realpath-deduplicated Claude + Codex roots under homeDir.
+  // Collect stalled sessions across realpath-deduplicated Claude + Codex roots within homeDir.
+  const realHome = await safeRealpathAsync(homeDir);
   const radarRoots: Array<{ tool: "claude" | "codex"; dir: string }> = [];
   const seenRadarReal = new Set<string>();
   for (const cp of claudeProfiles) {
     if (!cp.configDir) continue;
-    const realProj = safeRealpath(path.join(cp.configDir, "projects"));
-    if (realProj && !seenRadarReal.has(realProj)) {
+    const realCand = await safeRealpathAsync(cp.configDir);
+    const realProj = await safeRealpathAsync(path.join(cp.configDir, "projects"));
+    const allowed =
+      realProj !== null &&
+      (isPathWithinRoot(realProj, realHome) ||
+        Boolean(options.claudeConfigDirs && isPathWithinRoot(realProj, realCand)));
+    if (allowed && !seenRadarReal.has(realProj)) {
       seenRadarReal.add(realProj);
       radarRoots.push({ tool: "claude", dir: realProj });
     }
   }
-  const codexSessReal = safeRealpath(path.join(homeDir, ".codex", "sessions"));
-  if (codexSessReal && !seenRadarReal.has(codexSessReal)) {
-    seenRadarReal.add(codexSessReal);
-    radarRoots.push({ tool: "codex", dir: codexSessReal });
+  const codexRootDir = path.join(homeDir, ".codex");
+  if (await isNonSymlinkDirAsync(codexRootDir)) {
+    const codexSessReal = await safeRealpathAsync(path.join(codexRootDir, "sessions"));
+    if (
+      codexSessReal &&
+      isPathWithinRoot(codexSessReal, realHome) &&
+      !seenRadarReal.has(codexSessReal)
+    ) {
+      seenRadarReal.add(codexSessReal);
+      radarRoots.push({ tool: "codex", dir: codexSessReal });
+    }
   }
   const radar =
     radarRoots.length > 0
-      ? scanStalledSessions(options.pool ?? [], {
+      ? await scanStalledSessionsAsync(options.pool ?? [], {
           scanRoots: radarRoots,
           maxAgeMs: windowHours * HOUR_MS,
           nowMs,
@@ -2293,22 +2580,25 @@ export async function syncLocalTelemetryToPool(
   const ollamaValidated = validateOllamaBaseUrl(options.ollamaBaseUrl ?? "http://127.0.0.1:11434");
   const ollamaUrl = ollamaValidated.ok ? ollamaValidated.baseUrl : "http://127.0.0.1:11434";
 
-  const authBroker = options.authBroker ?? new AuthBroker({ lockDir: store.locksDir });
-  const trajectoryTracker = options.trajectoryTracker ?? new QuotaTrajectoryTracker();
-
   store.initDirs();
 
   const addedAccountIds: string[] = [];
   const updatedAccountIds: string[] = [];
   const skippedAccountIds: string[] = [];
-  let syncedPool: AccountRecord[] = [];
+  let cleanDiskPool: AccountRecord[] = [];
+  const syncedTelemetryByAccountId = new Map<
+    string,
+    { authenticated: boolean; quota?: QuotaSnapshot }
+  >();
 
+  // Phase 1: Merge ONLY durable account configuration + quota snapshots onto `pool.json` under
+  // `pool-state` lock. NEVER hydrate transient runtime lockouts (`throttled_burst`, `circuit_open`,
+  // `cooldownUntil`, `unsupportedModels`) from `auth-state.json` before `store.savePool()`.
   await withVaultLock(
     store.locksDir,
     "pool-state",
     async () => {
       const pool = store.loadPool();
-      authBroker.loadFromStore(store, pool, trajectoryTracker, safeNowMs);
 
       for (const telemetry of snapshot.providers) {
         let safeId: string;
@@ -2383,19 +2673,19 @@ export async function syncLocalTelemetryToPool(
           }
           if (telemetry.windows.length > 0) {
             existing.quota = mergeQuotaSnapshot(existing.quota, incomingSnapshot);
-            trajectoryTracker.recordSnapshot(existing.id, existing.quota, safeNowMs);
           }
           existing.lastProbedAt = snapshot.capturedAt;
 
-          // Preserve operator `disabled` state unconditionally!
-          if (existing.health !== "disabled") {
-            if (telemetry.authenticated && existing.health === "auth_expired") {
-              existing.health = "healthy";
-              existing.lastHealthMessage = "Recovered via live local telemetry probe.";
-              authBroker.markAccountMutated(existing.id, safeNowMs);
-            }
+          // Recover previously unauthenticated disk entries without baking runtime lockouts.
+          if (existing.health === "auth_expired" && telemetry.authenticated) {
+            existing.health = "healthy";
+            existing.lastHealthMessage = "Recovered via live local telemetry probe.";
           }
 
+          syncedTelemetryByAccountId.set(existing.id, {
+            authenticated: telemetry.authenticated,
+            ...(telemetry.windows.length > 0 ? { quota: incomingSnapshot } : {}),
+          });
           updatedAccountIds.push(existing.id);
           continue;
         }
@@ -2442,26 +2732,53 @@ export async function syncLocalTelemetryToPool(
         };
 
         pool.push(newAccount);
-        if (newAccount.quota.windows.length > 0) {
-          trajectoryTracker.recordSnapshot(newAccount.id, newAccount.quota, safeNowMs);
-        }
+        syncedTelemetryByAccountId.set(newAccount.id, {
+          authenticated: telemetry.authenticated,
+          ...(newAccount.quota.windows.length > 0 ? { quota: incomingSnapshot } : {}),
+        });
         addedAccountIds.push(newAccount.id);
       }
 
       store.savePool(pool);
-      await authBroker.saveToStore(store, pool, trajectoryTracker, safeNowMs);
-      syncedPool = pool;
+      cleanDiskPool = structuredClone(pool);
     },
     { timeoutMs: 5_000 },
   );
+
+  // Phase 2: After releasing `pool-state`, merge telemetry quota snapshots and auth recovery
+  // into `auth-state.json` using an isolated scratch broker & trajectory tracker so live
+  // in-memory AuthBroker counters, dirty sets, and trajectory rings are never overwritten.
+  const scratchBroker = new AuthBroker({ lockDir: store.locksDir });
+  const scratchTracker = new QuotaTrajectoryTracker();
+  const hydratedPool = structuredClone(cleanDiskPool);
+  scratchBroker.loadFromStore(store, hydratedPool, scratchTracker, safeNowMs);
+
+  for (const acc of hydratedPool) {
+    const syncInfo = syncedTelemetryByAccountId.get(acc.id);
+    if (!syncInfo) continue;
+    if (syncInfo.quota && syncInfo.quota.windows.length > 0) {
+      acc.quota = mergeQuotaSnapshot(acc.quota, syncInfo.quota);
+      scratchTracker.recordSnapshot(acc.id, acc.quota, safeNowMs);
+      // Additively record onto caller's live trajectoryTracker without wiping existing samples.
+      options.trajectoryTracker?.recordSnapshot(acc.id, acc.quota, safeNowMs);
+    }
+    // Preserve operator `disabled` unconditionally; only recover persisted `auth_expired`.
+    if (acc.health === "auth_expired" && syncInfo.authenticated) {
+      acc.health = "healthy";
+      acc.lastHealthMessage = "Recovered via live local telemetry probe.";
+      scratchBroker.markAccountMutated(acc.id, safeNowMs);
+    }
+  }
+
+  await scratchBroker.saveToStore(store, hydratedPool, scratchTracker, safeNowMs);
 
   return {
     syncedAt: new Date(safeNowMs).toISOString(),
     addedAccountIds,
     updatedAccountIds,
     skippedAccountIds,
-    totalPoolAccounts: syncedPool.length,
-    accounts: syncedPool,
+    totalPoolAccounts: hydratedPool.length,
+    accounts: hydratedPool,
   };
 }
 
@@ -2469,12 +2786,45 @@ export async function syncLocalTelemetryToPool(
 // Host Infrastructure Health Collector
 // ============================================================================
 
+async function detectDarwinAvailableMemoryMb(
+  execFile: ExecFileFn,
+  totalMemoryMb: number,
+): Promise<number | null> {
+  const res = await execFile("vm_stat", [], { timeout: 3_000 }).catch(() => null);
+  if (!res?.stdout) return null;
+  const pageSizeMatch = /page size of (\d+) bytes/i.exec(res.stdout);
+  const pageSize = pageSizeMatch?.[1] ? Number(pageSizeMatch[1]) : 4096;
+  if (!Number.isFinite(pageSize) || pageSize <= 0) return null;
+
+  const parsePages = (label: string): number => {
+    const m = new RegExp(`^${label}:\\s+(\\d+)\\.?`, "mi").exec(res.stdout);
+    const val = m?.[1] ? Number(m[1]) : 0;
+    return Number.isFinite(val) && val > 0 ? val : 0;
+  };
+
+  const freePages = parsePages("Pages free");
+  const inactivePages = parsePages("Pages inactive");
+  const speculativePages = parsePages("Pages speculative");
+  const purgeablePages = parsePages("Pages purgeable");
+  const availablePages = freePages + inactivePages + speculativePages + purgeablePages;
+  if (availablePages <= 0) return null;
+
+  const availableMb = Math.round((availablePages * pageSize) / (1024 * 1024));
+  return Math.max(0, Math.min(totalMemoryMb, availableMb));
+}
+
 async function collectDefaultHostHeadroom(
   execFile: ExecFileFn,
   platform: NodeJS.Platform,
 ): Promise<HostHeadroomSnapshot> {
   const totalMemoryMb = Math.round(os.totalmem() / (1024 * 1024));
-  const freeMemoryMb = Math.round(os.freemem() / (1024 * 1024));
+  let freeMemoryMb = Math.round(os.freemem() / (1024 * 1024));
+  if (platform === "darwin") {
+    const darwinAvailMb = await detectDarwinAvailableMemoryMb(execFile, totalMemoryMb);
+    if (darwinAvailMb !== null) {
+      freeMemoryMb = darwinAvailMb;
+    }
+  }
   const usedMemoryPercent =
     totalMemoryMb > 0 ? round4(((totalMemoryMb - freeMemoryMb) / totalMemoryMb) * 100) : 0;
   const cpuCount = os.cpus().length || 1;
@@ -2630,33 +2980,86 @@ export async function collectHostInfraHealth(
       (async (): Promise<HostInfraCheck> => {
         try {
           const res = await execFile("work-radar", ["status", "--needs-attention", "--json"], {
-            timeout: 5_000,
+            timeout: 20_000,
           });
           try {
             const parsed = JSON.parse(res.stdout) as unknown;
-            const items = Array.isArray(parsed)
-              ? parsed
-              : parsed &&
-                  typeof parsed === "object" &&
-                  Array.isArray((parsed as { worktrees?: unknown }).worktrees)
-                ? (parsed as { worktrees: unknown[] }).worktrees
-                : parsed &&
-                    typeof parsed === "object" &&
-                    Array.isArray((parsed as { items?: unknown }).items)
-                  ? (parsed as { items: unknown[] }).items
-                  : [];
+            let needsAttentionCount = 0;
+            const details: Record<string, unknown> = {};
+            const breakdownParts: string[] = [];
+
+            if (Array.isArray(parsed)) {
+              needsAttentionCount = parsed.length;
+            } else if (parsed && typeof parsed === "object") {
+              const obj = parsed as Record<string, unknown>;
+              const counts =
+                obj.counts && typeof obj.counts === "object" && !Array.isArray(obj.counts)
+                  ? (obj.counts as Record<string, unknown>)
+                  : undefined;
+
+              if (
+                counts &&
+                typeof counts.worktrees === "number" &&
+                Number.isFinite(counts.worktrees)
+              ) {
+                needsAttentionCount = Math.max(0, Math.floor(counts.worktrees));
+              } else if (Array.isArray(obj.repos)) {
+                let sum = 0;
+                for (const repo of obj.repos) {
+                  if (
+                    repo &&
+                    typeof repo === "object" &&
+                    Array.isArray((repo as { worktrees?: unknown }).worktrees)
+                  ) {
+                    sum += (repo as { worktrees: unknown[] }).worktrees.length;
+                  }
+                }
+                needsAttentionCount = sum;
+              } else if (Array.isArray(obj.worktrees)) {
+                needsAttentionCount = obj.worktrees.length;
+              } else if (Array.isArray(obj.items)) {
+                needsAttentionCount = obj.items.length;
+              }
+
+              if (counts) {
+                if (typeof counts.repos === "number" && Number.isFinite(counts.repos)) {
+                  details.repos = Math.max(0, Math.floor(counts.repos));
+                }
+                const needsMerge = nonNegInt(counts.NEEDS_MERGE);
+                const dirty = nonNegInt(counts.DIRTY_UNCOMMITTED);
+                const broken = nonNegInt(counts.BROKEN_GITDIR);
+                if (needsMerge > 0) {
+                  details.needsMerge = needsMerge;
+                  breakdownParts.push(`${needsMerge} unmerged`);
+                }
+                if (dirty > 0) {
+                  details.dirtyUncommitted = dirty;
+                  breakdownParts.push(`${dirty} dirty`);
+                }
+                if (broken > 0) {
+                  details.brokenGitdir = broken;
+                  breakdownParts.push(`${broken} broken`);
+                }
+              }
+            }
+
+            details.needsAttentionCount = needsAttentionCount;
+            const breakdownSuffix =
+              breakdownParts.length > 0
+                ? ` (${breakdownParts.join(", ")})`
+                : " (dirty/unmerged/broken)";
             return {
               name: "work-radar",
               category: "worktrees",
-              status: items.length > 0 ? "warn" : "ok",
+              status: needsAttentionCount > 0 ? "warn" : "ok",
               summary:
-                items.length > 0
-                  ? `${items.length} worktree(s) need attention (dirty/unmerged/broken).`
+                needsAttentionCount > 0
+                  ? `${needsAttentionCount} worktree(s) need attention${breakdownSuffix}.`
                   : "All tracked git worktrees are clean.",
-              details: { needsAttentionCount: items.length },
+              details,
             };
           } catch {
-            const cleaned = scrubSensitiveTelemetryText(res.stdout).slice(0, 120);
+            const cleaned = redactLocalPathsInTelemetryText(res.stdout).slice(0, 120);
             return {
               name: "work-radar",
               category: "worktrees",
@@ -2678,7 +3081,7 @@ export async function collectHostInfraHealth(
             name: "work-radar",
             category: "worktrees",
             status: "warn",
-            summary: `work-radar check failed: ${scrubSensitiveTelemetryText(e?.message ?? "error").slice(0, 80)}`,
+            summary: `work-radar check failed: ${redactLocalPathsInTelemetryText(e?.message ?? "error").slice(0, 80)}`,
           };
         }
       })(),
@@ -2712,7 +3115,7 @@ export async function collectHostInfraHealth(
             name: "agent-sync",
             category: "sync",
             status: "error",
-            summary: `agent-sync doctor reported issues: ${scrubSensitiveTelemetryText(e?.message ?? "failed").slice(0, 100)}`,
+            summary: `agent-sync doctor reported issues: ${redactLocalPathsInTelemetryText(e?.message ?? "failed").slice(0, 100)}`,
           };
         }
       })(),

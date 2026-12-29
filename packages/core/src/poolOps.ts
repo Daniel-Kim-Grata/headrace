@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { assertSafePoolId, getQuotaWindowDurationMs, normalizePoolId } from "./quotaWindow.js";
@@ -236,9 +237,32 @@ const BLOCKED_CONFIG_DIR_ROOTS = new Set([
   "/sys",
 ]);
 
+function normalizePathForBlockedCheck(candidate: string): string {
+  const clean = path.resolve(candidate);
+  return process.platform === "darwin" || process.platform === "win32"
+    ? clean.toLowerCase()
+    : clean;
+}
+
+function assertNotBlockedSystemConfigPath(resolvedPath: string): void {
+  const normCandidate = normalizePathForBlockedCheck(resolvedPath);
+  const parsedRoot = normalizePathForBlockedCheck(path.parse(resolvedPath).root);
+  if (normCandidate === "/" || normCandidate === parsedRoot) {
+    throw new Error(`Refusing protected system path as configDir: '${resolvedPath}'.`);
+  }
+  for (const root of BLOCKED_CONFIG_DIR_ROOTS) {
+    if (root === "/") continue;
+    const normRoot = normalizePathForBlockedCheck(root);
+    if (normCandidate === normRoot || normCandidate.startsWith(`${normRoot}${path.sep}`)) {
+      throw new Error(`Refusing protected system path as configDir: '${resolvedPath}'.`);
+    }
+  }
+}
+
 /**
  * Validates a local CLI profile directory (such as `~/.claude-account2` or `~/.codex`),
- * expanding a leading `~/` and blocking traversal segments, control characters, and system roots.
+ * expanding a leading `~/`, requiring an absolute path, and blocking traversal segments,
+ * control characters, symlinks, and protected system subtrees (including after realpath resolution).
  */
 export function assertSafeConfigDir(raw: string, homeDir = os.homedir()): string {
   const trimmed = typeof raw === "string" ? raw.trim() : "";
@@ -259,10 +283,51 @@ export function assertSafeConfigDir(raw: string, homeDir = os.homedir()): string
       : trimmed.startsWith("~/") || trimmed.startsWith("~\\")
         ? path.join(homeDir, trimmed.slice(2))
         : trimmed;
-  const resolved = path.resolve(expanded);
-  if (BLOCKED_CONFIG_DIR_ROOTS.has(resolved)) {
-    throw new Error(`Refusing protected system path as configDir: '${resolved}'.`);
+  if (!path.isAbsolute(expanded)) {
+    throw new Error(`Config directory must be an absolute path or start with '~/': '${trimmed}'.`);
   }
+  const resolved = path.resolve(expanded);
+  assertNotBlockedSystemConfigPath(resolved);
+
+  // Reject symlinks directly at target and re-validate resolved realpath (even through existing ancestors).
+  let targetExists = false;
+  try {
+    const st = fs.lstatSync(resolved);
+    targetExists = true;
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing symlink as configDir: '${resolved}'.`);
+    }
+    const realTarget = fs.realpathSync(resolved);
+    assertNotBlockedSystemConfigPath(realTarget);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code !== "ENOENT") {
+      throw err;
+    }
+  }
+
+  if (!targetExists) {
+    // Walk up to the nearest existing ancestor and verify its realpath + remaining tail cannot land in a blocked root.
+    let ancestor = path.dirname(resolved);
+    while (true) {
+      try {
+        const realAncestor = fs.realpathSync(ancestor);
+        const rel = path.relative(ancestor, resolved);
+        const effectiveReal = path.resolve(realAncestor, rel);
+        assertNotBlockedSystemConfigPath(effectiveReal);
+        break;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code !== "ENOENT") {
+          throw err;
+        }
+        const parent = path.dirname(ancestor);
+        if (parent === ancestor) break;
+        ancestor = parent;
+      }
+    }
+  }
+
   return resolved;
 }
 

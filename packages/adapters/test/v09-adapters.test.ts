@@ -11,8 +11,10 @@ import {
   ClaudeCliAdapter,
   CodexCliAdapter,
   DEFAULT_OLLAMA_BASE_URL,
+  MAX_AGY_ARGV_PROMPT_BYTES,
   OllamaAdapter,
   buildAgyArgs,
+  buildAgyStreamInputLine,
   buildVaultLoginPlan,
   clampAgyEffort,
   discoverOllama,
@@ -23,6 +25,7 @@ import {
   parseCliQuotaPayload,
   readClaudeLocalQuotaLimits,
   readCodexRolloutQuota,
+  resolveAgyModelAndEffort,
   resolveOllamaBaseUrl,
 } from "../src/index.js";
 
@@ -305,54 +308,116 @@ describe("v0.9.0 quota parsers (Antigravity dual-pool, snake_case Codex rollouts
 });
 
 describe("v0.9.0 AgyCliAdapter (completion, effort clamping, stream-json, dual-pool probe, PII scrubbing)", () => {
-  it("clamps --effort safely per model family and builds validated agy CLI args", () => {
+  it("clamps --effort safely per model family, resolves suffixed models without conflicts, and binds -p=<prompt> after options", () => {
     expect(clampAgyEffort("gemini-4-neon-high", undefined, "max")).toBe("xhigh");
     expect(clampAgyEffort("gemini-4-neon-high", "max", undefined)).toBe("xhigh");
     expect(clampAgyEffort("gemini-4-neon-high", "medium", "xhigh")).toBe("medium");
+    expect(clampAgyEffort("gemini-4-neon", "none", undefined)).toBe("low");
+    expect(clampAgyEffort("gemini-4-carbon", "xhigh", undefined)).toBe("high");
+    expect(clampAgyEffort("gemini-4-carbon-high", undefined, "max")).toBe("high");
+    expect(clampAgyEffort("gemini-pro-orchestrator", "xhigh", "max")).toBeUndefined();
+    expect(clampAgyEffort("gemini-pro-orchestrator-neon", "high", "max")).toBeUndefined();
     expect(clampAgyEffort("claude-opus-5-5-high", undefined, "max")).toBe("high");
+    expect(clampAgyEffort("claude-opus-5-5-high", "none", undefined)).toBe("low");
     expect(clampAgyEffort("claude-sonnet-5-5", undefined, "xhigh")).toBe("high");
     expect(clampAgyEffort("claude-opus-5.5", "max", "max")).toBe("high");
     expect(clampAgyEffort("claude-opus-5-5-high", "low", "high")).toBe("low");
     expect(clampAgyEffort("gemini-4-neon-high", undefined, undefined)).toBeUndefined();
 
+    // Effort-suffixed models never conflict with --effort on agy 1.6.5:
+    // 1. Embedded effort already within effortCap (no explicit request.effort) -> omit --effort
+    expect(resolveAgyModelAndEffort("gemini-4-neon-high", undefined, "max")).toEqual({
+      model: "gemini-4-neon-high",
+    });
+    expect(resolveAgyModelAndEffort("claude-opus-5-5-high", undefined, "max")).toEqual({
+      model: "claude-opus-5-5-high",
+    });
+    // 2. Explicit request.effort differing from suffix -> rewrite to base model + --effort
+    expect(resolveAgyModelAndEffort("gemini-4-neon-high", "xhigh", "max")).toEqual({
+      model: "gemini-4-neon",
+      effort: "xhigh",
+    });
+    expect(resolveAgyModelAndEffort("claude-opus-5-5-high", "none", undefined)).toEqual({
+      model: "claude-opus-5-5",
+      effort: "low",
+    });
+    // 3. Lower effortCap than suffix -> enforce cap by rewriting to base model + --effort
+    expect(resolveAgyModelAndEffort("gemini-4-neon-xhigh", undefined, "medium")).toEqual({
+      model: "gemini-4-neon",
+      effort: "medium",
+    });
+    // 4. Orchestrator omits --effort unconditionally
+    expect(resolveAgyModelAndEffort("gemini-pro-orchestrator", "xhigh", "max")).toEqual({
+      model: "gemini-pro-orchestrator",
+    });
+
+    // CLI args always place -p=<prompt> AFTER options (never bare `-p` before another flag!)
     expect(
       buildAgyArgs({
         model: "gemini-4-neon-high",
         outputFormat: "json",
+        prompt: "Hello world",
         effortCap: "max",
       }),
     ).toEqual([
-      "-p",
       "--output-format",
       "json",
       "--disable-slash-commands",
       "--no-server",
       "--model",
       "gemini-4-neon-high",
+      "-p=Hello world",
+    ]);
+
+    expect(
+      buildAgyArgs({
+        model: "gemini-4-neon",
+        outputFormat: "json",
+        prompt: "--leading-dash-prompt",
+        effort: "max",
+      }),
+    ).toEqual([
+      "--output-format",
+      "json",
+      "--disable-slash-commands",
+      "--no-server",
+      "--model",
+      "gemini-4-neon",
       "--effort",
       "xhigh",
+      "-p=--leading-dash-prompt",
     ]);
 
     expect(
       buildAgyArgs({
         model: "claude-opus-5-5-high",
         outputFormat: "stream-json",
+        inputFormat: "stream-json",
+        effort: "low",
         effortCap: "max",
       }),
     ).toEqual([
-      "-p",
+      "--input-format",
+      "stream-json",
       "--output-format",
       "stream-json",
       "--disable-slash-commands",
       "--no-server",
       "--model",
-      "claude-opus-5-5-high",
+      "claude-opus-5-5",
       "--effort",
-      "high",
+      "low",
     ]);
 
     expect(() =>
-      buildAgyArgs({ model: "--dangerously-skip-permissions", outputFormat: "json" }),
+      buildAgyArgs({ model: "gemini-4-neon-high", outputFormat: "json", prompt: "" }),
+    ).toThrow(/non-empty/i);
+    expect(() =>
+      buildAgyArgs({
+        model: "--dangerously-skip-permissions",
+        outputFormat: "json",
+        prompt: "hi",
+      }),
     ).toThrow(/Invalid model/i);
   });
 
@@ -413,15 +478,13 @@ describe("v0.9.0 AgyCliAdapter (completion, effort clamping, stream-json, dual-p
         home: string;
       };
       expect(meta.args).toEqual([
-        "-p",
         "--output-format",
         "json",
         "--disable-slash-commands",
         "--no-server",
         "--model",
         "gemini-4-neon-high",
-        "--effort",
-        "xhigh",
+        "-p=[USER]\nHello",
       ]);
       expect(meta.cwd).not.toBe(process.cwd());
       expect(meta.home).toBe(process.env.HOME ?? os.homedir());
@@ -567,9 +630,171 @@ describe("v0.9.0 AgyCliAdapter (completion, effort clamping, stream-json, dual-p
       expect(errStream.error.windowKind).toBe("burst_5h");
     }
 
-    // Sanity check parsers directly
+    // Sanity check parsers directly (both real agy 1.6.5 event-discriminated and legacy shapes)
     expect(parseAgyJsonOutput('{"status":"SUCCESS","response":"ok"}').content).toBe("ok");
     expect(parseAgyStreamLine('{"type":"delta","text":"hi"}').delta).toBe("hi");
+
+    // Verbatim agy 1.6.5 stream-json envelopes: init, command_result, step_update, nested result
+    expect(
+      parseAgyStreamLine(
+        JSON.stringify({
+          event: "init",
+          conversation_id: "conv-165",
+          init: { model: "gemini-4-neon-high", cwd: "/tmp" },
+        }),
+      ),
+    ).toEqual({ kind: "start", id: "conv-165", model: "gemini-4-neon-high" });
+
+    expect(
+      parseAgyStreamLine(
+        JSON.stringify({
+          event: "step_update",
+          step_update: { step_type: "PLANNER_RESPONSE", text_delta: "Real agy delta" },
+        }),
+      ),
+    ).toMatchObject({ kind: "delta", delta: "Real agy delta" });
+
+    // Thinking deltas must not leak into assistant content
+    expect(
+      parseAgyStreamLine(
+        JSON.stringify({
+          event: "step_update",
+          step_update: { step_type: "PLANNER_RESPONSE", thinking_delta: "internal thoughts" },
+        }),
+      ),
+    ).toEqual({ kind: "ignore" });
+
+    expect(
+      parseAgyStreamLine(
+        JSON.stringify({
+          event: "result",
+          result: {
+            conversation_id: "conv-165",
+            status: "SUCCESS",
+            response: "Final real agy response",
+            usage: { input_tokens: 120, output_tokens: 45 },
+          },
+        }),
+      ),
+    ).toEqual({
+      kind: "done",
+      id: "conv-165",
+      response: "Final real agy response",
+      promptTokens: 120,
+      completionTokens: 45,
+    });
+
+    expect(
+      parseAgyStreamLine(
+        JSON.stringify({
+          event: "result",
+          result: {
+            conversation_id: "conv-err",
+            status: "ERROR",
+            response: "",
+            error: 'invalid model selection (--model "x" --effort "y"): conflicts with --effort=y',
+          },
+        }),
+      ),
+    ).toMatchObject({
+      kind: "error",
+      id: "conv-err",
+      errorText: 'invalid model selection (--model "x" --effort "y"): conflicts with --effort=y',
+    });
+
+    // End-to-end stream with real agy 1.6.5 event envelopes + large prompt stream-json stdin fallback
+    const real165Bin = path.join(tmpDir, "fake-agy-165.mjs");
+    writeExecutable(
+      real165Bin,
+      `
+      const args = process.argv.slice(2);
+      if (args.includes("-p")) {
+        console.error("BARE_P_FORBIDDEN");
+        process.exit(2);
+      }
+      if (args.includes("--input-format")) {
+        let stdin = "";
+        process.stdin.on("data", (c) => { stdin += c.toString("utf8"); });
+        process.stdin.on("end", () => {
+          const msg = JSON.parse(stdin.trim());
+          if (msg.event !== "user" || !msg.message?.content) { process.exit(3); }
+          console.log(JSON.stringify({
+            event: "result",
+            result: {
+              conversation_id: "conv-large",
+              status: "SUCCESS",
+              response: "len=" + msg.message.content.length,
+              usage: { input_tokens: 500, output_tokens: 12 }
+            }
+          }));
+        });
+      } else {
+        const pArg = args.find((a) => a.startsWith("-p="));
+        if (!pArg) { console.error("MISSING_P_EQ"); process.exit(2); }
+        if (pArg.includes("BAD_MODEL_SELECTION")) {
+          console.log(JSON.stringify({
+            event: "result",
+            result: {
+              conversation_id: "",
+              status: "ERROR",
+              response: "",
+              error: 'invalid model selection (--model "gemini-4-neon-high" --effort "xhigh"): --model gemini-4-neon-high conflicts with --effort=xhigh'
+            }
+          }));
+          process.exit(1);
+        }
+        console.log(JSON.stringify({ event: "init", conversation_id: "c165", init: { model: "gemini-4-neon-high" } }));
+        console.log(JSON.stringify({ event: "step_update", step_update: { step_type: "PLANNER_RESPONSE", text_delta: "Hello " } }));
+        console.log(JSON.stringify({ event: "step_update", step_update: { step_type: "PLANNER_RESPONSE", text_delta: "v1.6.5" } }));
+        console.log(JSON.stringify({
+          event: "result",
+          result: {
+            conversation_id: "c165",
+            status: "SUCCESS",
+            response: "Hello v1.6.5",
+            usage: { input_tokens: 20, output_tokens: 5 }
+          }
+        }));
+      }
+      `,
+    );
+    const agy165Adapter = new AgyCliAdapter({ binary: real165Bin });
+    const realDeltas: string[] = [];
+    const realStreamRes = await agy165Adapter.completeStream(
+      acc,
+      { model: "gemini-4-neon-high", messages: [{ role: "user", content: "Real protocol" }] },
+      { onDelta: (d) => realDeltas.push(d) },
+    );
+    expect(realStreamRes.ok).toBe(true);
+    expect(realDeltas).toEqual(["Hello ", "v1.6.5"]);
+    if (realStreamRes.ok) {
+      expect(realStreamRes.response.id).toBe("c165");
+      expect(realStreamRes.response.usage.totalTokens).toBe(25);
+    }
+
+    // Large prompt (> MAX_AGY_ARGV_PROMPT_BYTES) switches automatically to stream-json stdin
+    const hugePrompt = "A".repeat(MAX_AGY_ARGV_PROMPT_BYTES + 1024);
+    expect(buildAgyStreamInputLine("hi")).toContain('"event":"user"');
+    const hugeRes = await agy165Adapter.complete(acc, {
+      model: "gemini-4-neon-high",
+      messages: [{ role: "user", content: hugePrompt }],
+    });
+    expect(hugeRes.ok).toBe(true);
+    if (hugeRes.ok) {
+      expect(hugeRes.response.content).toContain(`len=${`[USER]\n${hugePrompt}`.length}`);
+    }
+
+    // `invalid model selection` / `conflicts with --effort` classifies as HTTP 400 invalid_request
+    const invalidSelRes = await agy165Adapter.completeStream(
+      acc,
+      { model: "gemini-4-neon-high", messages: [{ role: "user", content: "BAD_MODEL_SELECTION" }] },
+      { onDelta: () => {} },
+    );
+    expect(invalidSelRes.ok).toBe(false);
+    if (!invalidSelRes.ok) {
+      expect(invalidSelRes.error.httpStatus).toBe(400);
+      expect(invalidSelRes.error.code).toBe("invalid_request");
+    }
 
     // 3. Terminal-only result envelope (no incremental deltas) still fires onStart -> onDelta -> onDone
     const terminalBin = path.join(tmpDir, "fake-agy-terminal.mjs");
@@ -1038,6 +1263,56 @@ describe("v0.9.0 CodexCliAdapter upgrades (app-server --stdio, rateLimitsByLimit
     );
     expect(badCfgRes.ok).toBe(false);
     if (!badCfgRes.ok) expect(badCfgRes.error.localCode).toBe("account_misconfigured");
+
+    // 4. Single-window Codex ProMax (secondary: null) skips expired resets_at and stops after latest active rollout
+    const proMaxDir = path.join(tmpDir, ".codex-promax");
+    const expiredSec = Math.floor((NOW - 3600_000) / 1000);
+    const oldRollout = path.join(
+      proMaxDir,
+      "sessions/2026/12/28/rollout-2026-12-28T10-00-00.jsonl",
+    );
+    writeFileDeep(
+      oldRollout,
+      JSON.stringify({
+        timestamp: new Date(NOW - DAY_MS).toISOString(),
+        type: "event_msg",
+        payload: {
+          type: "token_count",
+          rate_limits: {
+            primary: { used_percent: 50, window_minutes: 10080, resets_at: resetWeeklySec },
+            secondary: { used_percent: 99, window_minutes: 300, resets_at: expiredSec },
+          },
+        },
+      }),
+    );
+    const newRollout = path.join(
+      proMaxDir,
+      "sessions/2026/12/29/rollout-2026-12-29T17-30-00.jsonl",
+    );
+    writeFileDeep(
+      newRollout,
+      JSON.stringify({
+        timestamp: new Date(NOW - 30_000).toISOString(),
+        type: "event_msg",
+        payload: {
+          type: "token_count",
+          rate_limits: {
+            primary: { used_percent: 10, window_minutes: 10080, resets_at: resetWeeklySec },
+            secondary: null,
+          },
+        },
+      }),
+    );
+    // Ensure mtimes reflect recency
+    fs.utimesSync(oldRollout, new Date(NOW - DAY_MS), new Date(NOW - DAY_MS));
+    fs.utimesSync(newRollout, new Date(NOW - 30_000), new Date(NOW - 30_000));
+
+    const proMaxQuota = readCodexRolloutQuota(proMaxDir, NOW);
+    expect(proMaxQuota?.windows).toHaveLength(1);
+    expect(proMaxQuota?.windows[0]).toMatchObject({
+      kind: "weekly",
+      remainingFraction: 0.9,
+    });
   });
 });
 
@@ -1169,6 +1444,25 @@ describe("v0.9.0 ClaudeCliAdapter upgrades (tokenExpiresAt, PII stripping, confi
     if (acc2Comp.ok) {
       expect(acc2Comp.response.content).toBe(`cfg=${acc2Dir}`);
     }
+
+    // 2b. Default ~/.claude configDir WITHOUT explicit useHostHome: true still leaves CLAUDE_CONFIG_DIR unset
+    //     so macOS Keychain lookup does not break!
+    const defaultCfgOnly: AccountRecord = {
+      ...base,
+      id: "claude-default-cfg-only",
+      adapterKind: "claude_cli",
+      configDir: "~/.claude",
+    };
+    const defaultCfgComp = await adapter.complete(defaultCfgOnly, {
+      model: "claude-sonnet-4-6",
+      messages: [{ role: "user", content: "hi" }],
+    });
+    expect(defaultCfgComp.ok).toBe(true);
+    if (defaultCfgComp.ok) {
+      expect(defaultCfgComp.response.content).toBe("cfg=UNSET");
+    }
+    const defaultLoginPlan = buildVaultLoginPlan(defaultCfgOnly);
+    expect(defaultLoginPlan.env.CLAUDE_CONFIG_DIR).toBeUndefined();
 
     // 3. Direct five_hour/seven_day returned by auth status takes precedence over local 429 logs
     const directUsageBin = path.join(tmpDir, "claude-direct-usage.mjs");

@@ -11,6 +11,7 @@ import {
   QuotaTrajectoryTracker,
   collectHostInfraHealth,
   collectLocalTelemetry,
+  projectSafeInfraHealth,
   syncLocalTelemetryToPool,
 } from "../src/index.js";
 
@@ -1035,5 +1036,377 @@ describe("v0.9.0 live local telemetry extractors, PII scrubbing, pool sync, and 
     const saved = store.loadPool();
     expect(saved.find((a) => a.id === "claude-code-primary")?.health).toBe("healthy");
     expect(saved.find((a) => a.id === "codex-host")).toEqual(collidingCustomApi);
+  });
+
+  it("avoids Codex double-counting on paired token_usage_record + token_count rows and parses real work-radar + darwin vm_stat headroom", async () => {
+    const fakeHome = makeTempDir("headrace-v09-codex-dedup-");
+    const rolloutPath = path.join(
+      fakeHome,
+      ".codex/sessions/2026/12/29/rollout-2026-12-29T17-00-00.jsonl",
+    );
+    const ts1 = new Date(NOW - 120_000).toISOString();
+    const ts2 = new Date(NOW - 60_000).toISOString();
+    const resetSec = Math.floor((NOW + 4 * DAY_MS) / 1000);
+
+    writeFileDeep(
+      rolloutPath,
+      [
+        JSON.stringify({
+          timestamp: ts1,
+          type: "session_meta",
+          payload: { id: "codex-dedup-sess", cwd: "/tmp/repo", model: "gpt-6.3-astra" },
+        }),
+        JSON.stringify({
+          timestamp: ts1,
+          type: "token_usage_record",
+          payload: {
+            model: "gpt-6.3-astra",
+            response_id: "resp_1",
+            usage: {
+              input_tokens: 1000,
+              cached_input_tokens: 200,
+              output_tokens: 300,
+              reasoning_output_tokens: 50,
+            },
+          },
+        }),
+        // Duplicate response_id must be deduplicated
+        JSON.stringify({
+          timestamp: ts1,
+          type: "token_usage_record",
+          payload: {
+            model: "gpt-6.3-astra",
+            response_id: "resp_1",
+            usage: {
+              input_tokens: 1000,
+              cached_input_tokens: 200,
+              output_tokens: 300,
+              reasoning_output_tokens: 50,
+            },
+          },
+        }),
+        // Malformed 0-token record without usage must not emit a phantom turn
+        JSON.stringify({
+          timestamp: ts1,
+          type: "token_usage_record",
+          payload: { model: "gpt-6.3-astra" },
+        }),
+        JSON.stringify({
+          timestamp: ts1,
+          type: "event_msg",
+          payload: {
+            type: "token_count",
+            rate_limits: {
+              plan_type: "promax",
+              primary: { used_percent: 15, window_minutes: 10080, resets_at: resetSec },
+              secondary: null,
+            },
+            info: {
+              total_token_usage: { total_tokens: 1300 },
+              last_token_usage: {
+                input_tokens: 1000,
+                cached_input_tokens: 200,
+                output_tokens: 300,
+                reasoning_output_tokens: 50,
+              },
+            },
+          },
+        }),
+        JSON.stringify({
+          timestamp: ts2,
+          type: "token_usage_record",
+          payload: {
+            model: "gpt-6.3-astra",
+            response_id: "resp_2",
+            usage: {
+              input_tokens: 500,
+              cached_input_tokens: 100,
+              output_tokens: 150,
+            },
+          },
+        }),
+        JSON.stringify({
+          timestamp: ts2,
+          type: "event_msg",
+          payload: {
+            type: "token_count",
+            info: {
+              total_token_usage: { total_tokens: 1950 },
+              last_token_usage: {
+                input_tokens: 500,
+                cached_input_tokens: 100,
+                output_tokens: 150,
+              },
+            },
+          },
+        }),
+      ].join("\n"),
+    );
+
+    const snap = await collectLocalTelemetry({
+      homeDir: fakeHome,
+      nowMs: NOW,
+      execFile: async () => {
+        const err = new Error("ENOENT") as NodeJS.ErrnoException;
+        err.code = "ENOENT";
+        throw err;
+      },
+      fetch: async () => ({ ok: false, status: 503, json: async () => ({}) }),
+    });
+    const codex = snap.providers.find((p) => p.accountId === "codex-host");
+    expect(codex?.usage).toHaveLength(1);
+    expect(codex?.usage[0]).toMatchObject({
+      model: "gpt-6.3-astra",
+      turns: 2,
+      inputTokens: 1200,
+      cacheReadTokens: 300,
+      outputTokens: 450,
+      thinkingTokens: 50,
+    });
+    expect(codex?.windows.find((w) => w.kind === "weekly")?.remainingFraction).toBe(0.85);
+
+    // Real work-radar { counts, repos } schema + >= 15s timeout + darwin vm_stat available RAM + path redaction
+    let seenWorkRadarTimeout = 0;
+    const realHome = os.homedir();
+    const infra = await collectHostInfraHealth({
+      platform: "darwin",
+      nowMs: NOW,
+      execFile: async (cmd, args, opts) => {
+        if (args[0] === "--version") return { stdout: `${cmd} 2.0.0\n`, stderr: "" };
+        if (cmd === "agswitch") return { stdout: "personal\n", stderr: "" };
+        if (cmd === "work-radar") {
+          seenWorkRadarTimeout = opts?.timeout ?? 0;
+          return {
+            stdout: JSON.stringify({
+              generated_at: "2026-12-29T18:00:00Z",
+              counts: {
+                repos: 45,
+                worktrees: 307,
+                NEEDS_MERGE: 223,
+                DIRTY_UNCOMMITTED: 72,
+                BROKEN_GITDIR: 10,
+              },
+              repos: [{ repo: "headrace", worktrees: [{ status: "DIRTY_UNCOMMITTED" }] }],
+            }),
+            stderr: "",
+          };
+        }
+        if (cmd === "agent-sync") {
+          throw new Error(`config broken at ${realHome}/secret-project/config.json user@corp.io`);
+        }
+        if (cmd === "launchctl") return { stdout: '{ "PID" = 1234; }\n', stderr: "" };
+        if (cmd === "df") {
+          return {
+            stdout:
+              "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3s1 524288000 100000000 424288000 20% /\n",
+            stderr: "",
+          };
+        }
+        if (cmd === "sysctl") return { stdout: "total = 1024.00M used = 128.00M\n", stderr: "" };
+        if (cmd === "vm_stat") {
+          const totalPages = Math.round(os.totalmem() / 16384);
+          const availPages = Math.floor(totalPages * 0.45);
+          return {
+            stdout: [
+              "Mach Virtual Memory Statistics: (page size of 16384 bytes)",
+              `Pages free: ${Math.floor(availPages * 0.1)}.`,
+              `Pages inactive: ${Math.floor(availPages * 0.7)}.`,
+              `Pages speculative: ${Math.floor(availPages * 0.1)}.`,
+              `Pages purgeable: ${Math.floor(availPages * 0.1)}.`,
+            ].join("\n"),
+            stderr: "",
+          };
+        }
+        return { stdout: "", stderr: "" };
+      },
+    });
+    expect(seenWorkRadarTimeout).toBeGreaterThanOrEqual(15_000);
+    const wr = infra.checks.find((c) => c.name === "work-radar");
+    expect(wr?.status).toBe("warn");
+    expect(wr?.details).toMatchObject({
+      repos: 45,
+      needsAttentionCount: 307,
+      needsMerge: 223,
+      dirtyUncommitted: 72,
+      brokenGitdir: 10,
+    });
+    expect(wr?.summary).toContain("307 worktree(s)");
+
+    const ramCheck = infra.checks.find((c) => c.name === "host-headroom");
+    expect(ramCheck?.status).toBe("ok");
+    expect(infra.hostHeadroom?.usedMemoryPercent).toBeLessThan(70);
+
+    const safeInfra = projectSafeInfraHealth(infra, realHome);
+    const syncCheck = safeInfra.checks.find((c) => c.name === "agent-sync");
+    expect(syncCheck?.summary).not.toContain(realHome);
+    expect(syncCheck?.summary).not.toContain("user@corp.io");
+    expect(syncCheck?.summary).toContain("~/secret-project/config.json");
+  });
+
+  it("blocks intermediate/top-level symlink traversal in local scanners and never bakes runtime lockouts into pool.json", async () => {
+    const baseTmp = makeTempDir("headrace-v09-sym-");
+    const fakeHome = path.join(baseTmp, "home");
+    const outsideDir = path.join(baseTmp, "outside-secret");
+    fs.mkdirSync(fakeHome, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+
+    // 1. Intermediate symlink inside Antigravity brain `.system_generated/logs` pointing outside
+    const outsideTranscript = path.join(outsideDir, "transcript.jsonl");
+    writeFileDeep(
+      outsideTranscript,
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(NOW - 30_000).toISOString(),
+        model: "gemini-leaked-via-symlink",
+        input_tokens: 999,
+        output_tokens: 111,
+      }),
+    );
+    const brainConv = path.join(
+      fakeHome,
+      ".gemini/antigravity/brain/conv-escape/.system_generated",
+    );
+    fs.mkdirSync(brainConv, { recursive: true });
+    fs.symlinkSync(outsideDir, path.join(brainConv, "logs"));
+
+    // 2. Claude `projects` symlink escaping outside homeDir must be ignored
+    writeFileDeep(
+      path.join(outsideDir, "proj/escaped.jsonl"),
+      JSON.stringify({
+        type: "assistant",
+        timestamp: new Date(NOW - 30_000).toISOString(),
+        message: {
+          id: "m_esc",
+          model: "claude-escaped-model",
+          usage: { input_tokens: 500, output_tokens: 100 },
+        },
+      }),
+    );
+    fs.mkdirSync(path.join(fakeHome, ".claude"), { recursive: true });
+    fs.symlinkSync(outsideDir, path.join(fakeHome, ".claude/projects"));
+
+    // 3. Top-level ~/.codex symlink pointing outside must be ignored
+    writeFileDeep(
+      path.join(outsideDir, "models_cache.json"),
+      JSON.stringify({ models: [{ slug: "codex-escaped-model" }] }),
+    );
+    fs.symlinkSync(outsideDir, path.join(fakeHome, ".codex"));
+
+    const snap = await collectLocalTelemetry({
+      homeDir: fakeHome,
+      nowMs: NOW,
+      execFile: async () => {
+        const err = new Error("ENOENT") as NodeJS.ErrnoException;
+        err.code = "ENOENT";
+        throw err;
+      },
+      fetch: async () => ({ ok: false, status: 503, json: async () => ({}) }),
+    });
+    const serialized = JSON.stringify(snap);
+    expect(serialized).not.toContain("gemini-leaked-via-symlink");
+    expect(serialized).not.toContain("claude-escaped-model");
+    expect(serialized).not.toContain("codex-escaped-model");
+
+    // 4. syncLocalTelemetryToPool MUST NOT bake auth-state.json runtime lockouts into pool.json
+    //    and MUST NOT wipe unpersisted live trajectory samples.
+    const storeHome = path.join(baseTmp, "hr-store");
+    const store = new HeadraceStore(storeHome);
+    const liveAcc: AccountRecord = {
+      id: "antigravity-host",
+      label: "Antigravity (Host)",
+      provider: "antigravity",
+      planName: "ultra",
+      billingKind: "subscription",
+      adapterKind: "agy_cli",
+      useHostHome: true,
+      models: ["gemini-4-neon-high"],
+      maxConcurrency: 2,
+      activeTasks: 0,
+      zeroDataRetention: false,
+      allowedTrustTiers: ["public", "private"],
+      health: "healthy",
+      reliabilityScore: 0.98,
+      quota: { capturedAt: new Date(NOW - HOUR_MS).toISOString(), source: "manual", windows: [] },
+    };
+    store.savePool([liveAcc]);
+
+    const liveBroker = new AuthBroker({ lockDir: store.locksDir });
+    const liveTracker = new QuotaTrajectoryTracker();
+    const throttledCopy = structuredClone(liveAcc);
+    liveBroker.recordError(
+      throttledCopy,
+      {
+        accountId: throttledCopy.id,
+        provider: throttledCopy.provider,
+        httpStatus: 429,
+        message: "Rate limited",
+      },
+      NOW - 5_000,
+    );
+    await liveBroker.saveToStore(store, [throttledCopy], liveTracker, NOW - 5_000);
+
+    liveTracker.recordSnapshot(
+      liveAcc.id,
+      {
+        capturedAt: new Date(NOW - 2_000).toISOString(),
+        source: "cli_rpc",
+        windows: [
+          {
+            kind: "burst_5h",
+            poolId: "gemini",
+            remainingFraction: 0.6,
+            windowDurationMs: 5 * HOUR_MS,
+            resetsAt: new Date(NOW + 3 * HOUR_MS).toISOString(),
+          },
+        ],
+      },
+      NOW - 2_000,
+    );
+
+    await syncLocalTelemetryToPool(
+      store,
+      {
+        capturedAt: new Date(NOW).toISOString(),
+        providers: [
+          {
+            provider: "antigravity",
+            adapterKind: "agy_cli",
+            accountId: "antigravity-host",
+            label: "Antigravity (Host)",
+            installed: true,
+            authenticated: true,
+            models: ["gemini-4-neon-xhigh"],
+            windows: [
+              {
+                kind: "burst_5h",
+                poolId: "gemini",
+                remainingFraction: 0.55,
+                windowDurationMs: 5 * HOUR_MS,
+                resetsAt: new Date(NOW + 3 * HOUR_MS).toISOString(),
+                capturedAt: new Date(NOW).toISOString(),
+              },
+            ],
+            activeSessions: [],
+            usage: [],
+            useHostHome: true,
+            advisories: [],
+          },
+        ],
+        activeSessions: [],
+        stalledSessions: [],
+        usageByModel: [],
+        totalEstimatedCostUsd: 0,
+        ollamaModels: [],
+        ollamaLoadedModels: [],
+        advisories: [],
+      },
+      { nowMs: NOW, authBroker: liveBroker, trajectoryTracker: liveTracker },
+    );
+
+    const rawPool = store.loadPool();
+    expect(rawPool[0]?.health).toBe("healthy");
+    expect(rawPool[0]?.cooldownUntil).toBeUndefined();
+    const history = liveTracker.exportHistory()[liveAcc.id]?.["gemini:burst_5h"] ?? [];
+    expect(history.length).toBeGreaterThanOrEqual(2);
   });
 });

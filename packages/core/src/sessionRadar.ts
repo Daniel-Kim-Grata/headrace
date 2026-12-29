@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { type RouterOptions, routeTask } from "./router.js";
@@ -325,6 +326,152 @@ export function scanStalledSessions(
   }
 
   stalled.sort((a, b) => Date.parse(b.lastActivityAt) - Date.parse(a.lastActivityAt));
+
+  return {
+    scannedAt: new Date(nowMs).toISOString(),
+    scannedFiles,
+    stalledSessions: stalled,
+  };
+}
+
+async function collectJsonlFilesAsync(
+  rootDir: string,
+  maxAgeMs: number,
+  nowMs: number,
+  maxFiles: number,
+): Promise<Array<{ filePath: string; mtimeMs: number }>> {
+  const results: Array<{ filePath: string; mtimeMs: number }> = [];
+  const stack: Array<{ dir: string; depth: number }> = [{ dir: rootDir, depth: 0 }];
+  let visitedDirs = 0;
+
+  while (stack.length > 0 && results.length < maxFiles && visitedDirs < MAX_DIRS_PER_ROOT) {
+    const next = stack.pop();
+    if (!next || next.depth > MAX_SCAN_DEPTH) continue;
+    visitedDirs += 1;
+
+    let stat: fs.Stats;
+    try {
+      stat = await fsp.lstat(next.dir);
+    } catch {
+      continue;
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) continue;
+
+    let entries: fs.Dirent[];
+    try {
+      entries = await fsp.readdir(next.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const entry of entries) {
+      if (results.length >= maxFiles) break;
+      if (entry.isSymbolicLink()) continue;
+      const fullPath = path.join(next.dir, entry.name);
+      if (entry.isDirectory()) {
+        if (next.depth + 1 <= MAX_SCAN_DEPTH) {
+          stack.push({ dir: fullPath, depth: next.depth + 1 });
+        }
+      } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+        try {
+          const fstat = await fsp.lstat(fullPath);
+          if (!fstat.isSymbolicLink() && fstat.isFile() && nowMs - fstat.mtimeMs <= maxAgeMs) {
+            results.push({ filePath: fullPath, mtimeMs: fstat.mtimeMs });
+          }
+        } catch {
+          // Ignore unreadable file.
+        }
+      }
+    }
+  }
+
+  results.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return results;
+}
+
+async function readBoundedTailUtf8Async(filePath: string): Promise<string> {
+  const flags =
+    fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+  const handle = await fsp.open(filePath, flags);
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size === 0) return "";
+    const bytesToRead = Math.min(stat.size, MAX_TAIL_BYTES);
+    const offset = stat.size - bytesToRead;
+    const buf = Buffer.alloc(bytesToRead);
+    const { bytesRead } = await handle.read(buf, 0, bytesToRead, offset);
+    let text = buf.subarray(0, bytesRead).toString("utf8");
+    if (offset > 0) {
+      const nl = text.indexOf("\n");
+      text = nl >= 0 ? text.slice(nl + 1) : "";
+    }
+    return text;
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Non-blocking async variant of `scanStalledSessions` using `fs.promises` so
+ * live HTTP/SSE gateways never stall the Node.js event loop while scanning session dirs.
+ */
+export async function scanStalledSessionsAsync(
+  pool: AccountRecord[],
+  options: SessionRadarOptions = {},
+): Promise<RadarReport> {
+  const nowMs = options.nowMs ?? Date.now();
+  const maxAgeMs = options.maxAgeMs ?? DEFAULT_MAX_AGE_MS;
+  const home = os.homedir();
+  const roots = options.scanRoots ?? [
+    { tool: "claude", dir: path.join(home, ".claude", "projects") },
+    { tool: "codex", dir: path.join(home, ".codex", "sessions") },
+  ];
+
+  let scannedFiles = 0;
+  const stalled: StalledSessionRecord[] = [];
+
+  for (const root of roots) {
+    const files = await collectJsonlFilesAsync(root.dir, maxAgeMs, nowMs, MAX_FILES_PER_ROOT);
+    const concurrency = 12;
+    let cursor = 0;
+    const worker = async (): Promise<void> => {
+      while (cursor < files.length) {
+        const idx = cursor;
+        cursor += 1;
+        const file = files[idx];
+        if (!file) break;
+        scannedFiles += 1;
+        try {
+          const tail = await readBoundedTailUtf8Async(file.filePath);
+          const sessionId = path.basename(file.filePath, ".jsonl");
+          const record = classifySessionTail(root.tool, sessionId, tail, file.mtimeMs);
+          if (record.stopReason !== "normal") {
+            const decision = routeTask(
+              pool,
+              {
+                promptSummary: `Resume stalled ${root.tool} session ${sessionId}`,
+                taskClass: "backend_implementation",
+                weight: "medium",
+                preset: "drain_first",
+              },
+              { nowMs, ...options.routerOptions },
+            );
+            if (decision.selected) {
+              record.recommendedAccountId = decision.selected.accountId;
+              record.recommendedModelId = decision.selected.modelId;
+              record.handoffCommand = `headrace route ${shellSafeSingleQuote(`Resume ${root.tool} session ${sessionId}`)} --preset drain_first`;
+            }
+            stalled.push(record);
+          }
+        } catch {
+          // Ignore unreadable/symlinked file safely.
+        }
+      }
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(concurrency, Math.max(1, files.length)) }, () => worker()),
+    );
+  }
 
   return {
     scannedAt: new Date(nowMs).toISOString(),

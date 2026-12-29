@@ -23,7 +23,7 @@ import {
   isAccountUnavailable,
 } from "@headrace/core";
 import { afterEach, describe, expect, it } from "vitest";
-import { executeSwarm } from "../src/index.js";
+import { executeSwarm, recordFailoverWithDualPoolAwareness } from "../src/index.js";
 
 const NOW = Date.parse("2026-12-29T18:00:00.000Z");
 const HOUR_MS = 3_600_000;
@@ -1338,5 +1338,238 @@ describe("v0.9.0 Multi-Model Swarm Orchestrator (executeSwarm)", () => {
     );
     expect(emptyRes.record.status).toBe("failed");
     expect(emptyRes.record.results[0]?.status).toBe("failed");
+  });
+
+  it("keeps dual-pool failover scoped under concurrent reservations, honors error.poolId, and preserves weekly windows on burst 429", () => {
+    const authBroker = new AuthBroker();
+    const quotaReservations = new QuotaReservationBook();
+
+    // 1. Concurrent reservation exhausting sibling `gemini` transiently MUST NOT lock account globally on 3p 429!
+    const agy = makeDualPoolAntigravityAccount("agy-res-lock", {
+      gemini5h: 0.15,
+      threeP5h: 0.5,
+    });
+    // Worker 1 holds a heavy 18% reservation on `gemini` (0.15 - 0.18 <= 0.02)
+    quotaReservations.reserveForTaskWeight(agy.id, "heavy", 60_000, NOW, "gemini");
+    // Caller also passes caller-local excludedAccountPools containing gemini
+    const res1 = recordFailoverWithDualPoolAwareness({
+      authBroker,
+      account: agy,
+      error: {
+        accountId: agy.id,
+        provider: agy.provider,
+        modelId: "claude-opus-5-5-high",
+        httpStatus: 429,
+        windowKind: "burst_5h",
+        message: "3p burst 429",
+      },
+      modelId: "claude-opus-5-5-high",
+      weight: "heavy",
+      nowMs: NOW,
+      quotaReservations,
+      excludedAccountPools: new Set([`${agy.id}:gemini`]),
+    });
+    expect(res1.poolScopedOnly).toBe(true);
+    expect(res1.failedPoolId).toBe("3p");
+    expect(agy.health).toBe("healthy");
+    expect(agy.cooldownUntil).toBeUndefined();
+
+    // 2. Freshly added agy_cli account without quotaPools/windows honors error.poolId and stays healthy for gemini
+    const freshAgy: AccountRecord = {
+      ...makeDualPoolAntigravityAccount("agy-fresh"),
+      quotaPools: undefined,
+      quota: { capturedAt: new Date(NOW).toISOString(), source: "manual", windows: [] },
+    };
+    const res2 = recordFailoverWithDualPoolAwareness({
+      authBroker,
+      account: freshAgy,
+      error: {
+        accountId: freshAgy.id,
+        provider: freshAgy.provider,
+        modelId: "claude-opus-5-5-high",
+        httpStatus: 429,
+        poolId: "3p",
+        windowKind: "burst_5h",
+        message: "3p burst limit",
+      },
+      modelId: "claude-opus-5-5-high",
+      weight: "medium",
+      nowMs: NOW,
+    });
+    expect(res2.poolScopedOnly).toBe(true);
+    expect(freshAgy.health).toBe("healthy");
+
+    // 3. Burst 429 on `3p` when only a `weekly` window exists MUST upsert `burst_5h` and NOT overwrite `weekly`!
+    const weeklyOnlyAgy: AccountRecord = {
+      ...makeDualPoolAntigravityAccount("agy-weekly-only"),
+      quota: {
+        capturedAt: new Date(NOW).toISOString(),
+        source: "cli_rpc",
+        windows: [
+          {
+            kind: "weekly",
+            poolId: "3p",
+            remainingFraction: 0.6,
+            windowDurationMs: 7 * DAY_MS,
+            resetsAt: new Date(NOW + 5 * DAY_MS).toISOString(),
+            capturedAt: new Date(NOW).toISOString(),
+          },
+          {
+            kind: "weekly",
+            poolId: "gemini",
+            remainingFraction: 0.9,
+            windowDurationMs: 7 * DAY_MS,
+            resetsAt: new Date(NOW + 5 * DAY_MS).toISOString(),
+            capturedAt: new Date(NOW).toISOString(),
+          },
+        ],
+      },
+    };
+    recordFailoverWithDualPoolAwareness({
+      authBroker,
+      account: weeklyOnlyAgy,
+      error: {
+        accountId: weeklyOnlyAgy.id,
+        provider: weeklyOnlyAgy.provider,
+        modelId: "claude-opus-5-5-high",
+        httpStatus: 429,
+        windowKind: "burst_5h",
+        message: "15m burst limit",
+      },
+      modelId: "claude-opus-5-5-high",
+      weight: "medium",
+      nowMs: NOW,
+    });
+    const threePWeekly = weeklyOnlyAgy.quota.windows.find(
+      (w) => w.poolId === "3p" && w.kind === "weekly",
+    );
+    const threePBurst = weeklyOnlyAgy.quota.windows.find(
+      (w) => w.poolId === "3p" && w.kind === "burst_5h",
+    );
+    expect(threePWeekly?.remainingFraction).toBe(0.6);
+    expect(threePBurst?.remainingFraction).toBe(0);
+  });
+
+  it("aborts sibling fanout lanes on uncaught verifier error, preserves crossFamily under maxConcurrency contention, and respects isAccountActive TOCTOU guard", async () => {
+    const home = makeTempHome("headrace-v09-fanout-err-");
+    const store = new HeadraceStore(home);
+    const coordinationStore = new HiveCoordinationStore(store);
+
+    // 1. Uncaught throw inside verifyWorker aborts sibling lane cleanly with zero leaked leases/activeTasks
+    const pool = makeFourFamilyPool().slice(0, 2);
+    let siblingAborted = false;
+    let releaseSecond!: () => void;
+    const secondStarted = new Promise<void>((r) => {
+      releaseSecond = r;
+    });
+    const laneAdapter = new ProgrammableSwarmAdapter(async (_acc, req, _cb, signal) => {
+      if (req.messages.some((m) => m.content.includes("slow-sibling"))) {
+        releaseSecond();
+        await new Promise<void>((resolve) => {
+          signal?.addEventListener(
+            "abort",
+            () => {
+              siblingAborted = true;
+              resolve();
+            },
+            { once: true },
+          );
+        });
+        return {
+          ok: false,
+          error: {
+            accountId: _acc.id,
+            provider: _acc.provider,
+            aborted: true,
+            message: "aborted",
+          },
+        };
+      }
+      await secondStarted;
+      return okResponse(req.model, "fast output");
+    });
+
+    await expect(
+      executeSwarm(
+        {
+          swarmId: "swarm-lane-crash",
+          goal: "Test uncaught lane error",
+          topology: "fanout",
+          workspaceId: "lane-crash-ws",
+        },
+        {
+          accounts: pool,
+          adapters: new AdapterRegistry([laneAdapter]),
+          store,
+          coordinationStore,
+          tasks: ["fast-crasher", "slow-sibling"],
+          maxParallel: 2,
+          verifyWorker: async (worker) => {
+            if (worker.prompt.includes("fast-crasher")) {
+              throw new Error("Verifier exploded unexpectedly");
+            }
+            return true;
+          },
+          nowMs: () => NOW,
+        },
+      ),
+    ).rejects.toThrow("Verifier exploded unexpectedly");
+
+    expect(siblingAborted).toBe(true);
+    expect(pool.every((a) => a.activeTasks === 0)).toBe(true);
+    expect(coordinationStore.listActiveLeases("lane-crash-ws", NOW)).toHaveLength(0);
+    expect(store.loadSwarmRun("swarm-lane-crash")?.status).toBe("failed");
+
+    // 2. Fanout with crossFamily=true on dual-pool account (maxConcurrency=1) preserves distinct families!
+    const dualOneSlot = makeDualPoolAntigravityAccount("agy-one-slot");
+    dualOneSlot.maxConcurrency = 1;
+    const seenModels: string[] = [];
+    const crossAdapter = new ProgrammableSwarmAdapter(async (_acc, req) => {
+      seenModels.push(req.model);
+      await new Promise((r) => setTimeout(r, 15));
+      return okResponse(req.model, `ran ${req.model}`);
+    });
+    const crossRes = await executeSwarm(
+      { goal: "Cross-family on 1-slot dual-pool account", topology: "fanout" },
+      {
+        accounts: [dualOneSlot],
+        adapters: new AdapterRegistry([crossAdapter]),
+        fanoutCount: 2,
+        maxParallel: 2,
+        crossFamily: true,
+        runSynthesizer: false,
+        nowMs: () => NOW,
+      },
+    );
+    expect(crossRes.record.status).toBe("completed");
+    const families = new Set(crossRes.record.results.map((r) => r.family));
+    expect(families.size).toBe(2);
+    expect(seenModels.some((m) => m.startsWith("gemini-"))).toBe(true);
+    expect(seenModels.some((m) => m.startsWith("claude-"))).toBe(true);
+
+    // 3. isAccountActive / getAccounts TOCTOU guard skips an account marked deleting mid-swarm
+    const twoAccounts = makeFourFamilyPool().slice(0, 2);
+    const firstAccId = twoAccounts[0]?.id ?? "";
+    const secondAccId = twoAccounts[1]?.id ?? "";
+    const deleting = new Set<string>([firstAccId]);
+    const dispatchedIds: string[] = [];
+    const toctouAdapter = new ProgrammableSwarmAdapter(async (acc, req) => {
+      dispatchedIds.push(acc.id);
+      return okResponse(req.model, `handled by ${acc.id}`);
+    });
+    const toctouRes = await executeSwarm(
+      { goal: "Skip deleting account", topology: "fanout" },
+      {
+        accounts: twoAccounts,
+        getAccounts: () => twoAccounts.filter((a) => !deleting.has(a.id)),
+        isAccountActive: (a) => !deleting.has(a.id),
+        adapters: new AdapterRegistry([toctouAdapter]),
+        fanoutCount: 1,
+        runSynthesizer: false,
+        nowMs: () => NOW,
+      },
+    );
+    expect(toctouRes.record.status).toBe("completed");
+    expect(dispatchedIds).toEqual([secondAccId]);
   });
 });

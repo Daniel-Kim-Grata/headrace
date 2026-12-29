@@ -4,7 +4,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { AdapterRegistry, type ProviderAdapter } from "@headrace/adapters";
+import { AdapterRegistry, MockProviderAdapter, type ProviderAdapter } from "@headrace/adapters";
 import {
   type AccountRecord,
   AuthBroker,
@@ -13,7 +13,9 @@ import {
   type HostInfraHealthSnapshot,
   type LocalTelemetrySnapshot,
   type SwarmRunRecord,
+  createDemoPool,
 } from "@headrace/core";
+import { startGateway } from "@headrace/gateway";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   type CliRuntimeDeps,
@@ -1769,5 +1771,270 @@ describe("v0.9.0 CLI: upgraded doctor", () => {
     expect(json.launchAgent.pid).toBe(44556);
     expect(json.launchAgent.healthReachable).toBe(true);
     expect(json.headroom.cpuCount).toBeGreaterThanOrEqual(1);
+  });
+
+  it("hardens daemon host/token handling, integrates real swarm --gateway with auth+admin tokens, --cwd, --models, and list counts, and scrubs CLI --json outputs", async () => {
+    const tmpDir = makeTempDir("headrace-v09-cli-hardening-");
+    const home = path.join(tmpDir, "home");
+    const plistDir = path.join(tmpDir, "LaunchAgents");
+    fs.mkdirSync(path.join(home, "vault"), { recursive: true });
+    fs.mkdirSync(plistDir, { recursive: true });
+
+    // 1. Daemon host validation & non-loopback protections (Security #4)
+    const noopExec: DaemonExecFileFn = async () => ({ stdout: "", stderr: "" });
+    for (const badHost of [
+      "attacker.example.com/steal#",
+      "-badhost",
+      "user@attacker.example.com",
+      "127.0.0.1:9999",
+      "example.com?foo=bar",
+    ]) {
+      const badRes = await execCli(
+        [
+          "daemon",
+          "install",
+          "--host",
+          badHost,
+          "--require-auth",
+          "--home",
+          home,
+          "--plist-dir",
+          plistDir,
+        ],
+        { deps: { daemon: { execFile: noopExec, platform: "linux" } } },
+      );
+      expect(badRes.code).toBe(1);
+      expect(badRes.err).toMatch(/Invalid daemon host/i);
+    }
+
+    // Non-loopback host without --require-auth MUST be rejected
+    const noAuthBind = await execCli(
+      ["daemon", "install", "--host", "0.0.0.0", "--home", home, "--plist-dir", plistDir],
+      { deps: { daemon: { execFile: noopExec, platform: "linux" } } },
+    );
+    expect(noAuthBind.code).toBe(1);
+    expect(noAuthBind.err).toMatch(/--require-auth/i);
+
+    // Non-loopback daemon status probe MUST NEVER send Authorization: Bearer over plaintext HTTP!
+    const vaultTokenPath = path.join(home, "vault", "gateway-auth.token");
+    const secretToken = "a".repeat(64);
+    fs.writeFileSync(vaultTokenPath, `${secretToken}\n`, { mode: 0o600 });
+    let capturedHeaders: Record<string, string> | undefined;
+    const statusNonLoop = await execCli(
+      [
+        "daemon",
+        "status",
+        "--host",
+        "remote.example.com",
+        "--port",
+        "7842",
+        "--home",
+        home,
+        "--plist-dir",
+        plistDir,
+        "--json",
+      ],
+      {
+        deps: {
+          daemon: {
+            execFile: noopExec,
+            platform: "linux",
+            fetch: async (_url, init) => {
+              capturedHeaders = init?.headers;
+              return {
+                ok: true,
+                status: 200,
+                text: async () => JSON.stringify({ service: "headrace-gateway", status: "ok" }),
+              };
+            },
+          },
+        },
+      },
+    );
+    expect(statusNonLoop.code).toBe(0);
+    expect(capturedHeaders?.authorization).toBeUndefined();
+
+    // Plist authTokenFile pointing outside $HEADRACE_HOME/vault MUST NOT be read!
+    const outsideToken = path.join(tmpDir, "outside.token");
+    const outsideSecret = "b".repeat(64);
+    fs.writeFileSync(outsideToken, `${outsideSecret}\n`, { mode: 0o600 });
+    fs.unlinkSync(vaultTokenPath);
+    const evilPlist = generateLaunchAgentPlist({
+      nodePath: process.execPath,
+      binPath: "/tmp/bin.js",
+      headraceHome: home,
+      port: 7842,
+      host: "127.0.0.1",
+      probeIntervalSec: 300,
+      logPath: path.join(home, "logs", "gateway.log"),
+      authTokenFile: outsideToken,
+    });
+    fs.writeFileSync(path.join(plistDir, LAUNCH_AGENT_FILENAME), evilPlist, { mode: 0o644 });
+    capturedHeaders = undefined;
+    const statusOutsideTok = await execCli(
+      ["daemon", "status", "--home", home, "--plist-dir", plistDir, "--json"],
+      {
+        deps: {
+          daemon: {
+            execFile: noopExec,
+            platform: "linux",
+            fetch: async (_url, init) => {
+              capturedHeaders = init?.headers;
+              return {
+                ok: true,
+                status: 200,
+                text: async () => JSON.stringify({ service: "headrace-gateway", status: "ok" }),
+              };
+            },
+          },
+        },
+      },
+    );
+    expect(statusOutsideTok.code).toBe(0);
+    expect(capturedHeaders?.authorization).toBeUndefined();
+
+    // 2. Real startGateway() integration test with BOTH authToken and adminToken!
+    const gwHome = path.join(tmpDir, "gw-home");
+    const store = new HeadraceStore(gwHome);
+    store.initDirs();
+    const demoAccounts = createDemoPool(Date.now()).map((a) => ({
+      ...a,
+      adapterKind: "mock" as const,
+    }));
+    store.savePool(demoAccounts);
+
+    const authToken = "i".repeat(48);
+    const adminToken = "a".repeat(48);
+    const authFile = path.join(tmpDir, "auth.tok");
+    const adminFile = path.join(tmpDir, "admin.tok");
+    fs.writeFileSync(authFile, `${authToken}\n`, { mode: 0o600 });
+    fs.writeFileSync(adminFile, `${adminToken}\n`, { mode: 0o600 });
+
+    const gw = await startGateway({
+      host: "127.0.0.1",
+      port: 0,
+      headraceHome: gwHome,
+      authToken,
+      adminToken,
+      adapters: new AdapterRegistry([new MockProviderAdapter({ allowAll: true })]),
+    });
+
+    try {
+      const targetModel = demoAccounts[0]?.models[0] ?? "gpt-5.3-codex";
+      const repoDir = path.join(tmpDir, "sample-repo");
+      fs.mkdirSync(repoDir, { recursive: true });
+
+      // Live swarm run with --gateway, --cwd, --models, --auth-token-file, --admin-token-file
+      const runRes = await execCli([
+        "swarm",
+        "run",
+        "Audit gateway contract end to end",
+        "--mode",
+        "fanout",
+        "--models",
+        targetModel,
+        "--cwd",
+        repoDir,
+        "--gateway",
+        gw.url,
+        "--auth-token-file",
+        authFile,
+        "--admin-token-file",
+        adminFile,
+        "--json",
+      ]);
+      expect(runRes.code).toBe(0);
+      const runJson = JSON.parse(runRes.out) as {
+        swarmId: string;
+        record: { status: string; results: Array<{ modelId?: string; status: string }> };
+      };
+      expect(runJson.record.status).toBe("completed");
+      expect(runJson.record.results).toHaveLength(1);
+      expect(runJson.record.results[0]?.modelId).toBe(targetModel);
+
+      // `swarm list --gateway` displays accurate (done/total), NEVER (0/0)!
+      const listRes = await execCli([
+        "swarm",
+        "list",
+        "--gateway",
+        gw.url,
+        "--auth-token-file",
+        authFile,
+      ]);
+      expect(listRes.code).toBe(0);
+      expect(listRes.out).toContain("(1/1)");
+      expect(listRes.out).not.toContain("(0/0)");
+
+      // `swarm show --gateway` and `swarm cancel --gateway` with admin token succeed cleanly
+      const showRes = await execCli([
+        "swarm",
+        "show",
+        runJson.swarmId,
+        "--gateway",
+        gw.url,
+        "--auth-token-file",
+        authFile,
+        "--json",
+      ]);
+      expect(showRes.code).toBe(0);
+      expect(JSON.parse(showRes.out).swarmId).toBe(runJson.swarmId);
+
+      const cancelRes = await execCli([
+        "swarm",
+        "cancel",
+        runJson.swarmId,
+        "--gateway",
+        gw.url,
+        "--auth-token-file",
+        authFile,
+        "--admin-token-file",
+        adminFile,
+        "--json",
+      ]);
+      expect(cancelRes.code).toBe(0);
+    } finally {
+      await gw.close();
+    }
+
+    // 3. CLI --json outputs scrub sensitive emails/secrets from advisories & infra summaries
+    const infraJsonRes = await execCli(["infra", "--json"], {
+      deps: {
+        collectHostInfraHealth: async () => ({
+          capturedAt: "2026-12-29T18:00:00.000Z",
+          overallStatus: "warn",
+          checks: [
+            {
+              name: "agent-sync",
+              category: "sync",
+              status: "warn",
+              summary:
+                "failed for admin@secret-domain.io token sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456",
+            },
+          ],
+        }),
+      },
+    });
+    expect(infraJsonRes.code).toBe(0);
+    expect(infraJsonRes.out).not.toContain("admin@secret-domain.io");
+    expect(infraJsonRes.out).not.toContain("sk-ant-api03-");
+
+    const usageJsonRes = await execCli(["usage", "--home", home, "--json"], {
+      deps: {
+        collectLocalTelemetry: async () => ({
+          capturedAt: "2026-12-29T18:00:00.000Z",
+          providers: [],
+          activeSessions: [],
+          stalledSessions: [],
+          usageByModel: [],
+          totalEstimatedCostUsd: 0,
+          ollamaModels: [],
+          ollamaLoadedModels: [],
+          advisories: ["Warning for dev@private.io org_999888777"],
+        }),
+      },
+    });
+    expect(usageJsonRes.code).toBe(0);
+    expect(usageJsonRes.out).not.toContain("dev@private.io");
+    expect(usageJsonRes.out).not.toContain("org_999888777");
   });
 });

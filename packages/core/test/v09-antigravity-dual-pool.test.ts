@@ -608,13 +608,123 @@ describe("v0.9.0 Antigravity dual-pool quota routing, plan limits, reservations,
       removed3p.snapshot.windows.some((w) => w.kind === "weekly" && w.poolId === "gemini"),
     ).toBe(true);
 
-    // Safe configDir validation
+    // Safe configDir validation (blocks subtrees, relative paths, and symlinks)
     expect(assertSafeConfigDir("~/.claude-account2", "/Users/tester")).toBe(
       "/Users/tester/.claude-account2",
     );
     expect(() => assertSafeConfigDir("../escape")).toThrow(/traversal/i);
+    expect(() => assertSafeConfigDir("relative/profile")).toThrow(/absolute/i);
+    expect(() => assertSafeConfigDir("/")).toThrow(/protected/i);
     expect(() => assertSafeConfigDir("/etc")).toThrow(/protected/i);
+    expect(() => assertSafeConfigDir("/etc/ssh")).toThrow(/protected/i);
+    expect(() => assertSafeConfigDir("/private/etc/sudoers.d")).toThrow(/protected/i);
+    expect(() => assertSafeConfigDir("/System/Library")).toThrow(/protected/i);
+    expect(() => assertSafeConfigDir("/Library/LaunchDaemons")).toThrow(/protected/i);
+    expect(() => assertSafeConfigDir("/usr/local")).toThrow(/protected/i);
+    expect(() => assertSafeConfigDir("/proc/self")).toThrow(/protected/i);
     expect(() => assertSafeConfigDir("bad\0path")).toThrow(/control/i);
+
+    const symlinkDir = path.join(home, "profile-link");
+    const targetDir = path.join(home, "real-profile");
+    fs.mkdirSync(targetDir, { recursive: true });
+    fs.symlinkSync(targetDir, symlinkDir);
+    expect(() => assertSafeConfigDir(symlinkDir)).toThrow(/symlink/i);
+
+    const etcLink = path.join(home, "etc-link");
+    fs.symlinkSync("/etc", etcLink);
+    expect(() => assertSafeConfigDir(etcLink)).toThrow(/symlink/i);
+    expect(() => assertSafeConfigDir(path.join(etcLink, "nested-nonexistent"))).toThrow(
+      /protected/i,
+    );
+
+    // Dual-pool single-side window presence must NOT block sibling pool when quotaPools is omitted
+    const singleSide3pOnly: AccountRecord = {
+      ...makeAntigravityAccount("agy-3p-only"),
+      quotaPools: undefined,
+      models: ["gemini-4-neon-high", "claude-opus-5-5-high", "custom-unscoped-model"],
+      quota: {
+        capturedAt: new Date(NOW).toISOString(),
+        source: "manual",
+        windows: [
+          {
+            kind: "burst_5h",
+            poolId: "3p",
+            remainingFraction: 0,
+            windowDurationMs: 5 * HOUR_MS,
+            resetsAt: new Date(NOW + 2 * HOUR_MS).toISOString(),
+            capturedAt: new Date(NOW).toISOString(),
+          },
+        ],
+      },
+    };
+    expect(resolveModelQuotaPool(singleSide3pOnly, "gemini-4-neon-high")).toBe("gemini");
+    expect(resolveModelQuotaPool(singleSide3pOnly, "claude-opus-5-5-high")).toBe("3p");
+    const singleSideDecision = routeTask(
+      [singleSide3pOnly],
+      {
+        promptSummary: "Design schema",
+        taskClass: "architecture_planning",
+        preferredModel: "gemini-4-neon-high",
+        requireModel: true,
+      },
+      { nowMs: NOW },
+    );
+    expect(singleSideDecision.selected?.modelId).toBe("gemini-4-neon-high");
+    expect(singleSideDecision.selected?.poolId).toBe("gemini");
+
+    // Unmatched non-pool model on a dual-pool account must NOT inherit unrelated 3p exhaustion
+    const unmatchedDecision = routeTask(
+      [singleSide3pOnly],
+      {
+        promptSummary: "Custom model task",
+        taskClass: "backend_implementation",
+        preferredModel: "custom-unscoped-model",
+        requireModel: true,
+      },
+      { nowMs: NOW },
+    );
+    expect(unmatchedDecision.selected?.modelId).toBe("custom-unscoped-model");
+
+    // Unconfigured sibling Antigravity subscription (windows: [], no quotaPools) MUST still
+    // respect antigravity:3p plan_limit_reached while keeping gemini-* eligible!
+    const freshSiblingAgy: AccountRecord = {
+      ...makeAntigravityAccount("agy-fresh-sibling"),
+      quotaPools: undefined,
+      models: ["claude-opus-4-6", "gemini-3.1-pro"],
+      quota: {
+        capturedAt: new Date(NOW).toISOString(),
+        source: "manual",
+        windows: [],
+      },
+    };
+    const siblingPlanLimitDecision = routeTask(
+      [singleSide3pOnly, freshSiblingAgy],
+      {
+        promptSummary: "Need Claude on sibling",
+        taskClass: "adversarial_code_review",
+        preferredModel: "claude-opus-4-6",
+        requireModel: true,
+      },
+      { nowMs: NOW },
+    );
+    expect(siblingPlanLimitDecision.selected).toBeNull();
+    expect(siblingPlanLimitDecision.disqualified).toContainEqual(
+      expect.objectContaining({
+        accountId: "agy-fresh-sibling",
+        modelId: "claude-opus-4-6",
+        reasonCode: "plan_limit_reached",
+      }),
+    );
+    expect(
+      isAccountUnavailable(freshSiblingAgy, [singleSide3pOnly, freshSiblingAgy], NOW, {
+        modelId: "claude-opus-4-6",
+      }),
+    ).toBe(true);
+    expect(
+      isAccountUnavailable(freshSiblingAgy, [singleSide3pOnly, freshSiblingAgy], NOW, {
+        modelId: "gemini-3.1-pro",
+      }),
+    ).toBe(false);
 
     // Ledger accepts antigravity provider cleanly
     const ledgerEntry = buildSpilloverLedgerEntry({

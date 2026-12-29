@@ -88,6 +88,8 @@ export interface RouterOptions {
    * provider, an API key or a local model. On unless `HEADRACE_RESPECT_PLAN_LIMITS=false`.
    */
   respectPlanLimits?: boolean;
+  /** Optional allowlist restricting candidate selection to specific model IDs. */
+  allowedModels?: readonly string[];
   /** Which accounts can carry a request with `requireClientTools`. All of them when left out. */
   supportsClientTools?: (account: AccountRecord) => boolean;
   /** Minimum headroom fraction before session stickiness yields. */
@@ -255,6 +257,7 @@ export function computeAccountSpilloverUrgency(
   accountForecast?: AccountTrajectoryForecast,
   quotaReservations?: QuotaReservationBook,
   poolId?: string,
+  strictUnscoped = false,
 ): { score: number; metrics: WindowUrgencyMetric[] } {
   if (account.billingKind === "api_payg") {
     return { score: 0, metrics: [] };
@@ -263,7 +266,7 @@ export function computeAccountSpilloverUrgency(
     return { score: 0.2, metrics: [] };
   }
 
-  const scopedWindows = filterWindowsForPool(account.quota.windows, poolId);
+  const scopedWindows = filterWindowsForPool(account.quota.windows, poolId, strictUnscoped);
   const metrics = scopedWindows.map((w) => {
     const resetMs = Date.parse(w.resetsAt);
     const rolledOver = Number.isFinite(resetMs) && resetMs <= nowMs;
@@ -330,6 +333,7 @@ export function computeBurstHeadroomScore(
   accountForecast?: AccountTrajectoryForecast,
   quotaReservations?: QuotaReservationBook,
   poolId?: string,
+  strictUnscoped = false,
 ): { score: number; exhausted: boolean; burstRemaining: number; reservedOnTightest?: number } {
   const needed = Object.hasOwn(TASK_WEIGHT_BURST_NEED, weight)
     ? TASK_WEIGHT_BURST_NEED[weight]
@@ -338,7 +342,7 @@ export function computeBurstHeadroomScore(
     throw new Error(`Unsupported task weight: '${String(weight)}'`);
   }
 
-  const scopedWindows = filterWindowsForPool(account.quota.windows, poolId);
+  const scopedWindows = filterWindowsForPool(account.quota.windows, poolId, strictUnscoped);
   const normalizedPool = normalizePoolId(poolId);
   let minWindow = 1;
   let reservedOnTightest = 0;
@@ -445,6 +449,10 @@ function collectAccountPoolIds(account: AccountRecord): string[] {
     const safe = normalizePoolId(w.poolId);
     if (safe) ids.add(safe);
   }
+  for (const m of account.models) {
+    const resolved = resolveModelQuotaPool(account, m);
+    if (resolved) ids.add(resolved);
+  }
   return [...ids];
 }
 
@@ -531,6 +539,8 @@ export interface AccountAvailabilityOptions {
   /** Optional explicit quota pool identifier (takes precedence over `modelId`). */
   poolId?: string;
   respectPlanLimits?: boolean;
+  /** Optional allowlist restricting candidate selection to specific model IDs. */
+  allowedModels?: readonly string[];
 }
 
 /**
@@ -729,7 +739,13 @@ export function routeTask(
     }
 
     const unsupported = new Set(account.unsupportedModels ?? []);
-    const candidateModels = account.models.filter((m) => !unsupported.has(m));
+    const allowedModelsSet =
+      options.allowedModels && options.allowedModels.length > 0
+        ? new Set(options.allowedModels)
+        : undefined;
+    const candidateModels = account.models.filter(
+      (m) => !unsupported.has(m) && (!allowedModelsSet || allowedModelsSet.has(m)),
+    );
     const filteredModels =
       request.preferredModel && request.requireModel
         ? candidateModels.filter((m) => m === request.preferredModel)
@@ -766,9 +782,9 @@ export function routeTask(
     >();
 
     for (const modelId of filteredModels) {
-      const modelPoolId = dualPoolAccount ? resolveModelQuotaPool(account, modelId) : undefined;
+      const modelPoolId = resolveModelQuotaPool(account, modelId);
 
-      if (dualPoolAccount && modelPoolId && account.billingKind === "subscription") {
+      if (modelPoolId && account.billingKind === "subscription") {
         const poolLimitedBy = planLimited.get(`${account.provider}:${modelPoolId}`);
         if (poolLimitedBy && poolLimitedBy !== account) {
           disqualified.push({
@@ -788,6 +804,7 @@ export function routeTask(
         const cacheKey = modelPoolId ?? "__default__";
         let cached = poolCache.get(cacheKey);
         if (!cached) {
+          const strictUnscoped = modelPoolId === undefined;
           cached = {
             headroom: computeBurstHeadroomScore(
               account,
@@ -796,6 +813,7 @@ export function routeTask(
               accountForecast,
               options.quotaReservations,
               modelPoolId,
+              strictUnscoped,
             ),
             spillover: computeAccountSpilloverUrgency(
               account,
@@ -803,6 +821,7 @@ export function routeTask(
               accountForecast,
               options.quotaReservations,
               modelPoolId,
+              strictUnscoped,
             ),
           };
           poolCache.set(cacheKey, cached);

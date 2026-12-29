@@ -221,6 +221,7 @@ function resolveGatewayConnection(
       ok: true;
       baseUrl: string;
       bearerToken?: string;
+      adminToken?: string;
       scrub: (text: string) => string;
     }
   | { ok: false; error: string } {
@@ -247,12 +248,30 @@ function resolveGatewayConnection(
     return { ok: false, error: "Gateway auth token contains invalid header characters." };
   }
 
+  let adminToken: string | undefined;
+  if (typeof flags["admin-token-file"] === "string") {
+    try {
+      adminToken = helpers.readGatewayTokenFile(flags["admin-token-file"]);
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  } else if (process.env.HEADRACE_ADMIN_TOKEN?.trim()) {
+    adminToken = process.env.HEADRACE_ADMIN_TOKEN.trim();
+  }
+
+  if (adminToken && !/^[\x21-\x7e]+$/.test(adminToken)) {
+    return { ok: false, error: "Gateway admin token contains invalid header characters." };
+  }
+
   const scrub = (text: string): string => {
-    const stripped = bearerToken ? text.split(bearerToken).join("[REDACTED]") : text;
+    let stripped = bearerToken ? text.split(bearerToken).join("[REDACTED]") : text;
+    if (adminToken) {
+      stripped = stripped.split(adminToken).join("[REDACTED]");
+    }
     return scrubSensitiveTelemetryText(stripped);
   };
 
-  return { ok: true, baseUrl, bearerToken, scrub };
+  return { ok: true, baseUrl, bearerToken, adminToken, scrub };
 }
 
 function formatWindowPairCompact(windows: readonly QuotaWindow[], nowMs: number): string {
@@ -446,12 +465,21 @@ export async function runDiscoverCommand(params: {
       refreshedWindows = preview.quotaWindows;
     }
 
+    const scrubbedSnapshot: LocalTelemetrySnapshot = {
+      ...snapshot,
+      providers: snapshot.providers.map((p) => ({
+        ...p,
+        advisories: p.advisories.map((a) => scrubSensitiveTelemetryText(a)),
+      })),
+      advisories: snapshot.advisories.map((a) => scrubSensitiveTelemetryText(a)),
+    };
+
     const payload = {
       command: commandName,
       ...(watchSec !== undefined ? { tick } : {}),
       applied: shouldApply,
       dryRun,
-      snapshot,
+      snapshot: scrubbedSnapshot,
       ...(syncResult ? { syncResult, refreshedWindows } : {}),
       ...(preview ? { preview } : {}),
     };
@@ -892,7 +920,7 @@ export async function runUsageCommand(params: {
       stalledSessions,
       ollamaModels,
       ollamaLoadedModels,
-      advisories: snapshot.advisories,
+      advisories: snapshot.advisories.map((a) => scrubSensitiveTelemetryText(a)),
     };
 
     if (asJson) {
@@ -1225,7 +1253,17 @@ export async function runSwarmCommand(params: {
           );
           return 1;
         }
-        const parsed = JSON.parse(text) as { swarms?: SwarmRunRecord[] } | SwarmRunRecord[];
+        type GatewaySwarmListItem = Partial<SwarmRunRecord> & {
+          swarmId: string;
+          topology: SwarmTopology;
+          status: SwarmRunRecord["status"];
+          goal: string;
+          workerCount?: number;
+          completedWorkers?: number;
+        };
+        const parsed = JSON.parse(text) as
+          | { swarms?: GatewaySwarmListItem[] }
+          | GatewaySwarmListItem[];
         const runs = Array.isArray(parsed) ? parsed : (parsed.swarms ?? []);
         if (asJson) {
           io.stdout(JSON.stringify({ viaGateway: gw.baseUrl, swarms: runs }, null, 2));
@@ -1236,8 +1274,12 @@ export async function runSwarmCommand(params: {
           return 0;
         }
         for (const r of runs.slice(0, limit)) {
-          const done = r.results?.filter((w) => w.status === "completed").length ?? 0;
-          const total = r.results?.length ?? 0;
+          const done =
+            typeof r.completedWorkers === "number"
+              ? r.completedWorkers
+              : (r.results?.filter((w) => w.status === "completed").length ?? 0);
+          const total =
+            typeof r.workerCount === "number" ? r.workerCount : (r.results?.length ?? 0);
           io.stdout(
             `• ${r.swarmId.padEnd(28)} [${r.topology}/${r.status}] (${done}/${total}) — ${r.goal}`,
           );
@@ -1361,6 +1403,7 @@ export async function runSwarmCommand(params: {
               accept: "application/json",
               "content-type": "application/json",
               ...(gw.bearerToken ? { authorization: `Bearer ${gw.bearerToken}` } : {}),
+              ...(gw.adminToken ? { "x-headrace-admin-token": gw.adminToken } : {}),
             },
             body: "{}",
             redirect: "error",
@@ -1455,7 +1498,7 @@ export async function runSwarmCommand(params: {
     const goal = positionals.slice(2).join(" ").trim();
     if (!goal) {
       io.stderr(
-        'Usage: headrace swarm run "<goal>" [--mode dag|fanout|pipeline] [--pack <id>] [--preset <p>] [--parallel <1..8>] [--models <csv>] [--cross-family] [--dry-run] [--gateway <url>] [--home <dir>] [--json]',
+        'Usage: headrace swarm run "<goal>" [--mode dag|fanout|pipeline] [--pack <id>] [--preset <p>] [--parallel <1..8>] [--models <csv>] [--cross-family] [--dry-run] [--gateway <url>] [--auth-token-file <path>] [--admin-token-file <path>] [--home <dir>] [--json]',
       );
       return 1;
     }
@@ -1567,6 +1610,7 @@ export async function runSwarmCommand(params: {
               "content-type": "application/json",
               accept: "application/json",
               ...(gw.bearerToken ? { authorization: `Bearer ${gw.bearerToken}` } : {}),
+              ...(gw.adminToken ? { "x-headrace-admin-token": gw.adminToken } : {}),
             },
             body: JSON.stringify({
               goal,
@@ -1580,8 +1624,8 @@ export async function runSwarmCommand(params: {
               ...(requestedModels.length > 0 ? { models: requestedModels } : {}),
               crossFamily,
               dryRun,
+              // Never transmit raw host filesystem paths (`cwd`) over HTTP; send derived workspaceId only.
               ...(workspaceId ? { workspaceId } : {}),
-              ...(cwd ? { cwd } : {}),
             }),
             redirect: "error",
             signal,
@@ -1722,6 +1766,7 @@ export async function runSwarmCommand(params: {
               headers: {
                 "content-type": "application/json",
                 ...(gw.bearerToken ? { authorization: `Bearer ${gw.bearerToken}` } : {}),
+                ...(gw.adminToken ? { "x-headrace-admin-token": gw.adminToken } : {}),
               },
               body: "{}",
               redirect: "error",
@@ -1927,7 +1972,14 @@ export async function runInfraCommand(params: {
   try {
     const snapshot = await collectInfraFn({ nowMs });
     if (asJson) {
-      io.stdout(JSON.stringify(snapshot, null, 2));
+      const scrubbedSnapshot: HostInfraHealthSnapshot = {
+        ...snapshot,
+        checks: snapshot.checks.map((c) => ({
+          ...c,
+          summary: scrubSensitiveTelemetryText(c.summary),
+        })),
+      };
+      io.stdout(JSON.stringify(scrubbedSnapshot, null, 2));
       return 0;
     }
 

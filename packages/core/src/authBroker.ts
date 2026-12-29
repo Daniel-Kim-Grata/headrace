@@ -617,6 +617,13 @@ export class AuthBroker {
   }
 
   /**
+   * Returns the last in-memory state mutation timestamp (epoch ms) for `accountId`, or `0`.
+   */
+  getAccountStateUpdatedAtMs(accountId: string): number {
+    return this.accountStateUpdatedAtMs.get(accountId) ?? 0;
+  }
+
+  /**
    * Marks an account's auth/health state as modified at `nowMs` so cross-process
    * persistence knows which accounts this process actually mutated versus untouched siblings.
    */

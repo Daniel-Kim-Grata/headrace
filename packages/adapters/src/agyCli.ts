@@ -36,10 +36,12 @@ import type {
 } from "./types.js";
 
 const MAX_CLI_STREAM_BYTES = 4 * 1024 * 1024; // 4 MiB
+export const MAX_AGY_ARGV_PROMPT_BYTES = 64 * 1024; // 64 KiB safe single-arg bound across macOS/Linux
 const POST_EXIT_QUIET_MS = 500;
 const POST_EXIT_MAX_WAIT_MS = 3_000;
 
 const EFFORT_ORDER: readonly EffortLevel[] = ["none", "low", "medium", "high", "xhigh", "max"];
+const MODEL_EFFORT_SUFFIX_REGEX = /^(.*)-(low|medium|high|xhigh|max)$/i;
 
 function bareModelSlug(modelId: string): string {
   const slashIdx = modelId.lastIndexOf("/");
@@ -51,11 +53,17 @@ function effortIndex(level: unknown): number {
   return EFFORT_ORDER.indexOf(level.trim().toLowerCase() as EffortLevel);
 }
 
+function isAgyEffortUnsupportedModel(slug: string): boolean {
+  return slug.startsWith("gemini-pro-orchestrator") || slug === "orchestrator";
+}
+
 /**
- * Clamps a requested reasoning effort and/or account `effortCap` to the maximum effort
- * accepted by `agy` for the target model so invalid effort flags are never rejected:
- * - Gemini models (`gemini-*`): capped at `"xhigh"` (`max` -> `xhigh`)
- * - Claude 5.5 models (`claude-*-5-5*` / `claude-*-5.5*`): capped at `"high"` (`max`/`xhigh` -> `high`)
+ * Clamps a requested reasoning effort and/or account `effortCap` to the valid effort
+ * range accepted by `agy` for the target model so invalid effort flags are never rejected:
+ * - `gemini-pro-orchestrator*`: effort unsupported (returns `undefined`)
+ * - `gemini-4-carbon*`: clamped to `[low, high]`
+ * - `claude-*-5-5*` / `claude-*-5.5*`: clamped to `[low, high]`
+ * - Other `gemini-*` models (`gemini-4-neon*`, `gemini-helium*`, `gemini-4-hydrogen*`): clamped to `[low, xhigh]`
  * Returns `undefined` when neither `requestedEffort` nor `effortCap` is configured.
  */
 export function clampAgyEffort(
@@ -63,6 +71,11 @@ export function clampAgyEffort(
   requestedEffort?: EffortLevel,
   effortCap?: EffortLevel,
 ): EffortLevel | undefined {
+  const slug = bareModelSlug(modelId);
+  if (isAgyEffortUnsupportedModel(slug)) {
+    return undefined;
+  }
+
   const reqIdx = effortIndex(requestedEffort);
   const capIdx = effortIndex(effortCap);
   let targetIdx: number;
@@ -76,41 +89,117 @@ export function clampAgyEffort(
     return undefined;
   }
 
-  const slug = bareModelSlug(modelId);
+  let modelMinIdx = 0;
   let modelMaxIdx = EFFORT_ORDER.length - 1;
-  if (slug.startsWith("gemini-") || slug.includes("gemini")) {
-    modelMaxIdx = EFFORT_ORDER.indexOf("xhigh");
-  } else if (slug.startsWith("claude-") && /(?:^|[-_.])5[-.]5(?:$|[-_.])/.test(slug)) {
+  if (
+    (slug.startsWith("gemini-") && slug.includes("carbon")) ||
+    (slug.startsWith("claude-") && /(?:^|[-_.])5[-.]5(?:$|[-_.])/.test(slug))
+  ) {
+    modelMinIdx = EFFORT_ORDER.indexOf("low");
     modelMaxIdx = EFFORT_ORDER.indexOf("high");
+  } else if (slug.startsWith("gemini-") || slug.includes("gemini")) {
+    modelMinIdx = EFFORT_ORDER.indexOf("low");
+    modelMaxIdx = EFFORT_ORDER.indexOf("xhigh");
   }
 
-  return EFFORT_ORDER[Math.min(targetIdx, modelMaxIdx)];
+  return EFFORT_ORDER[Math.max(modelMinIdx, Math.min(targetIdx, modelMaxIdx))];
 }
 
 /**
- * Builds validated `agy` non-interactive CLI arguments (`-p`, `--output-format`,
- * `--disable-slash-commands`, `--no-server`, `--model`, and optional clamped `--effort`).
+ * Resolves the `--model` and optional `--effort` flags for `agy` so an effort-suffixed
+ * model ID (e.g. `gemini-4-neon-high`, `claude-opus-5-5-high`) never conflicts with `--effort`:
+ * - If the suffixed effort already matches the clamped effort (or is within `effortCap` when no
+ *   explicit `requestedEffort` was provided), omits `--effort`.
+ * - If a different effort is required (e.g. explicit `requestedEffort` or lower `effortCap`),
+ *   rewrites to the base model slug (e.g. `gemini-4-neon`) + `--effort <clamped>`.
+ */
+export function resolveAgyModelAndEffort(
+  safeModel: string,
+  requestedEffort?: EffortLevel,
+  effortCap?: EffortLevel,
+): { model: string; effort?: EffortLevel } {
+  const clamped = clampAgyEffort(safeModel, requestedEffort, effortCap);
+  if (!clamped) {
+    return { model: safeModel };
+  }
+
+  const suffixMatch = MODEL_EFFORT_SUFFIX_REGEX.exec(safeModel);
+  if (suffixMatch?.[1] && suffixMatch[2]) {
+    const baseModel = suffixMatch[1];
+    const embeddedEffort = suffixMatch[2].toLowerCase() as EffortLevel;
+    const embeddedIdx = effortIndex(embeddedEffort);
+    const clampedIdx = effortIndex(clamped);
+
+    if (embeddedEffort === clamped) {
+      return { model: safeModel };
+    }
+    if (requestedEffort === undefined && embeddedIdx >= 0 && embeddedIdx <= clampedIdx) {
+      return { model: safeModel };
+    }
+    return { model: baseModel, effort: clamped };
+  }
+
+  return { model: safeModel, effort: clamped };
+}
+
+/**
+ * Encodes a user turn as an `agy --input-format stream-json` NDJSON line.
+ */
+export function buildAgyStreamInputLine(prompt: string): string {
+  return `${JSON.stringify({ event: "user", message: { role: "user", content: prompt } })}\n`;
+}
+
+/**
+ * Builds validated `agy` non-interactive CLI arguments (`--output-format`,
+ * `--disable-slash-commands`, `--no-server`, `--model`, optional non-conflicting `--effort`,
+ * and either `-p=<prompt>` bound directly to the flag or `--input-format stream-json`).
  */
 export function buildAgyArgs(options: {
   model: string;
   outputFormat: "json" | "stream-json";
+  prompt?: string;
+  inputFormat?: "text" | "stream-json";
   effort?: EffortLevel;
   effortCap?: EffortLevel;
 }): string[] {
   const safeModel = assertSafeModelId(options.model);
+  const resolved = resolveAgyModelAndEffort(safeModel, options.effort, options.effortCap);
+
+  if (options.inputFormat === "stream-json") {
+    const args = [
+      "--input-format",
+      "stream-json",
+      "--output-format",
+      "stream-json",
+      "--disable-slash-commands",
+      "--no-server",
+      "--model",
+      resolved.model,
+    ];
+    if (resolved.effort) {
+      args.push("--effort", resolved.effort);
+    }
+    return args;
+  }
+
+  if (typeof options.prompt !== "string" || options.prompt.length === 0) {
+    throw new Error("Agy CLI prompt must be a non-empty string when using -p mode.");
+  }
+
   const args = [
-    "-p",
     "--output-format",
     options.outputFormat,
     "--disable-slash-commands",
     "--no-server",
     "--model",
-    safeModel,
+    resolved.model,
   ];
-  const clamped = clampAgyEffort(safeModel, options.effort, options.effortCap);
-  if (clamped) {
-    args.push("--effort", clamped);
+  if (resolved.effort) {
+    args.push("--effort", resolved.effort);
   }
+  // Attach prompt directly via `-p=<prompt>` after all options so Go's flag parser never
+  // consumes a subsequent flag or misparses prompts starting with `-`.
+  args.push(`-p=${options.prompt}`);
   return args;
 }
 
@@ -344,8 +433,14 @@ function tryParseJsonObject(raw: string): Record<string, unknown> | null {
   }
 }
 
+function hasPresentErrorField(obj: Record<string, unknown>): boolean {
+  if (obj.error === undefined || obj.error === null) return false;
+  if (typeof obj.error === "string") return obj.error.trim().length > 0;
+  return true;
+}
+
 /**
- * Parses `agy -p --output-format json` stdout payloads (`{ status, response, usage, error }`)
+ * Parses `agy --output-format json -p=<prompt>` stdout payloads (`{ status, response, usage, error }`)
  * into normalized assistant text, token usage, and structured error metadata.
  */
 export function parseAgyJsonOutput(stdout: string): ParsedAgyJsonOutput {
@@ -371,23 +466,31 @@ export function parseAgyJsonOutput(stdout: string): ParsedAgyJsonOutput {
     };
   }
 
-  const status = typeof parsed.status === "string" ? parsed.status.trim() : undefined;
+  const nestedResult =
+    typeof parsed.event === "string" &&
+    parsed.event.trim().toLowerCase() === "result" &&
+    asRecord(parsed.result)
+      ? asRecord(parsed.result)
+      : undefined;
+  const envelope = nestedResult ?? parsed;
+
+  const status = typeof envelope.status === "string" ? envelope.status.trim() : undefined;
   const statusUpper = status?.toUpperCase();
   const isErrorStatus =
     statusUpper !== undefined &&
     statusUpper !== "SUCCESS" &&
     statusUpper !== "OK" &&
     statusUpper !== "COMPLETED";
-  const isError = isErrorStatus || parsed.is_error === true || parsed.error !== undefined;
+  const isError = isErrorStatus || envelope.is_error === true || hasPresentErrorField(envelope);
 
   const content =
-    extractTextFromField(parsed.response) ??
-    extractTextFromField(parsed.result) ??
-    extractTextFromField(parsed.text) ??
-    extractTextFromField(parsed.content) ??
+    extractTextFromField(envelope.response) ??
+    extractTextFromField(envelope.result) ??
+    extractTextFromField(envelope.text) ??
+    extractTextFromField(envelope.content) ??
     "";
-  const { promptTokens, completionTokens } = extractUsageTokens(parsed.usage);
-  const errMeta = isError ? parseErrorMetadata(parsed) : {};
+  const { promptTokens, completionTokens } = extractUsageTokens(envelope.usage);
+  const errMeta = isError ? parseErrorMetadata(envelope) : {};
 
   return {
     ...(status ? { status } : {}),
@@ -425,7 +528,9 @@ export interface ParsedAgyStreamEvent {
 }
 
 /**
- * Parses a single NDJSON line from `agy -p --output-format stream-json`.
+ * Parses a single NDJSON line from `agy --output-format stream-json`.
+ * Supports both real `agy 1.6.5` `event`-discriminated envelopes (`init`, `step_update`,
+ * `command_result`, `result` with nested `result` object, `error`) and legacy `type`-based shapes.
  */
 export function parseAgyStreamLine(line: string): ParsedAgyStreamEvent {
   const trimmed = line.trim();
@@ -439,27 +544,81 @@ export function parseAgyStreamLine(line: string): ParsedAgyStreamEvent {
   const obj = asRecord(raw);
   if (!obj) return { kind: "ignore" };
 
-  const type = typeof obj.type === "string" ? obj.type.trim().toLowerCase() : "";
-  const statusUpper = typeof obj.status === "string" ? obj.status.trim().toUpperCase() : "";
-  const id =
-    typeof obj.id === "string" && obj.id.trim()
-      ? obj.id.trim()
-      : typeof obj.session_id === "string" && obj.session_id.trim()
-        ? obj.session_id.trim()
-        : undefined;
-  const model = typeof obj.model === "string" && obj.model.trim() ? obj.model.trim() : undefined;
-  const usage = obj.usage ? extractUsageTokens(obj.usage) : undefined;
+  const eventName = typeof obj.event === "string" ? obj.event.trim().toLowerCase() : "";
+  const type = eventName || (typeof obj.type === "string" ? obj.type.trim().toLowerCase() : "");
+  const initObj = asRecord(obj.init);
+  const resultObj = eventName === "result" ? asRecord(obj.result) : undefined;
+  const envelope = resultObj ?? obj;
+
+  const statusUpper =
+    typeof envelope.status === "string" ? envelope.status.trim().toUpperCase() : "";
+  const idCandidates = [
+    obj.conversation_id,
+    resultObj?.conversation_id,
+    obj.id,
+    resultObj?.id,
+    obj.session_id,
+  ];
+  let id: string | undefined;
+  for (const cand of idCandidates) {
+    if (typeof cand === "string" && cand.trim()) {
+      id = cand.trim();
+      break;
+    }
+  }
+  const modelCandidates = [obj.model, initObj?.model, resultObj?.model];
+  let model: string | undefined;
+  for (const cand of modelCandidates) {
+    if (typeof cand === "string" && cand.trim()) {
+      model = cand.trim();
+      break;
+    }
+  }
+  const usageRaw = resultObj?.usage ?? obj.usage;
+  const usage = usageRaw ? extractUsageTokens(usageRaw) : undefined;
+
+  if (eventName === "command_result") {
+    return { kind: "ignore" };
+  }
+
+  // Real `agy 1.6.5` incremental step update event (`event: "step_update"`)
+  if (eventName === "step_update") {
+    const stepObj = asRecord(obj.step_update) ?? asRecord(obj.step) ?? obj;
+    const stepDelta =
+      typeof stepObj.text_delta === "string"
+        ? stepObj.text_delta
+        : typeof stepObj.textDelta === "string"
+          ? stepObj.textDelta
+          : typeof obj.text_delta === "string"
+            ? obj.text_delta
+            : typeof obj.textDelta === "string"
+              ? obj.textDelta
+              : undefined;
+    if (stepDelta !== undefined && stepDelta.length > 0) {
+      return {
+        kind: "delta",
+        ...(id ? { id } : {}),
+        ...(model ? { model } : {}),
+        delta: stepDelta,
+        ...(usage ? usage : {}),
+      };
+    }
+    if (usage && (usage.promptTokens > 0 || usage.completionTokens > 0)) {
+      return { kind: "ignore", ...usage };
+    }
+    return { kind: "ignore" };
+  }
 
   if (
     type === "error" ||
-    obj.is_error === true ||
-    obj.error !== undefined ||
+    envelope.is_error === true ||
+    hasPresentErrorField(envelope) ||
     (statusUpper !== "" &&
       statusUpper !== "SUCCESS" &&
       statusUpper !== "OK" &&
       statusUpper !== "COMPLETED")
   ) {
-    const errMeta = parseErrorMetadata(obj);
+    const errMeta = parseErrorMetadata(envelope);
     return {
       kind: "error",
       ...(id ? { id } : {}),
@@ -519,7 +678,7 @@ export function parseAgyStreamLine(line: string): ParsedAgyStreamEvent {
     return { kind: "ignore" };
   }
 
-  // Final result/done/complete envelope
+  // Final result/done/complete envelope (supports both nested `obj.result` and flat `obj`)
   if (
     type === "result" ||
     type === "done" ||
@@ -531,10 +690,10 @@ export function parseAgyStreamLine(line: string): ParsedAgyStreamEvent {
     statusUpper === "COMPLETED"
   ) {
     const responseText =
-      extractTextFromField(obj.response) ??
-      extractTextFromField(obj.result) ??
-      extractTextFromField(obj.text) ??
-      extractTextFromField(obj.content);
+      extractTextFromField(envelope.response) ??
+      (resultObj ? undefined : extractTextFromField(obj.result)) ??
+      extractTextFromField(envelope.text) ??
+      extractTextFromField(envelope.content);
     return {
       kind: "done",
       ...(id ? { id } : {}),
@@ -621,12 +780,13 @@ function buildAgyErrorSignal(
     /\b(?:429|resource_exhausted|rate[ _]limit|quota[ _]exceeded|too many requests|limit reached|usage limit|exhausted|weekly limit|5h limit)\b/i.test(
       combinedLower,
     );
-  const isModelUnsupported =
-    /\b(?:model[ _]not[ _]found|unsupported model|unknown model|invalid model|does not have access to model)\b/i.test(
+  const isInvalidReq =
+    /\b(?:invalid model selection|conflicts with --effort|--effort is not supported|has no ["'][^"']+["'] effort|invalid[ _]effort|invalid[ _]request|empty prompt|context_length_exceeded|prompt is too long|maximum context length)\b/i.test(
       combinedLower,
     );
-  const isInvalidReq =
-    /\b(?:invalid[ _]effort|invalid[ _]request|context_length_exceeded|prompt is too long|maximum context length)\b/i.test(
+  const isModelUnsupported =
+    !isInvalidReq &&
+    /\b(?:model[ _]not[ _]found|unsupported model|unknown model|invalid model|does not have access to model)\b/i.test(
       combinedLower,
     );
   const isOutage =
@@ -641,12 +801,12 @@ function buildAgyErrorSignal(
     } else if (isQuotaErr) {
       httpStatus = 429;
       code = code ?? "rate_limit_exceeded";
-    } else if (isModelUnsupported) {
-      httpStatus = 404;
-      code = code ?? "model_not_found";
     } else if (isInvalidReq) {
       httpStatus = 400;
       code = code ?? "invalid_request";
+    } else if (isModelUnsupported) {
+      httpStatus = 404;
+      code = code ?? "model_not_found";
     } else if (isOutage) {
       httpStatus = 503;
     }
@@ -789,12 +949,36 @@ export class AgyCliAdapter implements ProviderAdapter {
     }
 
     const prompt = formatMessagesAsPrompt(request.messages);
-    const args = buildAgyArgs({
-      model: safeModel,
-      outputFormat: "json",
-      effort: request.effort,
-      effortCap: account.effortCap,
-    });
+    if (!prompt.trim()) {
+      return {
+        ok: false,
+        error: {
+          accountId: account.id,
+          provider: account.provider,
+          httpStatus: 400,
+          code: "invalid_request",
+          modelId: safeModel,
+          message: "Antigravity CLI requires a non-empty prompt.",
+        },
+      };
+    }
+
+    const useStreamJsonStdin = Buffer.byteLength(prompt, "utf8") > MAX_AGY_ARGV_PROMPT_BYTES;
+    const args = useStreamJsonStdin
+      ? buildAgyArgs({
+          model: safeModel,
+          outputFormat: "stream-json",
+          inputFormat: "stream-json",
+          effort: request.effort,
+          effortCap: account.effortCap,
+        })
+      : buildAgyArgs({
+          model: safeModel,
+          outputFormat: "json",
+          prompt,
+          effort: request.effort,
+          effortCap: account.effortCap,
+        });
 
     try {
       const proc = await withEphemeralEmptyCwd((emptyCwd) =>
@@ -803,7 +987,7 @@ export class AgyCliAdapter implements ProviderAdapter {
           args,
           cwd: emptyCwd,
           env,
-          stdinText: prompt,
+          ...(useStreamJsonStdin ? { stdinText: buildAgyStreamInputLine(prompt) } : {}),
           timeoutMs: this.timeoutMs,
           signal,
         }),
@@ -878,7 +1062,49 @@ export class AgyCliAdapter implements ProviderAdapter {
         };
       }
 
-      const parsed = parseAgyJsonOutput(proc.stdout);
+      let parsed: ParsedAgyJsonOutput;
+      if (useStreamJsonStdin) {
+        let accText = "";
+        let doneFallback: string | undefined;
+        let pTok = 0;
+        let cTok = 0;
+        let streamErrEv: ParsedAgyStreamEvent | undefined;
+        for (const rawLine of proc.stdout.split("\n")) {
+          const ev = parseAgyStreamLine(rawLine);
+          if (ev.promptTokens && ev.promptTokens > pTok) pTok = ev.promptTokens;
+          if (ev.completionTokens && ev.completionTokens > cTok) cTok = ev.completionTokens;
+          if (ev.kind === "delta" && ev.delta) accText += ev.delta;
+          else if (ev.kind === "done" && ev.response !== undefined && ev.response.length > 0) {
+            doneFallback = ev.response;
+          } else if (ev.kind === "error") {
+            streamErrEv = ev;
+          }
+        }
+        parsed = streamErrEv
+          ? {
+              content: "",
+              promptTokens: pTok,
+              completionTokens: cTok,
+              isError: true,
+              errorText: streamErrEv.errorText,
+              errorCode: streamErrEv.errorCode,
+              httpStatus: streamErrEv.httpStatus,
+              retryAfterMs: streamErrEv.retryAfterMs,
+              resetsAt: streamErrEv.resetsAt,
+              windowKind: streamErrEv.windowKind,
+              poolId: streamErrEv.poolId,
+              structuredEnvelope: true,
+            }
+          : {
+              content: accText || doneFallback || "",
+              promptTokens: pTok,
+              completionTokens: cTok,
+              isError: false,
+              structuredEnvelope: true,
+            };
+      } else {
+        parsed = parseAgyJsonOutput(proc.stdout);
+      }
       if (proc.exitCode !== 0 || parsed.isError) {
         const stderrParsed = parseAgyJsonOutput(proc.stderr);
         const rawErrMsg =
@@ -1003,12 +1229,36 @@ export class AgyCliAdapter implements ProviderAdapter {
     }
 
     const prompt = formatMessagesAsPrompt(request.messages);
-    const args = buildAgyArgs({
-      model: safeModel,
-      outputFormat: "stream-json",
-      effort: request.effort,
-      effortCap: account.effortCap,
-    });
+    if (!prompt.trim()) {
+      return {
+        ok: false,
+        error: {
+          accountId: account.id,
+          provider: account.provider,
+          httpStatus: 400,
+          code: "invalid_request",
+          modelId: safeModel,
+          message: "Antigravity CLI requires a non-empty prompt.",
+        },
+      };
+    }
+
+    const useStreamJsonStdin = Buffer.byteLength(prompt, "utf8") > MAX_AGY_ARGV_PROMPT_BYTES;
+    const args = useStreamJsonStdin
+      ? buildAgyArgs({
+          model: safeModel,
+          outputFormat: "stream-json",
+          inputFormat: "stream-json",
+          effort: request.effort,
+          effortCap: account.effortCap,
+        })
+      : buildAgyArgs({
+          model: safeModel,
+          outputFormat: "stream-json",
+          prompt,
+          effort: request.effort,
+          effortCap: account.effortCap,
+        });
 
     return withEphemeralEmptyCwd(
       (emptyCwd) =>
@@ -1349,8 +1599,8 @@ export class AgyCliAdapter implements ProviderAdapter {
             finalizeWithExit(code);
           });
 
-          if (child.stdin.writable) {
-            child.stdin.write(prompt, "utf8");
+          if (useStreamJsonStdin && child.stdin.writable) {
+            child.stdin.write(buildAgyStreamInputLine(prompt), "utf8");
           }
           if (!child.stdin.destroyed) {
             child.stdin.end();

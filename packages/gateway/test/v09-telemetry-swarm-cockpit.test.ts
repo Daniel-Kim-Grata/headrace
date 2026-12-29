@@ -2,7 +2,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
-import { AdapterRegistry, MockProviderAdapter } from "@headrace/adapters";
+import {
+  type AdapterExecutionResult,
+  AdapterRegistry,
+  type CompletionRequest,
+  type CompletionStreamCallbacks,
+  MockProviderAdapter,
+  type ProviderAdapter,
+} from "@headrace/adapters";
 import {
   type AccountRecord,
   HeadraceStore,
@@ -348,6 +355,20 @@ describe("v0.9.0 Gateway Telemetry, Dual-Pool CRUD, Usage, Infra, Multi-Model Sw
           baseUrl: "http://169.254.169.254/latest/meta-data",
           models: ["llama3.3"],
         },
+        {
+          id: "bad-usehost-true",
+          provider: "anthropic",
+          adapterKind: "claude_cli",
+          useHostHome: true,
+          models: ["claude-sonnet-4-6"],
+        },
+        {
+          id: "bad-usehost-agy",
+          provider: "antigravity",
+          adapterKind: "agy_cli",
+          useHostHome: true,
+          models: ["gemini-4-neon-high"],
+        },
       ]) {
         const res = await fetch(`${gw.url}/api/pool/accounts`, {
           method: "POST",
@@ -357,20 +378,13 @@ describe("v0.9.0 Gateway Telemetry, Dual-Pool CRUD, Usage, Infra, Multi-Model Sw
         expect(res.status).toBe(403);
       }
 
-      // Invalid quotaPools / effortCap / useHostHome return 400
+      // Invalid quotaPools / effortCap return 400
       for (const invalidBody of [
         {
           id: "bad-effort",
           provider: "antigravity",
           adapterKind: "agy_cli",
           effortCap: "ultra_mega",
-          models: ["gemini-4-neon-high"],
-        },
-        {
-          id: "bad-usehost",
-          provider: "antigravity",
-          adapterKind: "agy_cli",
-          useHostHome: "yes",
           models: ["gemini-4-neon-high"],
         },
         {
@@ -436,11 +450,20 @@ describe("v0.9.0 Gateway Telemetry, Dual-Pool CRUD, Usage, Infra, Multi-Model Sw
       };
       expect(agyJson.account.provider).toBe("antigravity");
       expect(agyJson.account.adapterKind).toBe("agy_cli");
-      expect(agyJson.account.useHostHome).toBe(true);
+      // HTTP-created agy_cli accounts default to isolated vault mode (never host-home!)
+      expect(agyJson.account.useHostHome).toBe(false);
       expect(agyJson.account.effortCap).toBe("high");
       expect(agyJson.account.quotaPools.gemini?.label).toBe("Gemini Models");
       expect(agyJson.account.configDir).toBeUndefined();
       expect(agyJson.account.vaultDir).toBeUndefined();
+
+      // PATCH attempting to flip useHostHome: true MUST return HTTP 403!
+      const patchHostRes = await fetch(`${gw.url}/api/pool/accounts/agy-main`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ useHostHome: true }),
+      });
+      expect(patchHostRes.status).toBe(403);
 
       // Create local Ollama account cleanly (defaults to local_free and maxConcurrency 4)
       const ollamaRes = await fetch(`${gw.url}/api/pool/accounts`, {
@@ -1797,5 +1820,274 @@ describe("v0.9.0 Gateway Telemetry, Dual-Pool CRUD, Usage, Infra, Multi-Model Sw
     await new Promise((r) => setTimeout(r, 25));
     expect(getEl("sync-telemetry-btn").disabled).toBe(false);
     expect(getEl("sync-telemetry-btn").textContent).toBe("Sync Local Subscriptions");
+  });
+
+  it("redacts proxySocketPath on dag dryRun, scrubs /api/infra paths, handles dual-pool /v1 failover, honors swarm body.models, preserves SSE terminal events, and preserves live failovers during /api/telemetry/sync", async () => {
+    const home = makeTempHome("headrace-v09-hardening-");
+    const store = new HeadraceStore(home);
+    store.initDirs();
+
+    const hourMs = 3_600_000;
+    const agyAcc: AccountRecord = {
+      id: "agy-dual-gw",
+      label: "Antigravity Dual",
+      provider: "antigravity",
+      planName: "ultra",
+      billingKind: "subscription",
+      adapterKind: "agy_cli",
+      useHostHome: false,
+      vaultDir: "agy-dual-gw",
+      quotaPools: {
+        gemini: { label: "Gemini Models", modelPatterns: ["gemini-*"] },
+        "3p": { label: "Claude and GPT", modelPatterns: ["claude-*", "gpt-*"] },
+      },
+      models: ["claude-opus-5-5-high", "gemini-4-neon-xhigh"],
+      maxConcurrency: 4,
+      activeTasks: 0,
+      zeroDataRetention: false,
+      allowedTrustTiers: ["public", "private"],
+      health: "healthy",
+      reliabilityScore: 0.99,
+      quota: {
+        capturedAt: new Date(NOW).toISOString(),
+        source: "local_telemetry",
+        windows: [
+          {
+            kind: "burst_5h",
+            poolId: "gemini",
+            remainingFraction: 0.85,
+            windowDurationMs: 5 * hourMs,
+            resetsAt: new Date(NOW + 3 * hourMs).toISOString(),
+            capturedAt: new Date(NOW).toISOString(),
+          },
+          {
+            kind: "burst_5h",
+            poolId: "3p",
+            remainingFraction: 0.85,
+            windowDurationMs: 5 * hourMs,
+            resetsAt: new Date(NOW + 3 * hourMs).toISOString(),
+            capturedAt: new Date(NOW).toISOString(),
+          },
+        ],
+      },
+    };
+    const siblingAgy: AccountRecord = {
+      ...structuredClone(agyAcc),
+      id: "agy-dual-sibling",
+      label: "Antigravity Sibling",
+      vaultDir: "agy-dual-sibling",
+    };
+    store.savePool([agyAcc, siblingAgy]);
+
+    const realHome = os.homedir();
+    let burstDeltaMode = false;
+    const executeDual = async (
+      acc: AccountRecord,
+      req: CompletionRequest,
+      callbacks?: CompletionStreamCallbacks,
+    ): Promise<AdapterExecutionResult> => {
+      if (burstDeltaMode) {
+        // Emit 64 chunks per worker across 8 workers (> 500 buffer) to verify terminal event preservation
+        for (let i = 0; i < 64; i += 1) {
+          callbacks?.onDelta(`c${i} `);
+        }
+        return {
+          ok: true,
+          response: {
+            id: `chatcmpl_burst_${req.model}`,
+            model: req.model,
+            content: "burst-complete",
+            finishReason: "stop",
+            usage: { promptTokens: 5, completionTokens: 64, totalTokens: 69 },
+          },
+        };
+      }
+      if (req.model === "claude-opus-5-5-high") {
+        return {
+          ok: false,
+          error: {
+            accountId: acc.id,
+            provider: acc.provider,
+            modelId: req.model,
+            httpStatus: 429,
+            windowKind: "burst_5h",
+            poolId: "3p",
+            message: "3p pool burst limit hit",
+          },
+        };
+      }
+      const text = `completed on ${acc.id}/${req.model}`;
+      callbacks?.onDelta(text);
+      return {
+        ok: true,
+        response: {
+          id: `chatcmpl_ok_${req.model}`,
+          model: req.model,
+          content: text,
+          finishReason: "stop",
+          usage: { promptTokens: 10, completionTokens: 8, totalTokens: 18 },
+        },
+      };
+    };
+    const dualAdapter: ProviderAdapter = {
+      name: "dual-test-adapter",
+      supports: () => true,
+      complete: (acc, req) => executeDual(acc, req),
+      completeStream: (acc, req, cb) => executeDual(acc, req, cb),
+    };
+
+    const gw = await startGateway({
+      host: "127.0.0.1",
+      port: 0,
+      headraceHome: home,
+      adapters: new AdapterRegistry([dualAdapter]),
+      collectLocalTelemetryFn: async () => makeMockTelemetrySnapshot(),
+      collectHostInfraHealthFn: async () => ({
+        capturedAt: new Date(NOW).toISOString(),
+        overallStatus: "error",
+        checks: [
+          {
+            name: "agent-sync",
+            category: "sync",
+            status: "error",
+            summary: `failed reading ${realHome}/private/repo/file.json for leak@corp.com`,
+          },
+        ],
+      }),
+      nowMs: () => NOW,
+    });
+
+    try {
+      // 1. POST /api/swarms (dag + dryRun) AND MCP headrace_swarm_start (dag + dryRun) redact proxySocketPath!
+      const dagDryHttp = await fetch(`${gw.url}/api/swarms`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          goal: "Dry run DAG socket redaction",
+          topology: "dag",
+          dryRun: true,
+          models: ["gemini-4-neon-xhigh"],
+        }),
+      });
+      expect(dagDryHttp.status).toBe(200);
+      const dagDryJson = (await dagDryHttp.json()) as {
+        plan: {
+          workers: Array<{ modelId?: string }>;
+          composedPlan?: { nodes: Array<{ sandbox: { proxySocketPath?: string } }> };
+        };
+      };
+      expect(dagDryJson.plan.composedPlan?.nodes.length).toBeGreaterThan(0);
+      for (const node of dagDryJson.plan.composedPlan?.nodes ?? []) {
+        expect(node.sandbox.proxySocketPath).toBe("broker.sock");
+        expect(node.sandbox.proxySocketPath).not.toContain(home);
+      }
+      // Verify body.models was honored on DAG dryRun!
+      expect(dagDryJson.plan.workers.every((w) => w.modelId === "gemini-4-neon-xhigh")).toBe(true);
+
+      const mcpDagDry = await fetch(`${gw.url}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 91,
+          method: "tools/call",
+          params: {
+            name: "headrace_swarm_start",
+            arguments: { goal: "MCP DAG dryRun", topology: "dag", dryRun: true },
+          },
+        }),
+      });
+      expect(mcpDagDry.status).toBe(200);
+      const mcpDagText = await mcpDagDry.text();
+      expect(mcpDagText).not.toContain(home);
+      expect(mcpDagText).toContain("broker.sock");
+
+      // 2. GET /api/infra and MCP headrace_infra_health redact absolute home paths & emails!
+      const infraHttp = await fetch(`${gw.url}/api/infra`);
+      const infraText = await infraHttp.text();
+      expect(infraText).not.toContain(realHome);
+      expect(infraText).not.toContain("leak@corp.com");
+      expect(infraText).toContain("~/private/repo/file.json");
+
+      const infraMcp = await fetch(`${gw.url}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 92,
+          method: "tools/call",
+          params: { name: "headrace_infra_health", arguments: {} },
+        }),
+      });
+      const infraMcpText = await infraMcp.text();
+      expect(infraMcpText).not.toContain(realHome);
+      expect(infraMcpText).not.toContain("leak@corp.com");
+
+      // 3. /v1/chat/completions 3p 429 fails over to gemini on SAME account without locking account/provider!
+      const chatRes = await fetch(`${gw.url}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "claude-opus-5-5-high",
+          messages: [{ role: "user", content: "Route across dual pool" }],
+        }),
+      });
+      expect(chatRes.status).toBe(200);
+      const chatJson = (await chatRes.json()) as {
+        choices: Array<{ message: { content: string } }>;
+        headrace: { accountId: string; modelId: string };
+      };
+      expect(chatJson.headrace.modelId).toBe("gemini-4-neon-xhigh");
+      // Account stays healthy for gemini and sibling Antigravity account is NOT locked out!
+      const poolAfter = (await (await fetch(`${gw.url}/api/pool/status`)).json()) as {
+        accounts: Array<{ account: { id: string; health: string } }>;
+      };
+      expect(poolAfter.accounts.find((a) => a.account.id === "agy-dual-gw")?.account.health).toBe(
+        "healthy",
+      );
+      expect(
+        poolAfter.accounts.find((a) => a.account.id === "agy-dual-sibling")?.account.health,
+      ).toBe("healthy");
+
+      // 4. POST /api/telemetry/sync does NOT clobber live failovers/quotas or bake lockouts into pool.json
+      const syncRes = await fetch(`${gw.url}/api/telemetry/sync`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ discoverNewAccounts: false }),
+      });
+      expect(syncRes.status).toBe(200);
+      const rawDiskPool = store.loadPool();
+      expect(rawDiskPool.every((a) => a.health === "healthy")).toBe(true);
+
+      // 5. Swarm SSE replay buffer (>500 worker_output deltas) NEVER drops terminal swarm_completed!
+      burstDeltaMode = true;
+      const burstLaunch = await fetch(`${gw.url}/api/swarms`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          swarmId: "swarm-sse-terminal",
+          goal: "High-volume SSE replay check",
+          topology: "fanout",
+          fanoutCount: 8,
+          maxParallel: 8,
+          runSynthesizer: false,
+          models: Array.from({ length: 8 }, () => "gemini-4-neon-xhigh"),
+        }),
+      });
+      expect(burstLaunch.status).toBe(202);
+      // Wait for completion, then connect as a LATE SSE subscriber to verify replay includes swarm_completed
+      for (let i = 0; i < 40; i += 1) {
+        const st = (await (await fetch(`${gw.url}/api/swarms/swarm-sse-terminal`)).json()) as {
+          status: string;
+        };
+        if (st.status === "completed") break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const sseReplay = await fetch(`${gw.url}/api/swarms/swarm-sse-terminal/events`);
+      const sseText = await sseReplay.text();
+      expect(sseText).toContain("event: swarm_completed");
+    } finally {
+      await gw.close();
+    }
   });
 });

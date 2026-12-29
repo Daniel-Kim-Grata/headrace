@@ -80,8 +80,7 @@ export function buildVaultLoginPlan(
       const configDir = account.configDir
         ? assertSafeConfigDir(account.configDir, hostHome)
         : defaultHostClaudeDir;
-      const isDefaultHostProfile =
-        account.useHostHome === true && path.resolve(configDir) === defaultHostClaudeDir;
+      const isDefaultHostProfile = path.resolve(configDir) === defaultHostClaudeDir;
       const cwd = fs.existsSync(configDir) ? configDir : hostHome;
       return {
         accountId: account.id,

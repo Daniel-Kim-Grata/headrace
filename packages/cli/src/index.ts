@@ -614,10 +614,11 @@ Usage:
       Show live ASCII quota bars, reset countdowns, token & USD burn, spillover savings ledger, and active sessions radar.
 
   headrace swarm run "<goal>" [--mode dag|fanout|pipeline] [--pack <id>] [--preset <p>] [--parallel <1..8>]
-                              [--models <csv>] [--cross-family] [--dry-run] [--gateway <url>] [--home <dir>] [--json]
-  headrace swarm list [--gateway <url>] [--home <dir>] [--json]
-  headrace swarm show <id> [--gateway <url>] [--home <dir>] [--json]
-  headrace swarm cancel <id> [--gateway <url>] [--home <dir>] [--json]
+                              [--models <csv>] [--cross-family] [--dry-run] [--gateway <url>]
+                              [--auth-token-file <path>] [--admin-token-file <path>] [--home <dir>] [--json]
+  headrace swarm list [--gateway <url>] [--auth-token-file <path>] [--home <dir>] [--json]
+  headrace swarm show <id> [--gateway <url>] [--auth-token-file <path>] [--home <dir>] [--json]
+  headrace swarm cancel <id> [--gateway <url>] [--auth-token-file <path>] [--admin-token-file <path>] [--home <dir>] [--json]
       Launch, stream, inspect, and cancel multi-model DAG, cross-family fanout, or pipeline swarms.
 
   headrace infra [--home <dir>] [--json]

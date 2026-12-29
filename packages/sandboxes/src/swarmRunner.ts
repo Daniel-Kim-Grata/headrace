@@ -139,6 +139,10 @@ export interface SwarmPipelineStageInput {
 export interface ExecuteSwarmOptions {
   /** Pool of configured accounts to route and spill over across. */
   accounts: AccountRecord[];
+  /** Optional live pool getter so concurrent DELETE mutations take effect immediately (TOCTOU guard). */
+  getAccounts?: () => AccountRecord[];
+  /** Optional live account-membership guard checked before dispatch and before mutating auth/quota state. */
+  isAccountActive?: (account: AccountRecord) => boolean;
   /** Adapter registry for live execution (optional when `dryRun: true`). */
   adapters?: AdapterRegistry;
   /** Optional HeadraceStore for atomic `saveSwarmRun` persistence and spillover ledger recording. */
@@ -191,6 +195,8 @@ export interface ExecuteSwarmOptions {
   verifyWorker?: (worker: SwarmWorkerSpec, output: string) => Promise<boolean>;
   /** Whether to respect provider plan limits (defaults to router default). */
   respectPlanLimits?: boolean;
+  /** Optional model ID allowlist restricting routing across workers/DAG stages. */
+  allowedModels?: readonly string[];
   /** Optional clock override for deterministic tests. */
   nowMs?: () => number;
   /** Optional AbortSignal for immediate cancellation, reservation release, and lease cleanup. */
@@ -870,7 +876,14 @@ export function buildSwarmSpec(
   input: SwarmSpecInput,
   options: Pick<
     ExecuteSwarmOptions,
-    "accounts" | "fanoutCount" | "tasks" | "stages" | "packId" | "nowMs" | "respectPlanLimits"
+    | "accounts"
+    | "fanoutCount"
+    | "tasks"
+    | "stages"
+    | "packId"
+    | "nowMs"
+    | "respectPlanLimits"
+    | "allowedModels"
   >,
 ): { spec: SwarmSpec; composedPlan?: ComposedPlan } {
   const goal = typeof input.goal === "string" ? input.goal.trim() : "";
@@ -889,6 +902,7 @@ export function buildSwarmSpec(
   const routerOptions: RouterOptions = {
     nowMs: options.nowMs?.() ?? Date.now(),
     respectPlanLimits: options.respectPlanLimits,
+    ...(options.allowedModels ? { allowedModels: options.allowedModels } : {}),
   };
 
   let workers: SwarmWorkerSpec[];
@@ -1329,6 +1343,12 @@ export async function executeSwarm(
   if (!dryRun && !options.adapters) {
     throw new Error("executeSwarm requires options.adapters when dryRun is false.");
   }
+  const getLiveAccounts = (): AccountRecord[] =>
+    options.getAccounts ? options.getAccounts() : options.accounts;
+  const isAccountActive = (account: AccountRecord): boolean =>
+    options.isAccountActive
+      ? options.isAccountActive(account)
+      : getLiveAccounts().includes(account);
 
   const maxParallelRaw =
     options.maxParallel ?? specInput.maxConcurrency ?? (specInput.topology === "pipeline" ? 1 : 4);
@@ -1343,13 +1363,14 @@ export async function executeSwarm(
   const maxParallel = maxParallelRaw;
 
   const { spec, composedPlan: initialComposedPlan } = buildSwarmSpec(specInput, {
-    accounts: options.accounts,
+    accounts: getLiveAccounts(),
     fanoutCount: options.fanoutCount,
     tasks: options.tasks,
     stages: options.stages,
     packId: options.packId,
     nowMs: nowFn,
     respectPlanLimits: options.respectPlanLimits,
+    allowedModels: options.allowedModels,
   });
 
   const swarmId = spec.swarmId as string;
@@ -1509,10 +1530,11 @@ export async function executeSwarm(
     customModelCatalog: customModels.models,
     customBenchmarkPriors: customModels.benchmarkPriors,
     workspaceId: resolvedWorkspaceId,
-    trajectories: trajectoryTracker.forecastPool(options.accounts, atMs),
+    trajectories: trajectoryTracker.forecastPool(getLiveAccounts(), atMs),
     providerHealthMultipliers: authBroker.getProviderHealthMultipliers(atMs),
     quotaReservations,
     respectPlanLimits: options.respectPlanLimits,
+    ...(options.allowedModels ? { allowedModels: options.allowedModels } : {}),
   });
 
   // ---------------------------------------------------------------------------
@@ -1878,20 +1900,10 @@ export async function executeSwarm(
 
   const releaseAllOwnedLeases = async (): Promise<void> => {
     const handles = [...ownedLeases.values()];
-    ownedLeases.clear();
-    if (coordinationStore && handles.length > 0) {
-      await Promise.all(
-        handles.map((h) =>
-          coordinationStore
-            .releaseLease({
-              workspaceId: h.workspaceId,
-              leaseId: h.leaseId,
-              agentId: h.agentId,
-              nowMs: nowFn(),
-            })
-            .catch(() => {}),
-        ),
-      );
+    for (const h of handles) {
+      // Delegate through releaseLeaseHandle so ownedLeases is cleared once and EVERY
+      // in-flight release promise is chained onto leaseReleasePromise and awaited.
+      void releaseLeaseHandle(h);
     }
     await leaseReleasePromise;
   };
@@ -2172,7 +2184,7 @@ export async function executeSwarm(
     const excludedAccountPools = new Set<string>();
     const excludedAccountModels = new Set<string>();
 
-    const totalModels = options.accounts.reduce((sum, a) => sum + Math.max(1, a.models.length), 0);
+    const totalModels = getLiveAccounts().reduce((sum, a) => sum + Math.max(1, a.models.length), 0);
     const maxAttempts =
       options.maxFailoverAttempts !== undefined
         ? Math.max(1, Math.min(12, Math.floor(options.maxFailoverAttempts)))
@@ -2230,7 +2242,8 @@ export async function executeSwarm(
       }
 
       const tickNow = nowFn();
-      authBroker.reconcileClock(options.accounts, tickNow);
+      const liveAccounts = getLiveAccounts();
+      authBroker.reconcileClock(liveAccounts, tickNow);
       const routerOpts = buildRouterOptions(tickNow);
 
       let selected: CandidateEvaluation | null = null;
@@ -2238,7 +2251,7 @@ export async function executeSwarm(
 
       // Use pre-assigned diverse candidate on attempt 1 if still valid & available.
       if (loop === 1 && initialCandidate) {
-        const initAcc = options.accounts.find((a) => a.id === initialCandidate?.accountId);
+        const initAcc = liveAccounts.find((a) => a.id === initialCandidate?.accountId);
         const initPoolId =
           initAcc && initialCandidate
             ? (initialCandidate.poolId ?? resolveModelQuotaPool(initAcc, initialCandidate.modelId))
@@ -2253,32 +2266,47 @@ export async function executeSwarm(
               initPoolId,
             ).exhausted
           : true;
-        const initValid =
+        const initEligible =
           Boolean(initAcc) &&
           initAcc !== undefined &&
+          isAccountActive(initAcc) &&
           !excludedAccountIds.includes(initAcc.id) &&
           !(initPoolId && excludedAccountPools.has(`${initAcc.id}:${initPoolId}`)) &&
           !excludedAccountModels.has(`${initAcc.id}::${initialCandidate.modelId}`) &&
           initAcc.models.includes(initialCandidate.modelId) &&
           initAcc.unsupportedModels?.includes(initialCandidate.modelId) !== true &&
-          initAcc.activeTasks < initAcc.maxConcurrency &&
           !initExhausted &&
-          !isAccountUnavailable(initAcc, options.accounts, tickNow, {
+          !isAccountUnavailable(initAcc, liveAccounts, tickNow, {
             modelId: initialCandidate.modelId,
             poolId: initPoolId,
             respectPlanLimits: options.respectPlanLimits,
           });
-        if (initValid) {
+        const initHasSlot = Boolean(initAcc && initAcc.activeTasks < initAcc.maxConcurrency);
+        if (initEligible && initHasSlot) {
           selected = initialCandidate;
+          initialCandidate = null;
+        } else if (
+          initEligible &&
+          !initHasSlot &&
+          activeDispatchedCount > 0 &&
+          !isCancelled() &&
+          slotWaitRetries < maxSlotWaitRetries
+        ) {
+          // Preserve pre-planned cross-family assignment across temporary maxConcurrency contention.
+          slotWaitRetries += 1;
+          await waitForSlotRelease();
+          loop -= 1;
+          continue;
+        } else {
+          initialCandidate = null;
         }
-        initialCandidate = null;
       }
 
       if (!selected) {
         const activeExcludeFamilies = relaxedCrossFamily ? undefined : params.excludeFamilies;
         if (params.isSynthesizer) {
           routingDecision = routeSynthesizerCandidate({
-            accounts: options.accounts,
+            accounts: liveAccounts,
             synthWorker: worker,
             goal: spec.goal,
             trustTier: effectiveTrustTier,
@@ -2291,7 +2319,7 @@ export async function executeSwarm(
           });
         } else {
           routingDecision = routeWithPreferences({
-            accounts: options.accounts,
+            accounts: liveAccounts,
             worker,
             goal: spec.goal,
             preset,
@@ -2316,7 +2344,7 @@ export async function executeSwarm(
         ) {
           relaxedCrossFamily = true;
           routingDecision = routeWithPreferences({
-            accounts: options.accounts,
+            accounts: liveAccounts,
             worker,
             goal: spec.goal,
             preset,
@@ -2331,11 +2359,9 @@ export async function executeSwarm(
         }
       }
 
-      const account = selected
-        ? options.accounts.find((a) => a.id === selected?.accountId)
-        : undefined;
+      const account = selected ? liveAccounts.find((a) => a.id === selected?.accountId) : undefined;
 
-      if (!selected || !account) {
+      if (!selected || !account || !isAccountActive(account)) {
         const tempContention =
           activeDispatchedCount > 0 &&
           !isCancelled() &&
@@ -2433,17 +2459,18 @@ export async function executeSwarm(
         if (!pacingAborted && !skippedAfterWake && !isCancelled()) {
           const wakeNow = nowFn();
           if (
-            isAccountUnavailable(account, options.accounts, wakeNow, {
+            !isAccountActive(account) ||
+            isAccountUnavailable(account, getLiveAccounts(), wakeNow, {
               modelId: selected.modelId,
               poolId,
               respectPlanLimits: options.respectPlanLimits,
             })
           ) {
             skippedAfterWake = true;
-            if (poolId) {
-              excludedAccountPools.add(`${account.id}:${poolId}`);
-            } else {
+            if (!isAccountActive(account) || !poolId) {
               excludedAccountIds.push(account.id);
+            } else {
+              excludedAccountPools.add(`${account.id}:${poolId}`);
             }
             lastError = `Account '${account.id}' became unavailable while waiting for pacing slot.`;
           } else {
@@ -2557,10 +2584,16 @@ export async function executeSwarm(
       const completedNow = nowFn();
 
       if (result.ok) {
-        authBroker.recordSuccess(account, completedNow);
-        if (result.response.updatedQuota) {
-          account.quota = mergeQuotaSnapshot(account.quota, result.response.updatedQuota);
-          trajectoryTracker.recordSnapshot(account.id, result.response.updatedQuota, completedNow);
+        if (isAccountActive(account)) {
+          authBroker.recordSuccess(account, completedNow);
+          if (result.response.updatedQuota) {
+            account.quota = mergeQuotaSnapshot(account.quota, result.response.updatedQuota);
+            trajectoryTracker.recordSnapshot(
+              account.id,
+              result.response.updatedQuota,
+              completedNow,
+            );
+          }
         }
 
         if (options.store) {
@@ -2695,17 +2728,27 @@ export async function executeSwarm(
         });
       }
 
-      const { failover, failedPoolId, poolScopedOnly } = recordFailoverWithDualPoolAwareness({
-        authBroker,
-        account,
-        error: result.error,
-        modelId: selected.modelId,
-        weight,
-        nowMs: completedNow,
-        quotaReservations,
-        trajectoryTracker,
-        excludedAccountPools,
-      });
+      const stillActive = isAccountActive(account);
+      const { failover, failedPoolId, poolScopedOnly } = stillActive
+        ? recordFailoverWithDualPoolAwareness({
+            authBroker,
+            account,
+            error: result.error,
+            modelId: selected.modelId,
+            weight,
+            nowMs: completedNow,
+            trajectoryTracker,
+          })
+        : {
+            failover: {
+              errorClass: "unknown" as const,
+              action: "failover_account" as const,
+              nextAccountState: account.health,
+              summary: `Account '${account.id}' was removed during execution.`,
+            },
+            failedPoolId: poolId,
+            poolScopedOnly: false,
+          };
       lastError = sanitizeEventText(failover.summary);
 
       if (failover.action === "compact_or_fail_fast") {
@@ -2783,7 +2826,7 @@ export async function executeSwarm(
       return await finalizeCancelled("Swarm cancelled before start.");
     }
 
-    trajectoryTracker.recordPool(options.accounts, nowFn());
+    trajectoryTracker.recordPool(getLiveAccounts(), nowFn());
     runStatus = "running";
     emitEvent({
       kind: "swarm_started",
@@ -2803,7 +2846,7 @@ export async function executeSwarm(
     if (spec.topology === "dag") {
       const planToRun =
         initialComposedPlan ??
-        composeGoal(spec.goal, options.accounts, {
+        composeGoal(spec.goal, getLiveAccounts(), {
           packId: options.packId,
           preset,
           trustTier: effectiveTrustTier,
@@ -2975,7 +3018,9 @@ export async function executeSwarm(
         quotaReservations,
         maxParallelStages: maxParallel,
         store: options.store,
-        accounts: options.accounts,
+        accounts: getLiveAccounts(),
+        getAccounts: getLiveAccounts,
+        isAccountActive,
         adapters,
         authBroker,
         pacer,
@@ -2983,6 +3028,7 @@ export async function executeSwarm(
         approvedDigests: options.approvedDigests,
         consolidateOnComplete: options.consolidateOnComplete,
         respectPlanLimits: options.respectPlanLimits,
+        ...(options.allowedModels ? { allowedModels: options.allowedModels } : {}),
         nowMs: nowFn,
         signal: swarmAbort.signal,
         verifyStage: options.verifyWorker
@@ -3022,7 +3068,7 @@ export async function executeSwarm(
         if (!prev || prev.status === "pending" || prev.status === "running") {
           const w = workerById.get(outcome.nodeId);
           const acc = outcome.accountId
-            ? options.accounts.find((a) => a.id === outcome.accountId)
+            ? getLiveAccounts().find((a) => a.id === outcome.accountId)
             : undefined;
           const fam = outcome.modelId
             ? lookupModelSpec(outcome.modelId, customModels.models).family
@@ -3118,7 +3164,7 @@ export async function executeSwarm(
         trustTier: effectiveTrustTier,
         requireZeroDataRetention: effectiveRequireZdr,
         crossFamily: options.crossFamily !== false,
-        accounts: options.accounts,
+        accounts: getLiveAccounts(),
         routerOptions: buildRouterOptions(nowFn()),
       });
 
@@ -3135,24 +3181,67 @@ export async function executeSwarm(
       persistRecord();
 
       let cursor = 0;
+      let firstLaneError: unknown = null;
       const concurrency = Math.min(maxParallel, spec.workers.length);
+      const plannedFamiliesByIdx = spec.workers.map(
+        (w) => assignments.get(w.id)?.decision.selected?.family,
+      );
       const runFanoutLane = async (): Promise<void> => {
-        while (!isCancelled()) {
-          const idx = cursor;
-          if (idx >= spec.workers.length) break;
-          cursor += 1;
-          const worker = spec.workers[idx];
-          if (!worker) break;
-          const initialCandidate = assignments.get(worker.id)?.decision.selected ?? null;
-          await executeSingleWorker({
-            worker,
-            prompt: worker.prompt,
-            initialCandidate,
-          });
+        try {
+          while (!isCancelled() && firstLaneError === null) {
+            const idx = cursor;
+            if (idx >= spec.workers.length) break;
+            cursor += 1;
+            const worker = spec.workers[idx];
+            if (!worker) break;
+            const initialCandidate = assignments.get(worker.id)?.decision.selected ?? null;
+            const excludeFamiliesForWorker: ModelFamily[] = [];
+            if (options.crossFamily !== false && initialCandidate) {
+              for (let j = 0; j < idx; j += 1) {
+                const priorFam = plannedFamiliesByIdx[j];
+                if (
+                  priorFam &&
+                  priorFam !== initialCandidate.family &&
+                  !excludeFamiliesForWorker.includes(priorFam)
+                ) {
+                  excludeFamiliesForWorker.push(priorFam);
+                }
+              }
+            }
+            await executeSingleWorker({
+              worker,
+              prompt: worker.prompt,
+              initialCandidate,
+              ...(excludeFamiliesForWorker.length > 0
+                ? { excludeFamilies: excludeFamiliesForWorker, allowRelaxExcludeFamilies: true }
+                : {}),
+            });
+          }
+        } catch (err) {
+          if (firstLaneError === null) {
+            firstLaneError = err;
+          }
+          if (!swarmAbort.signal.aborted) {
+            swarmAbort.abort(err);
+          }
         }
       };
 
-      await Promise.all(Array.from({ length: concurrency }, () => runFanoutLane()));
+      await Promise.allSettled(Array.from({ length: concurrency }, () => runFanoutLane()));
+
+      if (firstLaneError !== null) {
+        runStatus = "failed";
+        completedAt = new Date(nowFn()).toISOString();
+        runError = sanitizeEventText(
+          firstLaneError instanceof Error ? firstLaneError.message : String(firstLaneError),
+        );
+        emitEvent({
+          kind: "swarm_failed",
+          message: `Fanout swarm '${swarmId}' failed unexpectedly: ${runError}`,
+        });
+        persistRecord();
+        throw firstLaneError;
+      }
 
       if (isCancelled()) {
         return await finalizeCancelled("Fanout swarm cancelled by caller.");
@@ -3296,7 +3385,7 @@ export async function executeSwarm(
             fromTool: "dag",
             sessionId: swarmId,
             goalOverride: `${spec.goal} — handoff into stage '${worker.id}' (${worker.role})`,
-            pool: options.accounts,
+            pool: getLiveAccounts(),
             hiveStore,
             maxTrustTier: effectiveTrustTier,
             requireZeroDataRetention: effectiveRequireZdr,
@@ -3351,7 +3440,7 @@ export async function executeSwarm(
               fromTool: "dag",
               sessionId: swarmId,
               goalOverride: `${spec.goal} — failed at pipeline stage '${worker.id}': ${sanitizeEventText(stageRes.error ?? "stage failed", 160)}`,
-              pool: options.accounts,
+              pool: getLiveAccounts(),
               hiveStore,
               maxTrustTier: effectiveTrustTier,
               requireZeroDataRetention: effectiveRequireZdr,
@@ -3419,6 +3508,9 @@ export async function executeSwarm(
   } finally {
     if (swarmTimeoutTimer !== null) clearTimeout(swarmTimeoutTimer);
     options.signal?.removeEventListener("abort", onExternalAbort);
+    if (!swarmAbort.signal.aborted) {
+      swarmAbort.abort();
+    }
     releaseAllOwnedReservations();
     await releaseAllOwnedLeases();
   }

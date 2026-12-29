@@ -180,21 +180,21 @@ export function resolveModelQuotaPool(account: AccountRecord, modelId: string): 
     return undefined;
   }
 
-  // Implicit dual-pool fallback when windows carry canonical poolIds without explicit quotaPools config.
+  // Implicit dual-pool fallback when `quotaPools` is omitted on Antigravity accounts or
+  // whenever any canonical pool ("gemini" or "3p") is present in existing quota windows.
   const windowPools = new Set<string>();
   for (const w of account.quota.windows) {
     const safePool = normalizePoolId(w.poolId);
     if (safePool) windowPools.add(safePool);
   }
-  if (windowPools.size === 0) return undefined;
+  const hasCanonicalPoolContext =
+    account.provider === "antigravity" || windowPools.has("gemini") || windowPools.has("3p");
+  if (!hasCanonicalPoolContext) return undefined;
 
-  if (windowPools.has("gemini") && matchesModelPattern(modelId, "gemini-*")) {
+  if (matchesModelPattern(modelId, "gemini-*")) {
     return "gemini";
   }
-  if (
-    windowPools.has("3p") &&
-    (matchesModelPattern(modelId, "claude-*") || matchesModelPattern(modelId, "gpt-*"))
-  ) {
+  if (matchesModelPattern(modelId, "claude-*") || matchesModelPattern(modelId, "gpt-*")) {
     return "3p";
   }
   return undefined;
@@ -204,11 +204,14 @@ export function resolveModelQuotaPool(account: AccountRecord, modelId: string): 
  * Selects the quota windows governing `poolId`:
  * - When `poolId` is set: returns windows matching `w.poolId === poolId`, falling back to
  *   un-scoped windows (`!w.poolId`) if no pool-specific windows exist.
- * - When `poolId` is undefined: returns un-scoped windows if any exist, otherwise all windows.
+ * - When `poolId` is undefined: returns un-scoped windows if any exist. When `strictUnscoped`
+ *   is true (used for unmatched models on dual-pool accounts), returns `[]` instead of falling
+ *   back to unrelated pool-scoped windows; otherwise returns all windows.
  */
 export function filterWindowsForPool(
   windows: readonly QuotaWindow[],
   poolId?: string,
+  strictUnscoped = false,
 ): QuotaWindow[] {
   const safePool = normalizePoolId(poolId);
   if (safePool) {
@@ -217,6 +220,7 @@ export function filterWindowsForPool(
     return windows.filter((w) => !normalizePoolId(w.poolId));
   }
   const unscoped = windows.filter((w) => !normalizePoolId(w.poolId));
+  if (strictUnscoped) return unscoped;
   return unscoped.length > 0 ? unscoped : [...windows];
 }
 

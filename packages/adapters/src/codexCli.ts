@@ -140,6 +140,27 @@ function collectCodexRolloutFiles(
   return results.slice(0, maxFiles);
 }
 
+function isCodexBucketExpired(bucket: unknown, nowMs: number): boolean {
+  if (!bucket || typeof bucket !== "object" || Array.isArray(bucket)) return false;
+  const rec = bucket as Record<string, unknown>;
+  const resetMs = parseEventTimestampMs(rec.resets_at ?? rec.resetsAt);
+  return resetMs !== undefined && resetMs <= nowMs;
+}
+
+function filterActiveCodexRateLimits(
+  rawLimits: Record<string, unknown>,
+  nowMs: number,
+): Record<string, unknown> {
+  const filtered: Record<string, unknown> = { ...rawLimits };
+  if (isCodexBucketExpired(filtered.primary, nowMs)) {
+    filtered.primary = null;
+  }
+  if (isCodexBucketExpired(filtered.secondary, nowMs)) {
+    filtered.secondary = null;
+  }
+  return filtered;
+}
+
 /**
  * Zero-spawn Codex quota fallback reading bounded 256 KiB reverse-tails of recent
  * `<codexHome>/sessions/STAR/rollout-*.jsonl` files for `event_msg:token_count`
@@ -165,6 +186,7 @@ export function readCodexRolloutQuota(codexHome: string, nowMs = Date.now()): Qu
     const tail = readBoundedTailUtf8(file.filePath, MAX_ROLLOUT_TAIL_BYTES);
     if (!tail || !tail.text) continue;
 
+    let extractedFreshSnapshotInFile = false;
     const lines = tail.text.split("\n");
     for (let i = lines.length - 1; i >= 0; i -= 1) {
       const line = lines[i];
@@ -197,11 +219,13 @@ export function readCodexRolloutQuota(codexHome: string, nowMs = Date.now()): Qu
             : undefined;
       if (!rawLimits) continue;
 
+      const activeLimits = filterActiveCodexRateLimits(rawLimits, nowMs);
       const eventTsMs = parseEventTimestampMs(obj.timestamp ?? payload.timestamp) ?? file.mtimeMs;
       const eventTsIso = new Date(eventTsMs).toISOString();
-      const snap = parseCliQuotaPayload("openai", { rate_limits: rawLimits }, nowMs);
+      const snap = parseCliQuotaPayload("openai", { rate_limits: activeLimits }, nowMs);
       if (snap.windows.length === 0) continue;
 
+      extractedFreshSnapshotInFile = true;
       if (eventTsMs > newestTsMs) {
         newestTsMs = eventTsMs;
         if (snap.limitReached) {
@@ -217,9 +241,18 @@ export function readCodexRolloutQuota(codexHome: string, nowMs = Date.now()): Qu
           bestByKind.set(win.kind, { tsMs: eventTsMs, window: taggedWin });
         }
       }
-      if (bestByKind.has("burst_5h") && bestByKind.has("weekly")) {
+      // Single-window plans (e.g. Codex ProMax with secondary: null) report all active windows
+      // in the latest non-null snapshot; stop once extracted instead of scanning 60 older files.
+      if (
+        (bestByKind.has("burst_5h") && bestByKind.has("weekly")) ||
+        rawLimits.secondary === null
+      ) {
         break;
       }
+    }
+
+    if (extractedFreshSnapshotInFile && bestByKind.size > 0) {
+      break;
     }
   }
 
