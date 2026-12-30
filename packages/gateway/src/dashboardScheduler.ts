@@ -140,28 +140,96 @@ export function renderSchedulerScriptJs(): string {
       function schedScrubText(raw) {
         if (typeof raw !== "string" || !raw) return "";
         let out = "";
-        for (let i = 0; i < raw.length; i += 1) {
+        let i = 0;
+        const len = raw.length;
+        while (i < len) {
           const c = raw.charCodeAt(i);
           if (c === 0x1b) {
-            const nxt = i + 1 < raw.length ? raw.charCodeAt(i + 1) : -1;
+            const nxt = i + 1 < len ? raw.charCodeAt(i + 1) : -1;
             if (nxt === 0x5b) {
+              // 7-bit CSI: ESC [ params intermediates final
               i += 2;
-              while (i < raw.length && raw.charCodeAt(i) >= 0x30 && raw.charCodeAt(i) <= 0x3f) i += 1;
-              while (i < raw.length && raw.charCodeAt(i) >= 0x20 && raw.charCodeAt(i) <= 0x2f) i += 1;
+              while (i < len && raw.charCodeAt(i) >= 0x30 && raw.charCodeAt(i) <= 0x3f) i += 1;
+              while (i < len && raw.charCodeAt(i) >= 0x20 && raw.charCodeAt(i) <= 0x2f) i += 1;
+              if (i < len && raw.charCodeAt(i) >= 0x40 && raw.charCodeAt(i) <= 0x7e) i += 1;
               continue;
             }
             if (nxt === 0x5d) {
+              // 7-bit OSC: ESC ] ... (BEL | 8-bit ST 0x9c | ESC + ST)
               i += 2;
-              while (i < raw.length) {
+              while (i < len) {
                 const oc = raw.charCodeAt(i);
-                if (oc === 0x07 || oc === 0x9c) break;
-                if (oc === 0x1b && i + 1 < raw.length && raw.charCodeAt(i + 1) === 0x5c) {
+                if (oc === 0x07 || oc === 0x9c) {
                   i += 1;
+                  break;
+                }
+                if (oc === 0x1b && i + 1 < len && raw.charCodeAt(i + 1) === 0x5c) {
+                  i += 2;
                   break;
                 }
                 i += 1;
               }
               continue;
+            }
+            if (nxt === 0x50 || nxt === 0x58 || nxt === 0x5e || nxt === 0x5f) {
+              // 7-bit DCS (P), SOS (X), PM (^), APC (_) ... ST
+              i += 2;
+              while (i < len) {
+                const dc = raw.charCodeAt(i);
+                if (dc === 0x9c) {
+                  i += 1;
+                  break;
+                }
+                if (dc === 0x1b && i + 1 < len && raw.charCodeAt(i + 1) === 0x5c) {
+                  i += 2;
+                  break;
+                }
+                i += 1;
+              }
+              continue;
+            }
+            i += nxt >= 0x40 && nxt <= 0x7e ? 2 : 1;
+            continue;
+          }
+          if (c === 0x9b) {
+            // 8-bit C1 CSI: 0x9b params intermediates final
+            i += 1;
+            while (i < len && raw.charCodeAt(i) >= 0x30 && raw.charCodeAt(i) <= 0x3f) i += 1;
+            while (i < len && raw.charCodeAt(i) >= 0x20 && raw.charCodeAt(i) <= 0x2f) i += 1;
+            if (i < len && raw.charCodeAt(i) >= 0x40 && raw.charCodeAt(i) <= 0x7e) i += 1;
+            continue;
+          }
+          if (c === 0x9d) {
+            // 8-bit C1 OSC: 0x9d ... (BEL | 8-bit ST 0x9c | ESC + ST)
+            i += 1;
+            while (i < len) {
+              const oc = raw.charCodeAt(i);
+              if (oc === 0x07 || oc === 0x9c) {
+                i += 1;
+                break;
+              }
+              if (oc === 0x1b && i + 1 < len && raw.charCodeAt(i + 1) === 0x5c) {
+                i += 2;
+                break;
+              }
+              i += 1;
+            }
+            continue;
+          }
+          if (c === 0x90 || c === 0x98 || c === 0x9e || c === 0x9f) {
+            // 8-bit C1 DCS / SOS / PM / APC ... ST
+            i += 1;
+            while (i < len) {
+              const dc = raw.charCodeAt(i);
+              if (dc === 0x9c) {
+                i += 1;
+                break;
+              }
+              if (dc === 0x1b && i + 1 < len && raw.charCodeAt(i + 1) === 0x5c) {
+                i += 2;
+                break;
+              }
+              i += 1;
             }
             continue;
           }
@@ -170,6 +238,7 @@ export function renderSchedulerScriptJs(): string {
           } else if (c >= 0x20 && c !== 0x7f && (c < 0x80 || c > 0x9f)) {
             out += raw.charAt(i);
           }
+          i += 1;
         }
         out = out
           .replace(/file:\\/\\/[^\\s"'<>|;:,)]+/gi, "<redacted-path>")
@@ -702,23 +771,31 @@ export function renderSchedulerScriptJs(): string {
             return false;
           }
           if (res.status === 403) {
-            schedSetActionOut(res.error || "Admin authorization required (HTTP 403).");
+            if (reqActionSeq === schedulerActionSeq) {
+              schedSetActionOut(res.error || "Admin authorization required (HTTP 403).");
+            }
             return false;
           }
           if (res.status === 409) {
-            schedSetActionOut(res.error || "Schedule '" + id + "' is busy (HTTP 409).");
+            if (reqActionSeq === schedulerActionSeq) {
+              schedSetActionOut(res.error || "Schedule '" + id + "' is busy (HTTP 409).");
+            }
             return false;
           }
           if (!res.ok) {
-            schedSetActionOut(
-              res.error || "Failed to update schedule '" + id + "' (HTTP " + String(res.status || 0) + ").",
-            );
+            if (reqActionSeq === schedulerActionSeq) {
+              schedSetActionOut(
+                res.error || "Failed to update schedule '" + id + "' (HTTP " + String(res.status || 0) + ").",
+              );
+            }
             return false;
           }
 
-          schedSetActionOut(
-            "Schedule '" + id + "' " + (nextEnabled ? "enabled" : "disabled") + ".",
-          );
+          if (reqActionSeq === schedulerActionSeq) {
+            schedSetActionOut(
+              "Schedule '" + id + "' " + (nextEnabled ? "enabled" : "disabled") + ".",
+            );
+          }
           await loadSchedulerMission({ preserveActionOut: true });
           return true;
         } finally {
@@ -776,19 +853,25 @@ export function renderSchedulerScriptJs(): string {
             return false;
           }
           if (res.status === 403) {
-            schedSetActionOut(res.error || "Admin authorization required (HTTP 403).");
+            if (reqActionSeq === schedulerActionSeq) {
+              schedSetActionOut(res.error || "Admin authorization required (HTTP 403).");
+            }
             return false;
           }
           if (res.status === 409) {
-            schedSetActionOut(
-              res.error || "Schedule '" + id + "' is already running (HTTP 409).",
-            );
+            if (reqActionSeq === schedulerActionSeq) {
+              schedSetActionOut(
+                res.error || "Schedule '" + id + "' is already running (HTTP 409).",
+              );
+            }
             return false;
           }
           if (!res.ok) {
-            schedSetActionOut(
-              res.error || "Failed to run schedule '" + id + "' (HTTP " + String(res.status || 0) + ").",
-            );
+            if (reqActionSeq === schedulerActionSeq) {
+              schedSetActionOut(
+                res.error || "Failed to run schedule '" + id + "' (HTTP " + String(res.status || 0) + ").",
+              );
+            }
             return false;
           }
 
@@ -798,13 +881,15 @@ export function renderSchedulerScriptJs(): string {
               : null;
           const runStatus = runObj && typeof runObj.status === "string" ? runObj.status : "ok";
           const runSummary = runObj && typeof runObj.summary === "string" ? runObj.summary : "";
-          schedSetActionOut(
-            "Ran schedule '" +
-              id +
-              "': status=" +
-              runStatus +
-              (runSummary ? " — " + runSummary : "."),
-          );
+          if (reqActionSeq === schedulerActionSeq) {
+            schedSetActionOut(
+              "Ran schedule '" +
+                id +
+                "': status=" +
+                runStatus +
+                (runSummary ? " — " + runSummary : "."),
+            );
+          }
           await loadSchedulerMission({ preserveActionOut: true });
           return true;
         } finally {

@@ -107,7 +107,7 @@ const SAFE_KEY_DISPLAY_REGEX = /^[a-zA-Z0-9_.-]{1,40}$/;
 const SENSITIVE_KEY_NAME_REGEX =
   /(?:token|secret|password|passwd|apikey|api_key|authorization|bearer|cookie|credential|private_key)/i;
 const SECRET_KEY_CHECK_REGEX =
-  /(?<![A-Za-z0-9])(?:hr_|hrgw_|sk-|sk_|rk_|pk_|gh[pousr]_|github_pat_|glpat-|AIza|AKIA|ASIA|xox[baprs]-|ya29\.|xai-|gsk_|hf_|eyJ|acct_|account_|org_|usr_|user_|sub_|cus_|proj_|sess_|workspace_)/i;
+  /(?:(?<![A-Za-z0-9])(?:hr_|sk-|sk_|rk_|pk_|gh[pousr]_|hf_|acct_|account_|org_|cus_|usr_|user_|sub_|proj_|sess_|workspace_)|hrgw_|github_pat_|glpat-|AIza|AKIA|ASIA|xox[baprs]-|ya29\.|xai-|gsk_|eyJ)/i;
 const HEX_KEY_CHECK_REGEX = /[0-9a-f]{32,}/i;
 const UUID_KEY_CHECK_REGEX =
   /(?<![A-Za-z0-9])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![A-Za-z0-9])/i;
@@ -368,10 +368,21 @@ export function createWorkspacesService(deps: WorkspacesServiceDeps): Workspaces
 
   const collectRuntimeInputs = async (atMs: number, hours: number) => {
     const accounts = deps.getAccounts();
-    const customModels = deps.store.loadCustomModels();
+    let customModels: ReturnType<HeadraceStore["loadCustomModels"]> = {};
+    try {
+      customModels = deps.store.loadCustomModels();
+    } catch {
+      customModels = {};
+    }
+    let observations: ReturnType<HeadraceStore["loadObservations"]> = [];
+    try {
+      observations = deps.store.loadObservations();
+    } catch {
+      observations = [];
+    }
     const routerOptions = {
       nowMs: atMs,
-      observations: deps.store.loadObservations(),
+      observations,
       customModelCatalog: customModels.models,
       customBenchmarkPriors: customModels.benchmarkPriors,
     };
@@ -444,7 +455,7 @@ export function createWorkspacesService(deps: WorkspacesServiceDeps): Workspaces
         nowMs: atMs,
         homeDir,
       });
-      const found = report.workspaces.find((w) => w.repo === safeRepo);
+      const found = report.workspaces.find((w) => w.repo.toLowerCase() === safeRepo.toLowerCase());
       if (!found) return null;
       const safeWorkspace = projectSafeWorkspaceContextSummary(found, homeDir);
       if (!safeWorkspace) return null;

@@ -22,6 +22,7 @@ import {
 } from "@headrace/core";
 
 const FORECAST_ROUTE_PATH = "/api/forecast";
+const FORECAST_ROUTE_PREFIX = "/api/forecast/";
 const ALLOWED_QUERY_PARAMS = new Set(["days"]);
 const FORBIDDEN_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const FORBIDDEN_HOST_PATH_KEYS = new Set([
@@ -36,6 +37,8 @@ const FORBIDDEN_HOST_PATH_KEYS = new Set([
 ]);
 
 const SAFE_KEY_DISPLAY_REGEX = /^[a-zA-Z0-9_.-]{1,40}$/;
+const SENSITIVE_KEY_NAME_REGEX =
+  /(?:token|secret|password|passwd|apikey|api_key|authorization|bearer|cookie|credential|private_key)/i;
 const SECRET_KEY_CHECK_REGEX =
   /(?:(?<![A-Za-z0-9])(?:hr_|sk-|sk_|rk_|pk_|gh[pousr]_|hf_|acct_|account_|org_|cus_|usr_|user_|sub_|proj_|sess_|workspace_)|hrgw_|github_pat_|glpat-|AIza|AKIA|ASIA|xox[baprs]-|ya29\.|xai-|gsk_|eyJ)/i;
 const HEX_KEY_CHECK_REGEX = /[0-9a-f]{32,}/i;
@@ -80,6 +83,7 @@ export interface ForecastService {
 function formatKeyForError(rawKey: string, homeDir: string): string {
   if (
     !SAFE_KEY_DISPLAY_REGEX.test(rawKey) ||
+    SENSITIVE_KEY_NAME_REGEX.test(rawKey) ||
     SECRET_KEY_CHECK_REGEX.test(rawKey) ||
     HEX_KEY_CHECK_REGEX.test(rawKey) ||
     UUID_KEY_CHECK_REGEX.test(rawKey) ||
@@ -283,7 +287,14 @@ export function createForecastService(deps: ForecastServiceDeps): ForecastServic
     getForecast,
 
     async handleHttpRequest(req, res, url, helpers) {
-      if (url.pathname !== FORECAST_ROUTE_PATH) return false;
+      const isBaseRoute = url.pathname === FORECAST_ROUTE_PATH;
+      const isSubpath = url.pathname.startsWith(FORECAST_ROUTE_PREFIX);
+      if (!isBaseRoute && !isSubpath) return false;
+
+      if (isSubpath) {
+        helpers.sendJson(res, 404, { error: "Forecast endpoint not found." }, SAFE_HEADERS);
+        return true;
+      }
 
       const method = (req.method ?? "GET").toUpperCase();
       if (method !== "GET") {

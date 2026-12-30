@@ -81,6 +81,23 @@ const SYNTH_JWT = [
 ].join(".");
 const SYNTH_HEX40 = "ab12cd34".repeat(5);
 const SYNTH_UUID = ["123e4567", "e89b", "12d3", "a456", "426614174000"].join("-");
+const SYNTH_PREFIX_AIZA = `prefix${["AIza", "SyAbc", "12345"].join("")}`;
+const SYNTH_PREFIX_HRGW = `prefix${["hrgw", "tok", "12345"].join("_")}`;
+const SYNTH_PREFIX_GLPAT = `prefix${["glpat", "tok", "12345"].join("-")}`;
+const SYNTH_PREFIX_GHPAT = `prefix${["github", "pat", "tok12345"].join("_")}`;
+const SYNTH_PREFIX_AKIA = `prefix${["AKIA", "1234", "5678", "ABCD"].join("")}`;
+const SYNTH_PREFIX_ASIA = `prefix${["ASIA", "1234", "5678", "EFGH"].join("")}`;
+const SYNTH_PREFIX_XOXB = `prefix${["xoxb", "1122", "3344", "abcd"].join("-")}`;
+const SYNTH_PREFIX_YA29 = `prefix${["ya29", "a0Af", "tok123"].join(".")}`;
+const SYNTH_PREFIX_XAI = `prefix${["xai", "tok", "123456"].join("-")}`;
+const SYNTH_PREFIX_GSK = `prefix${["gsk", "tok", "123456"].join("_")}`;
+const SYNTH_PREFIX_JWT = `prefix${[["eyJ", "hbGci"].join(""), ["eyJ", "zdWI"].join("")].join(".")}`;
+const SYNTH_PREFIX_HEX32 = `g${"ab12cd34".repeat(4)}`;
+const SYNTH_SUB_ID = ["sub", "12345678"].join("_");
+const SYNTH_ACCOUNT_ID = ["account", "12345678"].join("_");
+const SYNTH_PROJ_ID = ["proj", "12345678"].join("_");
+const SYNTH_SESS_ID = ["sess", "12345678"].join("_");
+const SYNTH_WORKSPACE_ID = ["workspace", "12345678"].join("_");
 
 function makeTestAccounts(nowMs = BASE_NOW): AccountRecord[] {
   const iso = new Date(nowMs).toISOString();
@@ -194,6 +211,23 @@ describe("v1.9.0 workspaces core: slug validation, Hive extraction, and scrubbin
       "cus_abcde",
       "usr_55555",
       "user_55555",
+      SYNTH_SUB_ID,
+      SYNTH_ACCOUNT_ID,
+      SYNTH_PROJ_ID,
+      SYNTH_SESS_ID,
+      SYNTH_WORKSPACE_ID,
+      SYNTH_PREFIX_AIZA,
+      SYNTH_PREFIX_HRGW,
+      SYNTH_PREFIX_GLPAT,
+      SYNTH_PREFIX_GHPAT,
+      SYNTH_PREFIX_AKIA,
+      SYNTH_PREFIX_ASIA,
+      SYNTH_PREFIX_XOXB,
+      SYNTH_PREFIX_YA29,
+      SYNTH_PREFIX_XAI,
+      SYNTH_PREFIX_GSK,
+      SYNTH_PREFIX_JWT,
+      SYNTH_PREFIX_HEX32,
       `app-${SYNTH_HR_TOKEN}`,
       `svc_${SYNTH_SK_UNDER}`,
       "repo\x1b[31m",
@@ -344,6 +378,37 @@ describe("v1.9.0 workspaces core: slug validation, Hive extraction, and scrubbin
     }
     expect(clean).toContain("Red");
     expect(clean).toContain("C1Green");
+  });
+
+  it("scrubs unanchored distinct secret prefixes, g+32-hex, and opaque account/sub/proj/sess/workspace IDs", () => {
+    const prefixedSecrets = [
+      SYNTH_PREFIX_AIZA,
+      SYNTH_PREFIX_HRGW,
+      SYNTH_PREFIX_GLPAT,
+      SYNTH_PREFIX_GHPAT,
+      SYNTH_PREFIX_AKIA,
+      SYNTH_PREFIX_ASIA,
+      SYNTH_PREFIX_XOXB,
+      SYNTH_PREFIX_YA29,
+      SYNTH_PREFIX_XAI,
+      SYNTH_PREFIX_GSK,
+      SYNTH_PREFIX_JWT,
+      SYNTH_PREFIX_HEX32,
+      SYNTH_SUB_ID,
+      SYNTH_ACCOUNT_ID,
+      SYNTH_PROJ_ID,
+      SYNTH_SESS_ID,
+      SYNTH_WORKSPACE_ID,
+    ];
+    for (const secret of prefixedSecrets) {
+      const scrubbed = scrubWorkspaceText(`value=${secret} end`, TEST_HOME);
+      expect(scrubbed, `should scrub ${secret}`).not.toContain(secret);
+      expect(scrubbed).not.toContain(secret.slice(6));
+      expect(
+        () => assertSafeWorkspaceRepoSlug(secret, TEST_HOME),
+        `should reject slug ${secret}`,
+      ).toThrow(WorkspacesValidationError);
+    }
   });
 });
 
@@ -1053,5 +1118,391 @@ describe("v1.9.0 workspaces core: aggregation, strict privacy boundary, and doss
     expect(report.workspaces[0]?.repo).toBe("cursor-proj");
     expect(report.workspaces[0]?.harnesses).toEqual(["cursor"]);
     expect(report.workspaces[0]?.sessions[0]?.harness).toBe("cursor");
+  });
+
+  it("unifies mixed-case repo 'MyApp' (sessions + usage) with lowercased Hive workspace 'myapp-a1b2c3d4' (memory + lease + swarm) under both 'MyApp' and 'myapp'", async () => {
+    const headraceHome = makeTempDir("headrace-v19-ws-case-");
+    const store = new HeadraceStore(headraceHome);
+    const hiveStore = new HiveMemoryStore(store);
+    const coordStore = new HiveCoordinationStore(store);
+    const wsId = "myapp-a1b2c3d4";
+
+    await hiveStore.post(
+      {
+        workspaceId: wsId,
+        kind: "architecture_invariant",
+        title: "Case-insensitive repo key unification",
+        summary: "Hive workspace IDs lowercase basenames while sessions preserve case.",
+        relatedFiles: ["src/app.ts"],
+        trustTier: "private",
+        verificationStatus: "verified",
+        provenance: { origin: "human" },
+      },
+      BASE_NOW - 10 * 60_000,
+    );
+    await coordStore.claimLease(
+      {
+        workspaceId: wsId,
+        agentId: "claude-case-agent",
+        scopePaths: ["src/app.ts"],
+        intent: "Update MyApp core",
+        trustTier: "private",
+      },
+      BASE_NOW - 3 * 60_000,
+    );
+
+    const swarm: SwarmRunRecord = {
+      schemaVersion: 1,
+      swarmId: "swarm-myapp-1",
+      goal: "Ship MyApp v2",
+      topology: "dag",
+      status: "completed",
+      workspaceId: wsId,
+      preset: "balanced",
+      createdAt: new Date(BASE_NOW - 30 * 60_000).toISOString(),
+      updatedAt: new Date(BASE_NOW - 15 * 60_000).toISOString(),
+      spec: {
+        goal: "Ship MyApp v2",
+        topology: "dag",
+        workspaceId: wsId,
+        trustTier: "private",
+        workers: [],
+      },
+      results: [{ workerId: "w1", role: "impl", title: "App", status: "completed", attempts: 1 }],
+      events: [],
+    };
+    store.saveSwarmRun(swarm);
+
+    const telemetry: LocalTelemetrySnapshot = {
+      capturedAt: new Date(BASE_NOW).toISOString(),
+      providers: [],
+      activeSessions: [
+        {
+          provider: "anthropic",
+          accountLabel: "Claude Max #1",
+          sessionId: "claude-myapp-1",
+          cwd: "/Users/alice/projects/MyApp",
+          model: "claude-opus-4-6",
+          status: "active",
+          updatedAt: new Date(BASE_NOW - 60_000).toISOString(),
+          source: "claude-code",
+        },
+      ],
+      stalledSessions: [],
+      usageByModel: [],
+      usageByRepo: [
+        {
+          repo: "MyApp",
+          inputTokens: 20_000,
+          outputTokens: 5_000,
+          cacheReadTokens: 80_000,
+          cacheCreationTokens: 0,
+          totalTokens: 105_000,
+          estimatedCostUsd: 0.75,
+          turns: 12,
+          sessions: 1,
+          activeSessions: 1,
+          stalledSessions: 0,
+          providers: ["anthropic"],
+          topModels: ["claude-opus-4-6"],
+          byProvider: [],
+        },
+      ],
+      totalEstimatedCostUsd: 0.75,
+      ollamaModels: [],
+      ollamaLoadedModels: [],
+      advisories: [],
+    };
+
+    // 1. List merges everything into ONE workspace preserving mixed-case "MyApp"
+    const listReport = buildWorkspacesReport({
+      store,
+      hiveStore,
+      coordStore,
+      telemetry,
+      accounts: makeTestAccounts(),
+      hours: 24,
+      nowMs: BASE_NOW,
+      homeDir: TEST_HOME,
+    });
+    expect(listReport.totalCount).toBe(1);
+    expect(listReport.workspaces).toHaveLength(1);
+    const unified = listReport.workspaces[0];
+    expect(unified?.repo).toBe("MyApp");
+    expect(unified?.activeSessions).toBe(1);
+    expect(unified?.usage.estimatedCostUsd).toBe(0.75);
+    expect(unified?.hive.workspaceIds).toEqual([wsId]);
+    expect(unified?.hive.memoryCount).toBe(1);
+    expect(unified?.hive.activeClaimCount).toBe(1);
+    expect(unified?.recentSwarms).toHaveLength(1);
+
+    // 2. Both `MyApp` and `myapp` filters and dossiers resolve the EXACT same unified workspace!
+    for (const queryRepo of ["MyApp", "myapp"]) {
+      const filtered = buildWorkspacesReport({
+        store,
+        hiveStore,
+        coordStore,
+        telemetry,
+        accounts: makeTestAccounts(),
+        repo: queryRepo,
+        hours: 24,
+        nowMs: BASE_NOW,
+        homeDir: TEST_HOME,
+      });
+      expect(filtered.workspaces).toHaveLength(1);
+      expect(filtered.workspaces[0]?.repo).toBe("MyApp");
+      expect(filtered.workspaces[0]?.hive.workspaceIds).toEqual([wsId]);
+      expect(filtered.workspaces[0]?.hive.memoryCount).toBe(1);
+      expect(filtered.workspaces[0]?.hive.activeClaimCount).toBe(1);
+      expect(filtered.workspaces[0]?.recentSwarms).toHaveLength(1);
+
+      const dossier = buildWorkspaceHandoffDossier({
+        store,
+        hiveStore,
+        coordStore,
+        telemetry,
+        accounts: makeTestAccounts(),
+        repo: queryRepo,
+        hours: 24,
+        nowMs: BASE_NOW,
+        homeDir: TEST_HOME,
+      });
+      expect(dossier.repo).toBe("MyApp");
+      expect(dossier.workspace.hive.workspaceIds).toEqual([wsId]);
+      expect(dossier.verifiedInvariants).toHaveLength(1);
+      expect(dossier.markdown).toContain("# Workspace Handoff Dossier: MyApp");
+    }
+  });
+
+  it("paginates >55 unexpired Hive signals so newest blocker (#55) and safe directed signals appear while regulated/quarantined/expired signals stay excluded", async () => {
+    const headraceHome = makeTempDir("headrace-v19-ws-signals-");
+    const store = new HeadraceStore(headraceHome);
+    const coordStore = new HiveCoordinationStore(store);
+    const wsId = "sigapp-12345678";
+
+    // Emit 54 routine broadcast signals (#1..#54) + newest #55 broadcast blocker + #56 directed blocker
+    for (let i = 1; i <= 54; i += 1) {
+      await coordStore.emitSignal(
+        {
+          workspaceId: wsId,
+          kind: "verification_result",
+          fromAgentId: "worker-1",
+          summary: `Routine verification #${i}`,
+          trustTier: "private",
+        },
+        BASE_NOW - (70 - i) * 60_000,
+      );
+    }
+    await coordStore.emitSignal(
+      {
+        workspaceId: wsId,
+        kind: "blocker",
+        fromAgentId: "codex-worker-55",
+        scopeFiles: ["src/payments.ts"],
+        summary: "SIGNAL_55_NEWEST_BLOCKER migration deadlock",
+        trustTier: "private",
+      },
+      BASE_NOW - 2 * 60_000,
+    );
+    await coordStore.emitSignal(
+      {
+        workspaceId: wsId,
+        kind: "blocker",
+        fromAgentId: "claude-reviewer",
+        toAgentId: "codex-worker-55",
+        scopeFiles: ["src/checkout.ts"],
+        summary: "DIRECTED_SAFE_BLOCKER_56 missing idempotency key",
+        trustTier: "private",
+      },
+      BASE_NOW - 60_000,
+    );
+    // Forbidden directed signals: regulated, ZDR, quarantined sandbox, and expired
+    await coordStore.emitSignal(
+      {
+        workspaceId: wsId,
+        kind: "blocker",
+        fromAgentId: "regulated-agent",
+        toAgentId: "codex-worker-55",
+        summary: "DIRECTED_REGULATED_CANARY",
+        trustTier: "regulated",
+      },
+      BASE_NOW - 30_000,
+    );
+    await coordStore.emitSignal(
+      {
+        workspaceId: wsId,
+        kind: "blocker",
+        fromAgentId: "zdr-agent",
+        toRole: "reviewer",
+        summary: "DIRECTED_ZDR_CANARY",
+        trustTier: "private",
+        requireZeroDataRetention: true,
+      },
+      BASE_NOW - 30_000,
+    );
+    await coordStore.emitSignal(
+      {
+        workspaceId: wsId,
+        kind: "blocker",
+        origin: "sandbox",
+        fromAgentId: "sandbox-agent",
+        toAgentId: "codex-worker-55",
+        summary: "DIRECTED_SANDBOX_CANARY",
+        trustTier: "private",
+      },
+      BASE_NOW - 30_000,
+    );
+    await coordStore.emitSignal(
+      {
+        workspaceId: wsId,
+        kind: "blocker",
+        fromAgentId: "old-agent",
+        toAgentId: "codex-worker-55",
+        summary: "DIRECTED_EXPIRED_CANARY",
+        trustTier: "private",
+        ttlMs: 60_000,
+      },
+      BASE_NOW - 10 * 60_000,
+    );
+
+    const report = buildWorkspacesReport({
+      store,
+      coordStore,
+      hours: 24,
+      nowMs: BASE_NOW,
+      homeDir: TEST_HOME,
+    });
+    expect(report.workspaces).toHaveLength(1);
+    const ws = report.workspaces[0];
+    expect(ws?.hive.signalCount).toBe(56);
+    expect(ws?.hive.recentSignals).toHaveLength(8);
+    expect(ws?.hive.recentSignals.some((s) => s.summary.includes("SIGNAL_55_NEWEST_BLOCKER"))).toBe(
+      true,
+    );
+    expect(ws?.hive.recentSignals.some((s) => s.summary.includes("DIRECTED_SAFE_BLOCKER_56"))).toBe(
+      true,
+    );
+
+    const dossier = buildWorkspaceHandoffDossier({
+      store,
+      coordStore,
+      repo: "sigapp",
+      hours: 24,
+      nowMs: BASE_NOW,
+      homeDir: TEST_HOME,
+    });
+    expect(dossier.activeBlockers.some((b) => b.includes("SIGNAL_55_NEWEST_BLOCKER"))).toBe(true);
+    expect(dossier.activeBlockers.some((b) => b.includes("DIRECTED_SAFE_BLOCKER_56"))).toBe(true);
+    const serialized = `${JSON.stringify(report)}\n${JSON.stringify(dossier)}\n${dossier.markdown}`;
+    expect(serialized).not.toContain("DIRECTED_REGULATED_CANARY");
+    expect(serialized).not.toContain("DIRECTED_ZDR_CANARY");
+    expect(serialized).not.toContain("DIRECTED_SANDBOX_CANARY");
+    expect(serialized).not.toContain("DIRECTED_EXPIRED_CANARY");
+  });
+
+  it("prevents handoff dossier section starvation when >=8 verified decisions/invariants coexist with open_question, failed_attempt, and known_pitfall records", async () => {
+    const headraceHome = makeTempDir("headrace-v19-ws-starve-");
+    const store = new HeadraceStore(headraceHome);
+    const hiveStore = new HiveMemoryStore(store);
+    const wsId = "fullctx-a1b2c3d4";
+
+    // 10 verified blackboard `decision` records (more than the 8-item summary highlight slice!)
+    for (let i = 1; i <= 10; i += 1) {
+      await hiveStore.post(
+        {
+          workspaceId: wsId,
+          kind: "decision",
+          title: `Decision #${i}`,
+          summary: `Verified architecture decision number ${i}`,
+          trustTier: "private",
+          verificationStatus: "verified",
+          provenance: { origin: "human" },
+        },
+        BASE_NOW - (20 - i) * 60_000,
+      );
+    }
+    // 2 unverified `open_question` + 2 unverified `failed_attempt` on blackboard
+    for (let i = 1; i <= 2; i += 1) {
+      await hiveStore.post(
+        {
+          workspaceId: wsId,
+          kind: "open_question",
+          title: `Open Question #${i}`,
+          summary: `Unresolved question ${i} must survive highlight truncation`,
+          trustTier: "private",
+          provenance: { origin: "agent" },
+        },
+        BASE_NOW - (30 + i) * 60_000,
+      );
+      await hiveStore.post(
+        {
+          workspaceId: wsId,
+          kind: "failed_attempt",
+          title: `Failed Attempt #${i}`,
+          summary: `Dead end ${i} must survive highlight truncation`,
+          trustTier: "private",
+          provenance: { origin: "agent" },
+        },
+        BASE_NOW - (40 + i) * 60_000,
+      );
+    }
+
+    // 10 verified memory `architecture_invariant` records + 2 `known_pitfall` records
+    for (let i = 1; i <= 10; i += 1) {
+      await hiveStore.post(
+        {
+          workspaceId: wsId,
+          kind: "architecture_invariant",
+          title: `Invariant #${i}`,
+          summary: `Verified invariant ${i}`,
+          trustTier: "private",
+          verificationStatus: "verified",
+          provenance: { origin: "human" },
+        },
+        BASE_NOW - (20 - i) * 60_000,
+      );
+    }
+    for (let i = 1; i <= 2; i += 1) {
+      await hiveStore.post(
+        {
+          workspaceId: wsId,
+          kind: "known_pitfall",
+          title: `Known Pitfall #${i}`,
+          summary: `Build pitfall ${i} must survive highlight truncation`,
+          trustTier: "private",
+          provenance: { origin: "agent" },
+        },
+        BASE_NOW - (50 + i) * 60_000,
+      );
+    }
+
+    const dossier = buildWorkspaceHandoffDossier({
+      store,
+      hiveStore,
+      repo: "fullctx",
+      hours: 24,
+      nowMs: BASE_NOW,
+      homeDir: TEST_HOME,
+    });
+
+    // Summary highlights stay bounded to 8 per scope
+    expect(dossier.workspace.hive.blackboardHighlights).toHaveLength(8);
+    expect(dossier.workspace.hive.memoryHighlights).toHaveLength(8);
+
+    // Dossier sections are populated from the FULL pre-slice collections (ZERO starvation!)
+    expect(dossier.keyDecisions).toHaveLength(10);
+    expect(dossier.openQuestions).toHaveLength(2);
+    expect(dossier.failedAttempts).toHaveLength(2);
+    expect(dossier.verifiedInvariants).toHaveLength(10);
+    expect(dossier.knownPitfalls).toHaveLength(2);
+    expect(dossier.openQuestions.join("\n")).toContain("Open Question #1");
+    expect(dossier.openQuestions.join("\n")).toContain("Open Question #2");
+    expect(dossier.failedAttempts.join("\n")).toContain("Failed Attempt #1");
+    expect(dossier.failedAttempts.join("\n")).toContain("Failed Attempt #2");
+    expect(dossier.knownPitfalls.join("\n")).toContain("Known Pitfall #1");
+    expect(dossier.knownPitfalls.join("\n")).toContain("Known Pitfall #2");
+    expect(dossier.markdown).toContain("## Open Questions");
+    expect(dossier.markdown).toContain("## Failed Attempts (Do Not Repeat)");
+    expect(dossier.markdown).toContain("## Known Pitfalls & Build Quirks");
   });
 });

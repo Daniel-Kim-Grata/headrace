@@ -84,6 +84,7 @@ export interface WatchOperationsSnapshot {
 export interface FormatWatchOperationsOptions {
   width?: number;
   color?: boolean;
+  homeDir?: string;
 }
 
 export type WatchAutopilotSummaryInput =
@@ -137,10 +138,10 @@ const UUID_RE =
 const BEARER_INLINE_RE = /\bBearer\s+\S{4,}/gi;
 // Unanchored secret prefixes (exact prefixes required by security invariants)
 const UNANCHORED_DISTINCT_SECRET_RE =
-  /(?:hrgw_[A-Za-z0-9._-]{4,}|github_pat_[A-Za-z0-9_]{4,}|glpat-[A-Za-z0-9._-]{4,}|AIza[0-9A-Za-z_-]{6,}|(?:AKIA|ASIA)[0-9A-Z]{8,}|xox[baprs]-[A-Za-z0-9_-]{4,}|ya29\.[A-Za-z0-9_.-]{4,}|xai-[A-Za-z0-9_-]{4,}|eyJ[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]{2,}){0,2})/g;
+  /(?:hrgw_[A-Za-z0-9._-]{4,}|github_pat_[A-Za-z0-9_]{4,}|glpat-[A-Za-z0-9._-]{4,}|AIza[0-9A-Za-z_-]{6,}|(?:AKIA|ASIA)[0-9A-Z]{8,}|xox[baprs]-[A-Za-z0-9_-]{4,}|ya29\.[A-Za-z0-9_.-]{4,}|xai-[A-Za-z0-9_-]{4,}|gsk_[A-Za-z0-9._-]{3,}|eyJ[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]{2,}){0,2})/g;
 const PREFIXED_SECRET_OR_ID_RE =
-  /(?<![A-Za-z])(?:hr_|sk-|sk_|rk_|pk_|gh[pousr]_|gsk_|hf_|acct_|org_|cus_|usr_|user_)[A-Za-z0-9._-]{3,}/gi;
-const HEX_32_RE = /(?<![A-Za-z0-9])[0-9a-f]{32,}(?![A-Za-z0-9])/gi;
+  /(?<![A-Za-z])(?:hr_|sk-|sk_|rk_|pk_|gh[pousr]_|hf_|acct_|org_|cus_|usr_|user_)[A-Za-z0-9._-]{3,}/gi;
+const HEX_32_RE = /[0-9a-f]{32,}/gi;
 const REDACTION_PLACEHOLDER_RE =
   /(?:\[(?:REDACTED|redacted(?:-[a-z0-9_-]+)?)\]|<redacted(?:-[a-z0-9_-]+)?>)/g;
 
@@ -1176,7 +1177,7 @@ export function formatWatchEfficiencyStrip(
   efficiency: WatchEfficiencySummary,
   options: FormatWatchOperationsOptions = {},
 ): string {
-  const safeOps = projectSafeWatchOperationsSnapshot({ efficiency });
+  const safeOps = projectSafeWatchOperationsSnapshot({ efficiency }, options.homeDir);
   const eff = safeOps.efficiency;
   const width = Math.max(40, Math.floor(options.width ?? 104));
   const color = options.color === true;
@@ -1224,7 +1225,7 @@ export function formatWatchOperationsLines(
   ops: WatchOperationsSnapshot,
   options: FormatWatchOperationsOptions = {},
 ): string[] {
-  const safe = projectSafeWatchOperationsSnapshot(ops);
+  const safe = projectSafeWatchOperationsSnapshot(ops, options.homeDir);
   const width = Math.max(40, Math.floor(options.width ?? 104));
   const color = options.color === true;
   const p = makeWatchPalette(color);

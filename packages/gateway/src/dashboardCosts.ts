@@ -399,6 +399,13 @@ export function renderCostsScriptJs(): string {
           if (typeof loadHistoryAnalytics === "function") {
             void loadHistoryAnalytics();
           }
+          if (
+            typeof globalThis !== "undefined" &&
+            globalThis.__headraceForecastUi &&
+            typeof globalThis.__headraceForecastUi.loadForecast === "function"
+          ) {
+            void globalThis.__headraceForecastUi.loadForecast();
+          }
           return true;
         } finally {
           if (typeof sessionSeq !== "number" || reqSession === sessionSeq) {

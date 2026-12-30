@@ -286,6 +286,11 @@ describe("v1.9.0 Pillar 2 Gateway: dashboardScheduler.ts Mission Control pure-DO
     expect(guardrailsIdx).toBeGreaterThan(-1);
     expect(schedulerIdx).toBeGreaterThan(guardrailsIdx);
 
+    // Mobile #route-profile-select uses flex: 0 0 auto so it doesn't shrink awkwardly in column layout
+    expect(fullHtml).toMatch(
+      /@media\s*\(max-width:\s*720px\)\s*\{[\s\S]*?#route-profile-select[\s\S]*?flex:\s*0 0 auto;/,
+    );
+
     // Zero new numeric shortcuts in dashboardScheduler.ts and 1..9, 0 preserved
     expect(scriptJs).not.toContain("keydown");
     expect(fullHtml).toContain('id="jump-guardrails-btn"');
@@ -854,5 +859,280 @@ describe("v1.9.0 Pillar 2 Gateway: dashboardScheduler.ts Mission Control pure-DO
       await new Promise((r) => setTimeout(r, 25));
       expect(harness.getEl("auth-banner").style.display).toBe("block");
     }
+  });
+
+  it("guards #scheduler-action-out across overlapping mutations on different schedule IDs, scrubs C1 CSI/OSC and 7-bit DCS/SOS/PM/APC, and refreshes forecast on cost override", async () => {
+    const html = renderDashboardHtml();
+    let schedulesState = SAMPLE_SCHEDULES.map((s) => ({ ...s }));
+    const heldMutations: Array<{
+      id: string;
+      kind: "run" | "toggle";
+      resolve: (val: unknown) => void;
+    }> = [];
+    let holdAlertsRun = false;
+    let holdAlertsToggle = false;
+    let c1ErrorOnNextRun = false;
+    let forecastFetchCount = 0;
+
+    const harness = createFullCockpitVm(html, (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.startsWith("/api/alerts/events")) return Promise.resolve(okJson({}, 503));
+      if (url === "/api/pool/status") {
+        return Promise.resolve(
+          okJson({
+            summary: {
+              totalAccounts: 2,
+              healthyAccounts: 2,
+              throttledAccounts: 0,
+              authExpiredAccounts: 0,
+              urgentDrainAccounts: [],
+            },
+            authDiagnostics: [],
+            accounts: [],
+            hive: { activeBlackboardCount: 0, activeMemoryCount: 0, workspaces: [] },
+            poolAdminMode: "open_loopback",
+          }),
+        );
+      }
+      if (url === "/api/auth/health") {
+        return Promise.resolve(
+          okJson({
+            summary: { total: 2, healthy: 2, expiring_soon: 0, auth_expired: 0, degraded: 0 },
+          }),
+        );
+      }
+      if (url === "/api/autopilot") {
+        return Promise.resolve(
+          okJson({ config: { autoCalibrateEnabled: true }, recommendations: [] }),
+        );
+      }
+      if (url === "/api/schedules" && method === "GET") {
+        return Promise.resolve(
+          okJson({ schedules: schedulesState, totalCount: schedulesState.length }),
+        );
+      }
+      if (url.startsWith("/api/schedules/") && url.endsWith("/run") && method === "POST") {
+        const id = decodeURIComponent(
+          url.slice("/api/schedules/".length, url.length - "/run".length),
+        );
+        if (c1ErrorOnNextRun) {
+          c1ErrorOnNextRun = false;
+          return Promise.resolve(
+            okJson(
+              {
+                error:
+                  "\x9b31mALERT\x9b0m \x9d0;hidden-c1-bel\x07\x9d2;hidden-c1-st\x9c" +
+                  "\x1bPdcs-secret\x1b\\\x1bXsos-secret\x9c\x1b^pm-secret\x1b\\\x1b_apc-secret\x1b\\" +
+                  " schedule-failure",
+              },
+              409,
+            ),
+          );
+        }
+        if (holdAlertsRun && id === "alerts-30m") {
+          holdAlertsRun = false;
+          return new Promise((resolve) => {
+            heldMutations.push({ id, kind: "run", resolve });
+          });
+        }
+        return Promise.resolve(
+          okJson({
+            schedule: schedulesState.find((s) => s.id === id),
+            run: { status: "ok", summary: `NEWER_${id}_RUN_OK` },
+            dryRun: false,
+          }),
+        );
+      }
+      if (url.startsWith("/api/schedules/") && method === "PUT") {
+        const id = decodeURIComponent(url.slice("/api/schedules/".length));
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        if (holdAlertsToggle && id === "alerts-30m") {
+          holdAlertsToggle = false;
+          return new Promise((resolve) => {
+            heldMutations.push({ id, kind: "toggle", resolve });
+          });
+        }
+        schedulesState = schedulesState.map((s) =>
+          s.id === id ? { ...s, enabled: Boolean(body.enabled) } : s,
+        );
+        return Promise.resolve(okJson({ schedule: schedulesState.find((s) => s.id === id) }));
+      }
+      if (url.startsWith("/api/forecast")) {
+        forecastFetchCount += 1;
+        return Promise.resolve(
+          okJson({
+            schemaVersion: 1,
+            capturedAt: "2026-12-29T18:00:00.000Z",
+            days: 30,
+            historySampleCount: 1,
+            observedDays: 1,
+            dataSources: {
+              hasHistory: true,
+              hasLiveTelemetry: true,
+              hasRunway: true,
+              accountCount: 1,
+            },
+            totals: {
+              billingUnitCount: 1,
+              paidSubscriptionCount: 1,
+              monthlySubscriptionCostUsd: 150,
+              observedApiValue7dUsd: 60,
+              observedApiValue30dUsd: 200,
+              observedApiValueHorizonUsd: 200,
+              projectedMonthlyApiValueUsd: 250,
+              projectedHorizonApiValueUsd: 250,
+              blendedRoiMultiple7d: 1.7,
+              blendedRoiMultiple30d: 1.7,
+              netMonthlyValueUsd: 100,
+              projectedRolloverWasteUsd: 0,
+              avgRemainingPercent: 70,
+              tierStatusCounts: {
+                right_sized: 1,
+                under_utilized: 0,
+                idle: 0,
+                over_saturated: 0,
+                payg: 0,
+                local_free: 0,
+                insufficient_data: 0,
+              },
+            },
+            billingUnits: [],
+            recommendations: [],
+          }),
+        );
+      }
+      if (url === "/api/costs") {
+        return Promise.resolve(
+          okJson({
+            schemaVersion: 1,
+            updatedAt: "2026-12-29T18:00:00.000Z",
+            overrides: { schemaVersion: 1 },
+            effective: [
+              {
+                accountId: "claude-max-1",
+                label: "Claude Max",
+                provider: "anthropic",
+                planName: "max",
+                billingKind: "subscription",
+                monthlyUsd: 150,
+                costSource: "configured",
+                matchedScope: "account",
+                overrideKey: "claude-max-1",
+              },
+            ],
+            totalMonthlyUsd: 150,
+            defaults: {},
+            maxCostUsd: 10_000,
+          }),
+        );
+      }
+      return Promise.resolve(DEFAULT_FALLBACK());
+    });
+
+    await new Promise((r) => setTimeout(r, 40));
+
+    // 1. Overlapping mutations on two DIFFERENT schedule IDs (stale 200 success MUST NOT overwrite newer banner)
+    holdAlertsRun = true;
+    const alertsRunBtn = findButtons(
+      harness.getEl("scheduler-list-wrap"),
+      (b) => b.attrs["data-sched-action"] === "run" && b.attrs["data-sched-id"] === "alerts-30m",
+    )[0];
+    const dailyToggleBtn = findButtons(
+      harness.getEl("scheduler-list-wrap"),
+      (b) => b.attrs["data-sched-action"] === "toggle" && b.attrs["data-sched-id"] === "daily-diag",
+    )[0];
+    expect(alertsRunBtn).toBeDefined();
+    expect(dailyToggleBtn).toBeDefined();
+
+    // Start mutation #1 on alerts-30m (held in flight -> reqActionSeq=1)
+    alertsRunBtn?.listeners.click?.[0]?.({});
+    expect(heldMutations).toHaveLength(1);
+    expect(heldMutations[0]?.id).toBe("alerts-30m");
+
+    // Start mutation #2 on daily-diag (completes immediately -> reqActionSeq=2)
+    dailyToggleBtn?.listeners.click?.[0]?.({});
+    await new Promise((r) => setTimeout(r, 30));
+    expect(harness.getEl("scheduler-action-out").textContent).toBe(
+      "Schedule 'daily-diag' enabled.",
+    );
+
+    // Now resolve stale mutation #1 -> MUST NOT overwrite daily-diag's newer banner!
+    heldMutations.shift()?.resolve(
+      okJson({
+        schedule: schedulesState[0],
+        run: { status: "ok", summary: "STALE_ALERTS_RUN_SHOULD_NOT_CLOBBER" },
+        dryRun: false,
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    expect(harness.getEl("scheduler-action-out").textContent).toBe(
+      "Schedule 'daily-diag' enabled.",
+    );
+    expect(harness.getEl("scheduler-action-out").textContent).not.toContain(
+      "STALE_ALERTS_RUN_SHOULD_NOT_CLOBBER",
+    );
+
+    // 2. Overlapping mutations where stale request fails with HTTP 409 (MUST NOT overwrite newer run banner!)
+    holdAlertsToggle = true;
+    const alertsToggleBtn2 = findButtons(
+      harness.getEl("scheduler-list-wrap"),
+      (b) => b.attrs["data-sched-action"] === "toggle" && b.attrs["data-sched-id"] === "alerts-30m",
+    )[0];
+    const dailyRunBtn2 = findButtons(
+      harness.getEl("scheduler-list-wrap"),
+      (b) => b.attrs["data-sched-action"] === "run" && b.attrs["data-sched-id"] === "daily-diag",
+    )[0];
+
+    alertsToggleBtn2?.listeners.click?.[0]?.({});
+    expect(heldMutations).toHaveLength(1);
+    expect(heldMutations[0]?.kind).toBe("toggle");
+
+    dailyRunBtn2?.listeners.click?.[0]?.({});
+    await new Promise((r) => setTimeout(r, 30));
+    expect(harness.getEl("scheduler-action-out").textContent).toContain("NEWER_daily-diag_RUN_OK");
+
+    heldMutations.shift()?.resolve(okJson({ error: "STALE_409_CLOBBER_ATTEMPT" }, 409));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(harness.getEl("scheduler-action-out").textContent).toContain("NEWER_daily-diag_RUN_OK");
+    expect(harness.getEl("scheduler-action-out").textContent).not.toContain(
+      "STALE_409_CLOBBER_ATTEMPT",
+    );
+
+    // 3. 8-bit C1 CSI (`\x9b31m`), C1 OSC (`\x9d`), and 7-bit DCS/SOS/PM/APC leave zero residue in scrubbed UI errors
+    c1ErrorOnNextRun = true;
+    const alertsRunForC1 = findButtons(
+      harness.getEl("scheduler-list-wrap"),
+      (b) => b.attrs["data-sched-action"] === "run" && b.attrs["data-sched-id"] === "alerts-30m",
+    )[0];
+    alertsRunForC1?.listeners.click?.[0]?.({});
+    await new Promise((r) => setTimeout(r, 30));
+    const c1Out = harness.getEl("scheduler-action-out").textContent;
+    expect(c1Out).toContain("ALERT");
+    expect(c1Out).toContain("schedule-failure");
+    expect(c1Out).not.toContain("31m");
+    expect(c1Out).not.toContain("0m");
+    expect(c1Out).not.toContain("\x9b");
+    expect(c1Out).not.toContain("\x9d");
+    expect(c1Out).not.toContain("\x1b");
+    expect(c1Out).not.toContain("hidden-c1-bel");
+    expect(c1Out).not.toContain("hidden-c1-st");
+    expect(c1Out).not.toContain("dcs-secret");
+    expect(c1Out).not.toContain("sos-secret");
+    expect(c1Out).not.toContain("pm-secret");
+    expect(c1Out).not.toContain("apc-secret");
+
+    // 4. Saving/resetting subscription cost override refreshes #usage-forecast-section via __headraceForecastUi.loadForecast()
+    const costsUi = (
+      harness.ctx as unknown as {
+        __headraceCostsUi?: { resetAllCosts: () => Promise<boolean> };
+      }
+    ).__headraceCostsUi;
+    expect(costsUi).toBeDefined();
+    const forecastBefore = forecastFetchCount;
+    const resetOk = await costsUi?.resetAllCosts();
+    await new Promise((r) => setTimeout(r, 25));
+    expect(resetOk).toBe(true);
+    expect(forecastFetchCount).toBeGreaterThan(forecastBefore);
   });
 });

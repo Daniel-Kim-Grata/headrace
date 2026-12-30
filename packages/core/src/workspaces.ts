@@ -64,6 +64,8 @@ const MAX_HIVE_WORKSPACES_SCAN = 200;
 const MAX_HIVE_HIGHLIGHTS_PER_SCOPE = 8;
 const MAX_HIVE_CLAIMS_PER_WORKSPACE = 12;
 const MAX_HIVE_SIGNALS_PER_WORKSPACE = 8;
+const MAX_SIGNAL_POLL_PAGES = 25;
+const SIGNAL_POLL_PAGE_SIZE = 50;
 const MAX_SWARMS_PER_WORKSPACE = 6;
 const MAX_ARENAS_PER_WORKSPACE = 6;
 const MAX_FOCUS_FILES = 24;
@@ -200,29 +202,23 @@ const PRIVATE_OR_TEMP_PATH_REGEX =
 
 const EMAIL_REGEX = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const EMAIL_CHECK_REGEX = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
-const BEARER_INLINE_REGEX = /\bBearer\s+\S{4,}/gi;
-const HEADRACE_TOKEN_REGEX = /(?<![A-Za-z0-9])(?:hr|hrgw)_[A-Za-z0-9._-]{3,}(?![A-Za-z0-9])/gi;
-const SK_RK_PK_TOKEN_REGEX =
-  /(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9._-]{3,}|(?:sk|rk|pk)_[A-Za-z0-9._-]{3,})(?![A-Za-z0-9])/gi;
-const GH_TOKEN_REGEX =
-  /(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9_]{3,}|github_pat_[A-Za-z0-9_]{3,})(?![A-Za-z0-9])/gi;
-const GLPAT_TOKEN_REGEX = /(?<![A-Za-z0-9])glpat-[A-Za-z0-9._-]{3,}(?![A-Za-z0-9])/gi;
-const GOOGLE_KEY_REGEX = /(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{4,}(?![A-Za-z0-9])/gi;
-const AWS_KEY_REGEX = /(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{6,}(?![A-Za-z0-9])/g;
-const SLACK_TOKEN_REGEX = /(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9_-]{4,}(?![A-Za-z0-9])/gi;
-const GOOGLE_OAUTH_REGEX = /(?<![A-Za-z0-9])ya29\.[A-Za-z0-9_.-]{4,}(?![A-Za-z0-9])/gi;
-const XAI_GSK_HF_REGEX =
-  /(?<![A-Za-z0-9])(?:xai-[A-Za-z0-9_-]{4,}|(?:gsk|hf)_[A-Za-z0-9_-]{4,})(?![A-Za-z0-9])/gi;
-const JWT_TOKEN_REGEX =
-  /(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]{2,})*(?![A-Za-z0-9])/g;
+const BEARER_INLINE_REGEX = /\bBearer\s+\S{3,}/gi;
+const HEADRACE_TOKEN_REGEX = /(?:(?<![A-Za-z0-9])hr_|hrgw_)[A-Za-z0-9._-]+/gi;
+const SECRET_PREFIX_TOKEN_REGEX =
+  /(?:(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9._-]+|(?:sk|rk|pk)_[A-Za-z0-9._-]+|hf_[A-Za-z0-9._-]+)|xox[baprs]-[A-Za-z0-9._-]+|xai-[A-Za-z0-9._-]+|gsk_[A-Za-z0-9._-]+|ya29\.[A-Za-z0-9._-]+)/gi;
+const GH_TOKEN_REGEX = /(?:(?<![A-Za-z0-9])gh[pousr]_|github_pat_)[A-Za-z0-9_-]+/gi;
+const GOOGLE_KEY_REGEX = /AIza[0-9A-Za-z_-]{4,}/g;
+const AWS_KEY_REGEX = /(?:AKIA|ASIA)[0-9A-Z]{6,}/g;
+const GLPAT_TOKEN_REGEX = /glpat-[A-Za-z0-9._-]+/gi;
+const JWT_TOKEN_REGEX = /eyJ[A-Za-z0-9._-]{3,}/g;
 const OPAQUE_ID_REGEX =
-  /(?<![A-Za-z0-9])(?:acct|account|org|cus|usr|user|sub|proj|sess|workspace)_[A-Za-z0-9_-]{3,}(?![A-Za-z0-9])/gi;
+  /(?<![A-Za-z0-9])(?:acct|account|org|cus|usr|user|sub|proj|sess|workspace)_[A-Za-z0-9._-]+/gi;
 const UUID_REGEX =
   /(?<![A-Za-z0-9])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![A-Za-z0-9])/gi;
-const HEX_TOKEN_REGEX = /(?<![A-Za-z0-9])[0-9a-f]{32,}(?![A-Za-z0-9])/gi;
+const HEX_TOKEN_REGEX = /[0-9a-f]{32,}/gi;
 
 const SECRET_PREFIX_CHECK_REGEX =
-  /(?<![A-Za-z0-9])(?:hr_|hrgw_|sk-|sk_|rk_|pk_|gh[pousr]_|github_pat_|glpat-|AIza|AKIA|ASIA|xox[baprs]-|ya29\.|xai-|gsk_|hf_|eyJ|acct_|org_|cus_|usr_|user_)/i;
+  /(?:(?<![A-Za-z0-9])(?:hr_|sk-|sk_|rk_|pk_|gh[pousr]_|hf_|acct_|account_|org_|cus_|usr_|user_|sub_|proj_|sess_|workspace_)|hrgw_|github_pat_|glpat-|AIza|AKIA|ASIA|xox[baprs]-|ya29\.|xai-|gsk_|eyJ)/i;
 const UUID_CHECK_REGEX =
   /(?<![A-Za-z0-9])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![A-Za-z0-9])/i;
 const HEX_CHECK_REGEX = /[0-9a-f]{32,}/i;
@@ -772,14 +768,11 @@ function scrubWorkspaceTextCore(raw: string, homeDir: string, preserveNewlines: 
   out = redactPotentialSecrets(out)
     .replace(BEARER_INLINE_REGEX, "Bearer [REDACTED]")
     .replace(HEADRACE_TOKEN_REGEX, "[REDACTED]")
-    .replace(SK_RK_PK_TOKEN_REGEX, "[REDACTED]")
+    .replace(SECRET_PREFIX_TOKEN_REGEX, "[REDACTED]")
     .replace(GH_TOKEN_REGEX, "[REDACTED]")
     .replace(GLPAT_TOKEN_REGEX, "[REDACTED]")
     .replace(GOOGLE_KEY_REGEX, "[REDACTED]")
     .replace(AWS_KEY_REGEX, "[REDACTED]")
-    .replace(SLACK_TOKEN_REGEX, "[REDACTED]")
-    .replace(GOOGLE_OAUTH_REGEX, "[REDACTED]")
-    .replace(XAI_GSK_HF_REGEX, "[REDACTED]")
     .replace(JWT_TOKEN_REGEX, "[REDACTED]")
     .replace(EMAIL_REGEX, "[redacted-email]")
     .replace(OPAQUE_ID_REGEX, "[redacted-id]")
@@ -1074,7 +1067,7 @@ function isSafeNonQuarantinedNonRegulatedRecord(record: HiveRecord): boolean {
     record.status === "active" &&
     record.verificationStatus !== "quarantined" &&
     record.provenance.origin !== "sandbox" &&
-    record.trustTier !== "regulated" &&
+    (record.trustTier === "public" || record.trustTier === "private") &&
     record.requireZeroDataRetention !== true
   );
 }
@@ -1083,7 +1076,7 @@ function isSafeNonQuarantinedNonRegulatedLease(lease: HiveScopeLease): boolean {
   return (
     lease.quarantined !== true &&
     lease.origin !== "sandbox" &&
-    lease.trustTier !== "regulated" &&
+    (lease.trustTier === "public" || lease.trustTier === "private") &&
     lease.requireZeroDataRetention !== true
   );
 }
@@ -1092,9 +1085,14 @@ function isSafeNonQuarantinedNonRegulatedSignal(signal: HiveSignal): boolean {
   return (
     signal.quarantined !== true &&
     signal.origin !== "sandbox" &&
-    signal.trustTier !== "regulated" &&
+    (signal.trustTier === "public" || signal.trustTier === "private") &&
     signal.requireZeroDataRetention !== true
   );
+}
+
+function isUnexpiredHiveSignal(signal: HiveSignal, nowMs: number): boolean {
+  const exp = Date.parse(signal.expiresAt);
+  return Number.isFinite(exp) && exp > nowMs;
 }
 
 function listCoordStoreWorkspaceIds(coordStore: HiveCoordinationStore | undefined): string[] {
@@ -1144,17 +1142,28 @@ function isCursorActiveSession(session: ActiveSessionRecord): boolean {
   return source.includes("cursor") || label.includes("cursor");
 }
 
-function resolveSwarmRepoSlug(run: SwarmRunRecord, homeDir: string): string | null {
+function resolveSwarmRepoSlug(
+  run: SwarmRunRecord,
+  homeDir: string,
+): { repo: string; preferDisplaySlug: boolean } | null {
+  const wsPath = run.workspacePath ?? run.spec?.workspacePath;
+  let fromPath: string | null = null;
+  if (typeof wsPath === "string" && wsPath.trim()) {
+    const extracted = extractSafeRepoName(wsPath, homeDir);
+    fromPath = trySafeWorkspaceRepoSlug(extracted, homeDir);
+  }
   const wsId = run.workspaceId ?? run.spec?.workspaceId;
   if (typeof wsId === "string" && wsId.trim()) {
     const fromWs = extractRepoSlugFromHiveWorkspaceId(wsId.trim(), homeDir);
-    if (fromWs) return fromWs;
+    if (fromWs) {
+      if (fromPath && fromPath.toLowerCase() === fromWs.toLowerCase()) {
+        return { repo: fromPath, preferDisplaySlug: true };
+      }
+      return { repo: fromWs, preferDisplaySlug: false };
+    }
   }
-  const wsPath = run.workspacePath ?? run.spec?.workspacePath;
-  if (typeof wsPath === "string" && wsPath.trim()) {
-    const extracted = extractSafeRepoName(wsPath, homeDir);
-    const slug = trySafeWorkspaceRepoSlug(extracted, homeDir);
-    if (slug) return slug;
+  if (fromPath) {
+    return { repo: fromPath, preferDisplaySlug: true };
   }
   return null;
 }
@@ -1278,6 +1287,7 @@ function buildClosedNextCommands(params: {
 
 interface WorkspaceAccumulator {
   repo: string;
+  hasPreferredDisplaySlug: boolean;
   harnesses: Set<WorkspaceHarness>;
   sessionsById: Map<string, WorkspaceSessionDigest>;
   usage: {
@@ -1305,9 +1315,17 @@ interface WorkspaceAccumulator {
   lastActivityMs: number;
 }
 
-function createWorkspaceAccumulator(repo: string): WorkspaceAccumulator {
+function hasUppercaseChars(value: string): boolean {
+  return value !== value.toLowerCase();
+}
+
+function createWorkspaceAccumulator(
+  repo: string,
+  hasPreferredDisplaySlug: boolean,
+): WorkspaceAccumulator {
   return {
     repo,
+    hasPreferredDisplaySlug,
     harnesses: new Set<WorkspaceHarness>(),
     sessionsById: new Map(),
     usage: {
@@ -1490,11 +1508,29 @@ function hiveSignalToDigest(signal: HiveSignal, homeDir: string): WorkspaceHiveS
   };
 }
 
+interface FullWorkspaceHiveCollections {
+  allClaims: WorkspaceHiveClaimDigest[];
+  allBlackboard: WorkspaceHiveHighlight[];
+  allMemory: WorkspaceHiveHighlight[];
+  allSignals: WorkspaceHiveSignalDigest[];
+}
+
+function sortWorkspaceHighlights(list: WorkspaceHiveHighlight[]): WorkspaceHiveHighlight[] {
+  return [...list].sort((a, b) => {
+    const aVer = a.verificationStatus === "verified" ? 1 : 0;
+    const bVer = b.verificationStatus === "verified" ? 1 : 0;
+    if (aVer !== bVer) return bVer - aVer;
+    const dt = (parseTimestampMs(b.updatedAt) ?? 0) - (parseTimestampMs(a.updatedAt) ?? 0);
+    if (dt !== 0) return dt;
+    return a.id.localeCompare(b.id);
+  });
+}
+
 function finalizeWorkspaceSummary(
   acc: WorkspaceAccumulator,
   hours: number,
   homeDir: string,
-): WorkspaceContextSummary {
+): { summary: WorkspaceContextSummary; fullHive: FullWorkspaceHiveCollections } {
   const sessions = [...acc.sessionsById.values()]
     .sort((a, b) => {
       if (a.state !== b.state) return a.state === "stalled" ? -1 : 1;
@@ -1537,39 +1573,24 @@ function finalizeWorkspaceSummary(
     topModels: acc.usage.topModels.slice(0, MAX_TOP_MODELS),
   };
 
-  const activeClaims = [...acc.hiveClaimsById.values()]
-    .sort((a, b) => {
-      const dt = (parseTimestampMs(a.expiresAt) ?? 0) - (parseTimestampMs(b.expiresAt) ?? 0);
-      if (dt !== 0) return dt;
-      return a.leaseId.localeCompare(b.leaseId);
-    })
-    .slice(0, MAX_HIVE_CLAIMS_PER_WORKSPACE);
+  const allClaims = [...acc.hiveClaimsById.values()].sort((a, b) => {
+    const dt = (parseTimestampMs(a.expiresAt) ?? 0) - (parseTimestampMs(b.expiresAt) ?? 0);
+    if (dt !== 0) return dt;
+    return a.leaseId.localeCompare(b.leaseId);
+  });
+  const activeClaims = allClaims.slice(0, MAX_HIVE_CLAIMS_PER_WORKSPACE);
 
-  const sortHighlights = (list: WorkspaceHiveHighlight[]) =>
-    list.sort((a, b) => {
-      const aVer = a.verificationStatus === "verified" ? 1 : 0;
-      const bVer = b.verificationStatus === "verified" ? 1 : 0;
-      if (aVer !== bVer) return bVer - aVer;
-      const dt = (parseTimestampMs(b.updatedAt) ?? 0) - (parseTimestampMs(a.updatedAt) ?? 0);
-      if (dt !== 0) return dt;
-      return a.id.localeCompare(b.id);
-    });
+  const allBlackboard = sortWorkspaceHighlights([...acc.hiveBlackboardById.values()]);
+  const allMemory = sortWorkspaceHighlights([...acc.hiveMemoryById.values()]);
+  const allSignals = [...acc.hiveSignalsById.values()].sort((a, b) => {
+    const dt = (parseTimestampMs(b.createdAt) ?? 0) - (parseTimestampMs(a.createdAt) ?? 0);
+    if (dt !== 0) return dt;
+    return b.seq - a.seq;
+  });
 
-  const blackboardHighlights = sortHighlights([...acc.hiveBlackboardById.values()]).slice(
-    0,
-    MAX_HIVE_HIGHLIGHTS_PER_SCOPE,
-  );
-  const memoryHighlights = sortHighlights([...acc.hiveMemoryById.values()]).slice(
-    0,
-    MAX_HIVE_HIGHLIGHTS_PER_SCOPE,
-  );
-  const recentSignals = [...acc.hiveSignalsById.values()]
-    .sort((a, b) => {
-      const dt = (parseTimestampMs(b.createdAt) ?? 0) - (parseTimestampMs(a.createdAt) ?? 0);
-      if (dt !== 0) return dt;
-      return b.seq - a.seq;
-    })
-    .slice(0, MAX_HIVE_SIGNALS_PER_WORKSPACE);
+  const blackboardHighlights = allBlackboard.slice(0, MAX_HIVE_HIGHLIGHTS_PER_SCOPE);
+  const memoryHighlights = allMemory.slice(0, MAX_HIVE_HIGHLIGHTS_PER_SCOPE);
+  const recentSignals = allSignals.slice(0, MAX_HIVE_SIGNALS_PER_WORKSPACE);
 
   const hive: WorkspaceHiveSummary = {
     workspaceIds: [...acc.hiveWorkspaceIds].sort(),
@@ -1624,27 +1645,33 @@ function finalizeWorkspaceSummary(
   });
 
   return {
-    repo: acc.repo,
-    harnesses,
-    activeSessions,
-    stalledSessions,
-    idleSessions,
-    sessions,
-    usage,
-    hive,
-    recentSwarms,
-    recentArenas,
-    lastActivityAt,
-    nextCommands,
+    summary: {
+      repo: acc.repo,
+      harnesses,
+      activeSessions,
+      stalledSessions,
+      idleSessions,
+      sessions,
+      usage,
+      hive,
+      recentSwarms,
+      recentArenas,
+      lastActivityAt,
+      nextCommands,
+    },
+    fullHive: {
+      allClaims,
+      allBlackboard,
+      allMemory,
+      allSignals,
+    },
   };
 }
 
-/**
- * Aggregates cross-harness active/stalled sessions, per-repo spend & prompt-cache hit ratio,
- * strictly privacy-bounded Hive Memory/Blackboard/Coordination claims & signals, and recent
- * Swarm & Arena runs into a unified, zero-PII `WorkspacesReport`.
- */
-export function buildWorkspacesReport(input: BuildWorkspacesReportInput): WorkspacesReport {
+function buildWorkspacesInternal(input: BuildWorkspacesReportInput): {
+  report: WorkspacesReport;
+  fullHiveByRepoLower: Map<string, FullWorkspaceHiveCollections>;
+} {
   const nowMs =
     typeof input.nowMs === "number" && Number.isFinite(input.nowMs) ? input.nowMs : Date.now();
   const homeDir = input.homeDir ?? os.homedir();
@@ -1652,14 +1679,49 @@ export function buildWorkspacesReport(input: BuildWorkspacesReportInput): Worksp
   const limit = parseWorkspaceLimit(input.limit);
   const targetRepo =
     input.repo !== undefined ? assertSafeWorkspaceRepoSlug(input.repo, homeDir) : undefined;
+  const targetRepoLower = targetRepo?.toLowerCase();
+  const matchesTarget = (repo: string): boolean =>
+    targetRepoLower === undefined || repo.toLowerCase() === targetRepoLower;
   const cutoffMs = nowMs - hours * HOUR_MS;
 
   const byRepo = new Map<string, WorkspaceAccumulator>();
-  const ensureRepo = (repo: string): WorkspaceAccumulator => {
-    let acc = byRepo.get(repo);
+  const ensureRepo = (repo: string, preferDisplaySlug: boolean): WorkspaceAccumulator => {
+    const key = repo.toLowerCase();
+    let acc = byRepo.get(key);
     if (!acc) {
-      acc = createWorkspaceAccumulator(repo);
-      byRepo.set(repo, acc);
+      let displayRepo = repo;
+      let hasPreferred = preferDisplaySlug;
+      if (targetRepo && targetRepoLower === key) {
+        if (preferDisplaySlug) {
+          displayRepo = hasUppercaseChars(repo)
+            ? repo
+            : hasUppercaseChars(targetRepo)
+              ? targetRepo
+              : repo;
+        } else {
+          displayRepo = targetRepo;
+          hasPreferred = hasUppercaseChars(targetRepo);
+        }
+      }
+      acc = createWorkspaceAccumulator(displayRepo, hasPreferred);
+      byRepo.set(key, acc);
+      return acc;
+    }
+    if (preferDisplaySlug) {
+      if (!acc.hasPreferredDisplaySlug) {
+        if (hasUppercaseChars(repo) || !hasUppercaseChars(acc.repo)) {
+          acc.repo = repo;
+        }
+        acc.hasPreferredDisplaySlug = true;
+      } else if (!hasUppercaseChars(acc.repo) && hasUppercaseChars(repo)) {
+        acc.repo = repo;
+      }
+    } else if (
+      !acc.hasPreferredDisplaySlug &&
+      !hasUppercaseChars(acc.repo) &&
+      hasUppercaseChars(repo)
+    ) {
+      acc.repo = repo;
     }
     return acc;
   };
@@ -1683,8 +1745,8 @@ export function buildWorkspacesReport(input: BuildWorkspacesReportInput): Worksp
     for (const s of unifiedSessions.sessions) {
       const repo = trySafeWorkspaceRepoSlug(s.repo, homeDir);
       if (!repo) continue;
-      if (targetRepo && repo !== targetRepo) continue;
-      const acc = ensureRepo(repo);
+      if (!matchesTarget(repo)) continue;
+      const acc = ensureRepo(repo, true);
       const digest = sessionRecordToDigest(s, homeDir);
       acc.sessionsById.set(digest.sessionId, digest);
       acc.harnesses.add(digest.harness);
@@ -1704,9 +1766,9 @@ export function buildWorkspacesReport(input: BuildWorkspacesReportInput): Worksp
     const extracted = extractSafeRepoName(rawSess.cwd, homeDir);
     const repo = trySafeWorkspaceRepoSlug(extracted, homeDir);
     if (!repo) continue;
-    if (targetRepo && repo !== targetRepo) continue;
+    if (!matchesTarget(repo)) continue;
     const safeSessionId = sanitizeSafeEntityId(rawSess.sessionId, homeDir, "cursor-session");
-    const acc = ensureRepo(repo);
+    const acc = ensureRepo(repo, true);
     if (acc.sessionsById.has(safeSessionId)) {
       const existing = acc.sessionsById.get(safeSessionId);
       if (existing) {
@@ -1764,7 +1826,7 @@ export function buildWorkspacesReport(input: BuildWorkspacesReportInput): Worksp
     for (const row of merged) {
       const repo = trySafeWorkspaceRepoSlug(row.repo, homeDir);
       if (!repo) continue;
-      if (targetRepo && repo !== targetRepo) continue;
+      if (!matchesTarget(repo)) continue;
       if (
         row.totalTokens <= 0 &&
         row.turns <= 0 &&
@@ -1774,7 +1836,7 @@ export function buildWorkspacesReport(input: BuildWorkspacesReportInput): Worksp
       ) {
         continue;
       }
-      const acc = ensureRepo(repo);
+      const acc = ensureRepo(repo, true);
       acc.usage.turns += nonNegInt(row.turns);
       acc.usage.sessions += nonNegInt(row.sessions);
       acc.usage.inputTokens += nonNegInt(row.inputTokens);
@@ -1824,7 +1886,7 @@ export function buildWorkspacesReport(input: BuildWorkspacesReportInput): Worksp
   for (const wsId of [...discoveredHiveIds].sort()) {
     const repo = extractRepoSlugFromHiveWorkspaceId(wsId, homeDir);
     if (!repo) continue;
-    if (targetRepo && repo !== targetRepo) continue;
+    if (!matchesTarget(repo)) continue;
 
     let blackboardRecords: HiveRecord[] = [];
     let memoryRecords: HiveRecord[] = [];
@@ -1883,14 +1945,58 @@ export function buildWorkspacesReport(input: BuildWorkspacesReportInput): Worksp
         activeLeases = [];
       }
       try {
-        const delta = input.coordStore.pollDelta({
-          workspaceId: wsId,
-          sinceSeq: 0,
-          nowMs,
-          ...WORKSPACE_HIVE_PRIVACY_BOUNDARY,
-          limit: 50,
-        });
-        signals = delta.signals.filter(isSafeNonQuarantinedNonRegulatedSignal);
+        const collectedSignals = new Map<string, HiveSignal>();
+        const maxCollectedSignals = MAX_SIGNAL_POLL_PAGES * SIGNAL_POLL_PAGE_SIZE;
+        let sinceSeq = 0;
+        for (let page = 0; page < MAX_SIGNAL_POLL_PAGES; page += 1) {
+          const delta = input.coordStore.pollDelta({
+            workspaceId: wsId,
+            sinceSeq,
+            nowMs,
+            ...WORKSPACE_HIVE_PRIVACY_BOUNDARY,
+            limit: SIGNAL_POLL_PAGE_SIZE,
+          });
+          for (const sig of delta.signals) {
+            if (
+              isSafeNonQuarantinedNonRegulatedSignal(sig) &&
+              (sig.expiresAt === undefined || isUnexpiredHiveSignal(sig, nowMs))
+            ) {
+              collectedSignals.set(sig.signalId, sig);
+            }
+          }
+          if (delta.signals.length === 0) break;
+          if (delta.cursor <= sinceSeq) break;
+          if (delta.latestSeq > 0 && delta.cursor >= delta.latestSeq) break;
+          if (delta.signals.length < SIGNAL_POLL_PAGE_SIZE) break;
+          sinceSeq = delta.cursor;
+        }
+
+        // `pollDelta` omits directed signals (`toAgentId`/`toRole`) when called without an
+        // agentId/role filter; include unexpired, privacy-boundary-compliant directed signals
+        // from `loadSnapshot()` without weakening `WORKSPACE_HIVE_PRIVACY_BOUNDARY`.
+        if (typeof input.coordStore.loadSnapshot === "function") {
+          try {
+            const snapshot = input.coordStore.loadSnapshot(wsId);
+            let addedDirected = 0;
+            for (let i = snapshot.signals.length - 1; i >= 0; i -= 1) {
+              const sig = snapshot.signals[i];
+              if (!sig || collectedSignals.has(sig.signalId)) continue;
+              if (!sig.toAgentId && !sig.toRole) continue;
+              if (
+                isSafeNonQuarantinedNonRegulatedSignal(sig) &&
+                isUnexpiredHiveSignal(sig, nowMs)
+              ) {
+                collectedSignals.set(sig.signalId, sig);
+                addedDirected += 1;
+                if (addedDirected >= maxCollectedSignals) break;
+              }
+            }
+          } catch {
+            // Keep paginated pollDelta signals if loadSnapshot fails.
+          }
+        }
+
+        signals = [...collectedSignals.values()];
       } catch {
         signals = [];
       }
@@ -1906,7 +2012,7 @@ export function buildWorkspacesReport(input: BuildWorkspacesReportInput): Worksp
       continue;
     }
 
-    const acc = ensureRepo(repo);
+    const acc = ensureRepo(repo, false);
     if (scrubWorkspaceText(wsId, homeDir) === wsId) {
       acc.hiveWorkspaceIds.add(wsId);
     }
@@ -1956,9 +2062,9 @@ export function buildWorkspacesReport(input: BuildWorkspacesReportInput): Worksp
     if (run.spec?.trustTier === "regulated" || run.spec?.requireZeroDataRetention === true) {
       continue;
     }
-    const repo = resolveSwarmRepoSlug(run, homeDir);
-    if (!repo) continue;
-    if (targetRepo && repo !== targetRepo) continue;
+    const resolvedSwarm = resolveSwarmRepoSlug(run, homeDir);
+    if (!resolvedSwarm) continue;
+    if (!matchesTarget(resolvedSwarm.repo)) continue;
 
     const updatedMs =
       parseTimestampMs(run.updatedAt) ??
@@ -1969,7 +2075,7 @@ export function buildWorkspacesReport(input: BuildWorkspacesReportInput): Worksp
       continue;
     }
 
-    const acc = ensureRepo(repo);
+    const acc = ensureRepo(resolvedSwarm.repo, resolvedSwarm.preferDisplaySlug);
     const safeSwarmId = sanitizeSafeEntityId(run.swarmId, homeDir, "swarm");
     const results = Array.isArray(run.results) ? run.results : [];
     const workerCount = Math.max(results.length, run.spec?.workers?.length ?? 0);
@@ -2007,8 +2113,10 @@ export function buildWorkspacesReport(input: BuildWorkspacesReportInput): Worksp
     }
   }
 
-  const knownRepoSet = new Set<string>(byRepo.keys());
-  if (targetRepo) knownRepoSet.add(targetRepo);
+  const knownRepoSet = new Set<string>([...byRepo.values()].map((acc) => acc.repo));
+  if (targetRepo && targetRepoLower && !byRepo.has(targetRepoLower)) {
+    knownRepoSet.add(targetRepo);
+  }
 
   for (const run of arenas) {
     if (!run || typeof run !== "object") continue;
@@ -2036,8 +2144,8 @@ export function buildWorkspacesReport(input: BuildWorkspacesReportInput): Worksp
       : undefined;
 
     for (const repo of matchedRepos) {
-      if (targetRepo && repo !== targetRepo) continue;
-      const acc = ensureRepo(repo);
+      if (!matchesTarget(repo)) continue;
+      const acc = ensureRepo(repo, false);
       acc.arenasById.set(safeArenaId, {
         arenaId: safeArenaId,
         taskClass: VALID_TASK_CLASSES.has(run.taskClass) ? run.taskClass : "backend_implementation",
@@ -2056,8 +2164,13 @@ export function buildWorkspacesReport(input: BuildWorkspacesReportInput): Worksp
   }
 
   // Finalize & sort deterministically
+  const fullHiveByRepoLower = new Map<string, FullWorkspaceHiveCollections>();
   const allWorkspaces = [...byRepo.values()]
-    .map((acc) => finalizeWorkspaceSummary(acc, hours, homeDir))
+    .map((acc) => {
+      const finalized = finalizeWorkspaceSummary(acc, hours, homeDir);
+      fullHiveByRepoLower.set(acc.repo.toLowerCase(), finalized.fullHive);
+      return finalized.summary;
+    })
     .sort((a, b) => {
       const aLive = a.activeSessions + a.stalledSessions;
       const bLive = b.activeSessions + b.stalledSessions;
@@ -2086,7 +2199,19 @@ export function buildWorkspacesReport(input: BuildWorkspacesReportInput): Worksp
     workspaces: allWorkspaces.slice(0, limit),
   };
 
-  return projectSafeWorkspacesReport(report, homeDir);
+  return {
+    report: projectSafeWorkspacesReport(report, homeDir),
+    fullHiveByRepoLower,
+  };
+}
+
+/**
+ * Aggregates cross-harness active/stalled sessions, per-repo spend & prompt-cache hit ratio,
+ * strictly privacy-bounded Hive Memory/Blackboard/Coordination claims & signals, and recent
+ * Swarm & Arena runs into a unified, zero-PII `WorkspacesReport`.
+ */
+export function buildWorkspacesReport(input: BuildWorkspacesReportInput): WorkspacesReport {
+  return buildWorkspacesInternal(input).report;
 }
 
 /**
@@ -2101,7 +2226,7 @@ export function buildWorkspaceHandoffDossier(
   const safeRepo = assertSafeWorkspaceRepoSlug(input.repo, homeDir);
   const hours = parseWorkspaceHours(input.hours);
 
-  const report = buildWorkspacesReport({
+  const { report, fullHiveByRepoLower } = buildWorkspacesInternal({
     ...input,
     repo: safeRepo,
     hours,
@@ -2109,10 +2234,17 @@ export function buildWorkspaceHandoffDossier(
     homeDir,
   });
 
-  const workspace = report.workspaces.find((w) => w.repo === safeRepo);
+  const workspace = report.workspaces.find((w) => w.repo.toLowerCase() === safeRepo.toLowerCase());
   if (!workspace) {
     throw new WorkspacesNotFoundError(`Workspace '${safeRepo}' not found.`);
   }
+
+  const canonicalRepo = workspace.repo;
+  const fullHive = fullHiveByRepoLower.get(canonicalRepo.toLowerCase());
+  const fullClaims = fullHive?.allClaims ?? workspace.hive.activeClaims;
+  const fullSignals = fullHive?.allSignals ?? workspace.hive.recentSignals;
+  const fullBlackboard = fullHive?.allBlackboard ?? workspace.hive.blackboardHighlights;
+  const fullMemory = fullHive?.allMemory ?? workspace.hive.memoryHighlights;
 
   const focusFileSet = new Set<string>();
   const addFocusFiles = (files: readonly string[]) => {
@@ -2121,14 +2253,14 @@ export function buildWorkspaceHandoffDossier(
       focusFileSet.add(f);
     }
   };
-  for (const claim of workspace.hive.activeClaims) addFocusFiles(claim.scopePaths);
-  for (const sig of workspace.hive.recentSignals) addFocusFiles(sig.scopeFiles);
-  for (const rec of workspace.hive.blackboardHighlights) addFocusFiles(rec.relatedFiles);
-  for (const rec of workspace.hive.memoryHighlights) addFocusFiles(rec.relatedFiles);
+  for (const claim of fullClaims) addFocusFiles(claim.scopePaths);
+  for (const sig of fullSignals) addFocusFiles(sig.scopeFiles);
+  for (const rec of fullBlackboard) addFocusFiles(rec.relatedFiles);
+  for (const rec of fullMemory) addFocusFiles(rec.relatedFiles);
   const focusFiles = [...focusFileSet].sort();
 
   const activeBlockers: string[] = [];
-  for (const sig of workspace.hive.recentSignals) {
+  for (const sig of fullSignals) {
     if (sig.kind === "blocker" || sig.kind === "file_conflict") {
       const filesTag =
         sig.scopeFiles.length > 0 ? ` [${sig.scopeFiles.slice(0, 3).join(", ")}]` : "";
@@ -2150,7 +2282,7 @@ export function buildWorkspaceHandoffDossier(
     return `${body}${verTag}${staleTag}`;
   };
 
-  const keyDecisions = workspace.hive.blackboardHighlights
+  const keyDecisions = fullBlackboard
     .filter(
       (h) =>
         h.kind === "decision" ||
@@ -2161,7 +2293,7 @@ export function buildWorkspaceHandoffDossier(
     .slice(0, MAX_DOSSIER_ITEMS_PER_SECTION)
     .map(formatHighlightLine);
 
-  const verifiedInvariants = workspace.hive.memoryHighlights
+  const verifiedInvariants = fullMemory
     .filter(
       (h) =>
         h.kind === "architecture_invariant" ||
@@ -2171,23 +2303,23 @@ export function buildWorkspaceHandoffDossier(
     .slice(0, MAX_DOSSIER_ITEMS_PER_SECTION)
     .map(formatHighlightLine);
 
-  const knownPitfalls = workspace.hive.memoryHighlights
+  const knownPitfalls = fullMemory
     .filter((h) => h.kind === "known_pitfall" || h.kind === "build_test_quirk")
     .slice(0, MAX_DOSSIER_ITEMS_PER_SECTION)
     .map(formatHighlightLine);
 
-  const openQuestions = workspace.hive.blackboardHighlights
+  const openQuestions = fullBlackboard
     .filter((h) => h.kind === "open_question")
     .slice(0, MAX_DOSSIER_ITEMS_PER_SECTION)
     .map(formatHighlightLine);
 
-  const failedAttempts = workspace.hive.blackboardHighlights
+  const failedAttempts = fullBlackboard
     .filter((h) => h.kind === "failed_attempt")
     .slice(0, MAX_DOSSIER_ITEMS_PER_SECTION)
     .map(formatHighlightLine);
 
   const nextCommands = buildClosedNextCommands({
-    repo: safeRepo,
+    repo: canonicalRepo,
     hours,
     sessions: workspace.sessions,
     usage: workspace.usage,
@@ -2201,7 +2333,7 @@ export function buildWorkspaceHandoffDossier(
     schemaVersion: 1,
     capturedAt: report.capturedAt,
     hours,
-    repo: safeRepo,
+    repo: canonicalRepo,
     workspace,
     focusFiles,
     activeBlockers: activeBlockers.slice(0, MAX_DOSSIER_ITEMS_PER_SECTION),
@@ -2355,7 +2487,8 @@ export function projectSafeWorkspaceContextSummary(
       (Array.isArray(rawHive?.workspaceIds) ? rawHive.workspaceIds : []).filter(
         (id): id is string =>
           typeof id === "string" &&
-          extractRepoSlugFromHiveWorkspaceId(id, homeDir) === safeRepo &&
+          extractRepoSlugFromHiveWorkspaceId(id, homeDir)?.toLowerCase() ===
+            safeRepo.toLowerCase() &&
           scrubWorkspaceText(id, homeDir) === id,
       ),
     ),

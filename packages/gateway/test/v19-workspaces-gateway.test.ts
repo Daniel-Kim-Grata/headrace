@@ -27,6 +27,11 @@ const SYNTH_HR_KEY = ["hr", "secret", "key9988"].join("_");
 const SYNTH_SK_KEY = ["sk", "live", "secret9988"].join("_");
 const SYNTH_HEX40 = "deadbeef".repeat(5);
 const SYNTH_UUID = ["123e4567", "e89b", "12d3", "a456", "426614174000"].join("-");
+const SYNTH_PREFIX_AIZA = `prefix${["AIza", "SyAbc", "12345"].join("")}`;
+const SYNTH_PREFIX_HRGW = `prefix${["hrgw", "tok", "12345"].join("_")}`;
+const SYNTH_PREFIX_GLPAT = `prefix${["glpat", "tok", "12345"].join("-")}`;
+const SYNTH_PREFIX_HEX32 = `g${"ab12cd34".repeat(4)}`;
+const SYNTH_SUB_ID = ["sub", "12345678"].join("_");
 
 const tempDirs: string[] = [];
 const openServers: http.Server[] = [];
@@ -381,9 +386,14 @@ describe("v1.9.0 workspaces gateway HTTP service", () => {
       { path: "/api/workspaces/headrace/handoff?format=yaml" },
       { path: "/api/workspaces/headrace/handoff?format=JSON" },
       { path: "/api/workspaces/headrace/handoff?limit=10" },
-      // Masked sensitive / secret / OS-username / UUID / 32-hex keys!
+      // Masked sensitive / secret / OS-username / UUID / 32-hex / unanchored prefixed keys!
       { path: `/api/workspaces?${SYNTH_HR_KEY}=1`, mustNotContain: SYNTH_HR_KEY },
       { path: `/api/workspaces?${SYNTH_SK_KEY}=1`, mustNotContain: SYNTH_SK_KEY },
+      { path: `/api/workspaces?${SYNTH_PREFIX_AIZA}=1`, mustNotContain: SYNTH_PREFIX_AIZA },
+      { path: `/api/workspaces?${SYNTH_PREFIX_HRGW}=1`, mustNotContain: SYNTH_PREFIX_HRGW },
+      { path: `/api/workspaces?${SYNTH_PREFIX_GLPAT}=1`, mustNotContain: SYNTH_PREFIX_GLPAT },
+      { path: `/api/workspaces?${SYNTH_PREFIX_HEX32}=1`, mustNotContain: SYNTH_PREFIX_HEX32 },
+      { path: `/api/workspaces?${SYNTH_SUB_ID}=1`, mustNotContain: SYNTH_SUB_ID },
       { path: "/api/workspaces?alice=1", mustNotContain: "alice" },
       { path: `/api/workspaces?${SYNTH_UUID}=1`, mustNotContain: SYNTH_UUID },
       { path: `/api/workspaces?${SYNTH_HEX40}=1`, mustNotContain: SYNTH_HEX40 },
@@ -408,6 +418,11 @@ describe("v1.9.0 workspaces gateway HTTP service", () => {
       { seg: "__proto__", leak: "__proto__" },
       { seg: "alice", leak: "alice" },
       { seg: SYNTH_SK_KEY, leak: SYNTH_SK_KEY },
+      { seg: SYNTH_PREFIX_AIZA, leak: SYNTH_PREFIX_AIZA },
+      { seg: SYNTH_PREFIX_HRGW, leak: SYNTH_PREFIX_HRGW },
+      { seg: SYNTH_PREFIX_GLPAT, leak: SYNTH_PREFIX_GLPAT },
+      { seg: SYNTH_PREFIX_HEX32, leak: SYNTH_PREFIX_HEX32 },
+      { seg: SYNTH_SUB_ID, leak: SYNTH_SUB_ID },
       { seg: SYNTH_UUID, leak: SYNTH_UUID },
       { seg: SYNTH_HEX40, leak: SYNTH_HEX40 },
       { seg: "foo%2Fbar", leak: "foo/bar" },
@@ -478,5 +493,181 @@ describe("v1.9.0 workspaces gateway HTTP service", () => {
     const otherRes = await rawHttpRequest(baseUrl, "/api/other-endpoint");
     expect(otherRes.status).toBe(404);
     expect(JSON.parse(otherRes.body)).toEqual({ error: "Unmatched route" });
+  });
+
+  it("unifies mixed-case MyApp (session + usage) with myapp-a1b2c3d4 (Hive) and serves both /api/workspaces/MyApp and /api/workspaces/myapp", async () => {
+    const store = new HeadraceStore(makeTempHome());
+    const hiveStore = new HiveMemoryStore(store);
+    const coordStore = new HiveCoordinationStore(store);
+    const wsId = "myapp-a1b2c3d4";
+
+    await hiveStore.post(
+      {
+        workspaceId: wsId,
+        kind: "architecture_invariant",
+        title: "Mixed case route lookup",
+        summary: "Both MyApp and myapp resolve the unified workspace.",
+        trustTier: "private",
+        verificationStatus: "verified",
+        provenance: { origin: "human" },
+      },
+      BASE_NOW - 10 * 60_000,
+    );
+    await coordStore.claimLease(
+      {
+        workspaceId: wsId,
+        agentId: "claude-myapp",
+        scopePaths: ["src/index.ts"],
+        intent: "Active MyApp refactor",
+        trustTier: "private",
+      },
+      BASE_NOW - 2 * 60_000,
+    );
+
+    const telemetry: LocalTelemetrySnapshot = {
+      capturedAt: new Date(BASE_NOW).toISOString(),
+      providers: [],
+      activeSessions: [
+        {
+          provider: "anthropic",
+          accountLabel: "Claude Max #1",
+          sessionId: "claude-myapp-gw",
+          cwd: "/Users/alice/projects/MyApp",
+          model: "claude-opus-4-6",
+          status: "active",
+          updatedAt: new Date(BASE_NOW - 60_000).toISOString(),
+          source: "claude-code",
+        },
+      ],
+      stalledSessions: [],
+      usageByModel: [],
+      usageByRepo: [
+        {
+          repo: "MyApp",
+          inputTokens: 10_000,
+          outputTokens: 5_000,
+          cacheReadTokens: 30_000,
+          cacheCreationTokens: 0,
+          totalTokens: 45_000,
+          estimatedCostUsd: 0.4,
+          turns: 8,
+          sessions: 1,
+          activeSessions: 1,
+          stalledSessions: 0,
+          providers: ["anthropic"],
+          topModels: ["claude-opus-4-6"],
+          byProvider: [],
+        },
+      ],
+      totalEstimatedCostUsd: 0.4,
+      ollamaModels: [],
+      ollamaLoadedModels: [],
+      advisories: [],
+    };
+
+    const service = createWorkspacesService({
+      store,
+      hiveStore,
+      coordStore,
+      getAccounts: () => makePool(),
+      getLocalTelemetry: async () => telemetry,
+      homeDir: TEST_HOME,
+      radarScanRoots: [],
+      antigravityBrainRoots: [],
+      nowMs: () => BASE_NOW,
+    });
+    const { baseUrl } = await startTestServer(service);
+
+    const listRes = await rawHttpRequest(baseUrl, "/api/workspaces");
+    expect(listRes.status).toBe(200);
+    const listJson = JSON.parse(listRes.body) as WorkspacesReport;
+    expect(listJson.workspaces).toHaveLength(1);
+    expect(listJson.workspaces[0]?.repo).toBe("MyApp");
+    expect(listJson.workspaces[0]?.hive.workspaceIds).toEqual([wsId]);
+
+    for (const slug of ["MyApp", "myapp"]) {
+      const detailRes = await rawHttpRequest(baseUrl, `/api/workspaces/${slug}`);
+      expect(detailRes.status, `detail status for ${slug}`).toBe(200);
+      const detail = JSON.parse(detailRes.body) as WorkspaceDetailResponse;
+      expect(detail.workspace.repo).toBe("MyApp");
+      expect(detail.workspace.hive.workspaceIds).toEqual([wsId]);
+      expect(detail.workspace.hive.memoryCount).toBe(1);
+      expect(detail.workspace.hive.activeClaimCount).toBe(1);
+      expect(detail.workspace.activeSessions).toBe(1);
+
+      const handoffRes = await rawHttpRequest(baseUrl, `/api/workspaces/${slug}/handoff`);
+      expect(handoffRes.status, `handoff status for ${slug}`).toBe(200);
+      const dossier = JSON.parse(handoffRes.body) as WorkspaceHandoffDossier;
+      expect(dossier.repo).toBe("MyApp");
+      expect(dossier.verifiedInvariants).toHaveLength(1);
+    }
+
+    // Unanchored secret prefixes on multi-segment 404 routes also have zero reflection
+    for (const secret of [
+      SYNTH_PREFIX_AIZA,
+      SYNTH_PREFIX_HRGW,
+      SYNTH_PREFIX_GLPAT,
+      SYNTH_PREFIX_HEX32,
+      SYNTH_SUB_ID,
+    ]) {
+      const res404 = await rawHttpRequest(baseUrl, `/api/workspaces/${secret}/extra/path`);
+      expect(res404.status).toBe(404);
+      expect(res404.body).not.toContain(secret);
+    }
+  });
+
+  it("degrades gracefully when getLocalTelemetry, loadCustomModels, or loadObservations throw", async () => {
+    const store = new HeadraceStore(makeTempHome());
+    const hiveStore = new HiveMemoryStore(store);
+    const coordStore = new HiveCoordinationStore(store);
+
+    await hiveStore.post(
+      {
+        workspaceId: "headrace-a1b2c3d4",
+        kind: "decision",
+        title: "Fallback still serves Hive context",
+        summary: "Telemetry or corrupt store file failures never break workspaces endpoints.",
+        trustTier: "private",
+        verificationStatus: "verified",
+        provenance: { origin: "human" },
+      },
+      BASE_NOW - 10 * 60_000,
+    );
+
+    // Write corrupt JSON into observations file + simulate throwing loadCustomModels & getLocalTelemetry
+    fs.writeFileSync(store.observationsPath, "{corrupt-json", "utf8");
+    const throwingStore = Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
+      loadCustomModels: () => {
+        throw new Error("corrupt models.json");
+      },
+    }) as HeadraceStore;
+
+    const service = createWorkspacesService({
+      store: throwingStore,
+      hiveStore,
+      coordStore,
+      getAccounts: () => makePool(),
+      getLocalTelemetry: async () => {
+        throw new Error("telemetry unavailable");
+      },
+      homeDir: TEST_HOME,
+      radarScanRoots: [],
+      antigravityBrainRoots: [],
+      nowMs: () => BASE_NOW,
+    });
+    const { baseUrl } = await startTestServer(service);
+
+    const listRes = await rawHttpRequest(baseUrl, "/api/workspaces");
+    expect(listRes.status).toBe(200);
+    const listJson = JSON.parse(listRes.body) as WorkspacesReport;
+    expect(listJson.workspaces).toHaveLength(1);
+    expect(listJson.workspaces[0]?.repo).toBe("headrace");
+    expect(listJson.workspaces[0]?.hive.blackboardCount).toBe(1);
+
+    const detailRes = await rawHttpRequest(baseUrl, "/api/workspaces/headrace");
+    expect(detailRes.status).toBe(200);
+
+    const handoffRes = await rawHttpRequest(baseUrl, "/api/workspaces/headrace/handoff");
+    expect(handoffRes.status).toBe(200);
   });
 });

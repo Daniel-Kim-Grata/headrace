@@ -96,6 +96,16 @@ const VALID_RECOMMENDATION_CODES: ReadonlySet<ForecastRecommendationCode> = new 
   "right_sized_summary",
 ]);
 
+const DEFAULT_FORECAST_COMMAND_HINT = "headrace autopilot status";
+
+const ALLOWED_FORECAST_COMMAND_HINTS: ReadonlySet<string> = new Set([
+  "headrace auth guide",
+  "headrace profiles show default-balanced",
+  "headrace profiles show surplus-drain",
+  "headrace autopilot status",
+  "headrace profiles list",
+]);
+
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 const FILE_URI_REGEX = /file:\/\/(?:[^\s"'`<>|;:,)]|:(?![\s"'`<>|;,)]|$))+/gi;
@@ -388,6 +398,11 @@ function round2(value: number): number {
 function clampPct(value: number): number {
   if (!Number.isFinite(value)) return 0;
   return Math.max(0, Math.min(100, value));
+}
+
+function finiteClampedPct(raw: unknown): number | null {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return null;
+  return clampPct(raw);
 }
 
 function nonNegInt(value: unknown): number {
@@ -1671,43 +1686,46 @@ export function computeForecastReport(input: ComputeForecastReportInput = {}): F
       for (const poolSamples of byPoolKey.values()) {
         const latest = poolSamples[poolSamples.length - 1];
         if (!latest) continue;
-        const rem = latest.pool.remainingPercent;
-        if (rem !== null && Number.isFinite(rem)) {
-          remainingSamples.push(clampPct(rem));
-          if (rem <= 2) anyPoolExhausted = true;
+        const latestRem = finiteClampedPct(latest.pool.remainingPercent);
+        if (latestRem !== null) {
+          remainingSamples.push(latestRem);
+          if (latestRem <= 2) anyPoolExhausted = true;
         }
 
-        // Compute burn rate (% per day) from earliest sample in current cycle to latest.
+        // Compute burn rate (% per day) from earliest valid sample in current cycle to latest.
         let burnPctPerHour = 0;
         let startIdx = 0;
         for (let i = 1; i < poolSamples.length; i += 1) {
           const prev = poolSamples[i - 1];
           const curr = poolSamples[i];
           if (!prev || !curr) continue;
-          const prevRem = prev.pool.remainingPercent;
-          const currRem = curr.pool.remainingPercent;
+          const prevRem = finiteClampedPct(prev.pool.remainingPercent);
+          const currRem = finiteClampedPct(curr.pool.remainingPercent);
           if (prevRem !== null && currRem !== null && currRem - prevRem >= 20) {
             startIdx = i;
           }
         }
-        const cycleStart = poolSamples[startIdx];
-        if (
-          cycleStart &&
-          cycleStart !== latest &&
-          cycleStart.pool.remainingPercent !== null &&
-          rem !== null
+        let cycleStartIdx = startIdx;
+        while (
+          cycleStartIdx < poolSamples.length - 1 &&
+          finiteClampedPct(poolSamples[cycleStartIdx]?.pool.remainingPercent) === null
         ) {
+          cycleStartIdx += 1;
+        }
+        const cycleStart = poolSamples[cycleStartIdx];
+        const startRem = cycleStart ? finiteClampedPct(cycleStart.pool.remainingPercent) : null;
+        if (cycleStart && cycleStart !== latest && startRem !== null && latestRem !== null) {
           const elapsedHours = (latest.tsMs - cycleStart.tsMs) / HOUR_MS;
           if (elapsedHours >= 0.1) {
-            const drop = Math.max(0, cycleStart.pool.remainingPercent - rem);
+            const drop = Math.max(0, startRem - latestRem);
             burnPctPerHour = drop / elapsedHours;
           }
         }
-        if (rem !== null) {
+        if (latestRem !== null) {
           burnPctPerDaySamples.push(round2(burnPctPerHour * 24));
           if (burnPctPerHour > 1e-6) {
-            exhaustionEtaSamples.push(round2(rem / burnPctPerHour));
-          } else if (rem <= 2) {
+            exhaustionEtaSamples.push(round2(latestRem / burnPctPerHour));
+          } else if (latestRem <= 2) {
             exhaustionEtaSamples.push(0);
           }
         }
@@ -1716,8 +1734,8 @@ export function computeForecastReport(input: ComputeForecastReportInput = {}): F
         if (resetMs !== null && resetMs > nowMs) {
           const hoursToReset = (resetMs - nowMs) / HOUR_MS;
           resetHoursSamples.push(round2(hoursToReset));
-          if (rem !== null) {
-            const projRem = clampPct(rem - burnPctPerHour * hoursToReset);
+          if (latestRem !== null) {
+            const projRem = clampPct(latestRem - burnPctPerHour * hoursToReset);
             projectedWastePctSamples.push(projRem);
             cycleFracSamples.push(inferCycleFractionOfMonth(null, hoursToReset, latest.pool));
           }
@@ -1735,6 +1753,12 @@ export function computeForecastReport(input: ComputeForecastReportInput = {}): F
           const scoped = filterWindowsForPool(windows, pid);
           const win = scoped.find((w) => w.kind === "weekly") ?? scoped[0];
           if (!win) continue;
+          if (
+            typeof win.remainingFraction !== "number" ||
+            !Number.isFinite(win.remainingFraction)
+          ) {
+            continue;
+          }
           const remPct = clampPct(win.remainingFraction * 100);
           remainingSamples.push(remPct);
           if (remPct <= 2) anyPoolExhausted = true;
@@ -2087,7 +2111,13 @@ export function computeForecastReport(input: ComputeForecastReportInput = {}): F
     }
   }
 
-  const rightSizedCount = tierStatusCounts.right_sized;
+  const rightSizedCount = billingUnits.filter(
+    (unit) =>
+      unit.monthlyCostUsd > 0 &&
+      unit.costSource !== "api_payg" &&
+      unit.costSource !== "local_free" &&
+      unit.tierStatus === "right_sized",
+  ).length;
   if (rightSizedCount > 0 && paidSubscriptionCount > 0) {
     const roiPart =
       blendedRoiMultiple30d !== null
@@ -2263,9 +2293,9 @@ export function projectSafeForecastReport(
         ? sanitizeSafeIdentifier(r.billingUnitKey, "billing-unit", homeDir)
         : undefined;
       const safeHintRaw = scrubForecastText(String(r.commandHint ?? ""), homeDir);
-      const commandHint = /^headrace\s+(?:profiles|autopilot|auth)\b/.test(safeHintRaw)
+      const commandHint = ALLOWED_FORECAST_COMMAND_HINTS.has(safeHintRaw)
         ? safeHintRaw
-        : "headrace autopilot status";
+        : DEFAULT_FORECAST_COMMAND_HINT;
       return {
         code,
         severity,

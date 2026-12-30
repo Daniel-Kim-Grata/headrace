@@ -23,6 +23,11 @@ const TEST_HOME = "/Users/alice";
 const SYNTH_AUTH_TOKEN = ["hr", "gw", "auth", "secret9876"].join("_");
 const SYNTH_SK_TOKEN = ["sk", "proj", "cliLeak", "12345678"].join("-");
 const SYNTH_GH_TOKEN = ["ghp", "CliFakeToken", "9876543210"].join("_");
+const SYNTH_PREFIX_AIZA = `prefix${["AIza", "SyAbc", "12345"].join("")}`;
+const SYNTH_PREFIX_HRGW = `prefix${["hrgw", "tok", "12345"].join("_")}`;
+const SYNTH_PREFIX_GLPAT = `prefix${["glpat", "tok", "12345"].join("-")}`;
+const SYNTH_PREFIX_HEX32 = `g${"ab12cd34".repeat(4)}`;
+const SYNTH_SUB_ID = ["sub", "12345678"].join("_");
 
 function hasDisallowedControlChars(text: string): boolean {
   for (let i = 0; i < text.length; i += 1) {
@@ -396,6 +401,22 @@ describe("v1.9.0 workspace CLI command (runCli & runWorkspaceCommand)", () => {
         { positionals: ["show", "unknown"], flags: {} },
         { positionals: ["handoff", "alice"], flags: {} },
         { positionals: ["handoff", SYNTH_SK_TOKEN], flags: {} },
+        { positionals: ["show", SYNTH_PREFIX_AIZA], flags: {} },
+        { positionals: ["show", SYNTH_PREFIX_HRGW], flags: {} },
+        { positionals: ["show", SYNTH_PREFIX_GLPAT], flags: {} },
+        { positionals: ["show", SYNTH_PREFIX_HEX32], flags: {} },
+        { positionals: ["show", SYNTH_SUB_ID], flags: {} },
+        { positionals: ["list"], flags: { "plist-dir": true } },
+        { positionals: ["list"], flags: { "plist-dir": "" } },
+        { positionals: ["list"], flags: { "plist-dir": "   " } },
+        {
+          positionals: ["list"],
+          flags: { gateway: "http://127.0.0.1:7842", "plist-dir": true },
+        },
+        {
+          positionals: ["list"],
+          flags: { gateway: "http://127.0.0.1:7842", "plist-dir": "" },
+        },
         { positionals: ["list"], flags: { bogus: "1" } },
       ];
 
@@ -411,8 +432,18 @@ describe("v1.9.0 workspace CLI command (runCli & runWorkspaceCommand)", () => {
         deps: baseDeps,
       });
       expect(code, `expected exit 1 for ${JSON.stringify(tc)}`).toBe(1);
-      expect(err.join("\n").length).toBeGreaterThan(0);
-      expect(err.join("\n")).not.toContain(SYNTH_SK_TOKEN);
+      const errOut = err.join("\n");
+      expect(errOut.length).toBeGreaterThan(0);
+      for (const secret of [
+        SYNTH_SK_TOKEN,
+        SYNTH_PREFIX_AIZA,
+        SYNTH_PREFIX_HRGW,
+        SYNTH_PREFIX_GLPAT,
+        SYNTH_PREFIX_HEX32,
+        SYNTH_SUB_ID,
+      ]) {
+        expect(errOut).not.toContain(secret);
+      }
     }
   });
 
@@ -659,6 +690,145 @@ describe("v1.9.0 workspace CLI command (runCli & runWorkspaceCommand)", () => {
       expect(rendered).not.toContain(SYNTH_SK_TOKEN);
       expect(rendered).not.toContain("MIIEFAKEKEYBODY1234567890");
       expect(hasDisallowedControlChars(rendered)).toBe(false);
+    }
+
+    // 5. Clamps/validates out-of-range gateway `hours` on `show --json` (must stay within 1..720)
+    for (const badHours of [0, -12, 721, 999_999]) {
+      const mockFetch = vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              schemaVersion: 1,
+              capturedAt: new Date(BASE_NOW).toISOString(),
+              hours: badHours,
+              workspace: {
+                repo: "headrace",
+                harnesses: ["claude"],
+                activeSessions: 0,
+                stalledSessions: 0,
+                idleSessions: 0,
+                sessions: [],
+                usage: {
+                  turns: 0,
+                  sessions: 0,
+                  inputTokens: 0,
+                  outputTokens: 0,
+                  thinkingTokens: 0,
+                  cacheReadTokens: 0,
+                  cacheCreationTokens: 0,
+                  totalTokens: 0,
+                  cacheHitPct: null,
+                  estimatedCostUsd: 0,
+                  providers: [],
+                  topModels: [],
+                },
+                hive: {
+                  workspaceIds: [],
+                  activeClaimCount: 0,
+                  blackboardCount: 0,
+                  memoryCount: 0,
+                  verifiedCount: 0,
+                  potentiallyStaleCount: 0,
+                  signalCount: 0,
+                  activeClaims: [],
+                  blackboardHighlights: [],
+                  memoryHighlights: [],
+                  recentSignals: [],
+                },
+                recentSwarms: [],
+                recentArenas: [],
+                lastActivityAt: null,
+                nextCommands: [],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+      );
+      const { io, out, err } = makeIo();
+      const code = await runWorkspaceCommand({
+        positionals: ["show", "headrace"],
+        flags: { gateway: "http://127.0.0.1:7842", hours: "48", json: true },
+        store,
+        homeOverride: homeDir,
+        nowMs: BASE_NOW,
+        io,
+        deps: { fetch: mockFetch as unknown as typeof fetch, watchEnv: { HOME: TEST_HOME } },
+      });
+      expect(code).toBe(0);
+      expect(err).toHaveLength(0);
+      const payload = JSON.parse(out.join("\n")) as { hours: number };
+      expect(payload.hours).toBe(48);
+    }
+  });
+
+  it("resolves mixed-case repo 'MyApp' + Hive 'myapp-a1b2c3d4' via both 'MyApp' and 'myapp' in offline CLI", async () => {
+    const homeDir = makeTempDir();
+    const store = new HeadraceStore(homeDir);
+    store.savePool(makePool());
+    const hiveStore = new HiveMemoryStore(store);
+    await hiveStore.post(
+      {
+        workspaceId: "myapp-a1b2c3d4",
+        kind: "decision",
+        title: "Case-insensitive CLI show",
+        summary: "Both MyApp and myapp work offline.",
+        trustTier: "private",
+        verificationStatus: "verified",
+        provenance: { origin: "human" },
+      },
+      BASE_NOW - 5 * 60_000,
+    );
+    const deps = {
+      nowMs: () => BASE_NOW,
+      watchEnv: { HOME: TEST_HOME },
+      radarScanRoots: [] as Array<{ tool: "claude" | "codex"; dir: string }>,
+      antigravityBrainRoots: [] as string[],
+      collectLocalTelemetry: async () => ({
+        ...makeTelemetry(),
+        activeSessions: [
+          {
+            provider: "anthropic" as const,
+            accountLabel: "Claude Max #1",
+            sessionId: "claude-myapp-cli",
+            cwd: "/Users/alice/projects/MyApp",
+            model: "claude-opus-4-6",
+            status: "active" as const,
+            updatedAt: new Date(BASE_NOW - 60_000).toISOString(),
+            source: "claude-code",
+          },
+        ],
+        usageByRepo: [
+          {
+            repo: "MyApp",
+            inputTokens: 10_000,
+            outputTokens: 2_000,
+            cacheReadTokens: 40_000,
+            cacheCreationTokens: 0,
+            totalTokens: 52_000,
+            estimatedCostUsd: 0.5,
+            turns: 6,
+            sessions: 1,
+            activeSessions: 1,
+            stalledSessions: 0,
+            providers: ["anthropic" as const],
+            topModels: ["claude-opus-4-6"],
+            byProvider: [],
+          },
+        ],
+      }),
+    };
+
+    for (const slug of ["MyApp", "myapp"]) {
+      const { io, out, err } = makeIo();
+      const code = await runCli(["workspace", "show", slug, "--home", homeDir, "--json"], io, deps);
+      expect(code, `offline show for ${slug}`).toBe(0);
+      expect(err).toHaveLength(0);
+      const parsed = JSON.parse(out.join("\n")) as {
+        workspace: { repo: string; hive: { workspaceIds: string[]; blackboardCount: number } };
+      };
+      expect(parsed.workspace.repo).toBe("MyApp");
+      expect(parsed.workspace.hive.workspaceIds).toEqual(["myapp-a1b2c3d4"]);
+      expect(parsed.workspace.hive.blackboardCount).toBe(1);
     }
   });
 });

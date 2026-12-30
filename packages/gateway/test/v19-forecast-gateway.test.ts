@@ -203,16 +203,52 @@ describe("v1.9.0 Pillar 1 Gateway: /api/forecast & Cockpit Forecast UI", () => {
       "zoeoperator",
       "123e4567-e89b-12d3-a456-426614174000",
       "deadbeef".repeat(4),
+      "api_token",
+      "access_token",
+      "client_secret",
+      "password",
+      "api_key",
+      "authorization",
+      "bearer",
+      "cookie",
+      "credential",
+      "private_key",
     ];
     for (const secretKey of synKeys) {
       const r = await fetch(`${gw.url}/api/forecast?${encodeURIComponent(secretKey)}=1`, {
         headers: authHeaders,
       });
       expect(r.status).toBe(400);
+      expect(r.headers.get("cache-control")).toBe("no-store");
+      expect(r.headers.get("x-content-type-options")).toBe("nosniff");
       const errBody = (await r.json()) as { error: string };
       expect(errBody.error).toContain("supplied");
       expect(errBody.error).not.toContain(secretKey);
       expect(errBody.error).not.toContain("zoeoperator");
+    }
+
+    // 7. Unknown /api/forecast/* subpaths return static 404 with SAFE_HEADERS and ZERO reflection
+    const synPathSecret = ["sk", "ant", "subpathLeak9999"].join("-");
+    const subpathCases: Array<{ method: "GET" | "POST" | "DELETE"; path: string }> = [
+      { method: "GET", path: "/api/forecast/" },
+      { method: "GET", path: "/api/forecast/extra" },
+      { method: "POST", path: "/api/forecast/extra" },
+      { method: "DELETE", path: `/api/forecast/${synPathSecret}/zoeoperator` },
+      { method: "GET", path: `/api/forecast/${synPathSecret}/zoeoperator` },
+    ];
+    for (const tc of subpathCases) {
+      const subRes = await fetch(`${gw.url}${tc.path}`, {
+        method: tc.method,
+        headers: authHeaders,
+      });
+      expect(subRes.status, `${tc.method} ${tc.path}`).toBe(404);
+      expect(subRes.headers.get("cache-control")).toBe("no-store");
+      expect(subRes.headers.get("x-content-type-options")).toBe("nosniff");
+      const subText = await subRes.text();
+      expect(JSON.parse(subText)).toEqual({ error: "Forecast endpoint not found." });
+      expect(subText).not.toContain("extra");
+      expect(subText).not.toContain(synPathSecret);
+      expect(subText).not.toContain("zoeoperator");
     }
   });
 

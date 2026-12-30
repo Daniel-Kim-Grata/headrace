@@ -8,6 +8,8 @@ import {
   HiveCoordinationStore,
   HiveMemoryStore,
   type LocalTelemetrySnapshot,
+  MAX_WORKSPACE_HOURS,
+  MIN_WORKSPACE_HOURS,
   QuotaReservationBook,
   QuotaTrajectoryTracker,
   type WorkspaceContextSummary,
@@ -242,7 +244,12 @@ function hydrateOfflinePool(
     }
     trajectoryTracker.recordPool(pool, nowMs);
   }
-  const customModels = store.loadCustomModels();
+  let customModels: ReturnType<HeadraceStore["loadCustomModels"]> = {};
+  try {
+    customModels = store.loadCustomModels();
+  } catch {
+    customModels = {};
+  }
   return { pool, authBroker, trajectoryTracker, customModels };
 }
 
@@ -385,6 +392,15 @@ export async function runWorkspaceCommand(params: RunWorkspaceCommandParams): Pr
     }
   }
 
+  let plistDir: string | undefined;
+  if (flags["plist-dir"] !== undefined) {
+    if (typeof flags["plist-dir"] !== "string" || !flags["plist-dir"].trim()) {
+      io.stderr("Flag '--plist-dir' requires a non-empty directory path.");
+      return 1;
+    }
+    plistDir = flags["plist-dir"].trim();
+  }
+
   // Live Gateway HTTP mode (`--gateway <url>`)
   if (flags.gateway !== undefined) {
     if (typeof flags.gateway !== "string" || !flags.gateway.trim()) {
@@ -415,11 +431,6 @@ export async function runWorkspaceCommand(params: RunWorkspaceCommandParams): Pr
       io.stderr("Refusing to attach gateway auth token for a non-loopback '--gateway' URL.");
       return 1;
     }
-
-    const plistDir =
-      typeof flags["plist-dir"] === "string" && flags["plist-dir"].trim()
-        ? flags["plist-dir"].trim()
-        : undefined;
 
     let target: ReturnType<typeof resolveLocalGatewayBridgeTarget>;
     try {
@@ -511,7 +522,12 @@ export async function runWorkspaceCommand(params: RunWorkspaceCommandParams): Pr
             ? new Date(Date.parse(parsed.capturedAt)).toISOString()
             : new Date(params.nowMs).toISOString();
         const safeHours =
-          typeof parsed.hours === "number" && Number.isInteger(parsed.hours) ? parsed.hours : hours;
+          typeof parsed.hours === "number" &&
+          Number.isInteger(parsed.hours) &&
+          parsed.hours >= MIN_WORKSPACE_HOURS &&
+          parsed.hours <= MAX_WORKSPACE_HOURS
+            ? parsed.hours
+            : hours;
         if (asJson) {
           io.stdout(
             JSON.stringify(
@@ -598,9 +614,15 @@ export async function runWorkspaceCommand(params: RunWorkspaceCommandParams): Pr
       helpers,
     );
     const quotaReservations = new QuotaReservationBook();
+    let observations: ReturnType<HeadraceStore["loadObservations"]> = [];
+    try {
+      observations = store.loadObservations();
+    } catch {
+      observations = [];
+    }
     const routerOptions = {
       nowMs,
-      observations: store.loadObservations(),
+      observations,
       customModelCatalog: customModels.models,
       customBenchmarkPriors: customModels.benchmarkPriors,
       trajectories: trajectoryTracker.forecastPool(pool, nowMs),
@@ -683,7 +705,7 @@ export async function runWorkspaceCommand(params: RunWorkspaceCommandParams): Pr
         nowMs,
         homeDir: userHomeDir,
       });
-      const found = report.workspaces.find((w) => w.repo === safeRepo);
+      const found = report.workspaces.find((w) => w.repo.toLowerCase() === safeRepo.toLowerCase());
       if (!found) {
         io.stderr(`Workspace '${safeRepo}' not found.`);
         return 1;

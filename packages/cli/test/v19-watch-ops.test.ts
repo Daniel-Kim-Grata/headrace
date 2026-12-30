@@ -614,4 +614,250 @@ describe("v1.9.0 Pillar 2 CLI: watchCommand.ts Operations Readiness & Prompt-Cac
     expect(readCalls).toBe(0);
     expect(fetchCalls).toBe(0);
   });
+
+  it("forwards --hours 168 to /api/efficiency?hours=168 and degrades silently on legacy v1.6.0 gateways returning 404 on ops endpoints", async () => {
+    const tmpDir = makeTempDir();
+    const home = path.join(tmpDir, "home");
+    fs.mkdirSync(path.join(home, "vault"), { recursive: true });
+    const vaultSecret = "w".repeat(64);
+    fs.writeFileSync(path.join(home, "vault", "gateway-auth.token"), `${vaultSecret}\n`, {
+      mode: 0o600,
+    });
+
+    type GwMode = "v190" | "legacy_160" | "legacy_unversioned_404";
+    let gwMode: GwMode = "v190";
+    const hitFullUrls: string[] = [];
+    const hitPaths = new Set<string>();
+
+    const server = http.createServer((req, res) => {
+      if (req.headers.authorization !== `Bearer ${vaultSecret}`) {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "Unauthorized" }));
+        return;
+      }
+      const parsed = new URL(req.url ?? "/", "http://127.0.0.1");
+      const fullPath = `${parsed.pathname}${parsed.search}`;
+      hitFullUrls.push(fullPath);
+      hitPaths.add(parsed.pathname);
+
+      if (parsed.pathname === "/health") {
+        const healthPayload =
+          gwMode === "v190"
+            ? { status: "ok", version: "1.9.0" }
+            : gwMode === "legacy_160"
+              ? { status: "ok", version: "1.6.0" }
+              : { status: "ok" };
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(healthPayload));
+        return;
+      }
+      if (parsed.pathname === "/api/pool/status") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ accounts: [] }));
+        return;
+      }
+      if (parsed.pathname === "/api/usage") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            totals: { localEstimatedCostUsd: 2.5 },
+            byModel: [],
+            byRepo: [],
+            activeSessions: [],
+            stalledSessions: [],
+          }),
+        );
+        return;
+      }
+      if (parsed.pathname === "/api/infra") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(makeInfra(Date.parse("2026-12-29T18:00:00.000Z"))));
+        return;
+      }
+      if (parsed.pathname === "/api/swarms") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ swarms: [] }));
+        return;
+      }
+      if (parsed.pathname === "/api/audit") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ entries: [] }));
+        return;
+      }
+
+      if (gwMode !== "v190") {
+        // Legacy v1.6.0 gateway does not implement /api/auth/health, /api/autopilot, /api/schedules, or /api/efficiency
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "Not found" }));
+        return;
+      }
+
+      if (parsed.pathname === "/api/efficiency") {
+        const reqHours = Number.parseInt(parsed.searchParams.get("hours") ?? "24", 10);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            schemaVersion: 1,
+            hours: Number.isInteger(reqHours) ? reqHours : 24,
+            totals: {
+              turns: 90,
+              totalPromptInputTokens: 1_200_000,
+              cacheReadTokens: 990_000,
+              cacheHitPct: 82.5,
+              netCacheSavingsUsd: 6.4,
+              cacheCreationOverheadUsd: 0.3,
+              estimatedUncachedWasteUsd: 0.15,
+            },
+            stickyRouting: { hitRatePct: 94.0, stickySwitches: 2 },
+            hotspots: [],
+          }),
+        );
+        return;
+      }
+      if (parsed.pathname === "/api/auth/health") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            schemaVersion: 1,
+            summary: { total: 1, healthy: 1, expiring_soon: 0, auth_expired: 0, degraded: 0 },
+            entries: [],
+            advisories: [],
+          }),
+        );
+        return;
+      }
+      if (parsed.pathname === "/api/autopilot") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            config: { autoCalibrateEnabled: true, resetAlertsEnabled: true },
+            recommendations: [],
+          }),
+        );
+        return;
+      }
+      if (parsed.pathname === "/api/schedules") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ schedules: [] }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("expected tcp address");
+    const gwUrl = `http://127.0.0.1:${addr.port}`;
+    const fixedNow = () => Date.parse("2026-12-29T18:00:00.000Z");
+
+    try {
+      // 1. `--hours 168` forwards to `/api/efficiency?hours=168` and renders `168h Prompt-Cache Efficiency`
+      hitFullUrls.length = 0;
+      hitPaths.clear();
+      const burn168Res = await execCli(
+        [
+          "watch",
+          "--once",
+          "--tab",
+          "burn",
+          "--hours",
+          "168",
+          "--gateway",
+          gwUrl,
+          "--home",
+          home,
+          "--no-color",
+        ],
+        { nowMs: fixedNow, watchEnv: {} },
+      );
+      expect(burn168Res.code).toBe(0);
+      expect(hitFullUrls).toContain("/api/efficiency?hours=168");
+      expect(hitFullUrls).toContain("/api/usage?windowHours=168");
+      expect(burn168Res.out).toContain("168h Prompt-Cache Efficiency:");
+      expect(burn168Res.out).toContain("82.5%");
+      expect(burn168Res.out).toContain("$6.40");
+
+      const json168Res = await execCli(
+        [
+          "watch",
+          "--once",
+          "--tab",
+          "burn",
+          "--hours",
+          "168",
+          "--gateway",
+          gwUrl,
+          "--home",
+          home,
+          "--json",
+        ],
+        { nowMs: fixedNow, watchEnv: {} },
+      );
+      expect(json168Res.code).toBe(0);
+      const snap168 = JSON.parse(json168Res.out) as WatchSnapshot;
+      expect(snap168.windowHours).toBe(168);
+      expect(snap168.operations?.efficiency?.hours).toBe(168);
+
+      // 2. Legacy v1.6.0 gateway (`/health` advertises version `1.6.0` and ops routes return 404):
+      //    gracefully skips v1.7+ ops endpoints with zero warnings and clean TUI output
+      gwMode = "legacy_160";
+      hitFullUrls.length = 0;
+      hitPaths.clear();
+      const legacyJsonRes = await execCli(
+        ["watch", "--once", "--tab", "sessions", "--gateway", gwUrl, "--home", home, "--json"],
+        { nowMs: fixedNow, watchEnv: {} },
+      );
+      expect(legacyJsonRes.code).toBe(0);
+      const legacySnap = JSON.parse(legacyJsonRes.out) as WatchSnapshot;
+      expect(legacySnap.daemon.gatewayVersion).toBe("1.6.0");
+      expect(legacySnap.warnings).toEqual([]);
+      expect(legacySnap.operations).toBeUndefined();
+      expect(hitPaths.has("/api/auth/health")).toBe(false);
+      expect(hitPaths.has("/api/autopilot")).toBe(false);
+      expect(hitPaths.has("/api/schedules")).toBe(false);
+      expect(hitPaths.has("/api/efficiency")).toBe(false);
+
+      const legacyTuiRes = await execCli(
+        ["watch", "--once", "--tab", "sessions", "--gateway", gwUrl, "--home", home, "--no-color"],
+        { nowMs: fixedNow, watchEnv: {} },
+      );
+      expect(legacyTuiRes.code).toBe(0);
+      expect(legacyTuiRes.out).not.toContain("Warnings:");
+      expect(legacyTuiRes.out).not.toContain("404");
+
+      // 3. Unversioned legacy gateway where all 4 ops endpoints are probed and return 404:
+      //    degrades silently with zero warnings and undefined operations
+      gwMode = "legacy_unversioned_404";
+      hitFullUrls.length = 0;
+      hitPaths.clear();
+      const unversionedRes = await execCli(
+        [
+          "watch",
+          "--once",
+          "--tab",
+          "sessions",
+          "--hours",
+          "168",
+          "--gateway",
+          gwUrl,
+          "--home",
+          home,
+          "--json",
+        ],
+        { nowMs: fixedNow, watchEnv: {} },
+      );
+      expect(unversionedRes.code).toBe(0);
+      expect(hitPaths.has("/api/auth/health")).toBe(true);
+      expect(hitPaths.has("/api/autopilot")).toBe(true);
+      expect(hitPaths.has("/api/schedules")).toBe(true);
+      expect(hitFullUrls).toContain("/api/efficiency?hours=168");
+      const unversionedSnap = JSON.parse(unversionedRes.out) as WatchSnapshot;
+      expect(unversionedSnap.warnings).toEqual([]);
+      expect(unversionedSnap.operations).toBeUndefined();
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });
