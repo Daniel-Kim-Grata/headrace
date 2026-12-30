@@ -103,9 +103,11 @@ import {
 } from "@headrace/sandboxes";
 import { runAlertsCommand } from "./alertsCommand.js";
 import { runArenaCommand } from "./arenaCommand.js";
+import { runBundleCommand } from "./bundleCommand.js";
 import { runCalibrateCommand } from "./calibrateCommand.js";
 import { runCostsCommand } from "./costsCommand.js";
 import { DEFAULT_DAEMON_AUTOSYNC_INTERVAL_MS, readGatewayTokenFile } from "./daemon.js";
+import { runDoctorCommand } from "./doctorCommand.js";
 import { runGuardrailsCommand } from "./guardrailsCommand.js";
 import { runHandoffCommand } from "./handoffCommand.js";
 import { runHistoryCommand } from "./historyCommand.js";
@@ -113,6 +115,7 @@ import { runMcpCommand } from "./mcpStdio.js";
 import { runEnvCommand, runWrapCommand } from "./proxyWrapCommand.js";
 import { runRecipeCommand } from "./recipeCommand.js";
 import { runReplayCommand } from "./replayCommand.js";
+import { runSessionsCommand } from "./sessionsCommand.js";
 import { runSetupCommand } from "./setupCommand.js";
 import {
   type CliRuntimeDeps,
@@ -180,13 +183,16 @@ export {
 export { type CliRuntimeDeps, findExecutableOnPath, runOpenCommand } from "./v09Commands.js";
 export { runAlertsCommand } from "./alertsCommand.js";
 export { type RunArenaCommandParams, runArenaCommand } from "./arenaCommand.js";
+export { runBundleCommand } from "./bundleCommand.js";
 export { runCalibrateCommand } from "./calibrateCommand.js";
 export { runCostsCommand } from "./costsCommand.js";
+export { runDoctorCommand } from "./doctorCommand.js";
 export { runGuardrailsCommand } from "./guardrailsCommand.js";
 export { type RunHandoffCommandParams, runHandoffCommand } from "./handoffCommand.js";
 export { runHistoryCommand } from "./historyCommand.js";
 export { runRecipeCommand } from "./recipeCommand.js";
 export { runReplayCommand } from "./replayCommand.js";
+export { runSessionsCommand } from "./sessionsCommand.js";
 export { runSetupCommand } from "./setupCommand.js";
 export {
   WATCH_VIEW_TABS,
@@ -284,6 +290,7 @@ const BOOLEAN_FLAGS = new Set([
   "enable",
   "disable",
   "include-claude-profiles",
+  "fix",
   "by-repo",
 ]);
 
@@ -482,6 +489,7 @@ const VALUE_FLAGS = new Set([
   "format",
   "harnesses",
   "bin",
+  "status",
 ]);
 
 const VALID_TASK_CLASSES = new Set<TaskClass>([
@@ -754,6 +762,9 @@ Usage:
   headrace guardrails [show|set|reset|check] [--reserve-floor <0..95>] [--hard-daily <usd>] [--on-exceeded <policy>]
   headrace replay [<id>|--latest] [--type swarm|arena] [--format text|md|json] [--out <file>]
   headrace setup [--dry-run|--apply] [--harnesses all|antigravity,claude,codex,cursor,gemini] [--allow-live-swarms]
+  headrace sessions [list|show <id>] [--status all|active|stalled] [--repo <name>] [--tool claude|codex|antigravity|gemini]
+  headrace bundle [--format md|json] [--out <file>] [--gateway <url>]
+  headrace doctor [--fix] [--dry-run] [--json]
                   [--goal "<text>"] [--workspace <ws>] [--vars '<json-or-k=v>'] [--file <jsonPath>]
                   [--name <n>] [--mode <m>] [--preset <p>] [--rounds <1..4>] [--parallel <1..8>]
                   [--dry-run] [--gateway <url>] [--auth-token-file <path>] [--admin-token-file <path>] [--home <dir>] [--json]
@@ -5031,6 +5042,30 @@ export async function runCli(
     });
   }
 
+  if (cmd === "sessions") {
+    return runSessionsCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "bundle") {
+    return runBundleCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
   if (cmd === "env") {
     return runEnvCommand({
       flags,
@@ -5138,76 +5173,16 @@ export async function runCli(
   }
 
   if (cmd === "doctor") {
-    const plistDir = typeof flags["plist-dir"] === "string" ? flags["plist-dir"] : undefined;
-    const ollamaUrl = typeof flags["ollama-url"] === "string" ? flags["ollama-url"] : undefined;
-    const extras = await collectDoctorExtras({
+    return runDoctorCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
       homeOverride,
-      plistDir,
-      ollamaUrl,
+      nowMs,
+      io,
+      helpers: v09Helpers,
       deps,
     });
-    const caps = extras.caps;
-    const headroom = probeHostHeadroom(store.homeDir, nowMs);
-    if (asJson) {
-      io.stdout(
-        JSON.stringify(
-          {
-            ...caps,
-            headroom,
-            ollama: extras.ollama,
-            globalBinary: extras.globalBinary,
-            launchAgent: extras.launchAgent,
-          },
-          null,
-          2,
-        ),
-      );
-      return 0;
-    }
-    io.stdout(`Headrace Host Doctor (${caps.platform}/${caps.arch}, Node ${caps.nodeVersion})`);
-    io.stdout(`Supported Sandbox Tiers: ${caps.supportedTiers.join(", ")}`);
-    const swapNote =
-      headroom.swapTotalMb !== undefined && headroom.swapUsedPercent !== undefined
-        ? `, swap ${headroom.swapUsedMb}/${headroom.swapTotalMb} MiB (${headroom.swapUsedPercent}%)`
-        : "";
-    const diskNote =
-      headroom.freeDiskGb !== undefined ? `, free disk ${headroom.freeDiskGb} GiB` : "";
-    io.stdout(
-      `Host Headroom: ${headroom.memoryFreePercent}% mem free (${headroom.freeMemMb}/${headroom.totalMemMb} MiB)${swapNote}${diskNote}, 1m load ${headroom.loadAvg1m}/${headroom.cpuCount} CPUs`,
-    );
-    io.stdout("Runtimes:");
-    for (const [k, v] of Object.entries(caps.runtimes)) {
-      io.stdout(`  ${v ? "✓" : "·"} ${k}`);
-    }
-    io.stdout("Provider CLIs:");
-    for (const [k, v] of Object.entries(caps.clis)) {
-      io.stdout(`  ${v ? "✓" : "·"} ${k}`);
-    }
-    io.stdout(
-      `Ollama Daemon: ${
-        extras.ollama.reachable
-          ? `✓ ONLINE at ${extras.ollama.baseUrl} (${extras.ollama.installedModels} model(s), ${extras.ollama.loadedModels} in VRAM)`
-          : `· OFFLINE at ${extras.ollama.baseUrl}${extras.ollama.error ? ` (${extras.ollama.error})` : ""}`
-      }`,
-    );
-    io.stdout(
-      `Global CLI:    ${
-        extras.globalBinary.found
-          ? `✓ headrace on PATH (${extras.globalBinary.path})`
-          : "· headrace not found on PATH"
-      }`,
-    );
-    const la = extras.launchAgent;
-    io.stdout(
-      `LaunchAgent:   ${
-        la.running
-          ? `✓ ${la.label} running${la.pid ? ` (PID ${la.pid})` : ""}${la.healthReachable ? ", gateway healthy" : ", gateway unreachable"}`
-          : la.plistInstalled
-            ? `· ${la.label} installed (${la.loaded ? "loaded, not running" : "not loaded"})`
-            : `· ${la.label} not installed`
-      }`,
-    );
-    return 0;
   }
 
   if (cmd === "serve") {

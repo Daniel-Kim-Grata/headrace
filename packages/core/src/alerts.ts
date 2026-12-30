@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
+import { evaluateGuardrails } from "./guardrails.js";
 import { redactPotentialSecrets } from "./hiveMemory.js";
 import { redactLocalPathsInTelemetryText, scrubSensitiveTelemetryText } from "./liveTelemetry.js";
 import { normalizePoolId } from "./quotaWindow.js";
@@ -8,6 +9,9 @@ import type {
   AccountHealthState,
   AccountRecord,
   AccountRunwayForecast,
+  GuardrailBreach,
+  GuardrailCurrentSpend,
+  GuardrailsConfig,
   PoolRunwayReport,
   ProviderKind,
   QuotaWindowKind,
@@ -33,7 +37,12 @@ export type QuotaAlertKind =
   | "low_quota_critical"
   | "quota_exhausted"
   | "reset_recovered"
-  | "surplus_expiring";
+  | "surplus_expiring"
+  | "guardrail_soft_budget"
+  | "guardrail_hard_budget";
+
+export const GUARDRAIL_DAILY_EPISODE_KEY = "guardrails:budget:daily";
+export const GUARDRAIL_MONTHLY_EPISODE_KEY = "guardrails:budget:monthly";
 
 export type QuotaAlertSeverity = "info" | "warning" | "critical";
 
@@ -184,13 +193,29 @@ export interface AlertAcknowledgeAllResult {
   state: PersistedAlertState;
 }
 
-const VALID_ALERT_KINDS = new Set<QuotaAlertKind>([
+export const VALID_ALERT_KINDS: ReadonlySet<QuotaAlertKind> = new Set<QuotaAlertKind>([
   "low_quota_warning",
   "low_quota_critical",
   "quota_exhausted",
   "reset_recovered",
   "surplus_expiring",
+  "guardrail_soft_budget",
+  "guardrail_hard_budget",
 ]);
+
+const GUARDRAIL_BUDGET_KINDS = new Set<QuotaAlertKind>([
+  "guardrail_soft_budget",
+  "guardrail_hard_budget",
+]);
+
+const GUARDRAIL_BUDGET_RANK: Record<"guardrail_soft_budget" | "guardrail_hard_budget", number> = {
+  guardrail_soft_budget: 1,
+  guardrail_hard_budget: 2,
+};
+
+const FILE_URI_REGEX = /file:\/\/[^\s"'`<>|;:,)]+/gi;
+const HEADRACE_TOKEN_REGEX = /\bhr(?:gw)?_[A-Za-z0-9_-]{8,}\b/g;
+const LONG_HEX_TOKEN_REGEX = /\b[0-9a-f]{32,}\b/gi;
 
 const VALID_ALERT_SEVERITIES = new Set<QuotaAlertSeverity>(["info", "warning", "critical"]);
 const VALID_ALERT_STATUSES = new Set<QuotaAlertStatus>(["active", "acknowledged", "resolved"]);
@@ -244,10 +269,12 @@ function stripControlChars(raw: string): string {
 
 function sanitizeAlertText(raw: string, homeDir?: string): string {
   if (typeof raw !== "string" || !raw) return "";
-  const noCtl = stripControlChars(raw);
+  const noCtl = stripControlChars(raw).replace(FILE_URI_REGEX, "[redacted-path]");
   return scrubSensitiveTelemetryText(
     redactPotentialSecrets(redactLocalPathsInTelemetryText(noCtl, homeDir)),
   )
+    .replace(HEADRACE_TOKEN_REGEX, "[REDACTED]")
+    .replace(LONG_HEX_TOKEN_REGEX, "[REDACTED]")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -889,8 +916,10 @@ function severityForKind(kind: QuotaAlertKind): QuotaAlertSeverity {
   switch (kind) {
     case "quota_exhausted":
     case "low_quota_critical":
+    case "guardrail_hard_budget":
       return "critical";
     case "low_quota_warning":
+    case "guardrail_soft_budget":
       return "warning";
     case "reset_recovered":
     case "surplus_expiring":
@@ -898,8 +927,128 @@ function severityForKind(kind: QuotaAlertKind): QuotaAlertSeverity {
   }
 }
 
+type RunwayAlertKind = Exclude<QuotaAlertKind, "guardrail_soft_budget" | "guardrail_hard_budget">;
+type GuardrailBudgetAlertKind = "guardrail_soft_budget" | "guardrail_hard_budget";
+
+interface GuardrailBudgetLane {
+  episodeKey: typeof GUARDRAIL_DAILY_EPISODE_KEY | typeof GUARDRAIL_MONTHLY_EPISODE_KEY;
+  windowKind: "daily" | "monthly";
+  resetsAt: string;
+  hoursUntilReset: number;
+  desiredKind: GuardrailBudgetAlertKind | null;
+  breach?: GuardrailBreach;
+}
+
+function computeNextUtcMidnightMs(nowMs: number): number {
+  const d = new Date(nowMs);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 0, 0, 0);
+}
+
+function computeNextUtcMonthStartMs(nowMs: number): number {
+  const d = new Date(nowMs);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1, 0, 0, 0, 0);
+}
+
+function buildGuardrailAlertCopy(
+  kind: GuardrailBudgetAlertKind,
+  windowKind: "daily" | "monthly",
+  breach: GuardrailBreach,
+  hoursUntilReset: number,
+): { title: string; message: string; recommendedAction: string } {
+  const resetStr = formatHoursCompact(hoursUntilReset);
+  const currentStr = `$${breach.currentUsd.toFixed(2)}`;
+  const limitStr = `$${breach.limitUsd.toFixed(2)}`;
+
+  if (kind === "guardrail_hard_budget") {
+    const title = `Hard ${windowKind} budget exceeded (${currentStr} / ${limitStr})`;
+    const message = `${breach.message} Resets in ${resetStr}.`;
+    const recommendedAction =
+      breach.policy === "downgrade_local"
+        ? `Hard ${windowKind} cap active (downgrade_local): non-free workloads downgrade to local_free models until UTC ${windowKind} reset in ${resetStr} or cap increase.`
+        : breach.policy === "block_non_free"
+          ? `Hard ${windowKind} cap active (block_non_free): non-free providers blocked until UTC ${windowKind} reset in ${resetStr} or cap increase.`
+          : `Hard ${windowKind} cap reached under warn policy; switch to conserve_cost, enable downgrade_local, or raise the ${windowKind} limit.`;
+    return { title, message, recommendedAction };
+  }
+
+  const title = `Soft ${windowKind} budget warning (${currentStr} / ${limitStr})`;
+  const message = `${breach.message} Resets in ${resetStr}.`;
+  const recommendedAction = `Monitor ${windowKind} UTC spend or shift heavy background/swarm workloads to local_free or expiring surplus pools until UTC ${windowKind} reset in ${resetStr}.`;
+  return { title, message, recommendedAction };
+}
+
+function buildGuardrailAlertRecord(
+  kind: GuardrailBudgetAlertKind,
+  lane: GuardrailBudgetLane,
+  breach: GuardrailBreach,
+  nowIso: string,
+  homeDir?: string,
+  shouldNotify = true,
+): QuotaAlertRecord {
+  const copy = buildGuardrailAlertCopy(kind, lane.windowKind, breach, lane.hoursUntilReset);
+  return projectSafeAlertRecord(
+    {
+      id: makeAlertId(),
+      episodeKey: lane.episodeKey,
+      kind,
+      severity: severityForKind(kind),
+      status: "active",
+      accountId: "guardrails",
+      accountLabel: "Spend Guardrails",
+      provider: "custom",
+      windowKind: lane.windowKind,
+      remainingPercent: null,
+      hoursUntilReset: lane.hoursUntilReset,
+      projectedHoursToExhaustion: null,
+      projectedRemainingAtResetPercent: null,
+      resetsAt: lane.resetsAt,
+      paceStatus: kind === "guardrail_hard_budget" ? "exhausted" : "burning_fast",
+      title: copy.title,
+      message: copy.message,
+      recommendedAction: copy.recommendedAction,
+      firstTriggeredAt: nowIso,
+      lastSeenAt: nowIso,
+      ...(shouldNotify ? { lastNotifiedAt: nowIso } : {}),
+      occurrenceCount: 1,
+    },
+    homeDir,
+  );
+}
+
+function updateGuardrailAlertRecordInPlace(
+  existing: QuotaAlertRecord,
+  lane: GuardrailBudgetLane,
+  breach: GuardrailBreach,
+  nowIso: string,
+  homeDir?: string,
+): QuotaAlertRecord {
+  const kind = existing.kind as GuardrailBudgetAlertKind;
+  const copy = buildGuardrailAlertCopy(kind, lane.windowKind, breach, lane.hoursUntilReset);
+  return projectSafeAlertRecord(
+    {
+      ...existing,
+      accountId: "guardrails",
+      accountLabel: "Spend Guardrails",
+      provider: "custom",
+      windowKind: lane.windowKind,
+      remainingPercent: null,
+      hoursUntilReset: lane.hoursUntilReset,
+      projectedHoursToExhaustion: null,
+      projectedRemainingAtResetPercent: null,
+      resetsAt: lane.resetsAt,
+      paceStatus: kind === "guardrail_hard_budget" ? "exhausted" : "burning_fast",
+      title: copy.title,
+      message: copy.message,
+      recommendedAction: copy.recommendedAction,
+      lastSeenAt: nowIso,
+      occurrenceCount: existing.occurrenceCount + 1,
+    },
+    homeDir,
+  );
+}
+
 function buildAlertCopy(
-  kind: QuotaAlertKind,
+  kind: RunwayAlertKind,
   target: EvaluatedWindowTarget,
 ): { title: string; message: string; recommendedAction: string } {
   const displayName = formatTargetDisplayName(target.entry.label, target.poolId, target.poolLabel);
@@ -961,7 +1110,7 @@ function buildAlertCopy(
 }
 
 function buildAlertRecord(
-  kind: QuotaAlertKind,
+  kind: RunwayAlertKind,
   target: EvaluatedWindowTarget,
   nowIso: string,
   homeDir?: string,
@@ -1008,7 +1157,7 @@ function updateAlertRecordInPlace(
   nowIso: string,
   homeDir?: string,
 ): QuotaAlertRecord {
-  const copy = buildAlertCopy(existing.kind, target);
+  const copy = buildAlertCopy(existing.kind as RunwayAlertKind, target);
   return projectSafeAlertRecord(
     {
       ...existing,
@@ -1082,7 +1231,12 @@ export function evaluateRunwayAlerts(
   prevState: PersistedAlertState | null | undefined,
   thresholdsInput?: QuotaAlertThresholdOverrides,
   nowMs = Date.now(),
-  options?: { accounts?: readonly AccountRecord[]; homeDir?: string },
+  options?: {
+    accounts?: readonly AccountRecord[];
+    homeDir?: string;
+    guardrails?: GuardrailsConfig;
+    currentSpend?: GuardrailCurrentSpend;
+  },
 ): AlertEvaluationResult {
   const thresholds = resolveAlertThresholds(
     thresholdsInput ?? prevState?.thresholds ?? DEFAULT_ALERT_THRESHOLDS,
@@ -1102,11 +1256,13 @@ export function evaluateRunwayAlerts(
   }
 
   const targets = extractWindowTargets(runway, disabledAccountIds);
-  const seenKeys = new Set<string>();
+  const seenRunwayKeys = new Set<string>();
+  const seenGuardrailKeys = new Set<string>();
 
   const prevShortageByKey = new Map<string, QuotaAlertRecord>();
   const prevRecoveryByKey = new Map<string, QuotaAlertRecord>();
   const prevSurplusByKey = new Map<string, QuotaAlertRecord>();
+  const prevGuardrailByKey = new Map<string, QuotaAlertRecord>();
 
   for (const rec of baseState.alerts) {
     if (SHORTAGE_KINDS.has(rec.kind)) {
@@ -1115,6 +1271,8 @@ export function evaluateRunwayAlerts(
       prevRecoveryByKey.set(rec.episodeKey, rec);
     } else if (rec.kind === "surplus_expiring") {
       prevSurplusByKey.set(rec.episodeKey, rec);
+    } else if (GUARDRAIL_BUDGET_KINDS.has(rec.kind)) {
+      prevGuardrailByKey.set(rec.episodeKey, rec);
     }
   }
 
@@ -1124,7 +1282,7 @@ export function evaluateRunwayAlerts(
   const transitions: QuotaAlertTransitionEvent[] = [];
 
   for (const target of targets) {
-    seenKeys.add(target.episodeKey);
+    seenRunwayKeys.add(target.episodeKey);
     const prevShortage = prevShortageByKey.get(target.episodeKey);
     const prevRecovery = prevRecoveryByKey.get(target.episodeKey);
     const prevSurplus = prevSurplusByKey.get(target.episodeKey);
@@ -1342,9 +1500,196 @@ export function evaluateRunwayAlerts(
     }
   }
 
-  // 3. Resolve alerts whose accounts/pools were removed or disabled.
+  // 2b. Evaluate autonomous spend guardrail budget lanes (daily & monthly UTC horizons).
+  // Zero noise when disabled or omitted: skip lane emission so step 3 resolves any previously open guardrail episodes.
+  if (options?.guardrails?.enabled === true) {
+    const guardrailEval = evaluateGuardrails({
+      accounts: options.accounts ?? [],
+      config: options.guardrails,
+      trafficClass: "interactive",
+      currentSpend: options.currentSpend,
+      nowMs,
+    });
+    const hardDaily = guardrailEval.breaches.find((b) => b.kind === "hard_daily_usd");
+    const softDaily = guardrailEval.breaches.find((b) => b.kind === "soft_daily_usd");
+    const hardMonthly = guardrailEval.breaches.find((b) => b.kind === "hard_monthly_usd");
+    const softMonthly = guardrailEval.breaches.find((b) => b.kind === "soft_monthly_usd");
+
+    const dailyResetMs = computeNextUtcMidnightMs(nowMs);
+    const monthlyResetMs = computeNextUtcMonthStartMs(nowMs);
+
+    const lanes: GuardrailBudgetLane[] = [
+      {
+        episodeKey: GUARDRAIL_DAILY_EPISODE_KEY,
+        windowKind: "daily",
+        resetsAt: new Date(dailyResetMs).toISOString(),
+        hoursUntilReset: round2(Math.max(0, (dailyResetMs - nowMs) / HOUR_MS)),
+        desiredKind: hardDaily
+          ? "guardrail_hard_budget"
+          : softDaily
+            ? "guardrail_soft_budget"
+            : null,
+        breach: hardDaily ?? softDaily,
+      },
+      {
+        episodeKey: GUARDRAIL_MONTHLY_EPISODE_KEY,
+        windowKind: "monthly",
+        resetsAt: new Date(monthlyResetMs).toISOString(),
+        hoursUntilReset: round2(Math.max(0, (monthlyResetMs - nowMs) / HOUR_MS)),
+        desiredKind: hardMonthly
+          ? "guardrail_hard_budget"
+          : softMonthly
+            ? "guardrail_soft_budget"
+            : null,
+        breach: hardMonthly ?? softMonthly,
+      },
+    ];
+
+    for (const lane of lanes) {
+      seenGuardrailKeys.add(lane.episodeKey);
+      const prev = prevGuardrailByKey.get(lane.episodeKey);
+
+      if (lane.desiredKind === null || !lane.breach) {
+        if (prev) {
+          const resolved = resolveAlertRecord(prev, nowIso);
+          nextHistory.push(resolved);
+          transitions.push({
+            type: "alert_resolved",
+            timestamp: nowIso,
+            alert: resolved,
+            previousAlertId: prev.id,
+            previousKind: prev.kind,
+            shouldNotify: false,
+          });
+        }
+        continue;
+      }
+
+      if (!prev) {
+        const antiFlapSuppressed = isWithinReemitCooldown(
+          nextHistory,
+          lane.episodeKey,
+          lane.desiredKind,
+          lane.resetsAt,
+          nowMs,
+          thresholds.reemitCooldownMs,
+        );
+        const created = buildGuardrailAlertRecord(
+          lane.desiredKind,
+          lane,
+          lane.breach,
+          nowIso,
+          options.homeDir,
+          !antiFlapSuppressed,
+        );
+        nextAlerts.push(created);
+        transitions.push({
+          type: "alert_triggered",
+          timestamp: nowIso,
+          alert: created,
+          shouldNotify: !antiFlapSuppressed,
+        });
+        continue;
+      }
+
+      const prevKind = prev.kind as GuardrailBudgetAlertKind;
+      const rolledOver = hasResetWindowRolledOver(prev.resetsAt, lane.resetsAt);
+      const prevRank = GUARDRAIL_BUDGET_RANK[prevKind];
+      const nextRank = GUARDRAIL_BUDGET_RANK[lane.desiredKind];
+
+      if (nextRank > prevRank) {
+        // Escalation (guardrail_soft_budget -> guardrail_hard_budget) supersedes prior ack and re-notifies.
+        const escalated = buildGuardrailAlertRecord(
+          lane.desiredKind,
+          lane,
+          lane.breach,
+          nowIso,
+          options.homeDir,
+          true,
+        );
+        nextHistory.push(resolveAlertRecord(prev, nowIso, escalated.id));
+        nextAlerts.push(escalated);
+        transitions.push({
+          type: "alert_escalated",
+          timestamp: nowIso,
+          alert: escalated,
+          previousAlertId: prev.id,
+          previousKind: prev.kind,
+          shouldNotify: true,
+        });
+      } else if (nextRank === prevRank && !rolledOver) {
+        // Same UTC horizon & severity: deduplicate cleanly and preserve acknowledgment.
+        nextAlerts.push(
+          updateGuardrailAlertRecordInPlace(prev, lane, lane.breach, nowIso, options.homeDir),
+        );
+      } else if (nextRank === prevRank && rolledOver) {
+        // UTC day/month rollover: resolve previous episode and start a brand-new active episode.
+        const created = buildGuardrailAlertRecord(
+          lane.desiredKind,
+          lane,
+          lane.breach,
+          nowIso,
+          options.homeDir,
+          true,
+        );
+        nextHistory.push(resolveAlertRecord(prev, nowIso, created.id));
+        nextAlerts.push(created);
+        transitions.push({
+          type: "alert_triggered",
+          timestamp: nowIso,
+          alert: created,
+          previousAlertId: prev.id,
+          previousKind: prev.kind,
+          shouldNotify: true,
+        });
+      } else {
+        // De-escalation (guardrail_hard_budget -> guardrail_soft_budget):
+        // across UTC rollover treat as a fresh notifying episode; inside same UTC window preserve ack without spamming.
+        const notifyOnDeesc = rolledOver;
+        const downgraded = buildGuardrailAlertRecord(
+          lane.desiredKind,
+          lane,
+          lane.breach,
+          nowIso,
+          options.homeDir,
+          notifyOnDeesc,
+        );
+        if (prev.status === "acknowledged" && !rolledOver) {
+          downgraded.status = "acknowledged";
+          downgraded.acknowledgedAt = prev.acknowledgedAt;
+        }
+        const resolvedPrev = resolveAlertRecord(prev, nowIso, downgraded.id);
+        nextHistory.push(resolvedPrev);
+        nextAlerts.push(downgraded);
+        transitions.push(
+          {
+            type: "alert_resolved",
+            timestamp: nowIso,
+            alert: resolvedPrev,
+            previousAlertId: prev.id,
+            previousKind: prev.kind,
+            shouldNotify: false,
+          },
+          {
+            type: "alert_triggered",
+            timestamp: nowIso,
+            alert: downgraded,
+            previousAlertId: prev.id,
+            previousKind: prev.kind,
+            shouldNotify: notifyOnDeesc,
+          },
+        );
+      }
+    }
+  }
+
+  // 3. Resolve alerts whose accounts/pools were removed or disabled (and guardrail alerts when guardrails are disabled).
   for (const rec of baseState.alerts) {
-    if (seenKeys.has(rec.episodeKey)) continue;
+    if (GUARDRAIL_BUDGET_KINDS.has(rec.kind)) {
+      if (seenGuardrailKeys.has(rec.episodeKey)) continue;
+    } else if (seenRunwayKeys.has(rec.episodeKey)) {
+      continue;
+    }
     const resolved = resolveAlertRecord(rec, nowIso);
     nextHistory.push(resolved);
     transitions.push({
@@ -1533,6 +1878,8 @@ export class QuotaAlertEngine {
       nowMs?: number;
       thresholds?: QuotaAlertThresholdOverrides;
       accounts?: readonly AccountRecord[];
+      guardrails?: GuardrailsConfig;
+      currentSpend?: GuardrailCurrentSpend;
       persist?: boolean;
     },
   ): AlertEvaluationResult {
@@ -1544,7 +1891,12 @@ export class QuotaAlertEngine {
       this.state,
       activeThresholds,
       options?.nowMs ?? Date.now(),
-      { accounts: options?.accounts, homeDir: this.homeDir },
+      {
+        accounts: options?.accounts,
+        homeDir: this.homeDir,
+        guardrails: options?.guardrails,
+        currentSpend: options?.currentSpend,
+      },
     );
     this.state = result.state;
     if (options?.persist !== false) {
@@ -1619,7 +1971,7 @@ export function formatAlertsTable(
     ["ID", 18],
     ["SEV", 9],
     ["STATUS", 13],
-    ["KIND", 19],
+    ["KIND", 22],
     ["ACCOUNT / POOL", 28],
     ["WIN", 9],
     ["LEFT", 6],
@@ -1634,7 +1986,7 @@ export function formatAlertsTable(
       padCell(r.id, 18),
       padCell(r.sev, 9),
       padCell(r.status, 13),
-      padCell(r.kind, 19),
+      padCell(r.kind, 22),
       padCell(r.target, 28),
       padCell(r.window, 9),
       padCell(r.rem, 6),

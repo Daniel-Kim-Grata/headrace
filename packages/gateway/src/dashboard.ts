@@ -49,6 +49,11 @@ import {
   renderSwarmReplayTriggerHtml,
 } from "./dashboardReplay.js";
 import {
+  renderSessionsFilterBarHtml,
+  renderSessionsScriptJs,
+  renderSessionsStylesCss,
+} from "./dashboardSessions.js";
+import {
   renderUsageReposScriptJs,
   renderUsageReposSectionHtml,
   renderUsageReposStylesCss,
@@ -584,6 +589,7 @@ export function renderDashboardHtml(): string {
     ${renderRecipesStylesCss()}
     ${renderGuardrailsStylesCss()}
     ${renderReplayStylesCss()}
+    ${renderSessionsStylesCss()}
   </style>
 </head>
 <body>
@@ -761,6 +767,7 @@ export function renderDashboardHtml(): string {
         </div>
         <div>
           <div class="acc-sub" style="margin-bottom:8px; text-transform:uppercase;">Active &amp; Stalled CLI / IDE Sessions</div>
+          ${renderSessionsFilterBarHtml()}
           <div id="active-sessions-list"></div>
         </div>
       </div>
@@ -1727,6 +1734,13 @@ export function renderDashboardHtml(): string {
           typeof globalThis.__headraceReplayUi.clearReplayModal === "function"
         ) {
           globalThis.__headraceReplayUi.clearReplayModal();
+        }
+        if (
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceSessionsUi &&
+          typeof globalThis.__headraceSessionsUi.clearSessionsView === "function"
+        ) {
+          globalThis.__headraceSessionsUi.clearSessionsView();
         }
         for (const lockedId of ["infra-locked-note", "telemetry-locked-note", "usage-locked-note"]) {
           const lockedEl = document.getElementById(lockedId);
@@ -3693,7 +3707,13 @@ export function renderDashboardHtml(): string {
             tableWrap.append(table);
           }
 
-          if (activeSessions.length === 0 && stalledSessions.length === 0) {
+          if (
+            typeof globalThis !== "undefined" &&
+            globalThis.__headraceSessionsUi &&
+            typeof globalThis.__headraceSessionsUi.syncFromUsage === "function"
+          ) {
+            globalThis.__headraceSessionsUi.syncFromUsage(activeSessions, stalledSessions);
+          } else if (activeSessions.length === 0 && stalledSessions.length === 0) {
             sessionsEl.append(el("div", "acc-sub", "No active or stalled CLI/IDE sessions detected right now."));
           } else {
             for (const s of activeSessions.slice(0, 8)) {
@@ -5085,6 +5105,7 @@ export function renderDashboardHtml(): string {
       ${renderRecipesScriptJs()}
       ${renderGuardrailsScriptJs()}
       ${renderReplayScriptJs()}
+      ${renderSessionsScriptJs()}
 
       renderConnectSnippet();
       loadPool()

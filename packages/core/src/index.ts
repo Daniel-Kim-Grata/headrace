@@ -38,3 +38,5 @@ export * from "./recipes.js";
 export * from "./guardrails.js";
 export * from "./replay.js";
 export * from "./harnessSetup.js";
+export * from "./sessions.js";
+export * from "./diagnostics.js";

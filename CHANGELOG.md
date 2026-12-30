@@ -2,6 +2,15 @@
 
 All notable changes to Headrace are documented in this file.
 
+## [1.6.0] - 2026-12-29
+
+Guardrail Budget Alert Episodes, Unified Multi-Harness Sessions Explorer, and Self-Healing Doctor + Zero-PII Diagnostic Bundle release.
+
+### Added
+- **Guardrail Budget Alert Episodes & Arena Guardrail Visibility (`@headrace/core`, `@headrace/gateway`)**: Extended `QuotaAlertKind` / `VALID_ALERT_KINDS` in `packages/core/src/alerts.ts` with `"guardrail_soft_budget"` (`warning`) and `"guardrail_hard_budget"` (`critical`) using deterministic daily (`guardrails:budget:daily`, next UTC midnight) and monthly (`guardrails:budget:monthly`, next UTC month start) episode lanes with zero noise when guardrails are disabled, automatic resolution on disable/cap raise, soft-to-hard escalation superseding prior ack, and UTC rollover re-triggering. Wired into `alertService.ts` (`POST /api/alerts/evaluate`, `/api/alerts/events` SSE, macOS/webhook notifiers, offline MCP `headrace_alerts`), defaulted `selectArenaContestants`/`selectArenaJudge` in `packages/core/src/arena.ts` to `trafficClass: "arena"`, exposed sanitized `guardrails` snapshots on `ArenaRunRecord`, and re-checked fresh spend before blind-judge dispatch in `arenaService.ts` (preserving exact 26-Tool MCP contract).
+- **Unified Multi-Harness Sessions Explorer (`@headrace/core`, `@headrace/gateway`, `@headrace/cli`)**: Added `packages/core/src/sessions.ts`, `packages/gateway/src/sessionsService.ts`, `packages/gateway/src/dashboardSessions.ts`, and `packages/cli/src/sessionsCommand.ts` (`headrace sessions [list|show <id>] [--status all|active|stalled] [--repo <name>] [--tool claude|codex|antigravity|gemini]`, `GET /api/sessions`, `GET /api/sessions/:id`, and Cockpit pure-DOM `#sessions-filter-bar` with Status, Tool, and dynamic Repo filter chips above `#active-sessions-list`). Unifies active and stalled sessions across Claude Code (all profiles), Codex CLI, Antigravity Brain, and Gemini CLI with deduplication favoring stalled state, safe redacted repo basenames, idle/age metrics, truthful usage estimates, and alternate-`planGroup` handoff recommendations with zero `cwd`/`pid`/host-path/PII exposure.
+- **Self-Healing `headrace doctor --fix` & Zero-PII Diagnostic Bundle (`@headrace/core`, `@headrace/gateway`, `@headrace/cli`)**: Added `packages/core/src/diagnostics.ts`, `packages/gateway/src/diagnosticsService.ts`, `packages/cli/src/bundleCommand.ts`, and `packages/cli/src/doctorCommand.ts` (`headrace doctor [--fix] [--dry-run] [--json]`, `headrace bundle [--format md|json] [--out <file>]`, `GET /api/diagnostics/bundle?format=json|md`). Adds symlink-safe `O_NOFOLLOW` LaunchAgent stable-Node inspection, `lstat`-only vault permission auditing (never reading secret values), non-echoing guardrails health checks, strictly zero-PII/zero-secret/zero-path JSON & GFM Markdown bundles, symlink/FIFO-refusing atomic `0600` `--out` writes, and targeted `--fix` MCP repair via `applyHarnessSetup` with `0600` `.bak` backups.
+
 ## [1.5.0] - 2026-12-29
 
 Autonomous Guardrails, Zero-PII Replay & Markdown Export, and One-Command Cross-Harness MCP Auto-Setup release.

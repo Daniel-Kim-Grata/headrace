@@ -18,6 +18,7 @@ import type {
   AccountRecord,
   CandidateEvaluation,
   DisqualifiedCandidate,
+  GuardrailEvaluationResult,
   ModelFamily,
   ProviderKind,
   QuotaSnapshot,
@@ -44,6 +45,9 @@ const RESCUE_PACE_THRESHOLD = 1.25;
 const EMAIL_REGEX = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi;
 const OPAQUE_ID_REGEX = /\b(?:acct|org|user|sub|cus|proj|workspace)_[A-Za-z0-9_-]{6,}\b/g;
 const UUID_REGEX = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+const FILE_URI_REGEX = /file:\/\/[^\s"'`<>|;:,)]+/gi;
+const HEADRACE_TOKEN_REGEX = /\bhr(?:gw)?_[A-Za-z0-9_-]{8,}\b/g;
+const LONG_HEX_TOKEN_REGEX = /\b[0-9a-f]{32,}\b/gi;
 
 const WINDOW_PRIORITY: readonly QuotaWindowKind[] = [
   "burst_5h",
@@ -207,6 +211,7 @@ export interface ArenaRunRecord {
   plan: ArenaContestantPlan[];
   contestants: ArenaContestantResult[];
   judge?: ArenaJudgeResult;
+  guardrails?: GuardrailEvaluationResult;
   winners: ArenaSummaryWinners;
   advisories: string[];
   totalDurationMs: number;
@@ -276,7 +281,7 @@ function escapeRegex(value: string): string {
 
 function redactTextPreservingNewlines(raw: string, homeDir = os.homedir()): string {
   if (typeof raw !== "string" || !raw) return "";
-  let text = raw;
+  let text = raw.replace(FILE_URI_REGEX, "[redacted-path]");
   const resolvedHome = path.resolve(homeDir);
   if (resolvedHome && resolvedHome !== "/" && resolvedHome.length > 1) {
     text = text.replace(new RegExp(escapeRegex(resolvedHome), "g"), "~");
@@ -288,9 +293,18 @@ function redactTextPreservingNewlines(raw: string, homeDir = os.homedir()): stri
     .replace(/(?:\/Users|\/home)\/[^/\s"'`<>|;:,)]+/g, "~")
     .replace(/[A-Za-z]:\\Users\\[^\\\s"'`<>|;:,)]+/g, "~");
   return redactPotentialSecrets(text)
+    .replace(HEADRACE_TOKEN_REGEX, "[REDACTED]")
+    .replace(LONG_HEX_TOKEN_REGEX, "[REDACTED]")
     .replace(EMAIL_REGEX, "[redacted-email]")
     .replace(OPAQUE_ID_REGEX, "[redacted-id]")
     .replace(UUID_REGEX, "[redacted-uuid]");
+}
+
+function scrubArenaSingleLine(raw: string, homeDir = os.homedir()): string {
+  if (typeof raw !== "string" || !raw) return "";
+  return redactLocalPathsInTelemetryText(raw.replace(FILE_URI_REGEX, "[redacted-path]"), homeDir)
+    .replace(HEADRACE_TOKEN_REGEX, "[REDACTED]")
+    .replace(LONG_HEX_TOKEN_REGEX, "[REDACTED]");
 }
 
 /**
@@ -447,6 +461,9 @@ export function selectArenaContestants(
 
   const baseRouterOptions: RouterOptions = {
     ...opts.routerOptions,
+    ...(opts.routerOptions?.guardrails?.enabled === true
+      ? { trafficClass: opts.routerOptions?.trafficClass ?? "arena" }
+      : {}),
     nowMs,
   };
   const callerExcludedAccounts = new Set(opts.excludeAccountIds ?? []);
@@ -812,7 +829,13 @@ export function selectArenaJudge(
   const trustTier: TrustTier = opts.trustTier ?? "private";
   const requireZeroDataRetention =
     opts.requireZeroDataRetention === true || trustTier === "regulated";
-  const routerOptions: RouterOptions = { ...opts.routerOptions, nowMs };
+  const routerOptions: RouterOptions = {
+    ...opts.routerOptions,
+    ...(opts.routerOptions?.guardrails?.enabled === true
+      ? { trafficClass: opts.routerOptions?.trafficClass ?? "arena" }
+      : {}),
+    nowMs,
+  };
   const accountById = new Map(accounts.map((a) => [a.id, a]));
   const contestantFamilies = new Set<ModelFamily>(contestants.map((c) => c.family));
 
@@ -1520,6 +1543,41 @@ function scrubWinnerBadge(
   };
 }
 
+function projectSafeGuardrailEvaluation(
+  guardrails: GuardrailEvaluationResult,
+  homeDir: string,
+): GuardrailEvaluationResult {
+  return {
+    evaluatedAt: guardrails.evaluatedAt,
+    enabled: guardrails.enabled,
+    trafficClass: guardrails.trafficClass,
+    policy: guardrails.policy,
+    currentSpend: {
+      dailyUsd: guardrails.currentSpend.dailyUsd,
+      monthlyUsd: guardrails.currentSpend.monthlyUsd,
+    },
+    breaches: guardrails.breaches.map((b) => ({
+      ...b,
+      message: scrubArenaSingleLine(b.message, homeDir),
+    })),
+    protectedPools: guardrails.protectedPools.map((p) => {
+      const safePoolId = normalizePoolId(p.poolId);
+      return {
+        accountId: p.accountId,
+        accountLabel: scrubArenaSingleLine(p.accountLabel, homeDir) || p.accountId,
+        provider: p.provider,
+        ...(safePoolId ? { poolId: safePoolId } : {}),
+        remainingPercent: p.remainingPercent,
+        reserveFloorPct: p.reserveFloorPct,
+        source: p.source,
+      };
+    }),
+    hardBudgetExceeded: guardrails.hardBudgetExceeded,
+    action: guardrails.action,
+    recommendedActions: guardrails.recommendedActions.map((a) => scrubArenaSingleLine(a, homeDir)),
+  };
+}
+
 /**
  * Scrubs all PII (emails, UUIDs, opaque IDs), potential API keys/tokens, and absolute host
  * filesystem paths from an `ArenaRunRecord`, enforcing the 64 KiB per-contestant output cap.
@@ -1535,8 +1593,8 @@ export function projectSafeArenaRecord(
 
   const safePlan: ArenaContestantPlan[] = record.plan.map((p) => ({
     ...p,
-    accountLabel: redactLocalPathsInTelemetryText(p.accountLabel, homeDir) || p.accountId,
-    selectionReason: redactLocalPathsInTelemetryText(p.selectionReason, homeDir),
+    accountLabel: scrubArenaSingleLine(p.accountLabel, homeDir) || p.accountId,
+    selectionReason: scrubArenaSingleLine(p.selectionReason, homeDir),
   }));
 
   const safeContestants: ArenaContestantResult[] = record.contestants.map((c) => {
@@ -1550,11 +1608,11 @@ export function projectSafeArenaRecord(
     }
     return {
       ...c,
-      accountLabel: redactLocalPathsInTelemetryText(c.accountLabel, homeDir) || c.accountId,
+      accountLabel: scrubArenaSingleLine(c.accountLabel, homeDir) || c.accountId,
       ...(safeOutput !== undefined ? { output: safeOutput } : {}),
       ...(truncated ? { outputTruncated: true } : {}),
       ...(c.error !== undefined
-        ? { error: redactLocalPathsInTelemetryText(c.error, homeDir).slice(0, 600) }
+        ? { error: scrubArenaSingleLine(c.error, homeDir).slice(0, 600) }
         : {}),
       quotaImpact: { ...c.quotaImpact },
       usage: { ...c.usage },
@@ -1568,24 +1626,25 @@ export function projectSafeArenaRecord(
       ...(record.judge.judgeAccountLabel
         ? {
             judgeAccountLabel:
-              redactLocalPathsInTelemetryText(record.judge.judgeAccountLabel, homeDir) ||
+              scrubArenaSingleLine(record.judge.judgeAccountLabel, homeDir) ||
               record.judge.judgeAccountId,
           }
         : {}),
       blindOrder: record.judge.blindOrder.map((b) => ({ ...b })),
       scores: record.judge.scores.map((s) => ({
         ...s,
-        rationale: redactLocalPathsInTelemetryText(s.rationale, homeDir).slice(0, 400),
+        rationale: scrubArenaSingleLine(s.rationale, homeDir).slice(0, 400),
       })),
-      verdictSummary: redactLocalPathsInTelemetryText(record.judge.verdictSummary, homeDir).slice(
-        0,
-        600,
-      ),
+      verdictSummary: scrubArenaSingleLine(record.judge.verdictSummary, homeDir).slice(0, 600),
       ...(record.judge.error
-        ? { error: redactLocalPathsInTelemetryText(record.judge.error, homeDir).slice(0, 600) }
+        ? { error: scrubArenaSingleLine(record.judge.error, homeDir).slice(0, 600) }
         : {}),
     };
   }
+
+  const safeGuardrails = record.guardrails
+    ? projectSafeGuardrailEvaluation(record.guardrails, homeDir)
+    : undefined;
 
   const fastest = scrubWinnerBadge(record.winners.fastest, homeDir);
   const quality = scrubWinnerBadge(
@@ -1603,12 +1662,13 @@ export function projectSafeArenaRecord(
     plan: safePlan,
     contestants: safeContestants,
     ...(safeJudge ? { judge: safeJudge } : {}),
+    ...(safeGuardrails ? { guardrails: safeGuardrails } : {}),
     winners: {
       ...(fastest ? { fastest } : {}),
       ...(quality ? { highestQuality: quality, bestQuality: quality } : {}),
       ...(value ? { bestValue: value, bestQuotaValue: value } : {}),
     },
-    advisories: record.advisories.map((a) => redactLocalPathsInTelemetryText(a, homeDir)),
+    advisories: record.advisories.map((a) => scrubArenaSingleLine(a, homeDir)),
   };
 }
 

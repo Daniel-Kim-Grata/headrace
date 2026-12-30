@@ -150,6 +150,7 @@ import {
 } from "./completionProtocols.js";
 import { type CostsService, createCostsService } from "./costsService.js";
 import { renderDashboardHtml } from "./dashboard.js";
+import { type DiagnosticsService, createDiagnosticsService } from "./diagnosticsService.js";
 import { type GuardrailsService, createGuardrailsService } from "./guardrailsService.js";
 import { type HandoffService, createHandoffService } from "./handoffService.js";
 import { type HistoryService, createHistoryService } from "./historyService.js";
@@ -166,6 +167,7 @@ import {
 } from "./mcp.js";
 import { type RecipesService, createRecipesService } from "./recipesService.js";
 import { type ReplayService, createReplayService } from "./replayService.js";
+import { type SessionsService, createSessionsService } from "./sessionsService.js";
 import { type SetupService, createSetupService } from "./setupService.js";
 
 const SAFE_RUN_ID_REGEX = /^[a-zA-Z0-9._-]{1,96}$/;
@@ -367,6 +369,8 @@ export interface GatewayOptions {
   onAlertNotifierError?: (channel: "macos" | "webhook", message: string) => void;
   /** Optional override for cross-harness MCP audit home directory (tests). */
   setupHomeDir?: string;
+  /** Optional override for macOS LaunchAgents plist directory (tests). */
+  daemonPlistDir?: string;
   /** Optional deterministic clock provider for tests. */
   nowMs?: () => number;
 }
@@ -392,6 +396,8 @@ export interface RunningGateway {
   guardrailsService: GuardrailsService;
   replayService: ReplayService;
   setupService: SetupService;
+  sessionsService: SessionsService;
+  diagnosticsService: DiagnosticsService;
   persistAuthStateNow(): Promise<void>;
   probePoolNow(): Promise<{ probed: number; refreshed: number; transitions: string[] }>;
   autoSyncNow(): Promise<AutoSyncStatus>;
@@ -2013,6 +2019,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     store,
     getRunwayReport: (atMs) => computeAlertRunway(atMs ?? nowFn()),
     getAccounts: activeAccountsView,
+    getGuardrailsConfig: () => guardrailsService.getConfig(),
+    getCurrentSpend: (atMs) => guardrailsService.getCurrentSpend(atMs),
     thresholds: options.alertThresholds,
     nowMs: nowFn,
     enableMacOsNotifications: options.enableMacOsNotifications,
@@ -2940,6 +2948,16 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     nowMs: nowFn,
   });
 
+  const sessionsService = createSessionsService({
+    store,
+    getAccounts: activeAccountsView,
+    getLocalTelemetry: (atMs, opts) => getCachedLocalTelemetry(atMs, opts),
+    homeDir: options.setupHomeDir ?? os.homedir(),
+    radarScanRoots: options.radarScanRoots,
+    antigravityBrainRoots: options.antigravityBrainRoots,
+    nowMs: nowFn,
+  });
+
   const getCachedHostHeadroom = (nowMs: number): SanitizedHostHeadroomReport => {
     if (cachedHeadroom && cachedHeadroom.expiresAt > nowMs) {
       return cachedHeadroom.value;
@@ -2957,6 +2975,20 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     cachedHeadroom = { value: report, expiresAt: nowMs + HEADROOM_CACHE_TTL_MS };
     return report;
   };
+
+  const diagnosticsService = createDiagnosticsService({
+    store,
+    getAccounts: activeAccountsView,
+    getRunwayReport: (atMs) => computeAlertRunway(atMs ?? nowFn()),
+    guardrailsService,
+    calibrationService,
+    alertService,
+    setupService,
+    getHostHeadroom: (atMs) => getCachedHostHeadroom(atMs),
+    plistDir: options.daemonPlistDir,
+    homeDir: options.setupHomeDir ?? os.homedir(),
+    nowMs: nowFn,
+  });
 
   const getCachedProbe = async (nowMs: number): Promise<HostCapabilities> => {
     if (cachedProbe && cachedProbe.expiresAt > nowMs) {
@@ -6548,6 +6580,14 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         return;
       }
 
+      if (await sessionsService.handleHttpRequest(req, res, url, { sendJson })) {
+        return;
+      }
+
+      if (await diagnosticsService.handleHttpRequest(req, res, url, { sendJson })) {
+        return;
+      }
+
       if (method === "POST" && url.pathname === "/v1/chat/completions") {
         const { includeUsageInStream, ...body } = parseOpenAiChatBody(
           await readJsonBody(req, MAX_COMPLETION_BODY_BYTES),
@@ -6666,6 +6706,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     guardrailsService,
     replayService,
     setupService,
+    sessionsService,
+    diagnosticsService,
     persistAuthStateNow,
     probePoolNow,
     autoSyncNow,

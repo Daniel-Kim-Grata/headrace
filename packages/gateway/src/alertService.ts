@@ -8,6 +8,8 @@ import {
   type AlertEvaluationResult,
   type AlertListFilter,
   type AlertsSummary,
+  type GuardrailCurrentSpend,
+  type GuardrailsConfig,
   type HeadraceStore,
   type PoolRunwayReport,
   QuotaAlertEngine,
@@ -18,7 +20,9 @@ import {
   type QuotaAlertTransitionEvent,
   type SafeAlertsPayload,
   assertSafeAlertId,
+  computeCurrentSpendFromStore,
   computePoolRunwayReport,
+  loadGuardrailsConfig,
   normalizeAlertSeverityFilter,
   projectSafeAlertRecord,
   redactLocalPathsInTelemetryText,
@@ -41,6 +45,19 @@ export const MACOS_NOTIFICATION_MAX_ARG_CHARS = 160;
 
 const VALID_ALERT_LIST_STATUSES = new Set(["open", "active", "acknowledged", "resolved", "all"]);
 const VALID_MCP_ALERT_ACTIONS = new Set(["list", "evaluate", "ack", "ack_all"]);
+const FORBIDDEN_ALERT_QUERY_KEYS = new Set([
+  "cwd",
+  "home",
+  "path",
+  "homedir",
+  "workspacepath",
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+const FILE_URI_REGEX = /file:\/\/[^\s"'`<>|;:,)]+/gi;
+const HEADRACE_TOKEN_REGEX = /\bhr(?:gw)?_[A-Za-z0-9_-]{8,}\b/g;
+const LONG_HEX_TOKEN_REGEX = /\b[0-9a-f]{32,}\b/gi;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const METADATA_HOSTNAMES = new Set([
   "metadata.google.internal",
@@ -75,6 +92,8 @@ export interface AlertServiceDeps {
   store: HeadraceStore;
   getRunwayReport?: (nowMs?: number) => Promise<PoolRunwayReport> | PoolRunwayReport;
   getAccounts?: () => readonly AccountRecord[];
+  getGuardrailsConfig?: () => GuardrailsConfig;
+  getCurrentSpend?: (nowMs?: number) => GuardrailCurrentSpend;
   thresholds?: QuotaAlertThresholdOverrides;
   nowMs?: () => number;
   env?: NodeJS.ProcessEnv;
@@ -151,12 +170,38 @@ function stripAsciiControlChars(raw: string): string {
  */
 export function sanitizeMacOsNotificationArg(raw: string, homeDir?: string): string {
   if (typeof raw !== "string" || !raw) return "";
+  const noCtl = stripAsciiControlChars(raw).replace(FILE_URI_REGEX, "[redacted-path]");
   const cleaned = scrubSensitiveTelemetryText(
-    redactPotentialSecrets(redactLocalPathsInTelemetryText(stripAsciiControlChars(raw), homeDir)),
+    redactPotentialSecrets(redactLocalPathsInTelemetryText(noCtl, homeDir)),
   )
+    .replace(HEADRACE_TOKEN_REGEX, "[REDACTED]")
+    .replace(LONG_HEX_TOKEN_REGEX, "[REDACTED]")
     .replace(/\s+/g, " ")
     .trim();
   return cleaned.slice(0, MACOS_NOTIFICATION_MAX_ARG_CHARS);
+}
+
+function assertSafeAlertQueryParams(url: URL): void {
+  const seen = new Set<string>();
+  for (const key of url.searchParams.keys()) {
+    const lower = key.trim().toLowerCase();
+    if (FORBIDDEN_ALERT_QUERY_KEYS.has(lower)) {
+      throw httpError(400, `Forbidden query parameter '${key}'.`);
+    }
+    if (seen.has(key) || url.searchParams.getAll(key).length > 1) {
+      throw httpError(400, `Duplicate query parameter '${key}' is not allowed.`);
+    }
+    seen.add(key);
+  }
+}
+
+function applySecurityHeaders(res: ServerResponse, allow?: string): void {
+  if (typeof res.setHeader !== "function") return;
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  if (allow) {
+    res.setHeader("Allow", allow);
+  }
 }
 
 function parseIpv4Octets(host: string): [number, number, number, number] | null {
@@ -684,10 +729,21 @@ export function createAlertService(deps: AlertServiceDeps): AlertService {
         }
       }
 
+      const guardrails = deps.getGuardrailsConfig
+        ? deps.getGuardrailsConfig()
+        : loadGuardrailsConfig(deps.store);
+      const currentSpend = guardrails.enabled
+        ? deps.getCurrentSpend
+          ? deps.getCurrentSpend(nowMs)
+          : computeCurrentSpendFromStore(deps.store, nowMs)
+        : undefined;
+
       const result = engine.evaluate(effectiveRunway, {
         nowMs,
         thresholds: options?.thresholds,
         accounts: effectiveAccounts,
+        guardrails,
+        ...(currentSpend ? { currentSpend } : {}),
         persist: true,
       });
 
@@ -775,6 +831,7 @@ export function createAlertService(deps: AlertServiceDeps): AlertService {
       let urlSince: number | null;
       let headerSince: number | null;
       try {
+        assertSafeAlertQueryParams(url);
         urlSince = parseNonNegSeq(rawUrlSince, "sinceSeq");
         headerSince = parseNonNegSeq(rawHeaderSince, "Last-Event-ID");
       } catch (err) {
@@ -785,7 +842,11 @@ export function createAlertService(deps: AlertServiceDeps): AlertService {
           typeof err.statusCode === "number"
             ? err.statusCode
             : 400;
-        res.writeHead(statusCode, { "content-type": "application/json; charset=utf-8" });
+        res.writeHead(statusCode, {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+        });
         res.end(JSON.stringify({ error: err instanceof Error ? err.message : "Invalid cursor." }));
         return;
       }
@@ -887,7 +948,17 @@ export async function handleAlertsHttpRequest(
   const method = (req.method ?? "GET").toUpperCase();
   const pathname = url.pathname;
 
-  if (method === "GET" && pathname === "/api/alerts") {
+  if (pathname === "/api/alerts") {
+    if (method !== "GET") {
+      applySecurityHeaders(res, "GET");
+      helpers.sendJson(res, 405, {
+        error: `Method '${method}' not allowed on '${pathname}'. Use GET.`,
+      });
+      return true;
+    }
+
+    assertSafeAlertQueryParams(url);
+
     const rawStatus = url.searchParams.get("status")?.trim().toLowerCase() || "open";
     if (!VALID_ALERT_LIST_STATUSES.has(rawStatus)) {
       throw httpError(
@@ -922,16 +993,31 @@ export async function handleAlertsHttpRequest(
       ...(severity ? { severity } : {}),
       ...(limit !== undefined ? { limit } : {}),
     });
+    applySecurityHeaders(res);
     helpers.sendJson(res, 200, payload);
     return true;
   }
 
-  if (method === "GET" && pathname === "/api/alerts/events") {
+  if (pathname === "/api/alerts/events") {
+    if (method !== "GET") {
+      applySecurityHeaders(res, "GET");
+      helpers.sendJson(res, 405, {
+        error: `Method '${method}' not allowed on '${pathname}'. Use GET.`,
+      });
+      return true;
+    }
     service.handleSseRequest(req, res, url);
     return true;
   }
 
-  if (method === "POST" && pathname === "/api/alerts/evaluate") {
+  if (pathname === "/api/alerts/evaluate") {
+    if (method !== "POST") {
+      applySecurityHeaders(res, "POST");
+      helpers.sendJson(res, 405, {
+        error: `Method '${method}' not allowed on '${pathname}'. Use POST.`,
+      });
+      return true;
+    }
     helpers.assertAdminAuthorized(req);
     let thresholdOverrides: QuotaAlertThresholdOverrides | undefined;
     if (helpers.readJsonBody) {
@@ -989,15 +1075,30 @@ export async function handleAlertsHttpRequest(
     return true;
   }
 
-  if (method === "POST" && pathname === "/api/alerts/ack-all") {
+  if (pathname === "/api/alerts/ack-all") {
+    if (method !== "POST") {
+      applySecurityHeaders(res, "POST");
+      helpers.sendJson(res, 405, {
+        error: `Method '${method}' not allowed on '${pathname}'. Use POST.`,
+      });
+      return true;
+    }
     helpers.assertAdminAuthorized(req);
     const result = service.ackAll();
+    applySecurityHeaders(res);
     helpers.sendJson(res, 200, result);
     return true;
   }
 
   const ackMatch = /^\/api\/alerts\/([^/]+)\/ack$/.exec(pathname);
-  if (method === "POST" && ackMatch?.[1]) {
+  if (ackMatch?.[1]) {
+    if (method !== "POST") {
+      applySecurityHeaders(res, "POST");
+      helpers.sendJson(res, 405, {
+        error: `Method '${method}' not allowed on '${pathname}'. Use POST.`,
+      });
+      return true;
+    }
     helpers.assertAdminAuthorized(req);
     let decodedId: string;
     try {
@@ -1088,6 +1189,8 @@ export interface AlertsMcpContext {
   store?: HeadraceStore;
   accounts?: readonly AccountRecord[];
   getRunwayReport?: (nowMs?: number) => Promise<PoolRunwayReport> | PoolRunwayReport;
+  getGuardrailsConfig?: () => GuardrailsConfig;
+  getCurrentSpend?: (nowMs?: number) => GuardrailCurrentSpend;
   nowMs?: number;
   homeDir?: string;
   assertAdminAuthorized?: () => void;
@@ -1258,8 +1361,22 @@ export async function handleAlertsMcpCall(
     const runway = ctx.getRunwayReport
       ? await ctx.getRunwayReport(nowMs)
       : computePoolRunwayReport({ accounts, nowMs });
+    const guardrails = ctx.getGuardrailsConfig
+      ? ctx.getGuardrailsConfig()
+      : loadGuardrailsConfig(ctx.store);
+    const currentSpend = guardrails.enabled
+      ? ctx.getCurrentSpend
+        ? ctx.getCurrentSpend(nowMs)
+        : computeCurrentSpendFromStore(ctx.store, nowMs)
+      : undefined;
     const engine = new QuotaAlertEngine({ store: ctx.store, homeDir: ctx.homeDir });
-    const evalRes = engine.evaluate(runway, { nowMs, accounts, persist: true });
+    const evalRes = engine.evaluate(runway, {
+      nowMs,
+      accounts,
+      guardrails,
+      ...(currentSpend ? { currentSpend } : {}),
+      persist: true,
+    });
     const listed = engine.list(filter);
     return {
       action: "evaluate",

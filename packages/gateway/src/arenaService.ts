@@ -22,6 +22,7 @@ import {
   type AuthBroker,
   type CustomModelCatalogConfig,
   type GuardrailCurrentSpend,
+  type GuardrailEvaluationResult,
   type GuardrailsConfig,
   type HeadraceStore,
   type QuotaReservationBook,
@@ -40,6 +41,7 @@ import {
   computeArenaCostEstimate,
   computeArenaQuotaImpact,
   computeCurrentSpendFromStore,
+  evaluateGuardrails,
   loadGuardrailsConfig,
   mergeQuotaSnapshot,
   parseArenaAccountSpec,
@@ -74,6 +76,17 @@ const FORBIDDEN_HOST_PATH_FIELDS = [
   "home",
   "headraceHome",
 ] as const;
+
+const FORBIDDEN_ARENA_QUERY_KEYS = new Set([
+  "cwd",
+  "home",
+  "path",
+  "homedir",
+  "workspacepath",
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
 
 const VALID_TASK_CLASSES = new Set<TaskClass>([
   "architecture_planning",
@@ -175,6 +188,8 @@ export interface HandleArenaMcpContext {
   quotaReservations?: QuotaReservationBook;
   trajectoryTracker?: QuotaTrajectoryTracker;
   customModels?: CustomModelCatalogConfig;
+  getGuardrailsConfig?: () => GuardrailsConfig;
+  getCurrentSpend?: (nowMs?: number) => GuardrailCurrentSpend;
   nowMs?: number;
   assertAuthorizedLive?: () => void;
 }
@@ -252,7 +267,12 @@ function cloneQuotaSnapshot(snapshot: QuotaSnapshot): QuotaSnapshot {
   };
 }
 
-function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
+function sendJson(
+  res: ServerResponse,
+  statusCode: number,
+  body: unknown,
+  extraHeaders?: Record<string, string>,
+): void {
   if (res.headersSent || res.writableEnded || res.destroyed) return;
   const payload = JSON.stringify(body);
   res.writeHead(statusCode, {
@@ -260,8 +280,23 @@ function sendJson(res: ServerResponse, statusCode: number, body: unknown): void 
     "content-length": Buffer.byteLength(payload),
     "cache-control": "no-store",
     "x-content-type-options": "nosniff",
+    ...extraHeaders,
   });
   res.end(payload);
+}
+
+function assertSafeArenaQueryParams(url: URL): void {
+  const seen = new Set<string>();
+  for (const key of url.searchParams.keys()) {
+    const lower = key.trim().toLowerCase();
+    if (FORBIDDEN_ARENA_QUERY_KEYS.has(lower)) {
+      throw httpError(400, `Forbidden query parameter '${key}'.`);
+    }
+    if (seen.has(key) || url.searchParams.getAll(key).length > 1) {
+      throw httpError(400, `Duplicate query parameter '${key}' is not allowed.`);
+    }
+    seen.add(key);
+  }
 }
 
 async function readBoundedJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
@@ -943,6 +978,24 @@ export function createArenaService(deps: ArenaServiceDeps): ArenaService {
         ...(currentSpend ? { currentSpend } : {}),
       };
     };
+    const evaluateGuardrailsSnapshot = (
+      resolved: ReturnType<typeof resolveArenaGuardrails>,
+      atMs: number,
+    ): GuardrailEvaluationResult | undefined => {
+      if (!resolved.guardrails.enabled) return undefined;
+      return evaluateGuardrails({
+        accounts: deps.accounts,
+        config: resolved.guardrails,
+        trafficClass: "arena",
+        currentSpend: resolved.currentSpend,
+        nowMs: atMs,
+        quotaReservations: deps.quotaReservations,
+      });
+    };
+
+    const initialGuardrails = resolveArenaGuardrails(runStartMs);
+    let guardrailsSnapshot = evaluateGuardrailsSnapshot(initialGuardrails, runStartMs);
+
     const routerOptions = {
       nowMs: runStartMs,
       observations: deps.store.loadObservations(),
@@ -951,7 +1004,7 @@ export function createArenaService(deps: ArenaServiceDeps): ArenaService {
       trajectories,
       providerHealthMultipliers: deps.authBroker.getProviderHealthMultipliers(runStartMs),
       quotaReservations: deps.quotaReservations,
-      ...resolveArenaGuardrails(runStartMs),
+      ...initialGuardrails,
     };
 
     const selection = selectArenaContestants(deps.accounts, {
@@ -1072,6 +1125,7 @@ export function createArenaService(deps: ArenaServiceDeps): ArenaService {
         plan: selection.contestants,
         contestants: dryContestants,
         ...(dryJudge ? { judge: dryJudge } : {}),
+        ...(guardrailsSnapshot ? { guardrails: guardrailsSnapshot } : {}),
         winners: {},
         advisories,
         totalDurationMs: 0,
@@ -1237,6 +1291,7 @@ export function createArenaService(deps: ArenaServiceDeps): ArenaService {
 
       // Optional blind 3rd-family rubric judge when >= 2 contestants succeeded
       let judgeResult: ArenaJudgeResult | undefined;
+      let refreshedPostContestants = false;
       if (judgeEnabled) {
         if (closed || options?.signal?.aborted) {
           judgeResult = {
@@ -1260,6 +1315,10 @@ export function createArenaService(deps: ArenaServiceDeps): ArenaService {
           const judgeNowMs = nowFn();
           deps.authBroker.reconcileClock(deps.accounts, judgeNowMs);
           const judgeTrajectories = deps.trajectoryTracker?.forecastPool(deps.accounts, judgeNowMs);
+          // Re-compute fresh spend after live contestants ran so contestant spend crossing a hard cap immediately gates the blind judge.
+          const judgeGuardrails = resolveArenaGuardrails(judgeNowMs);
+          guardrailsSnapshot = evaluateGuardrailsSnapshot(judgeGuardrails, judgeNowMs);
+          refreshedPostContestants = true;
           const selectedJudge = selectArenaJudge(deps.accounts, completedContestants, {
             judgeModel: input.judgeModel,
             trustTier,
@@ -1269,21 +1328,31 @@ export function createArenaService(deps: ArenaServiceDeps): ArenaService {
               nowMs: judgeNowMs,
               trajectories: judgeTrajectories,
               providerHealthMultipliers: deps.authBroker.getProviderHealthMultipliers(judgeNowMs),
-              ...resolveArenaGuardrails(judgeNowMs),
+              ...judgeGuardrails,
             },
             nowMs: judgeNowMs,
           });
 
           if (!selectedJudge) {
+            const budgetBlockedPolicy =
+              guardrailsSnapshot?.hardBudgetExceeded === true &&
+              (guardrailsSnapshot.policy === "block_non_free" ||
+                guardrailsSnapshot.policy === "downgrade_local")
+                ? guardrailsSnapshot.policy
+                : null;
             advisories.push(
-              "No eligible judge account available; skipped blind rubric evaluation.",
+              budgetBlockedPolicy
+                ? `Blind judge skipped: hard spend guardrail cap (${budgetBlockedPolicy}) reached during arena execution.`
+                : "No eligible judge account available; skipped blind rubric evaluation.",
             );
             judgeResult = {
               status: "skipped",
               judgeCrossFamily: false,
               blindOrder: [],
               scores: [],
-              verdictSummary: "No eligible judge account available.",
+              verdictSummary: budgetBlockedPolicy
+                ? `Blind judge skipped: hard spend guardrail cap (${budgetBlockedPolicy}) reached.`
+                : "No eligible judge account available.",
             };
           } else {
             const builtPrompt = buildArenaJudgePrompt(
@@ -1371,6 +1440,10 @@ export function createArenaService(deps: ArenaServiceDeps): ArenaService {
 
       const winners = summarizeArenaWinners(contestants, judgeResult);
       const completedMs = nowFn();
+      if (!refreshedPostContestants && completedContestants.length > 0) {
+        const postGuardrails = resolveArenaGuardrails(completedMs);
+        guardrailsSnapshot = evaluateGuardrailsSnapshot(postGuardrails, completedMs);
+      }
       const wallDelta = completedMs - runStartMs;
       const perfDelta = performance.now() - runStartPerf;
       const totalDurationMs = Math.max(0, Math.round(wallDelta > 0 ? wallDelta : perfDelta));
@@ -1406,6 +1479,7 @@ export function createArenaService(deps: ArenaServiceDeps): ArenaService {
         plan: selection.contestants,
         contestants,
         ...(judgeResult ? { judge: judgeResult } : {}),
+        ...(guardrailsSnapshot ? { guardrails: guardrailsSnapshot } : {}),
         winners,
         advisories,
         totalDurationMs,
@@ -1480,6 +1554,7 @@ export async function handleArenaHttpRequest(
 
   try {
     if (isRoot && method === "GET") {
+      assertSafeArenaQueryParams(url);
       const rawLimit = url.searchParams.get("limit");
       let limit = 20;
       if (rawLimit !== null) {
@@ -1528,6 +1603,7 @@ export async function handleArenaHttpRequest(
     }
 
     if (idMatch && method === "GET") {
+      assertSafeArenaQueryParams(url);
       let decoded: string;
       try {
         decoded = decodeURIComponent(idMatch[1] ?? "");
@@ -1549,7 +1625,13 @@ export async function handleArenaHttpRequest(
       return true;
     }
 
-    sendJson(res, 405, { error: `Method '${method}' not allowed on '${pathname}'.` });
+    const allowed = isRoot ? "GET, POST" : "GET";
+    sendJson(
+      res,
+      405,
+      { error: `Method '${method}' not allowed on '${pathname}'.` },
+      { allow: allowed },
+    );
     return true;
   } catch (err) {
     const statusCode =
@@ -1611,6 +1693,8 @@ export async function handleArenaMcpCall(
       } as unknown as QuotaReservationBook),
     trajectoryTracker: ctx.trajectoryTracker,
     customModels: ctx.customModels,
+    ...(ctx.getGuardrailsConfig ? { getGuardrailsConfig: ctx.getGuardrailsConfig } : {}),
+    ...(ctx.getCurrentSpend ? { getCurrentSpend: ctx.getCurrentSpend } : {}),
     nowMs: () => nowMs,
   });
   return dryService.runArena({ ...input, dryRun: true });
