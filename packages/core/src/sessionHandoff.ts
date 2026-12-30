@@ -702,7 +702,7 @@ function classifyAndDigestAntigravityTail(
     if (
       parsed.is_error === true ||
       parsed.isError === true ||
-      parsed.error !== undefined ||
+      Boolean(parsed.error) ||
       statusCode === 429 ||
       statusCode === 401
     ) {
@@ -794,7 +794,7 @@ async function resolveAntigravityBrainRoots(
     if (!(await isNonSymlinkDirAsync(brainRoot))) continue;
     const realBrain = await safeRealpathAsync(brainRoot);
     if (!realBrain || !isPathWithinRoot(realBrain, realHome)) continue;
-    results.push({ brainRoot, allowedRealRoot: realHome });
+    results.push({ brainRoot, allowedRealRoot: realBrain });
   }
 
   return results;
@@ -823,6 +823,7 @@ async function collectAntigravityTranscriptCandidates(options: {
     const probed = await mapWithConcurrency(dirEntries, 24, async (entry) => {
       const convId = entry.name;
       const convDir = path.join(brainRoot, convId);
+      if (!(await isNonSymlinkDirAsync(convDir))) return null;
       const sysGenDir = path.join(convDir, ".system_generated");
       const logsDir = path.join(sysGenDir, "logs");
 

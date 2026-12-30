@@ -780,4 +780,68 @@ describe("v1.2 Pillar 1 — Stalled Session Recovery & Handoff Engine (Core)", (
     const safePlan = projectSafeSessionHandoffPlan(planWithOllama, tmpHome);
     expect("cwd" in safePlan.session).toBe(false);
   });
+
+  it("ignores explicit null error fields on normal PLANNER_RESPONSE lines and rejects symlinks escaping brainRoot into homeDir", async () => {
+    const tmpHome = makeTempDir("headrace-agy-null-err-");
+    const brainRoot = path.join(tmpHome, ".gemini", "antigravity", "brain");
+
+    // 1. Transcript with `"error": null` on a normal PLANNER_RESPONSE followed by a real 429 error.
+    writeJsonl(
+      path.join(brainRoot, "conv-null-error", ".system_generated", "logs", "transcript.jsonl"),
+      [
+        {
+          type: "USER_INPUT",
+          cwd: path.join(tmpHome, "repo"),
+          content: "Fix parser edge case in src/parser.ts",
+          created_at: iso(-15 * 60_000),
+        },
+        {
+          type: "PLANNER_RESPONSE",
+          model: "gemini-4-neon-high",
+          content: "Checked src/parser.ts and found the issue.",
+          error: null,
+          created_at: iso(-10 * 60_000),
+        },
+        {
+          type: "ERROR",
+          status: 429,
+          code: "RESOURCE_EXHAUSTED",
+          message: "Quota exhausted on 3p pool",
+          created_at: iso(-5 * 60_000),
+        },
+      ],
+      NOW - 5 * 60_000,
+    );
+
+    // 2. Symlink inside default brainRoot pointing to another file inside tmpHome (outside brainRoot).
+    const homeSibling = path.join(tmpHome, "other-data", "secret.jsonl");
+    writeJsonl(homeSibling, [{ type: "ERROR", status: 429, code: "RESOURCE_EXHAUSTED" }], NOW);
+    const symLogsDir = path.join(brainRoot, "conv-in-home-symlink", ".system_generated", "logs");
+    fs.mkdirSync(symLogsDir, { recursive: true });
+    fs.symlinkSync(homeSibling, path.join(symLogsDir, "transcript.jsonl"));
+
+    // 3. Symlinked convDir inside default brainRoot pointing to a dir inside tmpHome.
+    const homeSiblingConv = path.join(tmpHome, "other-data", "conv-dir");
+    writeJsonl(
+      path.join(homeSiblingConv, "transcript.jsonl"),
+      [{ type: "ERROR", status: 429, code: "RESOURCE_EXHAUSTED" }],
+      NOW,
+    );
+    fs.symlinkSync(homeSiblingConv, path.join(brainRoot, "conv-in-home-dir-symlink"));
+
+    const found = await scanAntigravityStalledSessions({ homeDir: tmpHome, nowMs: NOW });
+    expect(found.map((s) => s.sessionId)).toEqual(["conv-null-error"]);
+
+    const pool = makePool();
+    const plan = await planSessionHandoff({
+      pool,
+      homeDir: tmpHome,
+      scanRoots: [],
+      sessionId: "conv-null-error",
+      nowMs: NOW,
+    });
+
+    expect(plan.capsule.recentErrors).toEqual(["Quota exhausted on 3p pool"]);
+    expect(plan.capsule.recentErrors).not.toContain("Session ended normally.");
+  });
 });

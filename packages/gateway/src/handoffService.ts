@@ -164,6 +164,7 @@ export interface HandoffService {
     refresh?: boolean;
     windowHours?: number;
     preset?: RoutingPreset;
+    tool?: RecoverableSessionTool;
   }): Promise<{ scannedAt: string; stalledSessions: RecoverableStalledSession[] }>;
   buildPlan(input: HandoffPlanRequestInput): Promise<SessionHandoffPlan>;
   executeHandoff(
@@ -567,11 +568,12 @@ export function createHandoffService(deps: HandoffServiceDeps): HandoffService {
       routerOptions: buildRouterOptions(accounts, nowMs),
       nowMs,
     });
+    const filtered = opts?.tool
+      ? discovered.stalledSessions.filter((s) => s.tool === opts.tool)
+      : discovered.stalledSessions;
     return {
       scannedAt: discovered.scannedAt,
-      stalledSessions: discovered.stalledSessions.map((s) =>
-        projectSafeRecoverableSession(s, deps.homeDir),
-      ),
+      stalledSessions: filtered.map((s) => projectSafeRecoverableSession(s, deps.homeDir)),
     };
   };
 
@@ -665,7 +667,8 @@ export function createHandoffService(deps: HandoffServiceDeps): HandoffService {
     ];
 
     const initialPool = deps.getAccounts();
-    const maxAttempts = Math.min(MAX_EXECUTION_ATTEMPTS, Math.max(1, initialPool.length));
+    const totalCandidates = initialPool.reduce((acc, a) => acc + Math.max(1, a.models.length), 0);
+    const maxAttempts = Math.min(MAX_EXECUTION_ATTEMPTS, Math.max(1, totalCandidates));
     let attempts = 0;
     let lastError = plan.routing.explanation || "No eligible healthy failover account available.";
 
@@ -1070,7 +1073,19 @@ export function createHandoffService(deps: HandoffServiceDeps): HandoffService {
           preset = rawPreset as RoutingPreset;
         }
 
-        const listed = await listStalled({ refresh, windowHours, preset });
+        const rawTool = url.searchParams.get("tool");
+        let tool: RecoverableSessionTool | undefined;
+        if (rawTool !== null) {
+          if (!VALID_RECOVERABLE_SESSION_TOOLS.has(rawTool as RecoverableSessionTool)) {
+            throw httpError(
+              400,
+              `Query parameter 'tool' must be one of [${[...VALID_RECOVERABLE_SESSION_TOOLS].join(", ")}].`,
+            );
+          }
+          tool = rawTool as RecoverableSessionTool;
+        }
+
+        const listed = await listStalled({ refresh, windowHours, preset, tool });
         helpers.sendJson(res, 200, listed);
         return true;
       }
@@ -1124,7 +1139,10 @@ export function createHandoffService(deps: HandoffServiceDeps): HandoffService {
       }
       const rawMsg = err instanceof Error ? err.message : String(err);
       const safeMsg =
-        redactLocalPathsInTelemetryText(rawMsg, deps.homeDir) || "Session handoff request failed.";
+        statusCode >= 500
+          ? "Session handoff request failed."
+          : redactLocalPathsInTelemetryText(rawMsg, deps.homeDir) ||
+            "Session handoff request failed.";
       helpers.sendJson(res, statusCode, { error: safeMsg });
       return true;
     }
@@ -1215,6 +1233,7 @@ export async function handleSessionHandoffMcpCall(
         refresh: input.refresh,
         windowHours: input.windowHours,
         preset: input.preset,
+        tool: input.tool,
       });
     }
     return ctx.handoffService.buildPlan(input);
@@ -1262,11 +1281,12 @@ export async function handleSessionHandoffMcpCall(
       routerOptions,
       nowMs,
     });
+    const filtered = input.tool
+      ? discovered.stalledSessions.filter((s) => s.tool === input.tool)
+      : discovered.stalledSessions;
     return {
       scannedAt: discovered.scannedAt,
-      stalledSessions: discovered.stalledSessions.map((s) =>
-        projectSafeRecoverableSession(s, homeDir),
-      ),
+      stalledSessions: filtered.map((s) => projectSafeRecoverableSession(s, homeDir)),
     };
   }
 

@@ -218,12 +218,14 @@ export function renderHandoffScriptJs(): string {
         latestHandoffPlan = null;
         const nodes = dynamicNodes || {
           root: document.getElementById("handoff-modal"),
+          title: document.getElementById("handoff-modal-title"),
           pill: document.getElementById("handoff-status-pill"),
           meta: document.getElementById("handoff-meta"),
           statusOut: document.getElementById("handoff-status-out"),
           body: document.getElementById("handoff-body"),
           execOut: document.getElementById("handoff-exec-out"),
         };
+        if (nodes.title) nodes.title.textContent = "Stalled Session Handoff";
         if (nodes.pill) {
           nodes.pill.textContent = "idle";
           nodes.pill.className = "badge family";
@@ -397,8 +399,14 @@ export function renderHandoffScriptJs(): string {
         const controller = typeof AbortController === "function" ? new AbortController() : null;
         activeHandoffAbort = controller;
 
+        latestHandoffPlan = null;
         const nodes = ensureHandoffModalNodes();
         if (nodes.root) nodes.root.style.display = "flex";
+        if (nodes.title) nodes.title.textContent = "Stalled Session Handoff";
+        if (nodes.meta) nodes.meta.textContent = "";
+        if (nodes.body && typeof nodes.body.replaceChildren === "function") {
+          nodes.body.replaceChildren();
+        }
         setHandoffPill("planning...", "family");
         setHandoffStatusMessage("Building redacted planGroup-aware failover handoff plan...");
         setHandoffExecOutput("");

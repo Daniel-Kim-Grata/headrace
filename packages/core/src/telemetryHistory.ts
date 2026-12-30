@@ -602,9 +602,9 @@ export function buildTelemetryHistoryPoint(params: {
     const safePlanGroup = normalizePlanGroup(account.planGroup ?? matchedProvider?.planGroup);
     const providerAccountCount = providerCounts.get(account.provider) ?? 1;
 
-    const accIdLower = account.id.trim().toLowerCase();
+    const accIdNorm = normalizeLabelKey(account.id);
     const accLabelNorm = normalizeLabelKey(account.label);
-    const provIdLower = matchedProvider?.accountId.trim().toLowerCase();
+    const provIdNorm = matchedProvider ? normalizeLabelKey(matchedProvider.accountId) : "";
     const provLabelNorm = matchedProvider ? normalizeLabelKey(matchedProvider.label) : "";
 
     const targets: Array<{ poolId?: string }> =
@@ -628,10 +628,10 @@ export function buildTelemetryHistoryPoint(params: {
 
         const rowLabelNorm = normalizeLabelKey(row.accountLabel);
         const matchesAccount =
-          rowLabelNorm === accLabelNorm ||
-          rowLabelNorm === accIdLower ||
+          (accLabelNorm.length > 0 && rowLabelNorm === accLabelNorm) ||
+          (accIdNorm.length > 0 && rowLabelNorm === accIdNorm) ||
           (provLabelNorm.length > 0 && rowLabelNorm === provLabelNorm) ||
-          (provIdLower !== undefined && rowLabelNorm === provIdLower) ||
+          (provIdNorm.length > 0 && rowLabelNorm === provIdNorm) ||
           providerAccountCount === 1;
         if (!matchesAccount) continue;
 
@@ -1460,6 +1460,8 @@ export function computeSubscriptionRoiAnalytics(
     // Resolve and deduplicate monthly subscription cost across dual pools & shared planGroups.
     const resolvedCost = resolveSubscriptionMonthlyCostUsd(latest, options?.costOverrides);
     const normalizedGroup = normalizePlanGroup(latest.planGroup)?.toLowerCase();
+    const planGroupScope =
+      normalizedGroup !== undefined ? `${latest.provider}:${normalizedGroup}` : undefined;
 
     let monthlySubscriptionCostUsd = resolvedCost.monthlyUsd;
     let costSource: SubscriptionCostSource = resolvedCost.costSource;
@@ -1467,14 +1469,14 @@ export function computeSubscriptionRoiAnalytics(
     if (costSource !== "local_free" && costSource !== "api_payg") {
       if (
         chargedAccountIds.has(latest.accountId) ||
-        (normalizedGroup !== undefined && chargedPlanGroups.has(normalizedGroup))
+        (planGroupScope !== undefined && chargedPlanGroups.has(planGroupScope))
       ) {
         monthlySubscriptionCostUsd = 0;
         costSource = "shared_plan_group";
       } else {
         chargedAccountIds.add(latest.accountId);
-        if (normalizedGroup !== undefined) {
-          chargedPlanGroups.add(normalizedGroup);
+        if (planGroupScope !== undefined) {
+          chargedPlanGroups.add(planGroupScope);
         }
       }
     }

@@ -531,4 +531,246 @@ describe("v1.2 Pillar 1 — CLI `headrace handoff` Command", () => {
     expect(runIo.out.join("\n")).not.toContain(authToken);
     expect(runIo.out.join("\n")).not.toContain(adminToken);
   });
+
+  it("filters stalled sessions by --tool in local and gateway --list modes and preserves multiline content on --gateway --run", async () => {
+    const userHome = makeTempDir("headrace-cli-tool-userhome-");
+    const storeHome = makeTempDir("headrace-cli-tool-store-");
+    const { claudeDir, scanRoot, agyBrain } = seedSessions(userHome);
+
+    const store = new HeadraceStore(storeHome);
+    store.initDirs();
+    store.savePool(makePool(claudeDir));
+
+    const helpers = makeHelpers();
+    const sharedDeps = {
+      radarScanRoots: [{ tool: "claude" as const, dir: scanRoot }],
+      antigravityBrainRoots: [agyBrain],
+      watchEnv: { HOME: userHome },
+      nowMs: () => NOW,
+    };
+
+    // 1. Local `--list --tool claude` returns only Claude sessions
+    const localClaudeIo = makeIo();
+    const localClaudeCode = await runHandoffCommand({
+      positionals: [],
+      flags: { list: true, tool: "claude", json: true },
+      store,
+      homeOverride: storeHome,
+      io: localClaudeIo.io,
+      helpers,
+      deps: sharedDeps,
+    });
+    expect(localClaudeCode).toBe(0);
+    const localClaudeJson = JSON.parse(localClaudeIo.out.join("\n")) as {
+      stalledSessions: Array<{ sessionId: string; tool: string }>;
+    };
+    expect(localClaudeJson.stalledSessions.map((s) => s.sessionId)).toEqual(["sess-cli-latest"]);
+
+    // 2. Local `--list --tool antigravity` returns only Antigravity sessions
+    const localAgyIo = makeIo();
+    const localAgyCode = await runHandoffCommand({
+      positionals: [],
+      flags: { list: true, tool: "antigravity", json: true },
+      store,
+      homeOverride: storeHome,
+      io: localAgyIo.io,
+      helpers,
+      deps: sharedDeps,
+    });
+    expect(localAgyCode).toBe(0);
+    const localAgyJson = JSON.parse(localAgyIo.out.join("\n")) as {
+      stalledSessions: Array<{ sessionId: string; tool: string }>;
+    };
+    expect(localAgyJson.stalledSessions.map((s) => s.sessionId)).toEqual(["sess-cli-agy"]);
+
+    // 3. Gateway `--list --tool antigravity` forwards `?tool=antigravity`
+    const authToken = "hr_auth_multiline_secret_12345";
+    const adminToken = "hr_admin_multiline_secret_67890";
+    const vaultDir = path.join(storeHome, "vault");
+    fs.mkdirSync(vaultDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(vaultDir, "gateway-auth.token"), `${authToken}\n`, { mode: 0o600 });
+    fs.writeFileSync(path.join(vaultDir, "gateway-admin.token"), `${adminToken}\n`, {
+      mode: 0o600,
+    });
+
+    const seenUrls: string[] = [];
+    const multilineResponse = [
+      "## Continuation Result",
+      "",
+      "```ts",
+      `\tconst a = 1; // leaked ${authToken}`,
+      `\tconst b = 2; // admin ${adminToken}`,
+      "\tconst c = 'sk-ant-api03-1234567890abcdef1234567890abcdef';",
+      "```",
+    ].join("\n");
+
+    const mockFetch = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      seenUrls.push(String(url));
+      if (init?.method === "GET") {
+        return new Response(
+          JSON.stringify({
+            scannedAt: iso(0),
+            stalledSessions: [
+              {
+                sessionId: "sess-cli-agy",
+                tool: "antigravity",
+                provider: "antigravity",
+                stopReason: "rate_limit_burst",
+                lastActivityAt: iso(-60_000),
+                detail: "429",
+                workspaceId: "default-workspace",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          plan: {
+            schemaVersion: 1,
+            planId: "plan-gw-1",
+            createdAt: iso(0),
+            session: {
+              sessionId: "sess-cli-latest",
+              tool: "claude",
+              provider: "anthropic",
+              stopReason: "rate_limit_burst",
+              lastActivityAt: iso(-30_000),
+              detail: "burst limit",
+              workspaceId: "ws-demo",
+            },
+            capsule: {
+              schemaVersion: 1,
+              capsuleId: "cap-gw-1",
+              createdAt: iso(0),
+              workspaceId: "ws-demo",
+              fromTool: "claude",
+              sessionId: "sess-cli-latest",
+              stopReason: "rate_limit_burst",
+              goal: "Finish tests",
+              touchedFiles: [],
+              recentErrors: [],
+              completedSteps: [],
+              verifiedFacts: [],
+              failedAttempts: [],
+              nextStep: "Run vitest",
+              hiveRecordIds: [],
+              estimatedTokens: 20,
+              tokenBudget: 2000,
+              resumePrompt: "Line 1\nLine 2",
+            },
+            routing: {
+              preset: "drain_first",
+              taskClass: "backend_implementation",
+              selectedAccountId: "claude-max-2",
+              selectedAccountLabel: "Claude Max #2",
+              selectedProvider: "anthropic",
+              selectedModelId: "claude-opus-4-6",
+              excludedAccountIds: ["claude-max-1"],
+              explanation: "Routed to Max #2",
+              alternates: [],
+            },
+            continuation: {
+              prompt: "Line 1\nLine 2",
+              cliRunCommand: "headrace handoff 'sess-cli-latest' --run",
+              copyPasteCommand: "headrace handoff 'sess-cli-latest'",
+            },
+          },
+          execution: {
+            ok: true,
+            executedAt: iso(0),
+            accountId: "claude-max-2",
+            accountLabel: "Claude Max #2",
+            provider: "anthropic",
+            modelId: "claude-opus-4-6",
+            attempts: 1,
+            durationMs: 42,
+            content: multilineResponse,
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    const gwListIo = makeIo();
+    const gwListCode = await runHandoffCommand({
+      positionals: [],
+      flags: { list: true, tool: "antigravity", gateway: "http://127.0.0.1:4318", json: true },
+      store,
+      homeOverride: storeHome,
+      io: gwListIo.io,
+      helpers,
+      deps: { fetch: mockFetch as unknown as typeof fetch, watchEnv: {} },
+    });
+    expect(gwListCode).toBe(0);
+    const parsedUrl = new URL(seenUrls[0] ?? "");
+    expect(parsedUrl.searchParams.get("tool")).toBe("antigravity");
+
+    // 4. Gateway `--run` preserves newlines & tabs in `execution.content` while scrubbing tokens & API keys
+    const gwRunJsonIo = makeIo();
+    const gwRunJsonCode = await runHandoffCommand({
+      positionals: ["sess-cli-latest"],
+      flags: { run: true, gateway: "http://127.0.0.1:4318", json: true },
+      store,
+      homeOverride: storeHome,
+      io: gwRunJsonIo.io,
+      helpers,
+      deps: { fetch: mockFetch as unknown as typeof fetch, watchEnv: {} },
+    });
+    expect(gwRunJsonCode).toBe(0);
+    const gwRunPayload = JSON.parse(gwRunJsonIo.out.join("\n")) as {
+      execution: { ok: boolean; content?: string };
+    };
+    expect(gwRunPayload.execution.ok).toBe(true);
+    const content = gwRunPayload.execution.content ?? "";
+    expect(content).toContain("\n```ts\n\tconst a = 1;");
+    expect(content.split("\n")).toHaveLength(7);
+    expect(content).not.toContain(authToken);
+    expect(content).not.toContain(adminToken);
+    expect(content).not.toContain("sk-ant-api03");
+    expect(content).toContain("[REDACTED]");
+
+    // 5. Local `--run` with `antigravityBrainRoots` set WITHOUT `radarScanRoots` still scans on-disk Claude sessions
+    const diskRunIo = makeIo();
+    const diskAdapter: ProviderAdapter = {
+      name: "disk-scan-mock",
+      supports: () => true,
+      async complete(_account, request) {
+        return {
+          ok: true,
+          response: {
+            id: "disk-run-1",
+            model: request.model,
+            content: "Continued on-disk Claude session!",
+            finishReason: "stop",
+            usage: { promptTokens: 100, completionTokens: 50, totalTokens: 150 },
+          },
+        };
+      },
+    };
+    const diskRunCode = await runHandoffCommand({
+      positionals: ["sess-cli-latest"],
+      flags: { run: true, json: true },
+      store,
+      homeOverride: storeHome,
+      io: diskRunIo.io,
+      helpers,
+      deps: {
+        antigravityBrainRoots: [agyBrain],
+        watchEnv: { HOME: userHome },
+        nowMs: () => NOW,
+        adapters: new AdapterRegistry([diskAdapter]),
+      },
+    });
+    expect(diskRunCode).toBe(0);
+    const diskRunPayload = JSON.parse(diskRunIo.out.join("\n")) as {
+      plan: { session: { sessionId: string; tool: string } };
+      execution: { ok: boolean; content?: string };
+    };
+    expect(diskRunPayload.plan.session.sessionId).toBe("sess-cli-latest");
+    expect(diskRunPayload.plan.session.tool).toBe("claude");
+    expect(diskRunPayload.execution.ok).toBe(true);
+    expect(diskRunPayload.execution.content).toBe("Continued on-disk Claude session!");
+  });
 });

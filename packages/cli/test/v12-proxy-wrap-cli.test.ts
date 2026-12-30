@@ -456,6 +456,80 @@ describe("v1.2.0 CLI — runWrapCommand", () => {
     expect(exitResult.error).toBeUndefined();
     expect(exitResult.exitCode).toBe(7);
   });
+
+  it("forwards SIGINT, SIGTERM, and AbortSignal cleanly to spawned child processes and cleans up listeners", async () => {
+    const tmp = makeTempDir("headrace-v12-signal-");
+
+    const waitForFile = async (filePath: string, timeoutMs = 5_000): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (fs.existsSync(filePath)) return;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      throw new Error(`Timed out waiting for marker file ${filePath}`);
+    };
+
+    const runSignalCase = async (sig: "SIGINT" | "SIGTERM") => {
+      const readyFile = path.join(tmp, `ready-${sig}`);
+      const receivedFile = path.join(tmp, `received-${sig}`);
+      const childScript = [
+        'const fs = require("node:fs");',
+        `process.on(${JSON.stringify(sig)}, () => {`,
+        `  fs.writeFileSync(${JSON.stringify(receivedFile)}, ${JSON.stringify(sig)});`,
+        `  process.removeAllListeners(${JSON.stringify(sig)});`,
+        `  process.kill(process.pid, ${JSON.stringify(sig)});`,
+        "});",
+        `fs.writeFileSync(${JSON.stringify(readyFile)}, "ready");`,
+        "setInterval(() => {}, 1000);",
+      ].join("\n");
+
+      const beforeListeners = new Set(process.listeners(sig));
+      const spawner = createDefaultProxySpawner();
+      const spawnPromise = spawner(process.execPath, ["-e", childScript], {
+        env: process.env,
+        stdio: "inherit",
+      });
+
+      const addedListeners = process.listeners(sig).filter((fn) => !beforeListeners.has(fn));
+      expect(addedListeners).toHaveLength(1);
+
+      await waitForFile(readyFile);
+      (addedListeners[0] as () => void)();
+
+      const result = await spawnPromise;
+      expect(result.error).toBeUndefined();
+      expect(result.exitCode).toBeNull();
+      expect(result.signal).toBe(sig);
+      expect(fs.readFileSync(receivedFile, "utf8")).toBe(sig);
+
+      // Listener must be removed once child exits.
+      const remainingAdded = process.listeners(sig).filter((fn) => !beforeListeners.has(fn));
+      expect(remainingAdded).toHaveLength(0);
+    };
+
+    await runSignalCase("SIGINT");
+    await runSignalCase("SIGTERM");
+
+    // Also verify AbortController abort forwards SIGTERM to child cleanly.
+    const abortReady = path.join(tmp, "ready-abort");
+    const abortScript = [
+      'const fs = require("node:fs");',
+      `fs.writeFileSync(${JSON.stringify(abortReady)}, "ready");`,
+      "setInterval(() => {}, 1000);",
+    ].join("\n");
+    const controller = new AbortController();
+    const abortSpawner = createDefaultProxySpawner(controller.signal);
+    const abortPromise = abortSpawner(process.execPath, ["-e", abortScript], {
+      env: process.env,
+      stdio: "inherit",
+    });
+    await waitForFile(abortReady);
+    controller.abort();
+    const abortResult = await abortPromise;
+    expect(abortResult.error).toBeUndefined();
+    expect(abortResult.exitCode).toBeNull();
+    expect(abortResult.signal).toBe("SIGTERM");
+  });
 });
 
 describe("v1.2.0 CLI — runEnvCommand", () => {

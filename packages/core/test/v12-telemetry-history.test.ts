@@ -728,4 +728,250 @@ describe("v1.2.0 Pillar 2 — Core Telemetry History Ring Buffer & ROI Analytics
     const empty = computeSubscriptionRoiAnalytics([], { days: 7, nowMs: BASE_NOW });
     expect(formatHistoryReport(empty)).toContain("No telemetry history recorded yet");
   });
+
+  it("keeps cross-provider accounts with the same planGroup cost-additive while deduplicating same-provider siblings", () => {
+    const point = makePoint({
+      timestamp: new Date(BASE_NOW).toISOString(),
+      totalBurnUsd24h: 70,
+      totalTurns24h: 60,
+      pools: [
+        {
+          key: "claude-work-1",
+          accountId: "claude-work-1",
+          label: "Claude Max Work Primary",
+          provider: "anthropic",
+          planName: "claude-max-20x",
+          planGroup: "work",
+          billingKind: "subscription",
+          remainingPercent: 70,
+          burnUsd24h: 30,
+          turns24h: 25,
+        },
+        {
+          key: "claude-work-1-sibling",
+          accountId: "claude-work-1-sibling",
+          label: "Claude Max Work Sibling",
+          provider: "anthropic",
+          planName: "claude-max-20x",
+          planGroup: "work",
+          billingKind: "subscription",
+          remainingPercent: 70,
+          burnUsd24h: 10,
+          turns24h: 10,
+        },
+        {
+          key: "codex-work-1",
+          accountId: "codex-work-1",
+          label: "ChatGPT Pro Work",
+          provider: "openai",
+          planName: "chatgpt-pro",
+          planGroup: "work",
+          billingKind: "subscription",
+          remainingPercent: 60,
+          burnUsd24h: 30,
+          turns24h: 25,
+        },
+      ],
+    });
+
+    const report = computeSubscriptionRoiAnalytics([point], { days: 7, nowMs: BASE_NOW });
+
+    // Anthropic ($200) + OpenAI ($200) both tagged planGroup:"work" MUST be $400 total (not $200!),
+    // while same-provider sibling claude-work-1-sibling stays deduplicated at $0.
+    expect(report.roi.monthlySubscriptionCostUsd).toBe(400);
+
+    const claudePrimary = report.byAccount.find((a) => a.key === "claude-work-1");
+    const claudeSibling = report.byAccount.find((a) => a.key === "claude-work-1-sibling");
+    const openaiWork = report.byAccount.find((a) => a.key === "codex-work-1");
+
+    expect(claudePrimary?.monthlySubscriptionCostUsd).toBe(200);
+    expect(claudePrimary?.costSource).toBe("inferred");
+    expect(claudeSibling?.monthlySubscriptionCostUsd).toBe(0);
+    expect(claudeSibling?.costSource).toBe("shared_plan_group");
+    expect(openaiWork?.monthlySubscriptionCostUsd).toBe(200);
+    expect(openaiWork?.costSource).toBe("inferred");
+  });
+
+  it("matches hyphenated account IDs and provider account IDs accurately in multi-account buildTelemetryHistoryPoint", () => {
+    const accounts: AccountRecord[] = [
+      {
+        id: "claude-max-1",
+        label: "Primary Anthropic Subscription",
+        provider: "anthropic",
+        planName: "claude-max-20x",
+        billingKind: "subscription",
+        adapterKind: "claude_cli",
+        configDir: "/tmp/claude-1",
+        models: ["claude-opus-4-6"],
+        maxConcurrency: 2,
+        activeTasks: 0,
+        zeroDataRetention: false,
+        allowedTrustTiers: ["public", "private"],
+        health: "healthy",
+        reliabilityScore: 0.99,
+        quota: {
+          capturedAt: new Date(BASE_NOW).toISOString(),
+          source: "local_telemetry",
+          windows: [
+            {
+              kind: "weekly",
+              remainingFraction: 0.75,
+              windowDurationMs: 7 * DAY_MS,
+              resetsAt: new Date(BASE_NOW + 3 * DAY_MS).toISOString(),
+            },
+          ],
+        },
+      },
+      {
+        id: "claude-max-2",
+        label: "Secondary Anthropic Subscription",
+        provider: "anthropic",
+        planName: "claude-max-20x",
+        billingKind: "subscription",
+        adapterKind: "claude_cli",
+        configDir: "/tmp/claude-2",
+        models: ["claude-sonnet-4-6"],
+        maxConcurrency: 2,
+        activeTasks: 0,
+        zeroDataRetention: false,
+        allowedTrustTiers: ["public", "private"],
+        health: "healthy",
+        reliabilityScore: 0.98,
+        quota: {
+          capturedAt: new Date(BASE_NOW).toISOString(),
+          source: "local_telemetry",
+          windows: [
+            {
+              kind: "weekly",
+              remainingFraction: 0.5,
+              windowDurationMs: 7 * DAY_MS,
+              resetsAt: new Date(BASE_NOW + 4 * DAY_MS).toISOString(),
+            },
+          ],
+        },
+      },
+    ];
+
+    const telemetry: LocalTelemetrySnapshot = {
+      capturedAt: new Date(BASE_NOW).toISOString(),
+      providers: [
+        {
+          provider: "anthropic",
+          accountId: "claude-cli-secondary-host",
+          label: "Detected Secondary Profile",
+          adapterKind: "claude_cli",
+          configDir: "/tmp/claude-2",
+          authenticated: true,
+          models: ["claude-sonnet-4-6"],
+          windows: [],
+        },
+      ],
+      activeSessions: [],
+      stalledSessions: [],
+      usageByModel: [
+        {
+          provider: "anthropic",
+          accountLabel: "claude-max-1",
+          model: "claude-opus-4-6",
+          inputTokens: 50_000,
+          outputTokens: 10_000,
+          estimatedCostUsd: 11.25,
+          turns: 9,
+        },
+        {
+          provider: "anthropic",
+          accountLabel: "claude-cli-secondary-host",
+          model: "claude-sonnet-4-6",
+          inputTokens: 30_000,
+          outputTokens: 5_000,
+          estimatedCostUsd: 4.75,
+          turns: 6,
+        },
+      ],
+      totalEstimatedCostUsd: 16,
+      ollamaModels: [],
+      ollamaLoadedModels: [],
+      advisories: [],
+    };
+
+    const point = buildTelemetryHistoryPoint({
+      accounts,
+      telemetry,
+      source: "manual_sync",
+      nowMs: BASE_NOW,
+    });
+
+    const pool1 = point.pools.find((p) => p.accountId === "claude-max-1");
+    const pool2 = point.pools.find((p) => p.accountId === "claude-max-2");
+
+    expect(pool1?.burnUsd24h).toBe(11.25);
+    expect(pool1?.turns24h).toBe(9);
+    expect(pool1?.tokens24h).toBe(60_000);
+
+    expect(pool2?.burnUsd24h).toBe(4.75);
+    expect(pool2?.turns24h).toBe(6);
+    expect(pool2?.tokens24h).toBe(35_000);
+  });
+
+  it("serializes concurrent multi-writer appendTelemetryHistoryPoint calls across compactions without corrupting JSONL", async () => {
+    const store = makeTempStore();
+    const historyPath = resolveTelemetryHistoryPath(store);
+    const totalWriters = 28;
+    const maxPoints = 10;
+    const compactSlack = 4;
+
+    const results = await Promise.all(
+      Array.from({ length: totalWriters }, (_, idx) =>
+        appendTelemetryHistoryPoint(
+          store,
+          makePoint({
+            timestamp: new Date(BASE_NOW - (totalWriters - idx) * MINUTE_MS).toISOString(),
+            totalBurnUsd24h: idx + 1,
+            totalTurns24h: idx + 1,
+            pools: [
+              {
+                key: "claude-1",
+                accountId: "claude-1",
+                label: "Claude Max #1",
+                provider: "anthropic",
+                planName: "claude-max-20x",
+                billingKind: "subscription",
+                remainingPercent: 100 - idx,
+                burnUsd24h: idx + 1,
+                turns24h: idx + 1,
+              },
+            ],
+          }),
+          { maxPoints, compactSlack },
+        ),
+      ),
+    );
+
+    expect(results.every((r) => r.appended)).toBe(true);
+    expect(results.some((r) => r.compacted)).toBe(true);
+
+    // Every line on disk must parse cleanly as valid JSONL with 0600 mode and no leaked temp files.
+    const stat = fs.lstatSync(historyPath);
+    expect(stat.mode & 0o777).toBe(0o600);
+    const stateFiles = fs.readdirSync(path.dirname(historyPath));
+    expect(stateFiles.some((f) => f.includes(".tmp."))).toBe(false);
+
+    const rawLines = fs
+      .readFileSync(historyPath, "utf8")
+      .split("\n")
+      .filter((line) => line.trim().length > 0);
+    for (const line of rawLines) {
+      expect(() => JSON.parse(line)).not.toThrow();
+    }
+
+    const readBack = readTelemetryHistoryPoints(store);
+    expect(readBack.totalStoredPoints).toBe(rawLines.length);
+    expect(readBack.totalStoredPoints).toBeGreaterThanOrEqual(maxPoints);
+    expect(readBack.totalStoredPoints).toBeLessThanOrEqual(maxPoints + compactSlack);
+
+    // Newest chronological point must be preserved after concurrent compactions.
+    const newest = readBack.points[readBack.points.length - 1];
+    expect(newest?.timestamp).toBe(new Date(BASE_NOW - MINUTE_MS).toISOString());
+    expect(newest?.totalTurns24h).toBe(totalWriters);
+  });
 });

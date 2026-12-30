@@ -122,7 +122,7 @@ function escapeFishSingleQuoted(value: string): string {
 
 function escapePowerShellSingleQuoted(value: string): string {
   assertNoControlChars(value, "shell value");
-  return `'${value.replace(/'/g, "''")}'`;
+  return `'${value.replace(/['\u2018\u2019\u201a\u201b]/g, "$&$&")}'`;
 }
 
 /**
@@ -307,9 +307,9 @@ function formatShellSetTokenFromFile(shell: ProxyShellKind, key: string, filePat
   assertNoControlChars(filePath, "authTokenPath");
   switch (shell) {
     case "fish":
-      return `set -gx ${key} (string trim -- (cat ${escapeFishSingleQuoted(filePath)}))`;
+      return `set -gx ${key} (string trim -- (cat -- ${escapeFishSingleQuoted(filePath)}))`;
     case "powershell":
-      return `$env:${key} = (Get-Content -Raw ${escapePowerShellSingleQuoted(filePath)}).Trim()`;
+      return `$env:${key} = (Get-Content -Raw -LiteralPath ${escapePowerShellSingleQuoted(filePath)}).Trim()`;
     case "sh":
     case "bash":
     case "zsh":
@@ -380,10 +380,7 @@ export function buildProxyEnvSpec(input: ProxyEnvSpecInput): ProxyEnvSpec {
   if (unset) {
     const unsetVars: string[] = [];
     if (target === "all" || target === "claude") {
-      unsetVars.push("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN");
-      if (effectiveModel) {
-        unsetVars.push("ANTHROPIC_MODEL");
-      }
+      unsetVars.push("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MODEL");
     }
     if (target === "all" || target === "codex") {
       unsetVars.push("OPENAI_BASE_URL", "OPENAI_API_KEY", "CODEX_API_KEY");

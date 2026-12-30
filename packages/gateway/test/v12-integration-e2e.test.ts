@@ -370,6 +370,21 @@ describe("Headrace v1.2.0 Full Integration E2E Suite", () => {
     expect(listJson.stalledSessions.every((s) => !("cwd" in s))).toBe(true);
     expect(JSON.stringify(listJson)).not.toContain(tmpRoot);
 
+    // 1b. GET /api/sessions/handoff?tool= filters cleanly and rejects invalid tool with HTTP 400
+    const claudeOnlyRes = await fetch(`${gw.url}/api/sessions/handoff?tool=claude`, {
+      headers: authHeaders,
+    });
+    expect(claudeOnlyRes.status).toBe(200);
+    const claudeOnlyJson = (await claudeOnlyRes.json()) as {
+      stalledSessions: Array<{ sessionId: string; tool: string }>;
+    };
+    expect(claudeOnlyJson.stalledSessions.map((s) => s.sessionId)).toEqual(["sess-e2e-claude"]);
+
+    const bogusToolRes = await fetch(`${gw.url}/api/sessions/handoff?tool=bogus`, {
+      headers: authHeaders,
+    });
+    expect(bogusToolRes.status).toBe(400);
+
     // 2. Host path fields rejected with HTTP 400
     const badPathRes = await fetch(`${gw.url}/api/sessions/handoff`, {
       method: "POST",
@@ -1411,6 +1426,7 @@ describe("Headrace v1.2.0 Full Integration E2E Suite", () => {
     expect(getEl("history-kpi-roi").textContent).toBe("—");
     expect(getEl("history-sparklines").children).toHaveLength(0);
     expect(getEl("handoff-modal").style.display).toBe("none");
+    expect(getEl("handoff-modal-title").textContent).toBe("Stalled Session Handoff");
     expect(getEl("handoff-body").children).toHaveLength(0);
     expect(getEl("alerts-list").children).toHaveLength(1);
     expect(getEl("alerts-list").children[0]?.textContent).toBe(

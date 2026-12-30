@@ -103,6 +103,17 @@ function makeScrubber(
   };
 }
 
+function makeMultilineContentScrubber(tokens: Array<string | undefined>): (text: string) => string {
+  const active = tokens.filter((t): t is string => typeof t === "string" && t.length > 0);
+  return (text: string): string => {
+    let out = text;
+    for (const tok of active) {
+      out = out.split(tok).join("[REDACTED]");
+    }
+    return redactPotentialSecrets(out);
+  };
+}
+
 function formatStalledSessionsText(
   scannedAt: string,
   sessions: readonly RecoverableStalledSession[],
@@ -315,6 +326,7 @@ export async function runHandoffCommand(params: RunHandoffCommandParams): Promis
     }
 
     const scrub = makeScrubber([target.authToken, target.adminToken], userHomeDir);
+    const scrubContent = makeMultilineContentScrubber([target.authToken, target.adminToken]);
     const fetchFn = deps?.fetch ?? fetch;
     const headers: Record<string, string> = {};
     if (target.authToken) headers.authorization = `Bearer ${target.authToken}`;
@@ -325,6 +337,7 @@ export async function runHandoffCommand(params: RunHandoffCommandParams): Promis
         const qs = new URLSearchParams();
         qs.set("preset", preset);
         if (windowHours !== undefined) qs.set("windowHours", String(windowHours));
+        if (toolFilter !== undefined) qs.set("tool", toolFilter);
         const res = await fetchFn(`${target.url}/api/sessions/handoff?${qs.toString()}`, {
           method: "GET",
           headers,
@@ -345,9 +358,9 @@ export async function runHandoffCommand(params: RunHandoffCommandParams): Promis
         }
         const safePayload = {
           scannedAt: parsed.scannedAt ?? new Date().toISOString(),
-          stalledSessions: (parsed.stalledSessions ?? []).map((s) =>
-            projectSafeRecoverableSession(s, userHomeDir),
-          ),
+          stalledSessions: (parsed.stalledSessions ?? [])
+            .filter((s) => !toolFilter || s.tool === toolFilter)
+            .map((s) => projectSafeRecoverableSession(s, userHomeDir)),
         };
         if (asJson) {
           io.stdout(JSON.stringify(safePayload, null, 2));
@@ -411,7 +424,7 @@ export async function runHandoffCommand(params: RunHandoffCommandParams): Promis
         const safePlan = projectSafeSessionHandoffPlan(plan, userHomeDir);
         const safeExecution: SessionHandoffExecutionResult = {
           ...execution,
-          ...(execution.content ? { content: scrub(execution.content) } : {}),
+          ...(execution.content ? { content: scrubContent(execution.content) } : {}),
           ...(execution.error ? { error: scrub(execution.error) } : {}),
         };
         if (asJson) {
@@ -504,11 +517,12 @@ export async function runHandoffCommand(params: RunHandoffCommandParams): Promis
         routerOptions,
         nowMs,
       });
+      const filteredSessions = toolFilter
+        ? discovered.stalledSessions.filter((s) => s.tool === toolFilter)
+        : discovered.stalledSessions;
       const safeResult = {
         scannedAt: discovered.scannedAt,
-        stalledSessions: discovered.stalledSessions.map((s) =>
-          projectSafeRecoverableSession(s, userHomeDir),
-        ),
+        stalledSessions: filteredSessions.map((s) => projectSafeRecoverableSession(s, userHomeDir)),
       };
       if (asJson) {
         io.stdout(JSON.stringify(safeResult, null, 2));
@@ -563,17 +577,6 @@ export async function runHandoffCommand(params: RunHandoffCommandParams): Promis
     const adapters =
       deps?.adapters ?? new AdapterRegistry(undefined, { headraceHome: store.homeDir });
     const pacer = new RequestPacer();
-    const fallbackTelemetry: LocalTelemetrySnapshot = {
-      capturedAt: new Date(nowMs).toISOString(),
-      providers: [],
-      activeSessions: [],
-      stalledSessions: [],
-      usageByModel: [],
-      totalEstimatedCostUsd: 0,
-      ollamaModels: [],
-      ollamaLoadedModels: [],
-      advisories: [],
-    };
     const service = createHandoffService({
       getAccounts: () => pool,
       store,
@@ -583,7 +586,24 @@ export async function runHandoffCommand(params: RunHandoffCommandParams): Promis
       pacer,
       quotaReservations,
       trajectoryTracker,
-      getLocalTelemetry: async (opts) => (await loadTelemetryIfNeeded(opts)) ?? fallbackTelemetry,
+      getLocalTelemetry: async (opts) => {
+        const telemetry = await loadTelemetryIfNeeded(opts);
+        if (telemetry) return telemetry;
+        if (deps?.radarScanRoots) {
+          return {
+            capturedAt: new Date(nowMs).toISOString(),
+            providers: [],
+            activeSessions: [],
+            stalledSessions: [],
+            usageByModel: [],
+            totalEstimatedCostUsd: 0,
+            ollamaModels: [],
+            ollamaLoadedModels: [],
+            advisories: [],
+          };
+        }
+        return undefined as unknown as LocalTelemetrySnapshot;
+      },
       radarScanRoots: deps?.radarScanRoots,
       antigravityBrainRoots: deps?.antigravityBrainRoots,
       homeDir: userHomeDir,

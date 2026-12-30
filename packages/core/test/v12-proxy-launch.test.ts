@@ -159,7 +159,7 @@ describe("v1.2.0 proxyLaunch — buildProxyEnvSpec & formatProxyEnvExports", () 
     expect(fishSpec.script).toContain("set -e ANTHROPIC_API_KEY");
     expect(fishSpec.script).toContain("set -gx ANTHROPIC_BASE_URL 'http://127.0.0.1:7842'");
     expect(fishSpec.script).toContain(
-      "set -gx ANTHROPIC_AUTH_TOKEN (string trim -- (cat '/tmp/it\\'s a\\\\dir $HOME/vault/gateway-auth.token'))",
+      "set -gx ANTHROPIC_AUTH_TOKEN (string trim -- (cat -- '/tmp/it\\'s a\\\\dir $HOME/vault/gateway-auth.token'))",
     );
     expect(fishSpec.script).toContain("set -gx OPENAI_BASE_URL 'http://127.0.0.1:7842/v1'");
     expect(fishSpec.script).toContain("set -gx HEADRACE_PROXY_ACTIVE '1'");
@@ -178,7 +178,7 @@ describe("v1.2.0 proxyLaunch — buildProxyEnvSpec & formatProxyEnvExports", () 
     );
     expect(psSpec.script).toContain("$env:ANTHROPIC_BASE_URL = 'http://127.0.0.1:7842'");
     expect(psSpec.script).toContain(
-      "$env:ANTHROPIC_AUTH_TOKEN = (Get-Content -Raw '/tmp/it''s a\\dir $HOME/vault/gateway-auth.token').Trim()",
+      "$env:ANTHROPIC_AUTH_TOKEN = (Get-Content -Raw -LiteralPath '/tmp/it''s a\\dir $HOME/vault/gateway-auth.token').Trim()",
     );
     expect(psSpec.script).toContain("$env:ANTHROPIC_MODEL = 'headrace/drain_first'");
     expect(psSpec.script).not.toContain("OPENAI_BASE_URL");
@@ -259,6 +259,7 @@ describe("v1.2.0 proxyLaunch — buildProxyEnvSpec & formatProxyEnvExports", () 
     expect(unsetPosix.unsetVars).toEqual([
       "ANTHROPIC_BASE_URL",
       "ANTHROPIC_AUTH_TOKEN",
+      "ANTHROPIC_MODEL",
       "OPENAI_BASE_URL",
       "OPENAI_API_KEY",
       "CODEX_API_KEY",
@@ -267,6 +268,7 @@ describe("v1.2.0 proxyLaunch — buildProxyEnvSpec & formatProxyEnvExports", () 
     ]);
     expect(unsetPosix.script).not.toContain("ANTHROPIC_API_KEY");
     expect(unsetPosix.script).toContain("unset ANTHROPIC_BASE_URL");
+    expect(unsetPosix.script).toContain("unset ANTHROPIC_MODEL");
     expect(unsetPosix.script).toContain("unset HEADRACE_PROXY_ACTIVE");
 
     const unsetFish = buildProxyEnvSpec({
@@ -297,8 +299,96 @@ describe("v1.2.0 proxyLaunch — buildProxyEnvSpec & formatProxyEnvExports", () 
       "Remove-Item Env:ANTHROPIC_BASE_URL -ErrorAction SilentlyContinue",
     );
     expect(unsetPs.script).toContain(
+      "Remove-Item Env:ANTHROPIC_MODEL -ErrorAction SilentlyContinue",
+    );
+    expect(unsetPs.script).toContain(
       "Remove-Item Env:HEADRACE_PROXY_ACTIVE -ErrorAction SilentlyContinue",
     );
+  });
+
+  it("escapes Unicode curly single quotes in PowerShell with -LiteralPath and adds -- to fish cat", () => {
+    const unicodeCurlyPath =
+      "/tmp/a\u2018b\u2019); Write-Host pwned; #\u201ac\u201bd[1]*?/gateway-auth.token";
+    const psSpec = buildProxyEnvSpec({
+      gatewayUrl: "http://127.0.0.1:7842",
+      isLoopback: true,
+      target: "claude",
+      shell: "powershell",
+      authTokenPath: unicodeCurlyPath,
+      authTokenSource: "vault",
+    });
+
+    const expectedEscaped =
+      "'/tmp/a\u2018\u2018b\u2019\u2019); Write-Host pwned; #\u201a\u201ac\u201b\u201bd[1]*?/gateway-auth.token'";
+    expect(psSpec.script).toContain(
+      `$env:ANTHROPIC_AUTH_TOKEN = (Get-Content -Raw -LiteralPath ${expectedEscaped}).Trim()`,
+    );
+
+    const leadingDashPath = "-leading-dash/token";
+    const fishDashSpec = buildProxyEnvSpec({
+      gatewayUrl: "http://127.0.0.1:7842",
+      isLoopback: true,
+      target: "claude",
+      shell: "fish",
+      authTokenPath: leadingDashPath,
+      authTokenSource: "flag",
+    });
+    expect(fishDashSpec.script).toContain(
+      "set -gx ANTHROPIC_AUTH_TOKEN (string trim -- (cat -- '-leading-dash/token'))",
+    );
+
+    const psDashSpec = buildProxyEnvSpec({
+      gatewayUrl: "http://127.0.0.1:7842",
+      isLoopback: true,
+      target: "claude",
+      shell: "powershell",
+      authTokenPath: leadingDashPath,
+      authTokenSource: "flag",
+    });
+    expect(psDashSpec.script).toContain(
+      "$env:ANTHROPIC_AUTH_TOKEN = (Get-Content -Raw -LiteralPath '-leading-dash/token').Trim()",
+    );
+  });
+
+  it("clears ANTHROPIC_MODEL unconditionally on --unset after enabling --preset drain_first", () => {
+    const enableSpec = buildProxyEnvSpec({
+      gatewayUrl: "http://127.0.0.1:7842",
+      isLoopback: true,
+      target: "all",
+      shell: "sh",
+      requireAuth: false,
+      preset: "drain_first",
+    });
+    const unsetSpec = buildProxyEnvSpec({
+      gatewayUrl: "http://127.0.0.1:7842",
+      isLoopback: true,
+      target: "all",
+      shell: "sh",
+      unset: true,
+    });
+
+    expect(enableSpec.script).toContain("export ANTHROPIC_MODEL='headrace/drain_first'");
+    expect(unsetSpec.unsetVars).toContain("ANTHROPIC_MODEL");
+    expect(unsetSpec.script).toContain("unset ANTHROPIC_MODEL");
+
+    const roundTrip = execFileSync(
+      "/bin/sh",
+      [
+        "-c",
+        [
+          enableSpec.script,
+          `printf 'ON:%s|%s\\n' "$ANTHROPIC_MODEL" "$HEADRACE_PROXY_ACTIVE"`,
+          unsetSpec.script,
+          `printf 'OFF:%s|%s|%s' "\${ANTHROPIC_MODEL:-UNSET}" "\${ANTHROPIC_BASE_URL:-UNSET}" "\${HEADRACE_PROXY_ACTIVE:-UNSET}"`,
+        ].join("\n"),
+      ],
+      {
+        env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+        encoding: "utf8",
+      },
+    );
+
+    expect(roundTrip).toBe("ON:headrace/drain_first|1\nOFF:UNSET|UNSET|UNSET");
   });
 
   it("refuses local vault token paths on non-loopback URLs and rejects control chars or unsafe models", () => {
