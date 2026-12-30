@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { redactPotentialSecrets } from "./hiveMemory.js";
 import { redactLocalPathsInTelemetryText, scrubSensitiveTelemetryText } from "./liveTelemetry.js";
 import { assertSafeAccountId, normalizePlanGroup } from "./poolOps.js";
 import { filterWindowsForPool, normalizePoolId, resolveModelQuotaPool } from "./quotaWindow.js";
@@ -1194,14 +1195,14 @@ function sanitizeCostNumberMap(
 
 function isSafeLoadedAccountKey(key: string): boolean {
   try {
-    return assertSafeAccountId(key) === key;
+    return assertSafeAccountId(key) === key && redactPotentialSecrets(key) === key;
   } catch {
     return false;
   }
 }
 
 function isSafeLoadedPlanGroupKey(key: string): boolean {
-  return normalizePlanGroup(key) === key;
+  return normalizePlanGroup(key) === key && redactPotentialSecrets(key) === key;
 }
 
 /**
@@ -1289,6 +1290,65 @@ function lookupOwnPlanGroupCost(
   return undefined;
 }
 
+export type SubscriptionCostMatchedScope = "account" | "planGroup" | "provider" | "none";
+
+function overrideScopeRank(scope: SubscriptionCostMatchedScope | undefined): number {
+  switch (scope) {
+    case "account":
+      return 0;
+    case "planGroup":
+      return 1;
+    case "provider":
+      return 2;
+    default:
+      return 3;
+  }
+}
+
+function resolveSubscriptionMonthlyCostWithScope(
+  account: Pick<
+    TelemetryHistoryPoolPoint,
+    "accountId" | "provider" | "planName" | "planGroup" | "billingKind"
+  >,
+  overrides?: SubscriptionCostOverrideConfig,
+): {
+  monthlyUsd: number;
+  costSource: "configured" | "inferred" | "local_free" | "api_payg";
+  matchedScope: SubscriptionCostMatchedScope;
+} {
+  const byAccount = lookupOwnCost(overrides?.byAccountId, account.accountId);
+  if (byAccount !== undefined) {
+    return { monthlyUsd: byAccount, costSource: "configured", matchedScope: "account" };
+  }
+
+  const byPlanGroup = lookupOwnPlanGroupCost(overrides?.byPlanGroup, account.planGroup);
+  if (byPlanGroup !== undefined) {
+    return { monthlyUsd: byPlanGroup, costSource: "configured", matchedScope: "planGroup" };
+  }
+
+  if (account.billingKind === "local_free" || account.provider === "local") {
+    return {
+      monthlyUsd: DEFAULT_SUBSCRIPTION_MONTHLY_COSTS_USD.local_free ?? 0,
+      costSource: "local_free",
+      matchedScope: "none",
+    };
+  }
+  if (account.billingKind === "api_payg") {
+    return { monthlyUsd: 0, costSource: "api_payg", matchedScope: "none" };
+  }
+
+  const byProvider = lookupOwnCost(
+    overrides?.byProvider as Record<string, number> | undefined,
+    account.provider,
+  );
+  if (byProvider !== undefined) {
+    return { monthlyUsd: byProvider, costSource: "configured", matchedScope: "provider" };
+  }
+
+  const inferred = resolveInferredSubscriptionMonthlyCostUsd(account);
+  return { ...inferred, matchedScope: "none" };
+}
+
 /**
  * Resolves the monthly fixed subscription cost for an account/pool from user overrides
  * (`byAccountId` -> `byPlanGroup` -> `byProvider`) or inferred plan defaults.
@@ -1300,34 +1360,13 @@ export function resolveSubscriptionMonthlyCostUsd(
   >,
   overrides?: SubscriptionCostOverrideConfig,
 ): { monthlyUsd: number; costSource: "configured" | "inferred" | "local_free" | "api_payg" } {
-  const byAccount = lookupOwnCost(overrides?.byAccountId, account.accountId);
-  if (byAccount !== undefined) {
-    return { monthlyUsd: byAccount, costSource: "configured" };
-  }
+  const { monthlyUsd, costSource } = resolveSubscriptionMonthlyCostWithScope(account, overrides);
+  return { monthlyUsd, costSource };
+}
 
-  const byPlanGroup = lookupOwnPlanGroupCost(overrides?.byPlanGroup, account.planGroup);
-  if (byPlanGroup !== undefined) {
-    return { monthlyUsd: byPlanGroup, costSource: "configured" };
-  }
-
-  if (account.billingKind === "local_free" || account.provider === "local") {
-    return {
-      monthlyUsd: DEFAULT_SUBSCRIPTION_MONTHLY_COSTS_USD.local_free ?? 0,
-      costSource: "local_free",
-    };
-  }
-  if (account.billingKind === "api_payg") {
-    return { monthlyUsd: 0, costSource: "api_payg" };
-  }
-
-  const byProvider = lookupOwnCost(
-    overrides?.byProvider as Record<string, number> | undefined,
-    account.provider,
-  );
-  if (byProvider !== undefined) {
-    return { monthlyUsd: byProvider, costSource: "configured" };
-  }
-
+function resolveInferredSubscriptionMonthlyCostUsd(
+  account: Pick<TelemetryHistoryPoolPoint, "provider" | "planName">,
+): { monthlyUsd: number; costSource: "inferred" } {
   const plan = (account.planName ?? "").toLowerCase().trim();
 
   switch (account.provider) {
@@ -1687,6 +1726,7 @@ export function computeSubscriptionRoiAnalytics(
     resolvedCost: {
       monthlyUsd: number;
       costSource: "configured" | "inferred" | "local_free" | "api_payg";
+      matchedScope?: SubscriptionCostMatchedScope;
     };
     planGroupScope?: string;
     peakBurnByUtcDay: Map<string, number>;
@@ -1706,7 +1746,7 @@ export function computeSubscriptionRoiAnalytics(
     const latestSample = samples[samples.length - 1];
     if (!latestSample) continue;
     const latest = latestSample.pool;
-    const resolvedCost = resolveSubscriptionMonthlyCostUsd(latest, options?.costOverrides);
+    const resolvedCost = resolveSubscriptionMonthlyCostWithScope(latest, options?.costOverrides);
     const normalizedGroup = normalizePlanGroup(latest.planGroup)?.toLowerCase();
     const planGroupScope =
       normalizedGroup !== undefined ? `${latest.provider}:${normalizedGroup}` : undefined;
@@ -1827,6 +1867,10 @@ export function computeSubscriptionRoiAnalytics(
       const aCfg = a.resolvedCost.costSource === "configured" ? 0 : 1;
       const bCfg = b.resolvedCost.costSource === "configured" ? 0 : 1;
       if (aCfg !== bCfg) return aCfg - bCfg;
+      const scopeDiff =
+        overrideScopeRank(a.resolvedCost.matchedScope) -
+        overrideScopeRank(b.resolvedCost.matchedScope);
+      if (scopeDiff !== 0) return scopeDiff;
       if (b.estimatedApiValueRaw !== a.estimatedApiValueRaw) {
         return b.estimatedApiValueRaw - a.estimatedApiValueRaw;
       }

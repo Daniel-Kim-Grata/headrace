@@ -867,6 +867,7 @@ function finalizeRepoUsageBuckets(
           turns: acc.turns,
           totalTokens,
           estimatedCostUsd: roundedCost,
+          ...(topModels.length > 0 ? { topModels } : {}),
         },
       ],
       windowHours,
@@ -2803,9 +2804,12 @@ async function collectGeminiCliTelemetry(
     const sessionModel = isValidModelName(obj.model) ? obj.model : "gemini-2.5-pro";
     const lastUpdatedMs = parseTimestampMs(obj.lastUpdated) ?? loaded.mtimeMs;
     const rawCwd = extractCwdFromObject(obj);
+    const homeBase = path.basename(path.resolve(homeDir));
     const safeRepo = rawCwd
       ? extractSafeRepoName(rawCwd, homeDir)
-      : sanitizeSafeRepoName(cf.subdirName);
+      : homeBase && homeBase !== "/" && cf.subdirName.toLowerCase() === homeBase.toLowerCase()
+        ? "~home"
+        : sanitizeSafeRepoName(cf.subdirName);
 
     let latestMsgModel: string | undefined;
     if (Array.isArray(obj.messages)) {

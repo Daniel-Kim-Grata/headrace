@@ -901,6 +901,7 @@ export interface RepoUsageProviderShare {
   turns: number;
   totalTokens: number;
   estimatedCostUsd: number;
+  topModels?: string[];
 }
 
 export interface RepoUsageBreakdown {

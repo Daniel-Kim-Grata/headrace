@@ -405,5 +405,40 @@ describe("v1.3.0 Pillar 1 — CLI `headrace costs` Command", () => {
     expect(remoteAdminCode).toBe(1);
     expect(remoteFetched).toBe(false);
     expect(remoteAdminIo.err.join("\n")).toMatch(/non-loopback/i);
+
+    // 4. Remote non-loopback URL WITHOUT token flags MUST NOT auto-attach local vault tokens!
+    let capturedRemoteHeaders: Record<string, string> = {};
+    const remoteAutoIo = makeIo();
+    const remoteAutoCode = await runCostsCommand({
+      positionals: ["show"],
+      flags: {
+        gateway: "https://remote.headrace.example.com",
+      },
+      store,
+      io: remoteAutoIo.io,
+      deps: {
+        nowMs: () => BASE_NOW,
+        watchEnv: {},
+        fetch: (async (_url, init) => {
+          const hdrs = new Headers(init?.headers);
+          capturedRemoteHeaders = Object.fromEntries(hdrs.entries());
+          return new Response(
+            JSON.stringify({
+              schemaVersion: 1,
+              updatedAt: new Date(BASE_NOW).toISOString(),
+              overrides: {},
+              effective: [],
+              totalMonthlyUsd: 0,
+              defaults: {},
+              maxCostUsd: 10_000,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }) as typeof fetch,
+      },
+    });
+    expect(remoteAutoCode).toBe(0);
+    expect(capturedRemoteHeaders.authorization).toBeUndefined();
+    expect(capturedRemoteHeaders["x-headrace-admin-token"]).toBeUndefined();
   });
 });

@@ -465,5 +465,197 @@ describe("v1.3.0 Pillar 2 — Gateway /api/swarms, MCP headrace_swarm_start & Co
     topoNode.dispatch("change");
     expect(roundsWrapNode.style.display).toBe("none");
     expect(debateUi.getDebateLaunchPatch("pipeline")).toEqual({});
+
+    // Verify full dashboard HTML propagates round & debaterSlot into liveSwarmWorkers for R1/R2 badges
+    expect(fullHtml).toContain("round: pw.round");
+    expect(fullHtml).toContain("round: r.round");
+    expect(fullHtml).toContain('typeof parsed.data.round === "number"');
+  });
+
+  it("enforces fail-closed admin auth in cli_only & MCP live debate, rejects host paths, and populates round/debaterSlot on HTTP 202 initialRecord", async () => {
+    const home = makeTempHome();
+    const store = new HeadraceStore(home);
+    store.savePool(createDemoPool(NOW));
+    const { adapters } = makeMockRegistry();
+
+    const authToken = "bearer-debate-sec-0123456789abcdef";
+    const adminToken = "admin-debate-sec-0123456789abcdef";
+
+    // 1. cli_only gateway (authToken without adminToken): live HTTP & MCP debate must fail closed (403)
+    const cliOnlyGw = await startGateway({
+      host: "127.0.0.1",
+      port: 0,
+      headraceHome: home,
+      adapters,
+      authToken,
+      nowMs: () => NOW,
+    });
+    try {
+      const httpDenied = await fetch(`${cliOnlyGw.url}/api/swarms`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({
+          goal: "Attempt live debate in cli_only",
+          topology: "debate",
+          rounds: 2,
+          dryRun: false,
+        }),
+      });
+      expect(httpDenied.status).toBe(403);
+
+      const mcpDenied = await fetch(`${cliOnlyGw.url}/mcp`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 91,
+          method: "tools/call",
+          params: {
+            name: "headrace_swarm_start",
+            arguments: {
+              goal: "Attempt live MCP debate in cli_only",
+              topology: "debate",
+              rounds: 2,
+              dryRun: false,
+            },
+          },
+        }),
+      });
+      const mcpDeniedJson = (await mcpDenied.json()) as {
+        error?: { code?: number; message?: string };
+        result?: { isError?: boolean; content?: Array<{ text?: string }> };
+      };
+      expect(
+        mcpDenied.status === 403 ||
+          Boolean(mcpDeniedJson.error) ||
+          mcpDeniedJson.result?.isError === true,
+      ).toBe(true);
+    } finally {
+      await cliOnlyGw.close();
+    }
+
+    // 2. Admin-gated gateway: reject host paths on HTTP & MCP, verify HTTP 202 initialRecord carries round & debaterSlot
+    const gw = await startGateway({
+      host: "127.0.0.1",
+      port: 0,
+      headraceHome: home,
+      adapters,
+      authToken,
+      adminToken,
+      nowMs: () => NOW,
+    });
+    try {
+      const badHttpPath = await fetch(`${gw.url}/api/swarms`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${authToken}`,
+          "x-headrace-admin-token": adminToken,
+        },
+        body: JSON.stringify({
+          goal: "Reject cwd path",
+          topology: "debate",
+          rounds: 2,
+          cwd: "/Users/secret/repo",
+          dryRun: true,
+        }),
+      });
+      expect(badHttpPath.status).toBe(400);
+
+      const badMcpPath = await fetch(`${gw.url}/mcp`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 92,
+          method: "tools/call",
+          params: {
+            name: "headrace_swarm_start",
+            arguments: {
+              goal: "Reject workspacePath over MCP",
+              topology: "debate",
+              rounds: 2,
+              workspacePath: "/Users/secret/repo",
+              dryRun: true,
+            },
+          },
+        }),
+      });
+      const badMcpJson = (await badMcpPath.json()) as { error?: { code?: number } };
+      expect(badMcpJson.error?.code).toBe(-32602);
+
+      // Missing admin token on live MCP debate must fail closed
+      const mcpNoAdmin = await fetch(`${gw.url}/mcp`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 93,
+          method: "tools/call",
+          params: {
+            name: "headrace_swarm_start",
+            arguments: {
+              goal: "Live MCP debate without admin token",
+              topology: "debate",
+              rounds: 2,
+              dryRun: false,
+            },
+          },
+        }),
+      });
+      const mcpNoAdminJson = (await mcpNoAdmin.json()) as {
+        error?: { code?: number };
+        result?: { isError?: boolean };
+      };
+      expect(
+        mcpNoAdmin.status === 403 ||
+          Boolean(mcpNoAdminJson.error) ||
+          mcpNoAdminJson.result?.isError === true,
+      ).toBe(true);
+
+      // Live HTTP 202 response MUST carry round & debaterSlot immediately on initialRecord.results
+      const liveLaunch = await fetch(`${gw.url}/api/swarms`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${authToken}`,
+          "x-headrace-admin-token": adminToken,
+        },
+        body: JSON.stringify({
+          goal: "Verify live 202 round metadata",
+          topology: "debate",
+          rounds: 2,
+          fanoutCount: 2,
+          dryRun: false,
+        }),
+      });
+      expect(liveLaunch.status).toBe(202);
+      const launchBody = (await liveLaunch.json()) as {
+        record: { results: Array<{ workerId: string; round?: number; debaterSlot?: number }> };
+      };
+      expect(launchBody.record.results).toHaveLength(4);
+      expect(launchBody.record.results.find((r) => r.workerId === "debate-r1-d1")?.round).toBe(1);
+      expect(
+        launchBody.record.results.find((r) => r.workerId === "debate-r1-d1")?.debaterSlot,
+      ).toBe(1);
+      expect(launchBody.record.results.find((r) => r.workerId === "debate-r2-d2")?.round).toBe(2);
+      expect(
+        launchBody.record.results.find((r) => r.workerId === "debate-r2-d2")?.debaterSlot,
+      ).toBe(2);
+    } finally {
+      await gw.close();
+    }
   });
 });

@@ -990,4 +990,66 @@ describe("v1.3.0 Pillar 2 — executeSwarm debate topology", () => {
       ),
     ).rejects.toThrow(/integer between 1 and 4/i);
   });
+
+  it("caps oversized selfPriorDraft (>4500 chars) and redacts secrets in Judge failed-worker errors", () => {
+    const hugeSelfDraft = `PREFIX_SELF ${"A".repeat(6000)} sk-ant-api03-secretvalue12345678901234567890`;
+    const critiquePrompt = buildDebateCritiquePrompt({
+      goal: "Test draft bounds",
+      round: 2,
+      totalRounds: 2,
+      selfSlot: 1,
+      selfPriorDraft: hugeSelfDraft,
+      peerDrafts: [
+        {
+          slot: 2,
+          anonymousLabel: "Debater B",
+          family: "openai",
+          output: "Peer position concise.",
+        },
+      ],
+      selfFamily: "anthropic",
+    });
+    expect(critiquePrompt.length).toBeLessThan(7000);
+    expect(critiquePrompt).not.toContain("sk-ant-api03-secretvalue12345678901234567890");
+    expect(critiquePrompt).toContain("PREFIX_SELF");
+
+    const judgePrompt = buildDebateJudgePrompt({
+      goal: "Judge secret error scrubbing",
+      totalRounds: 2,
+      instruction: "Synthesize final answer.",
+      allWorkerResults: [
+        {
+          workerId: "debate-r1-d1",
+          role: "researcher",
+          title: "Round 1 Draft — Debater A",
+          round: 1,
+          debaterSlot: 1,
+          status: "completed",
+          accountId: "acc-1",
+          accountLabel: "Acc 1",
+          provider: "anthropic",
+          modelId: "claude-opus-4-6",
+          family: "anthropic",
+          attempts: 1,
+          output: "Solid proposal.",
+        },
+        {
+          workerId: "debate-r1-d2",
+          role: "researcher",
+          title: "Round 1 Draft — Debater B",
+          round: 1,
+          debaterSlot: 2,
+          status: "failed",
+          accountId: "acc-2",
+          accountLabel: "Acc 2",
+          provider: "openai",
+          modelId: "gpt-5.3-codex",
+          family: "openai",
+          attempts: 1,
+          error: "Upstream failed with key sk-proj-supersecretkeyvalue12345678901234",
+        },
+      ],
+    });
+    expect(judgePrompt).not.toContain("sk-proj-supersecretkeyvalue12345678901234");
+  });
 });

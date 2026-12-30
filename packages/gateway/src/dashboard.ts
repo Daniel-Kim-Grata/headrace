@@ -3704,6 +3704,8 @@ export function renderDashboardHtml(): string {
               workerId: pw.workerId,
               role: pw.role,
               title: pw.title,
+              round: pw.round,
+              debaterSlot: pw.debaterSlot,
               status: pw.accountId ? "planned" : "unassigned",
               accountId: pw.accountId,
               accountLabel: pw.accountLabel,
@@ -3752,6 +3754,8 @@ export function renderDashboardHtml(): string {
             workerId: r.workerId,
             role: r.role,
             title: r.title,
+            round: r.round,
+            debaterSlot: r.debaterSlot,
             status: r.status,
             accountId: r.accountId,
             accountLabel: r.accountLabel,
@@ -3944,6 +3948,8 @@ export function renderDashboardHtml(): string {
               if (parsed.modelId) existing.modelId = parsed.modelId;
               if (parsed.data && parsed.data.family) existing.family = parsed.data.family;
               if (parsed.data && parsed.data.poolId) existing.poolId = parsed.data.poolId;
+              if (parsed.data && typeof parsed.data.round === "number") existing.round = parsed.data.round;
+              if (parsed.data && typeof parsed.data.debaterSlot === "number") existing.debaterSlot = parsed.data.debaterSlot;
               if (kind === "worker_started" || kind === "synthesizer_started") existing.status = "running";
               else if (kind === "worker_completed" || kind === "synthesizer_completed") existing.status = "completed";
               else if (kind === "worker_failed") {

@@ -496,4 +496,162 @@ describe("v1.3.0 Pillar 1 — Subscription Cost Validation, Persistence & Effect
     const reloaded = loadSubscriptionCostOverrides(store);
     expect(reloaded.byAccountId).toEqual({ "claude-ok": 10_000 });
   });
+
+  it("maintains shared planGroup override scope parity between costs view and ROI analytics, handles case-insensitive planGroup patches, scrubs secret/PII keys, and guards symlinked homeDir", async () => {
+    const home = makeTempDir();
+    const store = new HeadraceStore(home);
+
+    const sharedAccounts: AccountRecord[] = [
+      makeAccount({
+        id: "claude-a",
+        label: "Claude A",
+        provider: "anthropic",
+        planName: "Claude Max",
+        planGroup: "anthropic:sub-shared01",
+      }),
+      makeAccount({
+        id: "claude-b",
+        label: "Claude B",
+        provider: "anthropic",
+        planName: "Claude Max",
+        planGroup: "anthropic:sub-shared01",
+      }),
+    ];
+
+    // Provider/planGroup override $100 + per-account override on lower-burn sibling claude-b = $200
+    await saveSubscriptionCostOverrides(store, {
+      mode: "replace",
+      byPlanGroup: { "anthropic:sub-shared01": 100 },
+      byAccountId: { "claude-b": 200 },
+    });
+
+    const loaded = loadSubscriptionCostOverrides(store);
+    const costsView = buildEffectiveSubscriptionCostsView({
+      accounts: sharedAccounts,
+      overrides: loaded,
+      nowMs: BASE_NOW,
+    });
+    expect(costsView.totalMonthlyUsd).toBe(200);
+
+    const historyPoint: TelemetryHistoryPoint = {
+      schemaVersion: 1,
+      timestamp: new Date(BASE_NOW).toISOString(),
+      source: "manual_sync",
+      pools: [
+        {
+          key: "claude-a",
+          accountId: "claude-a",
+          label: "Claude A",
+          provider: "anthropic",
+          planName: "Claude Max",
+          planGroup: "anthropic:sub-shared01",
+          billingKind: "subscription",
+          remainingPercent: 40,
+          burnUsd24h: 50,
+          turns24h: 20,
+        },
+        {
+          key: "claude-b",
+          accountId: "claude-b",
+          label: "Claude B",
+          provider: "anthropic",
+          planName: "Claude Max",
+          planGroup: "anthropic:sub-shared01",
+          billingKind: "subscription",
+          remainingPercent: 80,
+          burnUsd24h: 10,
+          turns24h: 4,
+        },
+      ],
+      totalBurnUsd24h: 60,
+      totalTurns24h: 24,
+      totalTokens24h: 100_000,
+      ledgerAvoidedPaygUsd: 0,
+      ledgerRescuedSpilloverUsd: 0,
+      activeSessions: 1,
+      stalledSessions: 0,
+    };
+
+    const roiReport = computeSubscriptionRoiAnalytics([historyPoint], {
+      days: 7,
+      nowMs: BASE_NOW,
+      costOverrides: loaded,
+    });
+    // Exact parity: both /api/costs and /api/history pick the more-specific byAccountId ($200)
+    expect(roiReport.roi.monthlySubscriptionCostUsd).toBe(200);
+
+    // Case-insensitive byPlanGroup merge & delete removes prior mixed-case entry
+    await saveSubscriptionCostOverrides(store, {
+      mode: "replace",
+      byPlanGroup: { "anthropic:Sub-MixedCase": 150 },
+    });
+    const afterUpdate = await saveSubscriptionCostOverrides(store, {
+      mode: "merge",
+      byPlanGroup: { "anthropic:sub-mixedcase": 175 },
+    });
+    expect(Object.keys(afterUpdate.byPlanGroup ?? {})).toEqual(["anthropic:sub-mixedcase"]);
+    expect(afterUpdate.byPlanGroup?.["anthropic:sub-mixedcase"]).toBe(175);
+
+    const afterDelete = await saveSubscriptionCostOverrides(store, {
+      mode: "merge",
+      byPlanGroup: { "ANTHROPIC:SUB-MIXEDCASE": null },
+    });
+    expect(afterDelete.byPlanGroup).toBeUndefined();
+
+    // Null-prototype override object is accepted cleanly
+    const nullProtoMap = Object.create(null) as Record<string, number>;
+    nullProtoMap["claude-a"] = 123;
+    const savedNullProto = await saveSubscriptionCostOverrides(store, {
+      mode: "replace",
+      byAccountId: nullProtoMap,
+    });
+    expect(savedNullProto.byAccountId).toEqual({ "claude-a": 123 });
+
+    // Hand-edited secret keys on disk are dropped by loadSubscriptionCostOverrides AND snapshot sanitizer
+    fs.writeFileSync(
+      resolveSubscriptionCostsPath(store),
+      JSON.stringify({
+        schemaVersion: 1,
+        byAccountId: {
+          "claude-a": 120,
+          "sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456": 999,
+        },
+        byPlanGroup: {
+          "anthropic:sub-shared01": 100,
+          "sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456": 888,
+        },
+      }),
+      "utf8",
+    );
+    const loadedSafe = loadSubscriptionCostOverrides(store);
+    expect(loadedSafe.byAccountId).toEqual({ "claude-a": 120 });
+    expect(loadedSafe.byPlanGroup).toEqual({ "anthropic:sub-shared01": 100 });
+
+    const directSnapshot = buildEffectiveSubscriptionCostsView({
+      accounts: sharedAccounts,
+      overrides: {
+        byAccountId: {
+          "claude-a": 120,
+          "alice@example.com": 500,
+          "sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456": 500,
+        },
+      },
+      nowMs: BASE_NOW,
+    });
+    const snapJson = JSON.stringify(directSnapshot);
+    expect(snapJson).not.toContain("alice@example.com");
+    expect(snapJson).not.toContain("sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456");
+
+    // Symlinked store.homeDir is refused by saveSubscriptionCostOverrides
+    const realTargetDir = makeTempDir();
+    const symlinkHome = path.join(makeTempDir(), "linked-home");
+    fs.symlinkSync(realTargetDir, symlinkHome);
+    const symlinkStore = new HeadraceStore(symlinkHome);
+    await expect(
+      saveSubscriptionCostOverrides(symlinkStore, {
+        mode: "replace",
+        byProvider: { anthropic: 200 },
+      }),
+    ).rejects.toThrow(/symlink/i);
+  });
 });

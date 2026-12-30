@@ -878,5 +878,132 @@ describe("v1.3.0 Pillar 3 — liveTelemetry 4-provider repo attribution & zero-P
     expect(payloadFiltered.byRepo[0]?.repo).toBe("headrace");
     expect(payloadFiltered.byRepo[0]?.providers).toEqual(["openai"]);
     expect(payloadFiltered.byRepo[0]?.turns).toBe(1);
+    expect(payloadFiltered.byRepo[0]?.topModels).toEqual(["gpt-5.3-codex"]);
+  });
+
+  it("closes Wave 26 security & filter edge cases: Gemini $HOME subdir, Claude underscore/space usernames, file:// host authority, ~username, oversized metadata.json, and multi-provider topModels filtering", async () => {
+    // 1. Non-localhost file:// URI authority & ~username home redaction
+    expect(extractSafeRepoName("file://macbook.local/Users/danielkim")).toBe("~home");
+    expect(extractSafeRepoName("file://macbook.local/Users/danielkim/headrace")).toBe("headrace");
+    expect(extractSafeRepoName("~danielkim")).toBe("~home");
+    expect(sanitizeSafeRepoName("~danielkim")).toBe("unknown");
+    expect(sanitizeSafeRepoName("~home")).toBe("~home");
+    expect(() => parseSafeRepoFilter("~danielkim")).toThrow(/invalid repo filter/i);
+
+    // 2. Claude Code project dir with underscores or spaces in OS username
+    expect(extractSafeRepoNameFromClaudeProjectDir("-Users-john-doe", "/Users/john_doe")).toBe(
+      "~home",
+    );
+    expect(
+      extractSafeRepoNameFromClaudeProjectDir("-Users-john-doe-patient-backend", "/Users/john_doe"),
+    ).toBe("patient-backend");
+    expect(
+      extractSafeRepoNameFromClaudeProjectDir("C--Users-John-Doe", "C:\\Users\\John Doe"),
+    ).toBe("~home");
+    expect(
+      extractSafeRepoNameFromClaudeProjectDir("C--Users-John-Doe-my-app", "C:\\Users\\John Doe"),
+    ).toBe("my-app");
+
+    // 3. Multi-provider mergeRepoUsageBreakdowns providerFilter does NOT contaminate topModels
+    const mergedRow: RepoUsageBreakdown = {
+      repo: "headrace",
+      inputTokens: 3000,
+      outputTokens: 1000,
+      totalTokens: 4000,
+      estimatedCostUsd: 1.0,
+      turns: 4,
+      sessions: 2,
+      activeSessions: 0,
+      stalledSessions: 0,
+      providers: ["anthropic", "openai"],
+      topModels: ["claude-opus-4-6", "gpt-5.3-codex"],
+      byProvider: [
+        {
+          provider: "anthropic",
+          turns: 2,
+          totalTokens: 2000,
+          estimatedCostUsd: 0.7,
+        },
+        {
+          provider: "openai",
+          turns: 2,
+          totalTokens: 2000,
+          estimatedCostUsd: 0.3,
+        },
+      ],
+    };
+    const filteredOpenAi = mergeRepoUsageBreakdowns([mergedRow], {
+      providerFilter: "openai",
+    });
+    expect(filteredOpenAi).toHaveLength(1);
+    expect(filteredOpenAi[0]?.providers).toEqual(["openai"]);
+    expect(filteredOpenAi[0]?.topModels).toEqual(["gpt-5.3-codex"]);
+    expect(filteredOpenAi[0]?.topModels).not.toContain("claude-opus-4-6");
+
+    // 4. Gemini CLI run from $HOME (no cwd in session JSON) maps to ~home, never leaking OS username;
+    //    Antigravity metadata.json > 16 KiB cap is ignored safely.
+    const tmpRoot = makeTempDir("headrace-v13-edge-");
+    const secretUser = "alice_secret_user";
+    const fakeHome = path.join(tmpRoot, "Users", secretUser);
+    const geminiHomeChats = path.join(fakeHome, ".gemini", "tmp", secretUser, "chats");
+    fs.mkdirSync(geminiHomeChats, { recursive: true });
+    fs.writeFileSync(
+      path.join(geminiHomeChats, "session-home.json"),
+      JSON.stringify({
+        sessionId: "gem-home-1",
+        lastUpdated: new Date(NOW - 30_000).toISOString(),
+        model: "gemini-2.5-pro",
+        messages: [
+          {
+            timestamp: new Date(NOW - 30_000).toISOString(),
+            model: "gemini-2.5-pro",
+            tokens: { input: 500, output: 200 },
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    const bigBrainDir = path.join(
+      fakeHome,
+      ".gemini",
+      "antigravity",
+      "brain",
+      "99999999-aaaa-4bbb-8ccc-dddddddddddd",
+    );
+    fs.mkdirSync(path.join(bigBrainDir, ".system_generated", "logs"), { recursive: true });
+    // > 16 KiB metadata.json must be rejected by bounded read cap
+    fs.writeFileSync(
+      path.join(bigBrainDir, "metadata.json"),
+      JSON.stringify({
+        cwd: `/Users/${secretUser}/oversized-meta-repo`,
+        pad: "x".repeat(20_000),
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(bigBrainDir, ".system_generated", "logs", "transcript.jsonl"),
+      `${JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        timestamp: new Date(NOW - 20_000).toISOString(),
+        model: "gemini-4-neon-xhigh",
+        usage: { input_tokens: 400, output_tokens: 100 },
+      })}\n`,
+      "utf8",
+    );
+
+    const snap = await collectLocalTelemetry({
+      homeDir: fakeHome,
+      nowMs: NOW,
+      windowHours: 24,
+      execCommand: async () => ({ ok: false, stdout: "", stderr: "" }),
+      fetchFn: async () => new Response("{}", { status: 503 }),
+    });
+
+    const gemProvider = snap.providers.find((p) => p.provider === "google");
+    expect(gemProvider?.usageByRepo?.some((r) => r.repo === "~home")).toBe(true);
+    const snapJson = JSON.stringify(snap.usageByRepo);
+    expect(snapJson).not.toContain(secretUser);
+    expect(snapJson).not.toContain("oversized-meta-repo");
   });
 });

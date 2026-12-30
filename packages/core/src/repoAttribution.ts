@@ -9,7 +9,7 @@ import type {
 
 export const UNKNOWN_REPO_NAME = "unknown";
 
-const SAFE_REPO_SLUG_RE = /^[a-zA-Z0-9~][a-zA-Z0-9._-]{0,63}$/;
+const SAFE_REPO_SLUG_RE = /^(?:~home|[a-zA-Z0-9][a-zA-Z0-9._-]{0,63})$/;
 const SAFE_MODEL_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{1,120}$/;
 const UUID_EXACT_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HEX_HASH_RE = /^[0-9a-f]{32,}$/i;
@@ -118,11 +118,25 @@ function isPathStrictlyInside(target: string, parent: string): boolean {
 }
 
 function isUserHomePath(normalized: string, normHome?: string): boolean {
-  if (normalized === "~") return true;
+  if (normalized === "~" || /^~[^/]+$/.test(normalized)) return true;
   if (normHome && normHome !== "/" && pathsEqual(normalized, normHome)) {
     return true;
   }
   return GENERIC_HOME_DIR_RE.test(normalized);
+}
+
+function modelMatchesProviderFilter(model: string, provider: ProviderKind): boolean {
+  const lower = model.toLowerCase();
+  const isAnthropicModel = lower.includes("claude");
+  const isOpenAiModel =
+    /(?:^|\/)(?:gpt[-_.]|o[134](?:[-_.]|$)|chatgpt|codex)/i.test(lower) || lower.includes("-codex");
+  const isGoogleModel = lower.includes("gemini");
+  if (provider === "anthropic") return isAnthropicModel;
+  if (provider === "openai") return isOpenAiModel;
+  if (provider === "google") return isGoogleModel;
+  if (provider === "antigravity") return isGoogleModel || isAnthropicModel || isOpenAiModel;
+  if (provider === "local") return !isAnthropicModel && !isOpenAiModel && !isGoogleModel;
+  return true;
 }
 
 function scrubSafeModelName(raw: unknown): string | undefined {
@@ -209,9 +223,9 @@ export function extractSafeRepoName(rawPath: string | undefined, homeDir?: strin
   let working = rawPath.trim();
   if (!working) return UNKNOWN_REPO_NAME;
 
-  // Strip file:// URI prefix (including file:///Users/... and file://localhost/...).
+  // Strip file:// URI prefix (including file:///Users/..., file://localhost/..., and file://host/...).
   if (/^file:\/\//i.test(working)) {
-    working = working.replace(/^file:\/\/(?:localhost)?/i, "").replace(/[?#].*$/, "");
+    working = working.replace(/^file:\/\/[^/]*(?=\/)/i, "").replace(/[?#].*$/, "");
     try {
       working = decodeURIComponent(working);
     } catch {
@@ -314,13 +328,21 @@ export function extractSafeRepoNameFromClaudeProjectDir(
   if (typeof homeDir === "string" && homeDir.trim()) {
     const normHome = normalizePosixPath(homeDir);
     if (normHome && normHome !== "/") {
-      const encodedHome = normHome.replace(/[/.:]/g, "-");
-      if (rest === encodedHome || rest === `${encodedHome}-`) {
-        return "~home";
-      }
-      if (rest.startsWith(`${encodedHome}-`)) {
-        rest = rest.slice(encodedHome.length);
-        strippedHome = true;
+      const encodedCandidates = [
+        ...new Set([normHome.replace(/[^a-zA-Z0-9-]/g, "-"), normHome.replace(/[/.:]/g, "-")]),
+      ];
+      const isWinHome = /^[A-Za-z]:\//.test(normHome);
+      const restCmp = isWinHome ? rest.toLowerCase() : rest;
+      for (const encodedHome of encodedCandidates) {
+        const encCmp = isWinHome ? encodedHome.toLowerCase() : encodedHome;
+        if (restCmp === encCmp || restCmp === `${encCmp}-`) {
+          return "~home";
+        }
+        if (restCmp.startsWith(`${encCmp}-`)) {
+          rest = rest.slice(encodedHome.length);
+          strippedHome = true;
+          break;
+        }
       }
     }
   }
@@ -398,7 +420,15 @@ interface MergedRepoAccumulator {
   stalledSessions: number;
   providers: Set<ProviderKind>;
   modelWeights: Map<string, number>;
-  byProvider: Map<ProviderKind, { turns: number; totalTokens: number; estimatedCostUsd: number }>;
+  byProvider: Map<
+    ProviderKind,
+    {
+      turns: number;
+      totalTokens: number;
+      estimatedCostUsd: number;
+      modelWeights: Map<string, number>;
+    }
+  >;
   windowHours?: number;
 }
 
@@ -476,6 +506,8 @@ export function mergeRepoUsageBreakdowns(
     let sessions = nonNegInt(row.sessions);
     let sharesToAdd: RepoUsageProviderShare[];
     let providersToAdd: ProviderKind[];
+    let filteredMultiProvider = false;
+    let shareTopModels: string[] | undefined;
 
     if (providerFilter) {
       const matchingShares = rawShares.filter((s) => s && s.provider === providerFilter);
@@ -494,9 +526,27 @@ export function mergeRepoUsageBreakdowns(
                   turns,
                   totalTokens,
                   estimatedCostUsd,
+                  ...(Array.isArray(row.topModels) && row.topModels.length > 0
+                    ? { topModels: row.topModels }
+                    : {}),
                 },
               ];
       } else if (matchingShares.length > 0) {
+        filteredMultiProvider = true;
+        const collectedShareModels: string[] = [];
+        for (const ms of matchingShares) {
+          if (Array.isArray(ms.topModels)) {
+            for (const m of ms.topModels) {
+              const cleanM = scrubSafeModelName(m);
+              if (cleanM && !collectedShareModels.includes(cleanM)) {
+                collectedShareModels.push(cleanM);
+              }
+            }
+          }
+        }
+        if (collectedShareModels.length > 0) {
+          shareTopModels = collectedShareModels;
+        }
         const shareTurns = matchingShares.reduce((sum, s) => sum + nonNegInt(s.turns), 0);
         const shareTokens = matchingShares.reduce((sum, s) => sum + nonNegInt(s.totalTokens), 0);
         const shareCost = matchingShares.reduce(
@@ -534,6 +584,7 @@ export function mergeRepoUsageBreakdowns(
             turns: shareTurns,
             totalTokens: shareTokens,
             estimatedCostUsd: shareCost,
+            ...(shareTopModels ? { topModels: shareTopModels } : {}),
           },
         ];
       } else if (rawProviders.includes(providerFilter) && totalTokens === 0 && turns === 0) {
@@ -600,17 +651,51 @@ export function mergeRepoUsageBreakdowns(
         turns: 0,
         totalTokens: 0,
         estimatedCostUsd: 0,
+        modelWeights: new Map<string, number>(),
       };
       prev.turns += nonNegInt(share.turns);
       prev.totalTokens += nonNegInt(share.totalTokens);
       prev.estimatedCostUsd += nonNegFloat(share.estimatedCostUsd);
+      const shareModels = Array.isArray(share.topModels)
+        ? share.topModels
+        : sharesToAdd.length === 1 && !filteredMultiProvider && Array.isArray(row.topModels)
+          ? row.topModels
+          : [];
+      const shareWeightBase = Math.max(
+        nonNegFloat(share.estimatedCostUsd),
+        nonNegInt(share.totalTokens) / 1_000_000,
+        nonNegInt(share.turns),
+        1,
+      );
+      for (let i = 0; i < shareModels.length; i += 1) {
+        const cleanModel = scrubSafeModelName(shareModels[i]);
+        if (!cleanModel) continue;
+        prev.modelWeights.set(
+          cleanModel,
+          (prev.modelWeights.get(cleanModel) ?? 0) + shareWeightBase / (i + 1),
+        );
+      }
       acc.byProvider.set(share.provider, prev);
     }
 
-    if (Array.isArray(row.topModels)) {
+    const effectiveModels: string[] =
+      filteredMultiProvider && providerFilter
+        ? shareTopModels
+          ? shareTopModels
+          : Array.isArray(row.topModels)
+            ? row.topModels.filter((m) => {
+                const clean = scrubSafeModelName(m);
+                return Boolean(clean && modelMatchesProviderFilter(clean, providerFilter));
+              })
+            : []
+        : Array.isArray(row.topModels)
+          ? row.topModels
+          : [];
+
+    if (effectiveModels.length > 0) {
       const weightBase = Math.max(estimatedCostUsd, totalTokens / 1_000_000, turns, 1);
-      for (let i = 0; i < row.topModels.length; i += 1) {
-        const cleanModel = scrubSafeModelName(row.topModels[i]);
+      for (let i = 0; i < effectiveModels.length; i += 1) {
+        const cleanModel = scrubSafeModelName(effectiveModels[i]);
         if (!cleanModel) continue;
         // Preserve rank priority across merged rows without losing lower-ranked models.
         const contribution = weightBase / (i + 1);
@@ -631,7 +716,12 @@ export function mergeRepoUsageBreakdowns(
       acc.activeSessions += 1;
       acc.providers.add(s.provider);
       if (!acc.byProvider.has(s.provider)) {
-        acc.byProvider.set(s.provider, { turns: 0, totalTokens: 0, estimatedCostUsd: 0 });
+        acc.byProvider.set(s.provider, {
+          turns: 0,
+          totalTokens: 0,
+          estimatedCostUsd: 0,
+          modelWeights: new Map<string, number>(),
+        });
       }
       const cleanModel = scrubSafeModelName(s.model);
       if (cleanModel && !acc.modelWeights.has(cleanModel)) {
@@ -653,7 +743,12 @@ export function mergeRepoUsageBreakdowns(
       acc.stalledSessions += 1;
       acc.providers.add(prov);
       if (!acc.byProvider.has(prov)) {
-        acc.byProvider.set(prov, { turns: 0, totalTokens: 0, estimatedCostUsd: 0 });
+        acc.byProvider.set(prov, {
+          turns: 0,
+          totalTokens: 0,
+          estimatedCostUsd: 0,
+          modelWeights: new Map<string, number>(),
+        });
       }
     }
   }
@@ -677,12 +772,19 @@ export function mergeRepoUsageBreakdowns(
       .slice(0, 4)
       .map(([model]) => model);
     const byProvider: RepoUsageProviderShare[] = [...acc.byProvider.entries()]
-      .map(([provider, stats]) => ({
-        provider,
-        turns: stats.turns,
-        totalTokens: stats.totalTokens,
-        estimatedCostUsd: round4(stats.estimatedCostUsd),
-      }))
+      .map(([provider, stats]) => {
+        const shareTop = [...stats.modelWeights.entries()]
+          .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+          .slice(0, 4)
+          .map(([model]) => model);
+        return {
+          provider,
+          turns: stats.turns,
+          totalTokens: stats.totalTokens,
+          estimatedCostUsd: round4(stats.estimatedCostUsd),
+          ...(shareTop.length > 0 ? { topModels: shareTop } : {}),
+        };
+      })
       .sort(
         (a, b) =>
           b.estimatedCostUsd - a.estimatedCostUsd ||

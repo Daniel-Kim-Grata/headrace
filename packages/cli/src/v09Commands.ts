@@ -1106,7 +1106,9 @@ export async function runUsageCommand(params: {
             ? s.tool === "claude"
             : providerFilter === "openai"
               ? s.tool === "codex"
-              : false,
+              : providerFilter === "antigravity"
+                ? s.tool === "antigravity"
+                : false,
         )
       : snapshot.stalledSessions;
 
@@ -1116,7 +1118,15 @@ export async function runUsageCommand(params: {
 
     const spilloverLedger = summarizeStoreLedger(store, nowMs);
 
-    const byRepo = mergeRepoUsageBreakdowns(snapshot.usageByRepo ?? [], {
+    const providerScopedRepoRows = providerFilter
+      ? filteredProviders.flatMap((p) => p.usageByRepo ?? [])
+      : [];
+    const repoSourceRows =
+      providerFilter && providerScopedRepoRows.length > 0
+        ? providerScopedRepoRows
+        : (snapshot.usageByRepo ?? []);
+
+    const byRepo = mergeRepoUsageBreakdowns(repoSourceRows, {
       activeSessions,
       stalledSessions,
       ...(providerFilter ? { providerFilter } : {}),

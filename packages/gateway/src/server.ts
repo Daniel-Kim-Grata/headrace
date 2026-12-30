@@ -2771,6 +2771,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         workerId: w.id,
         role: w.role,
         title: w.title,
+        ...(w.round !== undefined ? { round: w.round } : {}),
+        ...(w.debaterSlot !== undefined ? { debaterSlot: w.debaterSlot } : {}),
         status: "pending",
         attempts: 0,
       })),

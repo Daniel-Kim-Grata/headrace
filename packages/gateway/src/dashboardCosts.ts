@@ -186,6 +186,7 @@ export function renderCostsScriptJs(): string {
         const note = document.getElementById("costs-admin-note");
         const saveBtn = document.getElementById("costs-save-btn");
         const resetBtn = document.getElementById("costs-reset-all-btn");
+        const reloadBtn = document.getElementById("costs-reload-btn");
 
         if (note) {
           if (!editable) {
@@ -206,6 +207,9 @@ export function renderCostsScriptJs(): string {
         }
         if (resetBtn) {
           resetBtn.disabled = !editable || costsSaveBusy;
+        }
+        if (reloadBtn) {
+          reloadBtn.disabled = costsSaveBusy;
         }
 
         for (let i = 0; i < costsRowRefs.length; i += 1) {
@@ -329,6 +333,7 @@ export function renderCostsScriptJs(): string {
       }
 
       async function loadCosts() {
+        if (costsSaveBusy) return false;
         const reqSeq = (costsLoadSeq += 1);
         const reqSession = typeof sessionSeq === "number" ? sessionSeq : 0;
         const res = await fetchJsonSafe("/api/costs");

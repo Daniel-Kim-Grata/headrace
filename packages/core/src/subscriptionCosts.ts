@@ -472,8 +472,17 @@ export async function saveSubscriptionCostOverrides(
       const applyPatch = (
         target: Record<string, number>,
         patch: Record<string, number | null>,
+        caseInsensitive = false,
       ): void => {
         for (const [k, v] of Object.entries(patch)) {
+          if (caseInsensitive) {
+            const lower = k.toLowerCase();
+            for (const existingKey of Object.keys(target)) {
+              if (existingKey.toLowerCase() === lower) {
+                delete target[existingKey];
+              }
+            }
+          }
           if (v === null) {
             delete target[k];
           } else {
@@ -483,7 +492,7 @@ export async function saveSubscriptionCostOverrides(
       };
 
       applyPatch(nextAccount, validated.byAccountId);
-      applyPatch(nextGroup, validated.byPlanGroup);
+      applyPatch(nextGroup, validated.byPlanGroup, true);
       applyPatch(
         nextProvider as Record<string, number>,
         validated.byProvider as Record<string, number | null>,
@@ -643,8 +652,28 @@ function sanitizeOverridesForSnapshot(
   overrides: SubscriptionCostOverrideConfig | undefined,
 ): SubscriptionCostOverrideConfig {
   if (!overrides || typeof overrides !== "object") return {};
-  const byAccountId = copyCleanNumbers(overrides.byAccountId);
-  const byPlanGroup = copyCleanNumbers(overrides.byPlanGroup);
+  const byAccountId: Record<string, number> = {};
+  if (overrides.byAccountId && typeof overrides.byAccountId === "object") {
+    for (const [key, val] of Object.entries(copyCleanNumbers(overrides.byAccountId))) {
+      try {
+        validateAccountIdKey(key, "byAccountId");
+        defineOwnProp(byAccountId, key, val);
+      } catch {
+        // Drop invalid, PII-bearing, or secret-like account keys before returning snapshot.
+      }
+    }
+  }
+  const byPlanGroup: Record<string, number> = {};
+  if (overrides.byPlanGroup && typeof overrides.byPlanGroup === "object") {
+    for (const [key, val] of Object.entries(copyCleanNumbers(overrides.byPlanGroup))) {
+      try {
+        validatePlanGroupKey(key, "byPlanGroup");
+        defineOwnProp(byPlanGroup, key, val);
+      } catch {
+        // Drop invalid, PII-bearing, or secret-like planGroup keys before returning snapshot.
+      }
+    }
+  }
   const byProvider: Partial<Record<ProviderKind, number>> = {};
   if (overrides.byProvider && typeof overrides.byProvider === "object") {
     for (const key of Object.keys(overrides.byProvider)) {

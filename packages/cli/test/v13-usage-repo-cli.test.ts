@@ -307,6 +307,31 @@ describe("v1.3.0 Pillar 3 — CLI headrace usage --by-repo & --repo", () => {
     expect(parsedFiltered.byRepo[0]?.repo).toBe("headrace");
     expect(parsedFiltered.byRepo[0]?.providers).toEqual(["openai"]);
     expect(parsedFiltered.byRepo[0]?.estimatedCostUsd).toBe(0.3);
+    expect(parsedFiltered.byRepo[0]?.topModels).toEqual(["gpt-5.3-codex"]);
+    expect(parsedFiltered.byRepo[0]?.topModels).not.toContain("claude-opus-5-5-high");
+
+    // Verify --provider antigravity preserves antigravity stalled sessions
+    const snapWithAgyStall = makeCliTelemetrySnapshot(NOW);
+    snapWithAgyStall.stalledSessions.push({
+      tool: "antigravity",
+      sessionId: "agy-stall-1",
+      cwd: "/Users/testuser/headrace",
+      stopReason: "rate_limit_burst",
+      detail: "Antigravity burst 429",
+      updatedAt: new Date(NOW - 30_000).toISOString(),
+    });
+    const agyJson = await execCli(
+      ["usage", "--by-repo", "--provider", "antigravity", "--json", "--home", home],
+      { nowMs: () => NOW, collectLocalTelemetry: async () => snapWithAgyStall },
+    );
+    expect(agyJson.code).toBe(0);
+    const parsedAgy = JSON.parse(agyJson.out) as {
+      stalledSessions: Array<{ tool: string }>;
+      byRepo: RepoUsageBreakdown[];
+    };
+    expect(parsedAgy.stalledSessions).toHaveLength(1);
+    expect(parsedAgy.stalledSessions[0]?.tool).toBe("antigravity");
+    expect(parsedAgy.byRepo[0]?.stalledSessions).toBe(1);
   });
 
   it("rejects unsafe --repo paths, traversal, emails, and prototype keys with exit code 1", async () => {
