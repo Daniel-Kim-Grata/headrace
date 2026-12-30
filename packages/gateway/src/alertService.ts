@@ -238,9 +238,9 @@ function isBlockedPrivateOrMetadataIpv6(hostNoBrackets: string): boolean {
   }
   // IPv4-translated (::ffff:0:0/96, RFC 2765)
   if (lower.startsWith("::ffff:0:") || lower.startsWith("0:0:0:0:ffff:0:")) return true;
-  // IPv4-compatible IPv6 literals (::a.b.c.d or ::xxxx:yyyy)
+  // IPv4-compatible IPv6 literals (::a.b.c.d or ::xxxx:yyyy or compressed ::xxxx)
   if (/^::\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(lower)) return true;
-  if (/^::[0-9a-f]{1,4}:[0-9a-f]{1,4}$/.test(lower)) return true;
+  if (/^::[0-9a-f]{1,4}(?::[0-9a-f]{1,4})?$/.test(lower)) return true;
   // NAT64 well-known & local-use prefixes (64:ff9b::/96, 64:ff9b:1::/48)
   if (/^(?:00)?64:ff9b:/.test(lower)) return true;
   // 6to4 transition prefix (2002::/16)

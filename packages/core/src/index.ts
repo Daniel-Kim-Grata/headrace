@@ -28,3 +28,6 @@ export * from "./consolidation.js";
 export * from "./arena.js";
 export * from "./alerts.js";
 export * from "./anthropicAliases.js";
+export * from "./sessionHandoff.js";
+export * from "./telemetryHistory.js";
+export * from "./proxyLaunch.js";

@@ -346,7 +346,7 @@ describe("Headrace v1.1.0 Full Integration E2E Suite", () => {
     const fetched = (await getRes.json()) as { arenaId: string };
     expect(fetched.arenaId).toBe(liveBody.arenaId);
 
-    // 5. MCP tools/list exposes 24 tools including headrace_arena & headrace_alerts
+    // 5. MCP tools/list exposes 26 tools including headrace_arena & headrace_alerts
     const mcpListRes = (await (
       await fetch(`${gw.url}/mcp`, {
         method: "POST",
@@ -354,7 +354,7 @@ describe("Headrace v1.1.0 Full Integration E2E Suite", () => {
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
       })
     ).json()) as { result: { tools: Array<{ name: string }> } };
-    expect(mcpListRes.result.tools).toHaveLength(24);
+    expect(mcpListRes.result.tools).toHaveLength(26);
     const toolNames = new Set(mcpListRes.result.tools.map((t) => t.name));
     expect(toolNames.has("headrace_arena")).toBe(true);
     expect(toolNames.has("headrace_alerts")).toBe(true);
@@ -1029,8 +1029,8 @@ console.log(JSON.stringify({
     expect(inlineScript).not.toContain("classList");
     expect(() => new vm.Script(inlineScript, { filename: "v11-cockpit.js" })).not.toThrow();
 
-    // Arena + Alerts + 24-Tool MCP markers
-    expect(html).toContain("24-Tool MCP");
+    // Arena + Alerts + 26-Tool MCP markers
+    expect(html).toContain("26-Tool MCP");
     expect(html).toContain('id="arena-card"');
     expect(html).toContain('id="qa-tab-arena"');
     expect(html).toContain('id="alerts-banner"');
@@ -1039,9 +1039,9 @@ console.log(JSON.stringify({
     expect(html).toContain('id="jump-alerts-btn"');
 
     // Polish (a): #hive-query responsive CSS
-    expect(html).toContain("#hive-query { min-width: 220px; }");
+    expect(html).toContain("#hive-query { flex: 1 1 320px; min-width: 240px; }");
     expect(html).toMatch(
-      /@media \(max-width: 720px\)[\s\S]*#hive-query\s*\{\s*width:\s*100%;\s*min-width:\s*0;\s*\}/,
+      /@media \(max-width: 720px\)[\s\S]*#hive-query\s*\{\s*flex:\s*1 1 100%;\s*min-width:\s*0;\s*width:\s*100%;\s*\}/,
     );
 
     // Polish (b): crisp placeholder & aria-label on #compose-goal, #chat-prompt, and Routing Simulator selects
@@ -1538,11 +1538,14 @@ console.log(JSON.stringify({
       expect(held.signal?.aborted, `expected abort on ${held.url}`).toBe(true);
     }
 
-    // All residual UI state cleared immediately
+    // All residual UI state cleared immediately (alerts-list shows explicit locked note, zero sensitive data)
     expect(getEl("alerts-banner").style.display).toBe("none");
     expect(getEl("alerts-banner-msg").textContent).toBe("");
     expect(getEl("alerts-banner-badge").textContent).toBe("0 Alerts");
-    expect(getEl("alerts-list").children).toHaveLength(0);
+    expect(getEl("alerts-list").children).toHaveLength(1);
+    expect(getEl("alerts-list").children[0]?.textContent).toBe(
+      "Locked — unlock with Bearer token above to load live data.",
+    );
     expect(getEl("alerts-count-badge").textContent).toBe("locked");
     expect(getEl("arena-status-pill").textContent).toBe("idle");
     expect(getEl("arena-table-wrap").children).toHaveLength(0);
@@ -1557,7 +1560,10 @@ console.log(JSON.stringify({
 
     expect(getEl("alerts-banner").style.display).toBe("none");
     expect(getEl("alerts-banner-msg").textContent).toBe("");
-    expect(getEl("alerts-list").children).toHaveLength(0);
+    expect(getEl("alerts-list").children).toHaveLength(1);
+    expect(getEl("alerts-list").children[0]?.textContent).toBe(
+      "Locked — unlock with Bearer token above to load live data.",
+    );
     expect(getEl("alerts-action-out").textContent).toBe("");
     expect(getEl("arena-status-pill").textContent).toBe("idle");
     expect(getEl("arena-table-wrap").children).toHaveLength(0);

@@ -80,6 +80,18 @@ import {
   handleAlertsMcpCall,
 } from "./alertService.js";
 import { type ArenaService, HEADRACE_ARENA_MCP_TOOL, handleArenaMcpCall } from "./arenaService.js";
+import {
+  HEADRACE_SESSION_HANDOFF_MCP_TOOL,
+  type HandoffService,
+  SessionHandoffMcpParamError,
+  handleSessionHandoffMcpCall,
+} from "./handoffService.js";
+import {
+  HEADRACE_HISTORY_MCP_TOOL,
+  HistoryMcpParamError,
+  type HistoryService,
+  handleHistoryMcpCall,
+} from "./historyService.js";
 
 export interface SanitizedHostHeadroomReport {
   snapshot: Omit<HostHeadroomSnapshot, "diskPath">;
@@ -144,6 +156,7 @@ export interface McpContext {
   onHiveEvent?: (event: HiveLiveEvent) => void;
   consolidationCompleter?: ConsolidationCompleter;
   radarScanRoots?: Array<{ tool: "claude" | "codex"; dir: string }>;
+  antigravityBrainRoots?: string[];
   headraceHome?: string;
   nowMs: number;
   getCachedRadar: (nowMs: number) => RadarReport;
@@ -164,6 +177,8 @@ export interface McpContext {
   listSwarms?: (limit: number) => Record<string, unknown>;
   arenaService?: ArenaService;
   alertService?: AlertService;
+  handoffService?: HandoffService;
+  historyService?: HistoryService;
   assertPoolAdminAuthorized?: () => void;
   projectSafeAccount: (account: AccountRecord) => Record<string, unknown>;
 }
@@ -205,9 +220,10 @@ const VALID_MODEL_FAMILIES = new Set<ModelFamily>([
   "google",
   "open_weights",
 ]);
-const VALID_HANDOFF_TOOLS = new Set<"claude" | "codex" | "dag" | "manual">([
+const VALID_HANDOFF_TOOLS = new Set<"claude" | "codex" | "antigravity" | "dag" | "manual">([
   "claude",
   "codex",
+  "antigravity",
   "dag",
   "manual",
 ]);
@@ -397,7 +413,7 @@ export const HEADRACE_MCP_TOOLS: McpToolDefinition[] = [
         repoId: { type: "string" },
         sessionId: { type: "string" },
         transcriptText: { type: "string" },
-        fromTool: { type: "string", enum: ["claude", "codex", "dag", "manual"] },
+        fromTool: { type: "string", enum: ["claude", "codex", "antigravity", "dag", "manual"] },
         goal: { type: "string" },
         maxTrustTier: { type: "string", enum: [...VALID_TRUST_TIERS] },
         requireZeroDataRetention: { type: "boolean" },
@@ -664,6 +680,8 @@ export const HEADRACE_MCP_TOOLS: McpToolDefinition[] = [
   },
   HEADRACE_ARENA_MCP_TOOL,
   HEADRACE_ALERTS_MCP_TOOL,
+  HEADRACE_SESSION_HANDOFF_MCP_TOOL,
+  HEADRACE_HISTORY_MCP_TOOL,
 ];
 
 function jsonRpcError(id: unknown, code: number, message: string): Record<string, unknown> {
@@ -2037,6 +2055,40 @@ export async function handleMcpJsonRpcRequest(
           homeDir: ctx.headraceHome ?? ctx.store.homeDir,
           assertAdminAuthorized: ctx.assertPoolAdminAuthorized,
         });
+      } else if (toolName === "headrace_session_handoff") {
+        try {
+          payload = await handleSessionHandoffMcpCall(args, {
+            handoffService: ctx.handoffService,
+            accounts: ctx.accounts,
+            store: ctx.store,
+            hiveStore: ctx.hiveStore,
+            authBroker: ctx.authBroker,
+            quotaReservations: ctx.quotaReservations,
+            trajectoryTracker: ctx.trajectoryTracker,
+            getLocalTelemetry: ctx.getLocalTelemetry,
+            radarScanRoots: ctx.radarScanRoots,
+            antigravityBrainRoots: ctx.antigravityBrainRoots,
+            homeDir: os.homedir(),
+            nowMs: ctx.nowMs,
+            assertAdminAuthorized: ctx.assertPoolAdminAuthorized,
+          });
+        } catch (handoffErr) {
+          if (
+            !ctx.handoffService &&
+            handoffErr instanceof Error &&
+            !("statusCode" in handoffErr) &&
+            handoffErr.message.includes("Live session handoff execution requires")
+          ) {
+            throw new McpParamError(handoffErr.message);
+          }
+          throw handoffErr;
+        }
+      } else if (toolName === "headrace_history") {
+        payload = await handleHistoryMcpCall(args, {
+          historyService: ctx.historyService,
+          store: ctx.store,
+          nowMs: ctx.nowMs,
+        });
       } else {
         return {
           statusCode: 200,
@@ -2055,6 +2107,8 @@ export async function handleMcpJsonRpcRequest(
       if (
         err instanceof McpParamError ||
         err instanceof AlertsMcpParamError ||
+        err instanceof SessionHandoffMcpParamError ||
+        err instanceof HistoryMcpParamError ||
         err instanceof HiveValidationError ||
         err instanceof HiveNotFoundError ||
         err instanceof HandoffSessionNotFoundError

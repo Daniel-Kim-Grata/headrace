@@ -142,6 +142,7 @@ export function renderAlertsCardHtml(): string {
 export function renderAlertsScriptJs(): string {
   return `
       let alertsLoadSeq = 0;
+      let alertsSessionSeq = 0;
       let alertsStreamSeq = 0;
       let activeAlertsStreamAbort = null;
       let activeAlertsLoadAbort = null;
@@ -252,12 +253,12 @@ export function renderAlertsScriptJs(): string {
           ? unacked[0]
           : latestOpenBannerAlert || (unacked.length > 0 ? unacked[0] : null);
 
-        const hasCritical = unacked.length > 0
+        const hasCritical = isUnfilteredOpen && unacked.length > 0
           ? unacked.some((a) => a.severity === "critical")
           : topAlert
             ? topAlert.severity === "critical"
             : Boolean(summary && summary.critical > 0);
-        const hasWarning = unacked.length > 0
+        const hasWarning = isUnfilteredOpen && unacked.length > 0
           ? unacked.some((a) => a.severity === "warning")
           : topAlert
             ? topAlert.severity === "warning"
@@ -404,7 +405,7 @@ export function renderAlertsScriptJs(): string {
         }
       }
 
-      async function loadAlerts() {
+      async function loadAlerts(preserveActionOut) {
         const reqSeq = (alertsLoadSeq += 1);
         if (activeAlertsLoadAbort) {
           try { activeAlertsLoadAbort.abort(); } catch {}
@@ -440,7 +441,9 @@ export function renderAlertsScriptJs(): string {
           }
           const data = await res.json();
           if (reqSeq !== alertsLoadSeq) return false;
-          alertsSetActionOut("");
+          if (preserveActionOut !== true) {
+            alertsSetActionOut("");
+          }
           renderAlertsPayload(data, { status, severity });
           return true;
         } catch (err) {
@@ -458,7 +461,7 @@ export function renderAlertsScriptJs(): string {
 
       async function ackAlertById(alertId) {
         if (!alertId) return false;
-        const reqSeq = alertsLoadSeq;
+        const reqSession = alertsSessionSeq;
         const controller = createAlertsFetchAbort();
         try {
           const res = await fetch("/api/alerts/" + encodeURIComponent(String(alertId)) + "/ack", {
@@ -466,7 +469,7 @@ export function renderAlertsScriptJs(): string {
             headers: alertsHeaders({}, true),
             ...(controller ? { signal: controller.signal } : {}),
           });
-          if (reqSeq !== alertsLoadSeq) return false;
+          if (reqSession !== alertsSessionSeq) return false;
           if (res.status === 401) {
             if (typeof handleAuthExpired === "function") {
               handleAuthExpired("Gateway session expired (HTTP 401).");
@@ -475,16 +478,16 @@ export function renderAlertsScriptJs(): string {
           }
           if (!res.ok) {
             const errData = await res.json().catch(() => ({}));
-            if (reqSeq !== alertsLoadSeq) return false;
+            if (reqSession !== alertsSessionSeq) return false;
             alertsSetActionOut("Ack failed: " + String(errData.error || "HTTP " + res.status));
             return false;
           }
-          if (reqSeq !== alertsLoadSeq) return false;
+          if (reqSession !== alertsSessionSeq) return false;
           alertsSetActionOut("Acknowledged alert " + String(alertId) + ".");
-          await loadAlerts();
+          await loadAlerts(true);
           return true;
         } catch (err) {
-          if (reqSeq !== alertsLoadSeq) return false;
+          if (reqSession !== alertsSessionSeq) return false;
           if (err && err.name === "AbortError") return false;
           alertsSetActionOut("Ack failed: " + String(err && err.message ? err.message : err));
           return false;
@@ -494,7 +497,7 @@ export function renderAlertsScriptJs(): string {
       }
 
       async function ackAllAlertsUi() {
-        const reqSeq = alertsLoadSeq;
+        const reqSession = alertsSessionSeq;
         const controller = createAlertsFetchAbort();
         try {
           const res = await fetch("/api/alerts/ack-all", {
@@ -502,7 +505,7 @@ export function renderAlertsScriptJs(): string {
             headers: alertsHeaders({}, true),
             ...(controller ? { signal: controller.signal } : {}),
           });
-          if (reqSeq !== alertsLoadSeq) return false;
+          if (reqSession !== alertsSessionSeq) return false;
           if (res.status === 401) {
             if (typeof handleAuthExpired === "function") {
               handleAuthExpired("Gateway session expired (HTTP 401).");
@@ -511,17 +514,17 @@ export function renderAlertsScriptJs(): string {
           }
           if (!res.ok) {
             const errData = await res.json().catch(() => ({}));
-            if (reqSeq !== alertsLoadSeq) return false;
+            if (reqSession !== alertsSessionSeq) return false;
             alertsSetActionOut("Ack-all failed: " + String(errData.error || "HTTP " + res.status));
             return false;
           }
           const data = await res.json();
-          if (reqSeq !== alertsLoadSeq) return false;
+          if (reqSession !== alertsSessionSeq) return false;
           alertsSetActionOut("Acknowledged " + String(data.acknowledgedCount || 0) + " alert(s).");
-          await loadAlerts();
+          await loadAlerts(true);
           return true;
         } catch (err) {
-          if (reqSeq !== alertsLoadSeq) return false;
+          if (reqSession !== alertsSessionSeq) return false;
           if (err && err.name === "AbortError") return false;
           alertsSetActionOut("Ack-all failed: " + String(err && err.message ? err.message : err));
           return false;
@@ -531,7 +534,7 @@ export function renderAlertsScriptJs(): string {
       }
 
       async function evaluateAlertsUi() {
-        const reqSeq = alertsLoadSeq;
+        const reqSession = alertsSessionSeq;
         const controller = createAlertsFetchAbort();
         try {
           const res = await fetch("/api/alerts/evaluate", {
@@ -540,7 +543,7 @@ export function renderAlertsScriptJs(): string {
             body: "{}",
             ...(controller ? { signal: controller.signal } : {}),
           });
-          if (reqSeq !== alertsLoadSeq) return false;
+          if (reqSession !== alertsSessionSeq) return false;
           if (res.status === 401) {
             if (typeof handleAuthExpired === "function") {
               handleAuthExpired("Gateway session expired (HTTP 401).");
@@ -549,12 +552,12 @@ export function renderAlertsScriptJs(): string {
           }
           if (!res.ok) {
             const errData = await res.json().catch(() => ({}));
-            if (reqSeq !== alertsLoadSeq) return false;
+            if (reqSession !== alertsSessionSeq) return false;
             alertsSetActionOut("Evaluate failed: " + String(errData.error || "HTTP " + res.status));
             return false;
           }
           const data = await res.json();
-          if (reqSeq !== alertsLoadSeq) return false;
+          if (reqSession !== alertsSessionSeq) return false;
           alertsSetActionOut(
             "Evaluated quota runway: " +
               String(data.transitionsCount || 0) +
@@ -562,10 +565,10 @@ export function renderAlertsScriptJs(): string {
               String(data.summary ? data.summary.unacknowledged : 0) +
               " unacknowledged.",
           );
-          await loadAlerts();
+          await loadAlerts(true);
           return true;
         } catch (err) {
-          if (reqSeq !== alertsLoadSeq) return false;
+          if (reqSession !== alertsSessionSeq) return false;
           if (err && err.name === "AbortError") return false;
           alertsSetActionOut("Evaluate failed: " + String(err && err.message ? err.message : err));
           return false;
@@ -585,6 +588,7 @@ export function renderAlertsScriptJs(): string {
 
       function clearAlertsView() {
         alertsLoadSeq += 1;
+        alertsSessionSeq += 1;
         disconnectAlertsStream();
         if (activeAlertsLoadAbort) {
           try { activeAlertsLoadAbort.abort(); } catch {}
@@ -614,6 +618,13 @@ export function renderAlertsScriptJs(): string {
         const alertsList = document.getElementById("alerts-list");
         if (alertsList && typeof alertsList.replaceChildren === "function") {
           alertsList.replaceChildren();
+          alertsList.append(
+            alertsMakeEl(
+              "div",
+              "acc-sub",
+              "Locked — unlock with Bearer token above to load live data.",
+            ),
+          );
         }
         const alertsSummary = document.getElementById("alerts-summary-strip");
         if (alertsSummary && typeof alertsSummary.replaceChildren === "function") {

@@ -134,7 +134,7 @@ describe("v1.1.0 CLI Phase 2 Integration Wiring", () => {
     expect(helpRes.out).toContain("--no-color");
     expect(helpRes.out).toContain("--notify-macos");
     expect(helpRes.out).toContain("anthropic_compat");
-    expect(helpRes.out).toContain("24-tool MCP");
+    expect(helpRes.out).toContain("26-tool MCP");
   });
 
   it("supports `--no-color` on `headrace watch` and formats Panel 4 RAM % (.toFixed(1)) & Load (.toFixed(2))", async () => {

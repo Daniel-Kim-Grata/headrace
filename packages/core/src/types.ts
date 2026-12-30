@@ -613,7 +613,7 @@ export type StalledStopReason =
 
 export interface StalledSessionRecord {
   sessionId: string;
-  tool: "claude" | "codex";
+  tool: "claude" | "codex" | "antigravity";
   cwd?: string;
   lastActivityAt: string;
   stopReason: StalledStopReason;

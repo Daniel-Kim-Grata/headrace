@@ -71,6 +71,7 @@ import {
   type SwarmWorkerSpec,
   type TaskClass,
   type TaskWeight,
+  type TelemetryHistorySource,
   type TrustTier,
   VALID_QUOTA_WINDOW_KINDS,
   VaultLockTimeoutError,
@@ -150,6 +151,8 @@ import {
   withoutImages,
 } from "./completionProtocols.js";
 import { renderDashboardHtml } from "./dashboard.js";
+import { type HandoffService, createHandoffService } from "./handoffService.js";
+import { type HistoryService, createHistoryService } from "./historyService.js";
 import { httpError } from "./httpError.js";
 import {
   type HiveLiveEvent,
@@ -242,9 +245,10 @@ const VALID_MODEL_FAMILIES = new Set<ModelFamily>([
   "google",
   "open_weights",
 ]);
-const VALID_HANDOFF_TOOLS = new Set<"claude" | "codex" | "dag" | "manual">([
+const VALID_HANDOFF_TOOLS = new Set<"claude" | "codex" | "antigravity" | "dag" | "manual">([
   "claude",
   "codex",
+  "antigravity",
   "dag",
   "manual",
 ]);
@@ -322,6 +326,10 @@ export interface GatewayOptions {
   pacer?: RequestPacer;
   /** Optional custom Session Radar roots (useful for testing or custom tool homes). */
   radarScanRoots?: Array<{ tool: "claude" | "codex"; dir: string }>;
+  /** Optional custom Antigravity Brain roots for session handoff discovery (useful for testing). */
+  antigravityBrainRoots?: string[];
+  /** Optional ring-buffer cap override for persisted telemetry history points. */
+  historyMaxPoints?: number;
   /** Optional Bearer/API token required when binding non-loopback or when configured. */
   authToken?: string;
   /** Optional dedicated pool-administration token (`X-Headrace-Admin-Token`), distinct from `authToken`. Required to enable HTTP pool mutations when `authToken` is active or when bound non-loopback. */
@@ -377,6 +385,8 @@ export interface RunningGateway {
   quotaReservations: QuotaReservationBook;
   arenaService: ArenaService;
   alertService: AlertService;
+  handoffService: HandoffService;
+  historyService: HistoryService;
   persistAuthStateNow(): Promise<void>;
   probePoolNow(): Promise<{ probed: number; refreshed: number; transitions: string[] }>;
   autoSyncNow(): Promise<AutoSyncStatus>;
@@ -2004,6 +2014,35 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     onNotifierError: options.onAlertNotifierError,
   });
 
+  const historyService = createHistoryService({
+    store,
+    getAccounts: activeAccountsView,
+    homeDir: options.headraceHome ?? store.homeDir,
+    ...(options.historyMaxPoints !== undefined ? { maxPoints: options.historyMaxPoints } : {}),
+    nowMs: nowFn,
+  });
+
+  const handoffService = createHandoffService({
+    getAccounts: activeAccountsView,
+    store,
+    hiveStore,
+    authBroker,
+    adapters,
+    pacer,
+    quotaReservations,
+    trajectoryTracker,
+    getLocalTelemetry: (opts) =>
+      getCachedLocalTelemetry(nowFn(), {
+        forceRefresh: opts?.refresh,
+        windowHours: opts?.windowHours,
+      }),
+    radarScanRoots: options.radarScanRoots,
+    antigravityBrainRoots: options.antigravityBrainRoots,
+    homeDir: os.homedir(),
+    nowMs: nowFn,
+    onStateMutated: scheduleAuthStatePersist,
+  });
+
   interface LocalTelemetrySyncResultPayload {
     syncedAt: string;
     addedAccountIds: string[];
@@ -2018,6 +2057,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     discoverNewAccounts: boolean;
     includeUnauthenticated: boolean;
     bailOnClose?: boolean;
+    source?: TelemetryHistorySource;
   }): Promise<LocalTelemetrySyncResultPayload | null> => {
     if (closingGateway) {
       if (syncOpts.bailOnClose) return null;
@@ -2148,6 +2188,19 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         lastAuthStateStamp = fileStamp(store.authStatePath);
       }
 
+      if (!closingGateway) {
+        const savings = summarizeStoreLedger(store, mutNow);
+        await historyService
+          .recordSyncSnapshot({
+            accounts: activeAccountsView(),
+            telemetry: rawSnapshot,
+            savings,
+            source: syncOpts.source ?? "manual_sync",
+            nowMs: mutNow,
+          })
+          .catch(() => {});
+      }
+
       return {
         syncedAt: syncRes.syncedAt,
         addedAccountIds: syncRes.addedAccountIds,
@@ -2189,6 +2242,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           discoverNewAccounts: true,
           includeUnauthenticated: false,
           bailOnClose: true,
+          source: "auto_sync",
         });
         if (result !== null) {
           autoSyncState.lastSuccessAt = result.syncedAt;
@@ -4565,6 +4619,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         const syncPayload = await performLocalTelemetrySync({
           discoverNewAccounts,
           includeUnauthenticated,
+          source: "manual_sync",
         });
         if (!syncPayload) {
           throw httpError(503, "Gateway is shutting down.");
@@ -5089,6 +5144,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           onHiveEvent: broadcastHiveEvent,
           consolidationCompleter,
           radarScanRoots: options.radarScanRoots,
+          antigravityBrainRoots: options.antigravityBrainRoots,
           headraceHome: options.headraceHome,
           nowMs,
           getCachedRadar,
@@ -5126,6 +5182,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           listSwarms: listSwarmSummaries,
           arenaService,
           alertService,
+          handoffService,
+          historyService,
           assertPoolAdminAuthorized: () => assertPoolAdminAuthorized(req),
           projectSafeAccount,
         });
@@ -6384,6 +6442,20 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         return;
       }
 
+      if (
+        await handoffService.handleHttpRequest(req, res, url, {
+          sendJson,
+          readJsonBody: readOptionalJsonBody,
+          assertAdminAuthorized: assertPoolAdminAuthorized,
+        })
+      ) {
+        return;
+      }
+
+      if (await historyService.handleHttpRequest(req, res, url, { sendJson })) {
+        return;
+      }
+
       if (method === "POST" && url.pathname === "/v1/chat/completions") {
         const { includeUsageInStream, ...body } = parseOpenAiChatBody(
           await readJsonBody(req, MAX_COMPLETION_BODY_BYTES),
@@ -6509,6 +6581,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     quotaReservations,
     arenaService,
     alertService,
+    handoffService,
+    historyService,
     persistAuthStateNow,
     probePoolNow,
     autoSyncNow,
@@ -6516,6 +6590,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     async close() {
       if (closePromise) return closePromise;
       closingGateway = true;
+      handoffService.close();
       alertService.close();
       arenaService.close();
       closePromise = (async () => {

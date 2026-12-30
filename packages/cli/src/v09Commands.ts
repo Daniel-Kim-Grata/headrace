@@ -32,6 +32,8 @@ import {
   type TrustTier,
   WORKFLOW_PACKS,
   type WorkflowPackId,
+  appendTelemetryHistoryPoint,
+  buildTelemetryHistoryPoint,
   collectHostInfraHealth,
   collectLocalTelemetry,
   computePoolRunwayReport,
@@ -67,6 +69,7 @@ import {
   stopDaemon,
   uninstallDaemon,
 } from "./daemon.js";
+import type { ProxySpawnFn } from "./proxyWrapCommand.js";
 
 const VALID_SWARM_MODES = new Set<SwarmTopology>(["dag", "fanout", "pipeline"]);
 const MAX_GATEWAY_JSON_BYTES = 8 * 1024 * 1024;
@@ -102,6 +105,7 @@ export interface CliRuntimeDeps {
   mcpError?: NodeJS.WritableStream;
   mcpEnv?: NodeJS.ProcessEnv;
   radarScanRoots?: Array<{ tool: "claude" | "codex"; dir: string }>;
+  antigravityBrainRoots?: string[];
   watchStdin?: NodeJS.ReadableStream & {
     isTTY?: boolean;
     setRawMode?: (mode: boolean) => void;
@@ -109,6 +113,8 @@ export interface CliRuntimeDeps {
   watchStdoutIsTty?: boolean;
   watchColumns?: number;
   watchEnv?: NodeJS.ProcessEnv;
+  spawnWrap?: ProxySpawnFn;
+  wrapEnv?: NodeJS.ProcessEnv;
   spawnOpen?: (command: string, args: readonly string[]) => void;
   openCommand?: string;
   platform?: NodeJS.Platform;
@@ -483,6 +489,20 @@ export async function runDiscoverCommand(params: {
         ...(ollamaBaseUrl ? { ollamaBaseUrl } : {}),
       });
       refreshedWindows = countRefreshedWindows(snapshot, syncResult);
+      try {
+        const savings = summarizeStoreLedger(store, tickNow);
+        const historyPoint = buildTelemetryHistoryPoint({
+          accounts: syncResult.accounts,
+          telemetry: snapshot,
+          savings,
+          source: "cli_sync",
+          nowMs: tickNow,
+          homeDir: store.homeDir,
+        });
+        await appendTelemetryHistoryPoint(store, historyPoint);
+      } catch {
+        // Best-effort history recording: never fail discover/sync-local --apply.
+      }
     } else {
       preview = computeSyncDryRunPreview(existingPool, snapshot);
       refreshedWindows = preview.quotaWindows;

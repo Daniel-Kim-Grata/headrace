@@ -91,6 +91,7 @@ export interface StdioMcpBridgeOptions {
   ) => Promise<LocalTelemetrySnapshot>;
   collectHostInfraHealth?: (options?: CollectHostInfraOptions) => Promise<HostInfraHealthSnapshot>;
   radarScanRoots?: Array<{ tool: "claude" | "codex"; dir: string }>;
+  antigravityBrainRoots?: string[];
   maxMessageBytes?: number;
   requestTimeoutMs?: number;
   signal?: AbortSignal;
@@ -399,8 +400,9 @@ export function resolveLocalGatewayBridgeTarget(
 /**
  * Decides whether `X-Headrace-Admin-Token` should be attached to an outgoing gateway MCP request.
  * Under `live_swarms_only` (`--allow-live-swarms`), strictly authorizes only live
- * `headrace_swarm_start` and `headrace_arena` calls (`dryRun` omitted or `false`); alert
- * mutations (`ack`/`ack_all`/`evaluate`) and other admin calls require `all` (`--allow-admin`).
+ * `headrace_swarm_start` (`dryRun !== true`), `headrace_arena` (`dryRun !== true`), and
+ * `headrace_session_handoff` (`action === "execute"`) calls; alert mutations
+ * (`ack`/`ack_all`/`evaluate`) and other admin calls require `all` (`--allow-admin`).
  */
 export function shouldAttachAdminHeader(
   adminScope: AdminHeaderScope,
@@ -415,7 +417,9 @@ export function shouldAttachAdminHeader(
   const p = params as Record<string, unknown>;
   if (
     !Object.hasOwn(p, "name") ||
-    (p.name !== "headrace_swarm_start" && p.name !== "headrace_arena")
+    (p.name !== "headrace_swarm_start" &&
+      p.name !== "headrace_arena" &&
+      p.name !== "headrace_session_handoff")
   ) {
     return false;
   }
@@ -423,6 +427,9 @@ export function shouldAttachAdminHeader(
   const args = p.arguments;
   if (!args || typeof args !== "object" || Array.isArray(args)) return false;
   const a = args as Record<string, unknown>;
+  if (p.name === "headrace_session_handoff") {
+    return Object.hasOwn(a, "action") && a.action === "execute";
+  }
   if (!Object.hasOwn(a, "dryRun")) return true;
   return a.dryRun === undefined || a.dryRun === false;
 }
@@ -630,6 +637,7 @@ class DirectMcpRuntime {
         options?: CollectHostInfraOptions,
       ) => Promise<HostInfraHealthSnapshot>;
       radarScanRoots?: Array<{ tool: "claude" | "codex"; dir: string }>;
+      antigravityBrainRoots?: string[];
     },
   ) {
     this.store = new HeadraceStore(headraceHome);
@@ -684,6 +692,7 @@ class DirectMcpRuntime {
       quotaReservations: this.quotaReservations,
       customModels: this.customModels,
       radarScanRoots: this.options.radarScanRoots,
+      antigravityBrainRoots: this.options.antigravityBrainRoots,
       headraceHome: this.headraceHome,
       nowMs,
       getCachedRadar: (atMs: number) => {
@@ -826,6 +835,7 @@ export function createStdioMcpBridge(options: StdioMcpBridgeOptions): StdioMcpBr
         collectLocalTelemetry: options.collectLocalTelemetry,
         collectHostInfraHealth: options.collectHostInfraHealth,
         radarScanRoots: options.radarScanRoots,
+        antigravityBrainRoots: options.antigravityBrainRoots,
       });
     }
     return directRuntime;
@@ -1341,6 +1351,7 @@ export interface RunMcpCommandDeps {
   ) => Promise<LocalTelemetrySnapshot>;
   collectHostInfraHealth?: (options?: CollectHostInfraOptions) => Promise<HostInfraHealthSnapshot>;
   radarScanRoots?: Array<{ tool: "claude" | "codex"; dir: string }>;
+  antigravityBrainRoots?: string[];
   env?: NodeJS.ProcessEnv;
 }
 
@@ -1403,6 +1414,7 @@ export async function runMcpCommand(params: {
     collectLocalTelemetry: deps?.collectLocalTelemetry,
     collectHostInfraHealth: deps?.collectHostInfraHealth,
     radarScanRoots: deps?.radarScanRoots,
+    antigravityBrainRoots: deps?.antigravityBrainRoots,
     signal,
     installSignalHandlers: !deps?.input,
   });

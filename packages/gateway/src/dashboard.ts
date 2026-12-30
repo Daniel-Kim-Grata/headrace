@@ -11,6 +11,16 @@ import {
   renderArenaQuickTabHtml,
   renderArenaScriptJs,
 } from "./dashboardArena.js";
+import {
+  renderHandoffModalHtml,
+  renderHandoffScriptJs,
+  renderHandoffStylesCss,
+} from "./dashboardHandoff.js";
+import {
+  renderHistoryCardHtml,
+  renderHistoryScriptJs,
+  renderHistoryStylesCss,
+} from "./dashboardHistory.js";
 
 /**
  * Self-contained dark-mode Control Plane, Reservoir & Hive Memory Dashboard HTML.
@@ -152,7 +162,8 @@ export function renderDashboardHtml(): string {
       font-family: inherit;
     }
     input[type="text"], input[type="password"], input:not([type]) { flex: 1; min-width: 170px; }
-    #hive-query { min-width: 220px; }
+    .hive-search-controls { flex-wrap: wrap; }
+    #hive-query { flex: 1 1 320px; min-width: 240px; }
     input[type="number"] { width: 96px; }
     input[type="checkbox"] { width: auto; min-width: 0; margin: 0; accent-color: var(--accent); }
     label.check {
@@ -521,8 +532,9 @@ export function renderDashboardHtml(): string {
         width: 100%;
       }
       #hive-query {
-        width: 100%;
+        flex: 1 1 100%;
         min-width: 0;
+        width: 100%;
       }
       .table-scroll {
         overflow-x: auto;
@@ -531,6 +543,8 @@ export function renderDashboardHtml(): string {
       .data-table { min-width: 520px; }
     }
     ${renderAlertsStylesCss()}
+    ${renderHistoryStylesCss()}
+    ${renderHandoffStylesCss()}
   </style>
 </head>
 <body>
@@ -540,7 +554,7 @@ export function renderDashboardHtml(): string {
       <span>Model &amp; Subscription Orchestration Control Plane · Multi-Model Swarms &amp; Hive Memory</span>
     </div>
     <div class="header-right">
-      <div class="pill" id="endpoint-pill">v${HEADRACE_VERSION} · OpenAI + Anthropic SSE · 24-Tool MCP · Arena · Alerts · Swarms SSE · Telemetry</div>
+      <div class="pill" id="endpoint-pill">v${HEADRACE_VERSION} · OpenAI + Anthropic SSE · 26-Tool MCP · History · Handoff · Arena · Alerts · Swarms SSE · Telemetry</div>
       <button class="secondary small" id="lock-gateway-btn" style="display:none;">Lock Session</button>
     </div>
   </header>
@@ -560,6 +574,7 @@ export function renderDashboardHtml(): string {
       <button class="chip-btn" id="jump-hive-btn" title="Jump to Hive Memory (5)">5 Hive</button>
       <button class="chip-btn" id="jump-arena-btn" title="Jump to Cross-Model Arena (6)">6 Arena</button>
       <button class="chip-btn" id="jump-alerts-btn" title="Jump to Quota Alerts (7)">7 Alerts</button>
+      <button class="chip-btn" id="jump-history-btn" title="Jump to Telemetry History &amp; ROI (8)">8 History</button>
       <button class="secondary small" id="shortcuts-help-btn" title="Toggle Keyboard Shortcuts (?)">?</button>
     </div>
     <div class="toolbar-hint" id="toolbar-hint" style="display:none;"></div>
@@ -570,7 +585,7 @@ export function renderDashboardHtml(): string {
       <span><span class="kbd">K</span> / <span class="kbd">Cmd+K</span> Quick Action</span>
       <span><span class="kbd">R</span> Refresh All</span>
       <span><span class="kbd">S</span> Sync Local Now</span>
-      <span><span class="kbd">1</span>–<span class="kbd">7</span> Jump Sections</span>
+      <span><span class="kbd">1</span>–<span class="kbd">8</span> Jump Sections</span>
       <span><span class="kbd">?</span> Shortcuts</span>
       <span><span class="kbd">Esc</span> Close Drawer</span>
     </div>
@@ -843,8 +858,8 @@ export function renderDashboardHtml(): string {
             <option value="claude-code">Claude Code CLI</option>
             <option value="codex">Codex CLI</option>
             <option value="cursor">Cursor / OpenAI IDE</option>
-            <option value="mcp">MCP Config (24 Tools)</option>
-            <option value="mcp-stdio">MCP Stdio (Zero-Token, 24 Tools)</option>
+            <option value="mcp">MCP Config (26 Tools)</option>
+            <option value="mcp-stdio">MCP Stdio (Zero-Token, 26 Tools)</option>
           </select>
           <button class="secondary" id="connect-copy-btn">Copy Snippet</button>
         </div>
@@ -906,7 +921,7 @@ export function renderDashboardHtml(): string {
 
     <section class="card" id="hive-card">
       <h2>Hive Blackboard, Consolidated Memory &amp; Handoff Capsules</h2>
-      <div class="controls">
+      <div class="controls hive-search-controls" id="hive-search-controls">
         <input id="hive-workspace" list="hive-workspaces-list" value="default-workspace" placeholder="workspaceId" aria-label="Hive workspace ID" />
         <datalist id="hive-workspaces-list"></datalist>
         <select id="hive-scope" aria-label="Hive scope">
@@ -961,7 +976,10 @@ export function renderDashboardHtml(): string {
     ${renderArenaCardHtml()}
 
     ${renderAlertsCardHtml()}
+
+    ${renderHistoryCardHtml()}
   </main>
+  ${renderHandoffModalHtml()}
 
   <script>
     (function () {
@@ -1569,6 +1587,14 @@ export function renderDashboardHtml(): string {
         }
         if (typeof globalThis !== "undefined" && globalThis.__headraceArenaUi) {
           globalThis.__headraceArenaUi.clearArenaView();
+        }
+        if (typeof clearHistoryView === "function") {
+          clearHistoryView();
+        } else if (typeof globalThis !== "undefined" && globalThis.__headraceHistoryUi) {
+          globalThis.__headraceHistoryUi.clearHistoryView();
+        }
+        if (typeof globalThis !== "undefined" && globalThis.__headraceHandoffUi) {
+          globalThis.__headraceHandoffUi.clearHandoffModal();
         }
         for (const lockedId of ["infra-locked-note", "telemetry-locked-note", "usage-locked-note"]) {
           const lockedEl = document.getElementById(lockedId);
@@ -3285,7 +3311,13 @@ export function renderDashboardHtml(): string {
               " total accounts)."
           );
           hideToolbarHint();
-          await Promise.all([loadPool(), loadGatewayHealth(), loadLocalTelemetry(false), loadUsageRadar(false)]);
+          await Promise.all([
+            loadPool(),
+            loadGatewayHealth(),
+            loadLocalTelemetry(false),
+            loadUsageRadar(false),
+            typeof loadHistoryAnalytics === "function" ? loadHistoryAnalytics() : Promise.resolve(),
+          ]);
         } finally {
           if (reqSession === sessionSeq && reqSyncSeq === syncActionSeq) {
             if (btn) {
@@ -3522,9 +3554,24 @@ export function renderDashboardHtml(): string {
             for (const st of stalledSessions.slice(0, 6)) {
               const box = el("div", "session-item");
               const top = el("div", "dag-head");
+              const rightWrap = el("div", "hive-actions");
+              rightWrap.append(
+                el("span", "badge throttled", st.recommendedAccountId ? "handoff -> " + st.recommendedAccountId : "stalled")
+              );
+              if (st.sessionId) {
+                const handoffBtn = el("button", "secondary small", "Handoff");
+                if (typeof handoffBtn.addEventListener === "function") {
+                  handoffBtn.addEventListener("click", () => {
+                    if (typeof globalThis !== "undefined" && globalThis.__headraceHandoffUi) {
+                      void globalThis.__headraceHandoffUi.inspectSessionHandoff(String(st.sessionId));
+                    }
+                  });
+                }
+                rightWrap.append(handoffBtn);
+              }
               top.append(
                 el("strong", "", "STALLED (" + st.tool + "): " + st.stopReason),
-                el("span", "badge throttled", st.recommendedAccountId ? "handoff -> " + st.recommendedAccountId : "stalled")
+                rightWrap
               );
               box.append(top);
               box.append(el("div", "acc-sub", String(st.detail || "").slice(0, 140)));
@@ -4372,6 +4419,7 @@ export function renderDashboardHtml(): string {
           loadLocalTelemetry(true),
           loadUsageRadar(true),
           typeof loadAlerts === "function" ? loadAlerts() : Promise.resolve(),
+          typeof loadHistoryAnalytics === "function" ? loadHistoryAnalytics() : Promise.resolve(),
           typeof globalThis !== "undefined" && globalThis.__headraceArenaUi
             ? globalThis.__headraceArenaUi.loadRecentArenas()
             : Promise.resolve(),
@@ -4433,6 +4481,9 @@ export function renderDashboardHtml(): string {
         } else if (key === "7") {
           if (typeof ev.preventDefault === "function") ev.preventDefault();
           jumpToSection("alerts-card");
+        } else if (key === "8") {
+          if (typeof ev.preventDefault === "function") ev.preventDefault();
+          jumpToSection("history-card");
         }
       }
 
@@ -4455,6 +4506,7 @@ export function renderDashboardHtml(): string {
             loadUsageRadar(false),
             loadRecentSwarms(),
             typeof loadAlerts === "function" ? loadAlerts() : Promise.resolve(),
+            typeof loadHistoryAnalytics === "function" ? loadHistoryAnalytics() : Promise.resolve(),
             typeof globalThis !== "undefined" && globalThis.__headraceArenaUi
               ? globalThis.__headraceArenaUi.loadRecentArenas()
               : Promise.resolve(),
@@ -4566,6 +4618,10 @@ export function renderDashboardHtml(): string {
       if (jumpAlertsBtn && typeof jumpAlertsBtn.addEventListener === "function") {
         jumpAlertsBtn.addEventListener("click", () => { jumpToSection("alerts-card"); });
       }
+      const jumpHistoryBtn = document.getElementById("jump-history-btn");
+      if (jumpHistoryBtn && typeof jumpHistoryBtn.addEventListener === "function") {
+        jumpHistoryBtn.addEventListener("click", () => { jumpToSection("history-card"); });
+      }
       document.getElementById("qa-close-btn").addEventListener("click", () => { setQuickDrawerOpen(false); });
       document.getElementById("qa-tab-ask").addEventListener("click", () => { setQuickActionTab("ask"); });
       document.getElementById("qa-tab-route").addEventListener("click", () => { setQuickActionTab("route"); });
@@ -4663,6 +4719,8 @@ export function renderDashboardHtml(): string {
 
       ${renderAlertsScriptJs()}
       ${renderArenaScriptJs()}
+      ${renderHistoryScriptJs()}
+      ${renderHandoffScriptJs()}
 
       renderConnectSnippet();
       loadPool()
@@ -4678,6 +4736,7 @@ export function renderDashboardHtml(): string {
               loadUsageRadar(false),
               loadRecentSwarms(),
               typeof loadAlerts === "function" ? loadAlerts() : Promise.resolve(),
+              typeof loadHistoryAnalytics === "function" ? loadHistoryAnalytics() : Promise.resolve(),
               typeof globalThis !== "undefined" && globalThis.__headraceArenaUi
                 ? globalThis.__headraceArenaUi.loadRecentArenas()
                 : Promise.resolve(),

@@ -104,7 +104,10 @@ import {
 import { runAlertsCommand } from "./alertsCommand.js";
 import { runArenaCommand } from "./arenaCommand.js";
 import { DEFAULT_DAEMON_AUTOSYNC_INTERVAL_MS, readGatewayTokenFile } from "./daemon.js";
+import { runHandoffCommand } from "./handoffCommand.js";
+import { runHistoryCommand } from "./historyCommand.js";
 import { runMcpCommand } from "./mcpStdio.js";
+import { runEnvCommand, runWrapCommand } from "./proxyWrapCommand.js";
 import {
   type CliRuntimeDeps,
   collectDoctorExtras,
@@ -170,6 +173,19 @@ export {
 export { type CliRuntimeDeps, findExecutableOnPath, runOpenCommand } from "./v09Commands.js";
 export { runAlertsCommand } from "./alertsCommand.js";
 export { type RunArenaCommandParams, runArenaCommand } from "./arenaCommand.js";
+export { type RunHandoffCommandParams, runHandoffCommand } from "./handoffCommand.js";
+export { runHistoryCommand } from "./historyCommand.js";
+export {
+  type ParsedWrapArgv,
+  type ProxySpawnFn,
+  type ProxySpawnResult,
+  type RunEnvCommandParams,
+  type RunWrapCommandDeps,
+  createDefaultProxySpawner,
+  parseWrapArgv,
+  runEnvCommand,
+  runWrapCommand,
+} from "./proxyWrapCommand.js";
 export {
   WATCH_CORE_TASK_CLASSES,
   type CollectWatchSnapshotOptions,
@@ -235,6 +251,9 @@ const BOOLEAN_FLAGS = new Set([
   "resolved",
   "notify-macos",
   "no-color",
+  "unset",
+  "no-health-check",
+  "list",
 ]);
 
 async function readBoundedResponseText(res: Response, maxBytes: number): Promise<string> {
@@ -406,6 +425,11 @@ const VALUE_FLAGS = new Set([
   "warn",
   "critical",
   "surplus-hours",
+  "days",
+  "shell",
+  "target",
+  "account",
+  "tool",
 ]);
 
 const VALID_TASK_CLASSES = new Set<TaskClass>([
@@ -664,9 +688,21 @@ Usage:
   headrace top   (alias for watch)
       Interactive 6-panel live terminal dashboard showing subscriptions, dual-pool quotas, runway advisories, best model matrix, host infra, and recent events.
 
+  headrace wrap [options] <claude|codex> [tool-args...]
+      Launch Claude Code or Codex CLI through your local Headrace failover gateway (auto-loads 0600 vault token into child process memory only, unsets ambient ANTHROPIC_API_KEY, and forwards all trailing CLI flags verbatim).
+
+  headrace env [--target all|claude|codex] [--shell sh|bash|zsh|fish|powershell] [--preset <p>] [--model <m>] [--unset] [--gateway <url>] [--auth-token-file <path>] [--home <dir>] [--json]
+      Emit secret-free shell export/unset statements (eval "$(headrace env)") pointing Claude Code and Codex CLI at your local gateway without printing raw tokens.
+
+  headrace handoff [sessionId] [--list] [--run [--stream]] [--tool claude|codex|antigravity] [--preset <p>] [--account <id>] [--model <m>] [--budget <400..6000>] [--record] [--gateway <url>] [--home <dir>] [--json]
+      Discover stalled Claude Code, Codex CLI, and Antigravity Brain sessions, build redacted planGroup-aware failover handoff plans/capsules, or execute a live continuation onto a healthy subscription.
+
+  headrace history [--days <1..30>] [--provider <p>] [--account <id>] [--gateway <url>] [--auth-token-file <path>] [--no-color] [--home <dir>] [--json]
+      Show persisted zero-PII telemetry history ring-buffer analytics: subscription ROI, net value saved, weekly utilization, reset waste, peak UTC burn hours, and per-pool sparklines.
+
   headrace mcp [--mode auto|gateway|direct] [--standalone] [--gateway <url>] [--auth-token-file <path>]
                [--allow-live-swarms] [--allow-admin] [--admin-token-file <path>] [--home <dir>]
-      Zero-secret-leak local stdio MCP bridge (NDJSON) exposing 24 tools with automatic loopback gateway auth, token rotation retry, and offline direct fallback.
+      Zero-secret-leak local stdio MCP bridge (NDJSON) exposing 26 tools with automatic loopback gateway auth, token rotation retry, and offline direct fallback.
 
   headrace open [--gateway <url>] [--print-only] [--home <dir>]
       Open the local Headrace Cockpit in your browser (or print the resolved URL and auth requirement with --print-only).
@@ -783,7 +819,7 @@ Usage:
       Inspect, audit, trend-bucket, or export the Spillover-Rescue Savings Ledger.
 
   headrace serve [--port 7842] [--host 127.0.0.1] [--probe-interval 300] [--autosync-interval 300] [--require-auth | --auth-token-file <path> | --auth-token <token>] [--admin-token-file <path>] [--demo] [--home <dir>]
-      Start the local OpenAI + Anthropic SSE gateway (/v1/messages & count_tokens), 24-tool MCP endpoint (/mcp), Arena & Alerts SSE APIs, Swarm SSE & Telemetry APIs, Hive API (/v1/hive/*), & Unified Cockpit Dashboard.
+      Start the local OpenAI + Anthropic SSE gateway (/v1/messages & count_tokens), 26-tool MCP endpoint (/mcp), Session Handoff, History/ROI, Arena & Alerts SSE APIs, Swarm SSE & Telemetry APIs, Hive API (/v1/hive/*), & Unified Cockpit Dashboard.
 `);
 }
 
@@ -834,6 +870,15 @@ export async function runCli(
   io: CliIo = DEFAULT_IO,
   deps?: CliRuntimeDeps,
 ): Promise<number> {
+  if (argv[0] === "wrap") {
+    return runWrapCommand(argv.slice(1), io, {
+      env: deps?.wrapEnv ?? deps?.watchEnv,
+      fetch: deps?.fetch,
+      spawnChild: deps?.spawnWrap,
+      readTokenFile: readGatewayTokenFile,
+    });
+  }
+
   const parsed = parseArgs(argv);
   if (parsed.error) {
     io.stderr(parsed.error);
@@ -4822,6 +4867,41 @@ export async function runCli(
     return runAlertsCommand(flags, positionals.slice(1), store, io, deps, v09Helpers);
   }
 
+  if (cmd === "handoff") {
+    return runHandoffCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "history") {
+    return runHistoryCommand({
+      flags,
+      store,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "env") {
+    return runEnvCommand({
+      flags,
+      positionals: positionals.slice(1),
+      homeOverride,
+      io,
+      deps: {
+        env: deps?.wrapEnv ?? deps?.watchEnv,
+        readTokenFile: readGatewayTokenFile,
+      },
+    });
+  }
+
   if (cmd === "discover" || cmd === "sync-local") {
     return runDiscoverCommand({
       commandName: cmd,
@@ -4889,6 +4969,7 @@ export async function runCli(
         collectLocalTelemetry: deps?.collectLocalTelemetry,
         collectHostInfraHealth: deps?.collectHostInfraHealth,
         radarScanRoots: deps?.radarScanRoots,
+        antigravityBrainRoots: deps?.antigravityBrainRoots,
         env: deps?.mcpEnv,
       },
     });
@@ -5093,7 +5174,9 @@ export async function runCli(
       io.stdout(`  Anthropic Gateway: ${gw.url}/v1/messages (SSE + count_tokens enabled)`);
       io.stdout(`  Arena API:         ${gw.url}/api/arena`);
       io.stdout(`  Alerts API & SSE:  ${gw.url}/api/alerts (/api/alerts/events)`);
-      io.stdout(`  MCP JSON-RPC:      ${gw.url}/mcp (24 tools)`);
+      io.stdout(`  Handoff API:       ${gw.url}/api/sessions/handoff`);
+      io.stdout(`  History & ROI API: ${gw.url}/api/history`);
+      io.stdout(`  MCP JSON-RPC:      ${gw.url}/mcp (26 tools)`);
       io.stdout(`  Hive Memory API:   ${gw.url}/v1/hive/blackboard`);
       io.stdout(`  Hive Events SSE:   ${gw.url}/v1/hive/events`);
       io.stdout(`  Pool Status API:   ${gw.url}/api/pool/status`);

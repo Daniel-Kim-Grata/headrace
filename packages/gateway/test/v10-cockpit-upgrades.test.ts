@@ -365,7 +365,7 @@ function makeMockFixtures(nowMs = NOW): {
 }
 
 describe("v1.0.0 Cockpit Dashboard Daily-Driver Upgrades", () => {
-  it("enforces zero unsafe DOM/storage APIs, 24-Tool MCP + mcp-stdio options, responsive CSS, and valid inline script syntax", () => {
+  it("enforces zero unsafe DOM/storage APIs, 26-Tool MCP + mcp-stdio options, responsive CSS, and valid inline script syntax", () => {
     const html = renderDashboardHtml();
 
     // Strict zero-XSS / zero-persistence / zero-dynamic-eval security invariants
@@ -402,9 +402,9 @@ describe("v1.0.0 Cockpit Dashboard Daily-Driver Upgrades", () => {
     expect(html).toContain('id="usage-window-select"');
     expect(html).toContain('id="usage-runway-wrap"');
     expect(html).toContain('id="pool-card"');
-    expect(html).toContain("24-Tool MCP");
-    expect(html).toContain("MCP Config (24 Tools)");
-    expect(html).toContain('<option value="mcp-stdio">MCP Stdio (Zero-Token, 24 Tools)</option>');
+    expect(html).toContain("26-Tool MCP");
+    expect(html).toContain("MCP Config (26 Tools)");
+    expect(html).toContain('<option value="mcp-stdio">MCP Stdio (Zero-Token, 26 Tools)</option>');
     expect(html).toContain("@media (max-width: 720px)");
   });
 
