@@ -23,27 +23,41 @@ import {
   type RoutingPreset,
   type RunwayPaceStatus,
   type SafeAlertsPayload,
+  type SpilloverLedgerEntry,
   type StalledSessionRecord,
   type SwarmRunRecord,
   type TaskClass,
+  type WatchOperationsSnapshot,
+  buildAuthHealthReport,
+  buildResetWindowRecommendations,
   collectHostInfraHealth,
   collectLocalTelemetry,
+  computeEfficiencyReport,
   computePoolRunwayReport,
   extractSafeRepoName,
+  formatWatchEfficiencyStrip,
+  formatWatchOperationsLines,
+  listSchedules,
   loadAlertStateFromStore,
+  loadAutopilotDocument,
   mergeRepoUsageBreakdowns,
   normalizePlanGroup,
   projectSafeAlertsPayload,
   projectSafePoolRunwayReport,
+  projectSafeWatchOperationsSnapshot,
   redactLocalPathsInTelemetryText,
   routeTask,
   sanitizeSafeRepoName,
+  summarizeAuthHealthForWatch,
+  summarizeAutopilotForWatch,
+  summarizeEfficiencyForWatch,
+  summarizeSchedulesForWatch,
   summarizeStoreLedger,
   syncLocalTelemetryToPool,
   withVaultLock,
 } from "@headrace/core";
 import { LAUNCH_AGENT_LABEL, getDaemonStatus, parseAutoSyncStatus } from "./daemon.js";
-import { resolveLocalGatewayBridgeTarget } from "./mcpStdio.js";
+import { isLoopbackUrl, resolveLocalGatewayBridgeTarget } from "./mcpStdio.js";
 import type { CliCommandHelpers, CliCommandIo, CliRuntimeDeps } from "./v09Commands.js";
 import {
   type WatchKeyAction,
@@ -76,8 +90,8 @@ const TASK_CLASS_SHORT_LABELS: Record<string, string> = {
   fast_indexing_grep: "Fast Indexing",
 };
 
-const MAX_WATCH_FETCH_BYTES = 4 * 1024 * 1024;
-const WATCH_FETCH_TIMEOUT_MS = 15_000;
+const MAX_WATCH_FETCH_BYTES = 8 * 1024 * 1024;
+const WATCH_FETCH_TIMEOUT_MS = 10_000;
 
 export interface WatchPoolRow {
   accountId: string;
@@ -160,6 +174,7 @@ export interface WatchSnapshot {
   usageByModel?: LocalUsageBreakdown[];
   activeSessions?: ActiveSessionRecord[];
   stalledSessions?: StalledSessionRecord[];
+  operations?: WatchOperationsSnapshot;
 }
 
 export interface RenderWatchFrameOptions {
@@ -182,6 +197,7 @@ export interface CollectWatchSnapshotOptions {
   gatewayUrl?: string;
   authTokenFile?: string;
   includeAlerts?: boolean;
+  includeOperations?: boolean;
   preset: RoutingPreset;
   windowHours: number;
   ollamaBaseUrl?: string;
@@ -534,7 +550,9 @@ async function requestJsonBounded(
         !Array.isArray(parsedJson) &&
         typeof (parsedJson as Record<string, unknown>).error === "string"
           ? `HTTP ${res.status}: ${(parsedJson as Record<string, unknown>).error as string}`
-          : `HTTP ${res.status}`;
+          : text.trim()
+            ? `HTTP ${res.status}: ${text.trim()}`
+            : `HTTP ${res.status}`;
       return { ok: false, status: res.status, latencyMs, json: parsedJson, error: errDetail };
     }
     return { ok: true, status: res.status, latencyMs, json: parsedJson ?? {} };
@@ -971,6 +989,16 @@ function coerceGatewayAccount(raw: unknown): AccountRecord | null {
   };
 }
 
+function gatewaySupportsOperationsEndpoints(version: unknown): boolean {
+  if (typeof version !== "string") return true;
+  const match = /^v?(\d+)\.(\d+)\.(\d+)/i.exec(version.trim());
+  if (!match) return true;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  if (!Number.isFinite(major) || !Number.isFinite(minor)) return true;
+  return major > 1 || (major === 1 && minor >= 7);
+}
+
 /**
  * Collects a complete monitoring snapshot either from a running Headrace gateway (`--gateway`)
  * via parallel API fetches or directly from local telemetry, host infra, daemon status, and store.
@@ -983,6 +1011,10 @@ export async function collectWatchSnapshot(
   const warnings: string[] = [];
 
   if (options.gatewayUrl) {
+    const parsedGatewayUrl = validateUpstreamBaseUrl(options.gatewayUrl);
+    if (!isLoopbackUrl(parsedGatewayUrl) && options.authTokenFile) {
+      throw new Error("Refusing to send local Headrace vault auth token to a non-loopback URL.");
+    }
     const fetchFn = options.deps?.fetch ?? fetch;
     const target = resolveLocalGatewayBridgeTarget({
       gatewayUrl: options.gatewayUrl,
@@ -994,13 +1026,15 @@ export async function collectWatchSnapshot(
     });
     const scrubToken = (text: string): string => {
       const stripped = target.authToken ? text.split(target.authToken).join("[REDACTED]") : text;
-      return scrubWatchText(stripped, options.store.homeDir);
+      const scrubbed = scrubWatchText(stripped, options.store.homeDir);
+      return scrubbed.length > 300 ? `${scrubbed.slice(0, 299)}…` : scrubbed;
     };
     const headers: Record<string, string> = target.authToken
       ? { authorization: `Bearer ${target.authToken}` }
       : {};
 
-    // Preserve exact 6-endpoint set when `includeAlerts !== true` (e.g. `--once` on default `all` tab).
+    // Preserve exact 6-endpoint set when `includeAlerts !== true` and `includeOperations !== true`
+    // (e.g. `--once --gateway <url> --json` on default `all` tab).
     const alertsPromise =
       options.includeAlerts === true
         ? fetchJsonBounded(fetchFn, `${target.url}/api/alerts?status=open`, headers, options.signal)
@@ -1038,6 +1072,24 @@ export async function collectWatchSnapshot(
       healthRes.ok && healthRes.json && typeof healthRes.json === "object"
         ? (healthRes.json as Record<string, unknown>)
         : null;
+
+    // Fetch v1.7+/v1.8+ operations endpoints in parallel only when opted in AND the gateway
+    // is not explicitly advertising a pre-1.7 legacy version.
+    const includeOps =
+      options.includeOperations === true && gatewaySupportsOperationsEndpoints(healthObj?.version);
+    const [authHealthRes, autopilotRes, schedulesRes, efficiencyRes] = includeOps
+      ? await Promise.all([
+          fetchJsonBounded(fetchFn, `${target.url}/api/auth/health`, headers, options.signal),
+          fetchJsonBounded(fetchFn, `${target.url}/api/autopilot`, headers, options.signal),
+          fetchJsonBounded(fetchFn, `${target.url}/api/schedules`, headers, options.signal),
+          fetchJsonBounded(
+            fetchFn,
+            `${target.url}/api/efficiency?hours=${options.windowHours}`,
+            headers,
+            options.signal,
+          ),
+        ])
+      : [undefined, undefined, undefined, undefined];
     const autoSync = parseAutoSyncStatus(healthObj?.autoSync, target.authToken);
 
     const poolObj =
@@ -1271,6 +1323,50 @@ export async function collectWatchSnapshot(
       ? coerceGatewayAlertsPayload(alertsRes.json, scrubToken)
       : undefined;
 
+    let operations: WatchOperationsSnapshot | undefined;
+    if (includeOps) {
+      const authHealth =
+        authHealthRes?.ok && authHealthRes.json
+          ? summarizeAuthHealthForWatch(
+              authHealthRes.json as Record<string, unknown>,
+              options.store.homeDir,
+            )
+          : undefined;
+      const autopilot =
+        autopilotRes?.ok && autopilotRes.json
+          ? summarizeAutopilotForWatch(
+              autopilotRes.json as Record<string, unknown>,
+              options.store.homeDir,
+            )
+          : undefined;
+      const schedules =
+        schedulesRes?.ok &&
+        schedulesRes.json &&
+        typeof schedulesRes.json === "object" &&
+        !Array.isArray(schedulesRes.json) &&
+        Array.isArray((schedulesRes.json as Record<string, unknown>).schedules)
+          ? summarizeSchedulesForWatch(
+              schedulesRes.json as { schedules: readonly unknown[] },
+              options.store.homeDir,
+            )
+          : undefined;
+      const efficiency =
+        efficiencyRes?.ok && efficiencyRes.json
+          ? summarizeEfficiencyForWatch(efficiencyRes.json as Record<string, unknown>)
+          : undefined;
+      if (authHealth || autopilot || schedules !== undefined || efficiency) {
+        operations = projectSafeWatchOperationsSnapshot(
+          {
+            ...(authHealth ? { authHealth } : {}),
+            ...(autopilot ? { autopilot } : {}),
+            ...(schedules !== undefined ? { schedules } : {}),
+            ...(efficiency ? { efficiency } : {}),
+          },
+          options.store.homeDir,
+        );
+      }
+    }
+
     return {
       capturedAt,
       source: "gateway",
@@ -1313,6 +1409,7 @@ export async function collectWatchSnapshot(
       ...(usageByModel.length > 0 ? { usageByModel } : {}),
       activeSessions,
       stalledSessions,
+      ...(operations ? { operations } : {}),
     };
   }
 
@@ -1520,6 +1617,95 @@ export async function collectWatchSnapshot(
     localScrub,
   );
 
+  // Compute lightweight zero-PII local operations readiness snapshot
+  let localAuthHealth: WatchOperationsSnapshot["authHealth"];
+  try {
+    const authReport = buildAuthHealthReport({
+      accounts: combinedAccounts,
+      diagnostics: authBroker.getDiagnostics(combinedAccounts, nowMs),
+      telemetry,
+      nowMs,
+      homeDir: options.store.homeDir,
+    });
+    localAuthHealth = summarizeAuthHealthForWatch(authReport, options.store.homeDir);
+  } catch {
+    localAuthHealth = undefined;
+  }
+
+  let localAutopilot: WatchOperationsSnapshot["autopilot"];
+  try {
+    const autopilotDoc = loadAutopilotDocument(options.store, options.store.homeDir);
+    const freshTransitions =
+      autopilotDoc.state.lastTickAt && autopilotDoc.state.recentResetTransitions.length > 0
+        ? autopilotDoc.state.recentResetTransitions.filter(
+            (t) => t.detectedAt === autopilotDoc.state.lastTickAt,
+          )
+        : [];
+    const recommendations = buildResetWindowRecommendations(
+      combinedAccounts,
+      freshTransitions,
+      nowMs,
+      options.store.homeDir,
+    );
+    localAutopilot = summarizeAutopilotForWatch(
+      {
+        config: autopilotDoc.config,
+        state: autopilotDoc.state,
+        recommendations,
+      },
+      options.store.homeDir,
+    );
+  } catch {
+    localAutopilot = undefined;
+  }
+
+  let localSchedules: WatchOperationsSnapshot["schedules"];
+  try {
+    localSchedules = summarizeSchedulesForWatch(
+      listSchedules(options.store, options.store.homeDir),
+      options.store.homeDir,
+    );
+  } catch {
+    localSchedules = undefined;
+  }
+
+  let localEfficiency: WatchOperationsSnapshot["efficiency"];
+  try {
+    const ledgerEntries: SpilloverLedgerEntry[] = [];
+    try {
+      for (const entry of options.store.iterateLedgerEntries()) {
+        ledgerEntries.push(entry);
+      }
+    } catch {
+      // Ignore unreadable ledger in local mode.
+    }
+    const effReport = computeEfficiencyReport({
+      hours: options.windowHours,
+      telemetry,
+      ledgerEntries,
+      auditEntries,
+      customModels: customModels.models,
+      nowMs,
+      homeDir: options.store.homeDir,
+    });
+    localEfficiency = summarizeEfficiencyForWatch(effReport);
+  } catch {
+    localEfficiency = undefined;
+  }
+
+  const operations =
+    localAuthHealth || localAutopilot || localSchedules !== undefined || localEfficiency
+      ? projectSafeWatchOperationsSnapshot(
+          {
+            ...(localAuthHealth ? { authHealth: localAuthHealth } : {}),
+            ...(localAutopilot ? { autopilot: localAutopilot } : {}),
+            ...(localSchedules !== undefined ? { schedules: localSchedules } : {}),
+            ...(localEfficiency ? { efficiency: localEfficiency } : {}),
+          },
+          options.store.homeDir,
+        )
+      : undefined;
+
   return {
     capturedAt,
     source: "local",
@@ -1561,6 +1747,7 @@ export async function collectWatchSnapshot(
     usageByModel,
     activeSessions,
     stalledSessions,
+    ...(operations ? { operations } : {}),
   };
 }
 
@@ -1722,9 +1909,9 @@ function renderFooterSummaryLine(snapshot: WatchSnapshot): string {
 
 function renderBurnTabLines(
   snapshot: WatchSnapshot,
-  options: { width: number; rule: string; palette: AnsiPalette },
+  options: { width: number; rule: string; palette: AnsiPalette; color: boolean },
 ): string[] {
-  const { width, rule, palette: p } = options;
+  const { width, rule, palette: p, color } = options;
   const lines: string[] = [];
 
   lines.push(p.bold(`TOKEN & USD BURN BY MODEL (${snapshot.windowHours}h)`));
@@ -1775,6 +1962,9 @@ function renderBurnTabLines(
       width,
     ),
   );
+  if (snapshot.operations?.efficiency) {
+    lines.push(formatWatchEfficiencyStrip(snapshot.operations.efficiency, { width, color }));
+  }
   lines.push(rule);
   lines.push(truncateText(renderFooterSummaryLine(snapshot), width));
   return lines;
@@ -1859,9 +2049,9 @@ function renderAlertsTabLines(
 
 function renderSessionsTabLines(
   snapshot: WatchSnapshot,
-  options: { width: number; rule: string; palette: AnsiPalette },
+  options: { width: number; rule: string; palette: AnsiPalette; color: boolean },
 ): string[] {
-  const { width, rule, palette: p } = options;
+  const { width, rule, palette: p, color } = options;
   const lines: string[] = [];
 
   const activeSessions = snapshot.activeSessions ?? [];
@@ -1955,6 +2145,13 @@ function renderSessionsTabLines(
         ),
       );
     }
+  }
+
+  if (snapshot.operations) {
+    lines.push("");
+    lines.push(p.bold("OPERATIONS READINESS"));
+    lines.push(rule);
+    lines.push(...formatWatchOperationsLines(snapshot.operations, { width, color }));
   }
 
   lines.push("");
@@ -2073,7 +2270,7 @@ export function renderWatchFrame(
   }
 
   if (activeTab === "burn") {
-    lines.push(...renderBurnTabLines(snapshot, { width, rule, palette: p }));
+    lines.push(...renderBurnTabLines(snapshot, { width, rule, palette: p, color }));
     return lines.join("\n");
   }
 
@@ -2083,7 +2280,7 @@ export function renderWatchFrame(
   }
 
   if (activeTab === "sessions") {
-    lines.push(...renderSessionsTabLines(snapshot, { width, rule, palette: p }));
+    lines.push(...renderSessionsTabLines(snapshot, { width, rule, palette: p, color }));
     return lines.join("\n");
   }
 
@@ -2232,13 +2429,14 @@ export async function runWatchCommand(params: {
   const preset = presetRes.value;
 
   let gatewayUrl: string | undefined;
+  let parsedGatewayUrl: URL | undefined;
   if (flags.gateway !== undefined) {
     if (typeof flags.gateway !== "string" || !flags.gateway.trim()) {
       io.stderr("Flag '--gateway' requires a valid loopback HTTP or HTTPS URL.");
       return 1;
     }
     try {
-      validateUpstreamBaseUrl(flags.gateway.trim());
+      parsedGatewayUrl = validateUpstreamBaseUrl(flags.gateway.trim());
       gatewayUrl = flags.gateway.trim();
     } catch (err) {
       io.stderr(
@@ -2280,6 +2478,17 @@ export async function runWatchCommand(params: {
 
   const env = deps?.watchEnv ?? process.env;
 
+  if (gatewayUrl && parsedGatewayUrl && !isLoopbackUrl(parsedGatewayUrl)) {
+    if (authTokenFile) {
+      io.stderr("Refusing to send local Headrace vault auth token to a non-loopback URL.");
+      return 1;
+    }
+    if (adminTokenFile) {
+      io.stderr("Refusing to send local Headrace vault admin token to a non-loopback URL.");
+      return 1;
+    }
+  }
+
   if (gatewayUrl && (authTokenFile || adminTokenFile)) {
     try {
       resolveLocalGatewayBridgeTarget({
@@ -2306,7 +2515,7 @@ export async function runWatchCommand(params: {
   const initialColor = resolveColorEnabled(explicitColor, env);
   const getWidth = (): number => deps?.watchColumns ?? (process.stdout.columns || 104);
 
-  const collectOnce = (includeAlerts: boolean, signal?: AbortSignal) =>
+  const collectOnce = (includeAlerts: boolean, includeOperations: boolean, signal?: AbortSignal) =>
     collectWatchSnapshot({
       store,
       helpers,
@@ -2315,6 +2524,7 @@ export async function runWatchCommand(params: {
       gatewayUrl,
       authTokenFile,
       includeAlerts,
+      includeOperations,
       preset,
       windowHours,
       ollamaBaseUrl,
@@ -2324,7 +2534,11 @@ export async function runWatchCommand(params: {
 
   if (once) {
     try {
-      const snapshot = await collectOnce(initialTab === "alerts", io.signal);
+      const snapshot = await collectOnce(
+        initialTab === "alerts",
+        initialTab === "sessions" || initialTab === "burn",
+        io.signal,
+      );
       if (asJson) {
         io.stdout(JSON.stringify(snapshot, null, 2));
       } else {
@@ -2766,6 +2980,7 @@ export async function runWatchCommand(params: {
       try {
         const snapshot = await collectOnce(
           interactiveTty || tuiState.activeTab === "alerts",
+          interactiveTty || tuiState.activeTab === "sessions" || tuiState.activeTab === "burn",
           loopAbort.signal,
         );
         if (stopped) break;

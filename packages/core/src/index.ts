@@ -46,3 +46,6 @@ export * from "./efficiency.js";
 export * from "./profiles.js";
 export * from "./scheduler.js";
 export * from "./ask.js";
+export * from "./forecast.js";
+export * from "./watchSummary.js";
+export * from "./workspaces.js";

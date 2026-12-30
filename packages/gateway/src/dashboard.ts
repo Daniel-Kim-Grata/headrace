@@ -28,6 +28,11 @@ import {
   renderEfficiencyStylesCss,
 } from "./dashboardEfficiency.js";
 import {
+  renderForecastScriptJs,
+  renderForecastSectionHtml,
+  renderForecastStylesCss,
+} from "./dashboardForecast.js";
+import {
   renderGuardrailsCardHtml,
   renderGuardrailsScriptJs,
   renderGuardrailsStylesCss,
@@ -59,6 +64,11 @@ import {
   renderReplayStylesCss,
   renderSwarmReplayTriggerHtml,
 } from "./dashboardReplay.js";
+import {
+  renderSchedulerScriptJs,
+  renderSchedulerSectionHtml,
+  renderSchedulerStylesCss,
+} from "./dashboardScheduler.js";
 import {
   renderSessionsFilterBarHtml,
   renderSessionsScriptJs,
@@ -603,6 +613,8 @@ export function renderDashboardHtml(): string {
     ${renderSessionsStylesCss()}
     ${renderEfficiencyStylesCss()}
     ${renderProfilesStylesCss()}
+    ${renderForecastStylesCss()}
+    ${renderSchedulerStylesCss()}
   </style>
 </head>
 <body>
@@ -788,6 +800,7 @@ export function renderDashboardHtml(): string {
       </div>
       ${renderUsageReposSectionHtml()}
       ${renderEfficiencySectionHtml()}
+      ${renderForecastSectionHtml()}
     </section>
 
     <section class="card" id="swarm-card">
@@ -1056,6 +1069,8 @@ export function renderDashboardHtml(): string {
     ${renderCalibrationCardHtml()}
 
     ${renderGuardrailsCardHtml()}
+
+    ${renderSchedulerSectionHtml()}
   </main>
   ${renderHandoffModalHtml()}
   ${renderReplayModalHtml()}
@@ -1549,6 +1564,13 @@ export function renderDashboardHtml(): string {
         ) {
           globalThis.__headraceGuardrailsUi.syncAdminState();
         }
+        if (
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceSchedulerUi &&
+          typeof globalThis.__headraceSchedulerUi.syncAdminState === "function"
+        ) {
+          globalThis.__headraceSchedulerUi.syncAdminState();
+        }
       }
 
       function showAuthBanner(msg, showUnlock) {
@@ -1773,6 +1795,20 @@ export function renderDashboardHtml(): string {
           typeof globalThis.__headraceProfilesUi.clearProfilesView === "function"
         ) {
           globalThis.__headraceProfilesUi.clearProfilesView();
+        }
+        if (
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceForecastUi &&
+          typeof globalThis.__headraceForecastUi.clearForecastView === "function"
+        ) {
+          globalThis.__headraceForecastUi.clearForecastView();
+        }
+        if (
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceSchedulerUi &&
+          typeof globalThis.__headraceSchedulerUi.clearSchedulerView === "function"
+        ) {
+          globalThis.__headraceSchedulerUi.clearSchedulerView();
         }
         for (const lockedId of ["infra-locked-note", "telemetry-locked-note", "usage-locked-note"]) {
           const lockedEl = document.getElementById(lockedId);
@@ -3532,6 +3568,11 @@ export function renderDashboardHtml(): string {
           typeof globalThis.__headraceProfilesUi.loadProfiles === "function"
             ? globalThis.__headraceProfilesUi.loadProfiles()
             : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceSchedulerUi &&
+          typeof globalThis.__headraceSchedulerUi.loadSchedulerMission === "function"
+            ? globalThis.__headraceSchedulerUi.loadSchedulerMission()
+            : Promise.resolve(),
           ]);
         } finally {
           if (reqSession === sessionSeq && reqSyncSeq === syncActionSeq) {
@@ -3699,6 +3740,13 @@ export function renderDashboardHtml(): string {
             ) {
               globalThis.__headraceEfficiencyUi.clearEfficiencyView();
             }
+            if (
+              typeof globalThis !== "undefined" &&
+              globalThis.__headraceForecastUi &&
+              typeof globalThis.__headraceForecastUi.clearForecastView === "function"
+            ) {
+              globalThis.__headraceForecastUi.clearForecastView();
+            }
             tableWrap.append(el("div", "out", "Usage unavailable: " + res.error));
             return;
           }
@@ -3856,6 +3904,13 @@ export function renderDashboardHtml(): string {
               data.windowHours || windowHours,
               forceRefresh === true
             );
+          }
+          if (
+            typeof globalThis !== "undefined" &&
+            globalThis.__headraceForecastUi &&
+            typeof globalThis.__headraceForecastUi.loadForecast === "function"
+          ) {
+            void globalThis.__headraceForecastUi.loadForecast();
           }
         } finally {
           if (forceRefresh && btn && reqSession === sessionSeq && reqSeq === usageLoadSeq) {
@@ -4784,6 +4839,11 @@ export function renderDashboardHtml(): string {
           typeof globalThis.__headraceProfilesUi.loadProfiles === "function"
             ? globalThis.__headraceProfilesUi.loadProfiles()
             : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceSchedulerUi &&
+          typeof globalThis.__headraceSchedulerUi.loadSchedulerMission === "function"
+            ? globalThis.__headraceSchedulerUi.loadSchedulerMission()
+            : Promise.resolve(),
           typeof globalThis !== "undefined" && globalThis.__headraceArenaUi
             ? globalThis.__headraceArenaUi.loadRecentArenas()
             : Promise.resolve(),
@@ -4901,6 +4961,11 @@ export function renderDashboardHtml(): string {
           globalThis.__headraceProfilesUi &&
           typeof globalThis.__headraceProfilesUi.loadProfiles === "function"
             ? globalThis.__headraceProfilesUi.loadProfiles()
+            : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceSchedulerUi &&
+          typeof globalThis.__headraceSchedulerUi.loadSchedulerMission === "function"
+            ? globalThis.__headraceSchedulerUi.loadSchedulerMission()
             : Promise.resolve(),
             typeof globalThis !== "undefined" && globalThis.__headraceArenaUi
               ? globalThis.__headraceArenaUi.loadRecentArenas()
@@ -5215,6 +5280,8 @@ export function renderDashboardHtml(): string {
       ${renderSessionsScriptJs()}
       ${renderEfficiencyScriptJs()}
       ${renderProfilesScriptJs()}
+      ${renderForecastScriptJs()}
+      ${renderSchedulerScriptJs()}
 
       renderConnectSnippet();
       loadPool()
@@ -5255,6 +5322,11 @@ export function renderDashboardHtml(): string {
           globalThis.__headraceProfilesUi &&
           typeof globalThis.__headraceProfilesUi.loadProfiles === "function"
             ? globalThis.__headraceProfilesUi.loadProfiles()
+            : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceSchedulerUi &&
+          typeof globalThis.__headraceSchedulerUi.loadSchedulerMission === "function"
+            ? globalThis.__headraceSchedulerUi.loadSchedulerMission()
             : Promise.resolve(),
               typeof globalThis !== "undefined" && globalThis.__headraceArenaUi
                 ? globalThis.__headraceArenaUi.loadRecentArenas()

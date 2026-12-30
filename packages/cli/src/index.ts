@@ -113,6 +113,7 @@ import { runCostsCommand } from "./costsCommand.js";
 import { DEFAULT_DAEMON_AUTOSYNC_INTERVAL_MS, readGatewayTokenFile } from "./daemon.js";
 import { runDoctorCommand } from "./doctorCommand.js";
 import { runEfficiencyCommand } from "./efficiencyCommand.js";
+import { runForecastCommand } from "./forecastCommand.js";
 import { runGuardrailsCommand } from "./guardrailsCommand.js";
 import { runHandoffCommand } from "./handoffCommand.js";
 import { runHistoryCommand } from "./historyCommand.js";
@@ -135,6 +136,7 @@ import {
   runUsageCommand,
 } from "./v09Commands.js";
 import { runWatchCommand } from "./watchCommand.js";
+import { runWorkspaceCommand } from "./workspaceCommand.js";
 
 export {
   DEFAULT_DAEMON_AUTOSYNC_INTERVAL_MS,
@@ -194,10 +196,12 @@ export { runBundleCommand } from "./bundleCommand.js";
 export { runCalibrateCommand } from "./calibrateCommand.js";
 export { runCostsCommand } from "./costsCommand.js";
 export { runDoctorCommand } from "./doctorCommand.js";
+export { runForecastCommand } from "./forecastCommand.js";
 export { runGuardrailsCommand } from "./guardrailsCommand.js";
 export { type RunHandoffCommandParams, runHandoffCommand } from "./handoffCommand.js";
 export { runHistoryCommand } from "./historyCommand.js";
 export { runRecipeCommand } from "./recipeCommand.js";
+export { runWorkspaceCommand } from "./workspaceCommand.js";
 export { runReplayCommand } from "./replayCommand.js";
 export { runSessionsCommand } from "./sessionsCommand.js";
 export { runSetupCommand } from "./setupCommand.js";
@@ -808,7 +812,10 @@ Usage:
                     [--every <15..10080> | --daily-utc <HH:MM>] [--recipe <id>] [--allow-live] [--dry-run] [--gateway <url>] [--json]
   headrace ask "<prompt>" [--profile <id>] [--preset <p>] [--model <id>] [--class <tc>] [--system <text>]
                [--max-tokens <n>] [--dry-run] [--stream] [--consensus [--parallel <2..4>] [--cross-family]] [--gateway <url>] [--json]
-      Run proactive auth supervisor checks, opt-in quota-reset autopilot / auto-calibration, and token efficiency analytics.
+  headrace forecast [--days <7..90>] [--gateway <url>] [--auth-token-file <path>] [--home <dir>] [--json]
+  headrace workspace [list | show <repo> | handoff <repo>] [--hours <1..720>] [--limit <1..100>] [--format markdown|json]
+                     [--gateway <url>] [--auth-token-file <path>] [--home <dir>] [--json]
+      Run proactive auth supervisor checks, opt-in quota-reset autopilot / auto-calibration, token efficiency analytics, burn-rate & tier-sizing forecasts, and cross-harness workspace handoff dossiers.
 
   headrace wrap [options] <claude|codex> [tool-args...]
       Launch Claude Code or Codex CLI through your local Headrace failover gateway (auto-loads 0600 vault token into child process memory only, unsets ambient ANTHROPIC_API_KEY, and forwards all trailing CLI flags verbatim).
@@ -4712,6 +4719,32 @@ export async function runCli(
 
   if (cmd === "schedule" || cmd === "schedules") {
     return runScheduleCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
+      nowMs,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "forecast") {
+    return runForecastCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
+      nowMs,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "workspace" || cmd === "workspaces") {
+    return runWorkspaceCommand({
       positionals: positionals.slice(1),
       flags,
       store,

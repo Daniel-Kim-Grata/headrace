@@ -21,3 +21,7 @@ export * from "./efficiencyService.js";
 export * from "./profilesService.js";
 export * from "./schedulerService.js";
 export * from "./dashboardProfiles.js";
+export * from "./forecastService.js";
+export * from "./dashboardForecast.js";
+export * from "./dashboardScheduler.js";
+export * from "./workspacesService.js";

@@ -163,6 +163,7 @@ import { type CostsService, createCostsService } from "./costsService.js";
 import { renderDashboardHtml } from "./dashboard.js";
 import { type DiagnosticsService, createDiagnosticsService } from "./diagnosticsService.js";
 import { type EfficiencyService, createEfficiencyService } from "./efficiencyService.js";
+import { type ForecastService, createForecastService } from "./forecastService.js";
 import { type GuardrailsService, createGuardrailsService } from "./guardrailsService.js";
 import { type HandoffService, createHandoffService } from "./handoffService.js";
 import { type HistoryService, createHistoryService } from "./historyService.js";
@@ -183,6 +184,7 @@ import { type ReplayService, createReplayService } from "./replayService.js";
 import { type SchedulerService, createSchedulerService } from "./schedulerService.js";
 import { type SessionsService, createSessionsService } from "./sessionsService.js";
 import { type SetupService, createSetupService } from "./setupService.js";
+import { type WorkspacesService, createWorkspacesService } from "./workspacesService.js";
 
 const SAFE_RUN_ID_REGEX = /^[a-zA-Z0-9._-]{1,96}$/;
 
@@ -421,6 +423,8 @@ export interface RunningGateway {
   efficiencyService: EfficiencyService;
   profilesService: ProfilesService;
   schedulerService: SchedulerService;
+  forecastService: ForecastService;
+  workspacesService: WorkspacesService;
   persistAuthStateNow(): Promise<void>;
   probePoolNow(): Promise<{
     probed: number;
@@ -3199,6 +3203,26 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     appendSchedulerAudit: (entry) => {
       store.appendAudit(entry);
     },
+  });
+
+  const forecastService = createForecastService({
+    store,
+    getAccounts: activeAccountsView,
+    getLocalTelemetry: (atMs, opts) => getCachedLocalTelemetry(atMs, opts),
+    homeDir: options.setupHomeDir ?? os.homedir(),
+    nowMs: nowFn,
+  });
+
+  const workspacesService = createWorkspacesService({
+    store,
+    hiveStore,
+    coordStore,
+    getAccounts: activeAccountsView,
+    getLocalTelemetry: (atMs, opts) => getCachedLocalTelemetry(atMs, opts),
+    homeDir: options.setupHomeDir ?? os.homedir(),
+    radarScanRoots: options.radarScanRoots,
+    antigravityBrainRoots: options.antigravityBrainRoots,
+    nowMs: nowFn,
   });
 
   const getCachedProbe = async (nowMs: number): Promise<HostCapabilities> => {
@@ -7002,6 +7026,14 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         return;
       }
 
+      if (await forecastService.handleHttpRequest(req, res, url, { sendJson })) {
+        return;
+      }
+
+      if (await workspacesService.handleHttpRequest(req, res, url, { sendJson })) {
+        return;
+      }
+
       if (method === "POST" && url.pathname === "/v1/chat/completions") {
         const { includeUsageInStream, ...body } = parseOpenAiChatBody(
           await readJsonBody(req, MAX_COMPLETION_BODY_BYTES),
@@ -7128,6 +7160,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     efficiencyService,
     profilesService,
     schedulerService,
+    forecastService,
+    workspacesService,
     persistAuthStateNow,
     probePoolNow,
     autoSyncNow,

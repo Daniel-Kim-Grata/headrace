@@ -44,6 +44,7 @@ export function renderProfilesStylesCss(): string {
       #route-profile-apply-btn,
       #route-profile-clear-btn {
         width: 100%;
+        flex: 0 0 auto;
       }
     }
   `;
