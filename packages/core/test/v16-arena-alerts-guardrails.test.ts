@@ -15,6 +15,7 @@ import {
 } from "../src/alerts.js";
 import {
   type ArenaRunRecord,
+  formatArenaComparisonTable,
   projectSafeArenaRecord,
   selectArenaContestants,
   selectArenaJudge,
@@ -369,6 +370,251 @@ describe("v1.6.0 Pillar 1 — Core Arena Guardrail Defaults & Safe Projection", 
       "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
     );
   });
+
+  it("strips 7-bit CSI/OSC/DCS/ESC and 8-bit C1 ANSI sequences across arena guardrails, outputs, winners, and table; scrubs winner tokens; and never falls back to raw accountId", () => {
+    const ESC = String.fromCharCode(0x1b);
+    const BEL = String.fromCharCode(0x07);
+    const C0_NUL = String.fromCharCode(0x00);
+    const DEL = String.fromCharCode(0x7f);
+    const CSI8 = "\u009b";
+    const OSC8 = "\u009d";
+    const ST8 = "\u009c";
+    const DCS8 = "\u0090";
+    const NEL8 = "\u0085";
+    const HEX64 = "deadbeefcafebabe0123456789abcdefdeadbeefcafebabe0123456789abcdef";
+
+    const hostileRecord: ArenaRunRecord = {
+      schemaVersion: 1,
+      arenaId: `arena_ansi01${ESC}[31m${CSI8}2J`,
+      createdAt: new Date(BASE_NOW).toISOString(),
+      completedAt: new Date(BASE_NOW + 600).toISOString(),
+      status: "completed",
+      dryRun: false,
+      prompt: `Prompt ${ESC}[31mRED${ESC}[0m\nLine2 ${OSC8}0;c1title${ST8}${ESC}]8;;https://evil.test${BEL}click${ESC}]8;;${BEL}`,
+      promptHash: "0123456789abcdef",
+      taskClass: "backend_implementation",
+      preset: "balanced",
+      weight: "medium",
+      trustTier: "private",
+      requireZeroDataRetention: false,
+      plan: [
+        {
+          slotIndex: 0,
+          accountId: `${ESC}[31m${CSI8}0m`,
+          accountLabel: `${ESC}]0;plan_osc${ESC}\\${OSC8}0;c1plan${BEL}`,
+          provider: "anthropic",
+          family: "anthropic",
+          modelId: "claude-opus-4-6",
+          billingKind: "subscription",
+          selectionReason: `Pick ${ESC}P1$r${ESC}\\ ${DCS8}c1dcs${ST8} ${ESC}M ok`,
+          evalScore: 0.9,
+          spilloverUrgency: 0.2,
+          estimatedPaygCostPer1M: 15,
+        },
+      ],
+      contestants: [
+        {
+          slotIndex: 0,
+          accountId: "hr_raw_contestant_secret99",
+          accountLabel: `${ESC}[31m${ESC}[0m`,
+          provider: "anthropic",
+          family: "anthropic",
+          modelId: "claude-opus-4-6",
+          billingKind: "subscription",
+          status: "completed",
+          output: `Hello ${ESC}[31mRED${ESC}[0m ${ESC}]8;;https://evil.test${BEL}link${ESC}]8;;${BEL}\r\nSecond ${CSI8}32mGREEN${CSI8}0m ${OSC8}0;c1bel${BEL}${OSC8}0;c1st${ESC}\\${NEL8}${C0_NUL}${DEL}clean`,
+          startedAt: new Date(BASE_NOW).toISOString(),
+          completedAt: new Date(BASE_NOW + 400).toISOString(),
+          durationMs: 400,
+          ttftMs: 90,
+          queueWaitMs: 0,
+          streamingNative: true,
+          tokensPerSec: 45,
+          usage: { promptTokens: 10, completionTokens: 20, totalTokens: 30 },
+          estimatedApiEquivalentUsd: 0.001,
+          estimatedAvoidedPaygUsd: 0.001,
+          quotaImpact: {
+            beforeRemainingPercent: 70,
+            afterRemainingPercent: 69,
+            deltaPercent: -1,
+            spilloverUrgency: 0.1,
+            paceRatio: 0.5,
+            rescuedSpillover: false,
+            billingKind: "subscription",
+          },
+        },
+        {
+          slotIndex: 1,
+          accountId: `${ESC}[2J${CSI8}31m`,
+          accountLabel: `${OSC8}0;onlyansi${ST8}`,
+          provider: "google",
+          family: "google",
+          modelId: "gemini-2.5-pro",
+          billingKind: "subscription",
+          status: "failed",
+          error: `Boom ${ESC}[31m${CSI8}2J file:///Users/alice/err.log hrgw_errtoken123456`,
+          startedAt: new Date(BASE_NOW).toISOString(),
+          completedAt: new Date(BASE_NOW + 200).toISOString(),
+          durationMs: 200,
+          ttftMs: null,
+          queueWaitMs: 0,
+          streamingNative: false,
+          tokensPerSec: null,
+          usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+          estimatedApiEquivalentUsd: 0,
+          estimatedAvoidedPaygUsd: 0,
+          quotaImpact: {
+            beforeRemainingPercent: 80,
+            afterRemainingPercent: 80,
+            deltaPercent: 0,
+            spilloverUrgency: 0.1,
+            paceRatio: 0.5,
+            rescuedSpillover: false,
+            billingKind: "subscription",
+          },
+        },
+      ],
+      guardrails: {
+        evaluatedAt: new Date(BASE_NOW).toISOString(),
+        enabled: true,
+        trafficClass: "arena",
+        policy: "downgrade_local",
+        currentSpend: { dailyUsd: 25, monthlyUsd: 40 },
+        breaches: [
+          {
+            kind: "hard_daily_usd",
+            severity: "hard",
+            currentUsd: 25,
+            limitUsd: 20,
+            policy: "downgrade_local",
+            message: `${ESC}[31mHard cap${ESC}[0m ${ESC}]0;breach_osc${BEL} ${CSI8}2J ${OSC8}0;c1breach${ST8} reached`,
+          },
+        ],
+        protectedPools: [
+          {
+            accountId: "hr_raw_pool_secret12345",
+            accountLabel: `${ESC}[31m${CSI8}0m`,
+            provider: "anthropic",
+            remainingPercent: 18,
+            reserveFloorPct: 25,
+            source: "default",
+          },
+          {
+            accountId: `${ESC}[31m${OSC8}0;emptyid${ST8}`,
+            accountLabel: `${ESC}]0;emptylabel${BEL}`,
+            provider: "openai",
+            remainingPercent: 15,
+            reserveFloorPct: 25,
+            source: "default",
+          },
+        ],
+        hardBudgetExceeded: true,
+        action: "downgrade_local",
+        recommendedActions: [
+          `${ESC}P+q544e${ESC}\\Use local ${CSI8}32mollama${CSI8}0m ${DCS8}c1act${ST8} now`,
+        ],
+      },
+      winners: {
+        fastest: {
+          contestantIndex: 0,
+          accountId: "hrgw_badge_acct_secret99",
+          accountLabel: `Winner hr_win_secret1234 hrgw_win_tok5678 ${HEX64} file:///Users/alice/win.txt ${ESC}[31m${CSI8}2J`,
+          modelId: "claude-opus-4-6",
+          family: "anthropic",
+          metric: `400ms file:///C:/Users/alice/secret.key hr_metric_tok888 ${HEX64} ${ESC}]8;;https://evil.test${BEL}fast${ESC}]8;;${BEL}`,
+          value: 400,
+        },
+        bestValue: {
+          contestantIndex: 1,
+          accountId: `${ESC}[31m${CSI8}0m`,
+          accountLabel: `${OSC8}0;blank_winner${ST8}`,
+          modelId: "gemini-2.5-pro",
+          family: "google",
+          metric: `1.20 (${OSC8}0;c1metric${BEL}local)`,
+          value: 1.2,
+        },
+      },
+      advisories: [`Advisory ${ESC}[31mwarn${ESC}[0m ${OSC8}0;adv_osc${ESC}\\ ok`],
+      totalDurationMs: 600,
+      totalEstimatedApiEquivalentUsd: 0.001,
+      totalEstimatedAvoidedPaygUsd: 0.001,
+    };
+
+    const safe = projectSafeArenaRecord(hostileRecord, "/Users/alice");
+    const serialized = JSON.stringify(safe);
+    const fullTable = formatArenaComparisonTable(hostileRecord, {
+      full: true,
+      homeDir: "/Users/alice",
+    });
+    const compactTable = formatArenaComparisonTable(hostileRecord, {
+      full: false,
+      homeDir: "/Users/alice",
+    });
+
+    // Preserve multiline newline in contestant output while stripping CR/ANSI/C1
+    expect(safe.contestants[0]?.output).toContain("\n");
+    expect(safe.contestants[0]?.output).toContain("Hello RED link");
+    expect(safe.contestants[0]?.output).toContain("Second GREEN clean");
+
+    // Empty-label fallbacks must NEVER leak raw unsanitized accountId or ANSI
+    expect(safe.guardrails?.protectedPools[0]?.accountLabel).toBe("[REDACTED]");
+    expect(safe.guardrails?.protectedPools[0]?.accountId).toBe("[REDACTED]");
+    expect(safe.guardrails?.protectedPools[1]?.accountLabel).toBe("account");
+    expect(safe.guardrails?.protectedPools[1]?.accountId).toBe("account");
+    expect(safe.contestants[0]?.accountLabel).toBe("[REDACTED]");
+    expect(safe.contestants[1]?.accountLabel).toBe("account");
+    expect(safe.winners.bestValue?.accountLabel).toBe("account");
+    expect(safe.winners.bestValue?.accountId).toBe("account");
+
+    // Verify ZERO ANSI/C1/C0/OSC payloads/secrets/paths in projected JSON AND both tables
+    for (const surface of [serialized, fullTable, compactTable]) {
+      expect(surface).not.toContain(ESC);
+      expect(surface).not.toContain(CSI8);
+      expect(surface).not.toContain(OSC8);
+      expect(surface).not.toContain(ST8);
+      expect(surface).not.toContain(DCS8);
+      expect(surface).not.toContain(NEL8);
+      expect(surface).not.toContain(BEL);
+      expect(surface).not.toContain(C0_NUL);
+      expect(surface).not.toContain(DEL);
+      for (const forbidden of [
+        "evil.test",
+        "c1title",
+        "c1plan",
+        "plan_osc",
+        "c1dcs",
+        "c1bel",
+        "c1st",
+        "onlyansi",
+        "breach_osc",
+        "c1breach",
+        "emptyid",
+        "emptylabel",
+        "c1act",
+        "blank_winner",
+        "c1metric",
+        "adv_osc",
+        "31m",
+        "32m",
+        "2J",
+        "hr_raw_contestant_secret99",
+        "hrgw_errtoken123456",
+        "hr_raw_pool_secret12345",
+        "hrgw_badge_acct_secret99",
+        "hr_win_secret1234",
+        "hrgw_win_tok5678",
+        "hr_metric_tok888",
+        HEX64,
+        "file://",
+        "/Users/alice",
+        "C:/Users/alice",
+      ]) {
+        expect(surface).not.toContain(forbidden);
+      }
+    }
+    expect(fullTable).toContain("Hello RED link");
+    expect(fullTable).toContain("Second GREEN clean");
+  });
 });
 
 describe("v1.6.0 Pillar 1 — Core Guardrail Budget Alert Episodes", () => {
@@ -627,5 +873,67 @@ describe("v1.6.0 Pillar 1 — Core Guardrail Budget Alert Episodes", () => {
     expect(out).not.toContain("0123456789abcdef0123456789abcdef");
     expect(out).not.toContain("550e8400-e29b-41d4-a716-446655440000");
     expect(poisoned.title).not.toMatch(/[\r\n\0]/);
+
+    // Full 7-bit CSI/OSC/DCS/ESC + 8-bit C1 CSI/OSC/ST/control stripping across alerts & table
+    const ESC = String.fromCharCode(0x1b);
+    const BEL = String.fromCharCode(0x07);
+    const CSI8 = "\u009b";
+    const OSC8 = "\u009d";
+    const ST8 = "\u009c";
+    const DCS8 = "\u0090";
+    const NEL8 = "\u0085";
+
+    const ansiAlert = projectSafeAlertRecord(
+      {
+        ...first,
+        accountId: `${ESC}[31m${OSC8}0;id_osc${ST8}`,
+        accountLabel: `${CSI8}2J${ESC}]8;;https://evil.test${BEL}${ESC}]8;;${BEL}`,
+        title: `${ESC}[31mBudget${ESC}[0m ${ESC}]0;win_title${ESC}\\ ${CSI8}32malert${CSI8}0m`,
+        message: `Spend ${OSC8}0;c1_msg${BEL}${OSC8}0;c1_st${ESC}\\ ${ESC}P1$r${ESC}\\ ${DCS8}c1dcs${ST8}${NEL8}over cap`,
+        recommendedAction: `${ESC}MShift to local ${ESC}]8;;https://phish.test${BEL}now${ESC}]8;;${BEL}`,
+        shiftTargets: [`ollama ${CSI8}31mlocal${CSI8}0m`],
+      },
+      home,
+    );
+    const ansiTable = formatAlertsTable([ansiAlert], {
+      homeDir: home,
+      emptyMessage: `${ESC}[31mnone`,
+    });
+    const emptyTable = formatAlertsTable([], {
+      emptyMessage: `${ESC}[31mNo alerts${ESC}[0m ${OSC8}0;empty_osc${ST8}`,
+    });
+
+    expect(ansiAlert.accountId).toBe("account");
+    expect(ansiAlert.accountLabel).toBe("account");
+    expect(ansiAlert.title).toBe("Budget alert");
+    expect(ansiAlert.message).toBe("Spend over cap");
+    expect(ansiAlert.recommendedAction).toBe("Shift to local now");
+    expect(ansiAlert.shiftTargets).toEqual(["ollama local"]);
+    expect(emptyTable).toBe("No alerts");
+
+    for (const surface of [JSON.stringify(ansiAlert), ansiTable, emptyTable]) {
+      expect(surface).not.toContain(ESC);
+      expect(surface).not.toContain(CSI8);
+      expect(surface).not.toContain(OSC8);
+      expect(surface).not.toContain(ST8);
+      expect(surface).not.toContain(DCS8);
+      expect(surface).not.toContain(NEL8);
+      expect(surface).not.toContain(BEL);
+      for (const leak of [
+        "id_osc",
+        "evil.test",
+        "win_title",
+        "c1_msg",
+        "c1_st",
+        "c1dcs",
+        "phish.test",
+        "empty_osc",
+        "31m",
+        "32m",
+        "2J",
+      ]) {
+        expect(surface).not.toContain(leak);
+      }
+    }
   });
 });

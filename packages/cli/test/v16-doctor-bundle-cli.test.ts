@@ -1,8 +1,9 @@
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { DiagnosticBundle, HostCapabilities } from "@headrace/core";
+import { type DiagnosticBundle, type HostCapabilities, applyHarnessSetup } from "@headrace/core";
 import { type RunningGateway, startGateway } from "@headrace/gateway";
 import { afterEach, describe, expect, it } from "vitest";
 import { type CliRuntimeDeps, runCli } from "../src/index.js";
@@ -327,10 +328,14 @@ describe("v1.6.0 Pillar 3 CLI — headrace doctor & doctor --fix", () => {
     expect(fixJson.harnessAudit.summary.missing).toBe(0);
     expect(fixJson.harnessAudit.summary.configured_clean).toBe(3);
 
-    // Verify claude secret leak was scrubbed and cursor configured cleanly
+    // Verify claude secret leak was scrubbed with least-privilege default ["mcp"] and cursor configured cleanly
     const claudeAfter = fs.readFileSync(claudePath, "utf8");
     expect(claudeAfter).not.toContain(CLAUDE_LEAK);
-    expect(claudeAfter).toContain("--allow-live-swarms");
+    expect(claudeAfter).not.toContain("--allow-live-swarms");
+    const claudeParsed = JSON.parse(claudeAfter) as {
+      mcpServers: { headrace: { args: string[] } };
+    };
+    expect(claudeParsed.mcpServers.headrace.args).toEqual(["mcp"]);
 
     const cursorAfter = fs.readFileSync(cursorPath, "utf8");
     expect(cursorAfter).toContain('"headrace"');
@@ -370,6 +375,199 @@ describe("v1.6.0 Pillar 3 CLI — headrace doctor & doctor --fix", () => {
     expect(
       fixJson.fix.advisories.some((a) => a.includes("headrace daemon install --require-auth")),
     ).toBe(true);
+  });
+
+  it("scopes doctor --fix strictly to failing sibling Claude profiles with least-privilege default, leaves clean and invalid_config siblings untouched, and honors --allow-live-swarms opt-in", async () => {
+    const headraceHome = makeTempDir("headrace-v16-sib-hr-");
+    const userHome = makeTempDir("headrace-v16-sib-user-");
+    const plistDir = makeTempDir("headrace-v16-sib-plist-");
+    fs.chmodSync(headraceHome, 0o700);
+
+    // 1. Primary ~/.claude.json: ALREADY configured_clean with least-privilege ["mcp"] & custom bin
+    const cleanPath = path.join(userHome, ".claude.json");
+    const cleanBefore = `${JSON.stringify(
+      {
+        mcpServers: {
+          headrace: {
+            type: "stdio",
+            command: "/custom/bin/headrace",
+            args: ["mcp"],
+            env: {},
+          },
+        },
+      },
+      null,
+      2,
+    )}\n`;
+    writeFileMkdir(cleanPath, cleanBefore, 0o600);
+
+    // 2. Sibling ~/.claude-account2/.claude.json: secret leak (repairable!)
+    const leakPath = path.join(userHome, ".claude-account2", ".claude.json");
+    const SIBLING_LEAK = "hr_sibling_leak_token_0123456789abcdef";
+    const leakBefore = JSON.stringify(
+      {
+        mcpServers: {
+          headrace: {
+            type: "stdio",
+            command: "headrace",
+            args: ["mcp", "--auth-token", SIBLING_LEAK],
+            env: { HEADRACE_GATEWAY_TOKEN: SIBLING_LEAK },
+          },
+        },
+      },
+      null,
+      2,
+    );
+    writeFileMkdir(leakPath, leakBefore, 0o600);
+
+    // 3. Sibling ~/.claude-account3/.claude.json: invalid_config (malformed JSON — MUST NOT be visited or mutated!)
+    const invalidPath = path.join(userHome, ".claude-account3", ".claude.json");
+    const invalidBefore = "{ malformed json !!!\n";
+    writeFileMkdir(invalidPath, invalidBefore, 0o600);
+
+    // Pin earlier mtimes on untouched files to prove zero writes occurred.
+    const oldTime = new Date("2025-01-01T00:00:00.000Z");
+    fs.utimesSync(cleanPath, oldTime, oldTime);
+    fs.utimesSync(invalidPath, oldTime, oldTime);
+    const cleanMtimeBefore = fs.statSync(cleanPath).mtimeMs;
+    const invalidMtimeBefore = fs.statSync(invalidPath).mtimeMs;
+
+    const deps: CliRuntimeDeps = {
+      nowMs: () => NOW,
+      platform: "darwin",
+      watchEnv: { HOME: userHome },
+      probeHostCapabilities: async () => makeMockCaps(),
+      discoverOllama: async () => ({
+        reachable: false,
+        baseUrl: "http://127.0.0.1:11434",
+        apiBaseUrl: "http://127.0.0.1:11434/v1",
+        models: [],
+        loadedModels: [],
+      }),
+      findGlobalBinary: () => ({ found: true, path: "/opt/homebrew/bin/headrace" }),
+      daemon: {
+        platform: "darwin",
+        uid: 501,
+        execFile: async () => ({ stdout: "", stderr: "" }),
+        fetch: async () => ({ ok: false, status: 503, text: async () => "" }),
+      },
+    };
+
+    // A. Default `doctor --fix` (NO --allow-live-swarms)
+    const fixRes = await execCli(
+      ["doctor", "--fix", "--home", headraceHome, "--plist-dir", plistDir, "--json"],
+      deps,
+    );
+    expect(fixRes.code).toBe(0);
+    const fixJson = JSON.parse(fixRes.out) as {
+      harnessAudit: {
+        summary: {
+          configured_clean: number;
+          configured_with_secret_leak: number;
+          missing: number;
+          invalid_config: number;
+        };
+      };
+      findings: Array<{ code: string }>;
+      fix: {
+        errorCount: number;
+        updatedCount: number;
+        results: Array<{
+          harness: string;
+          displayPath: string;
+          action: string;
+          backupCreated: boolean;
+        }>;
+      };
+    };
+
+    expect(fixJson.fix.errorCount).toBe(0);
+    expect(fixJson.fix.updatedCount).toBe(1);
+    expect(fixJson.fix.results).toHaveLength(1);
+    expect(fixJson.fix.results[0]?.displayPath).toBe("~/.claude-account2/.claude.json");
+    expect(fixJson.fix.results[0]?.action).toBe("updated");
+    expect(fixJson.fix.results[0]?.backupCreated).toBe(true);
+
+    // Repaired profile uses least-privilege ["mcp"] (NO --allow-live-swarms) and scrubbed leak
+    const leakAfter = fs.readFileSync(leakPath, "utf8");
+    expect(leakAfter).not.toContain(SIBLING_LEAK);
+    expect(leakAfter).not.toContain("--allow-live-swarms");
+    const leakParsed = JSON.parse(leakAfter) as { mcpServers: { headrace: { args: string[] } } };
+    expect(leakParsed.mcpServers.headrace.args).toEqual(["mcp"]);
+    const account2Baks = fs
+      .readdirSync(path.dirname(leakPath))
+      .filter((f) => f.startsWith(".claude.json.bak."));
+    expect(account2Baks.length).toBeGreaterThanOrEqual(1);
+
+    // Clean primary ~/.claude.json is 100% untouched (bytes, mtime, and zero .bak files)
+    expect(fs.readFileSync(cleanPath, "utf8")).toBe(cleanBefore);
+    expect(fs.statSync(cleanPath).mtimeMs).toBe(cleanMtimeBefore);
+    expect(fs.readdirSync(userHome).filter((f) => f.includes(".bak"))).toHaveLength(0);
+
+    // Invalid sibling ~/.claude-account3/.claude.json is 100% untouched & emitted zero error actions,
+    // while still honestly reported in post-fix audit and findings!
+    expect(fs.readFileSync(invalidPath, "utf8")).toBe(invalidBefore);
+    expect(fs.statSync(invalidPath).mtimeMs).toBe(invalidMtimeBefore);
+    expect(
+      fs.readdirSync(path.dirname(invalidPath)).filter((f) => f.includes(".bak")),
+    ).toHaveLength(0);
+    expect(fixJson.harnessAudit.summary.configured_clean).toBe(2);
+    expect(fixJson.harnessAudit.summary.invalid_config).toBe(1);
+    expect(fixJson.harnessAudit.summary.configured_with_secret_leak).toBe(0);
+    expect(fixJson.findings.some((f) => f.code === "HARNESS_MCP_INVALID_CONFIG")).toBe(true);
+
+    // B. Opt-in `doctor --fix --allow-live-swarms` on a newly missing sibling profile
+    const missingDir = path.join(userHome, ".claude-account4");
+    fs.mkdirSync(missingDir, { recursive: true });
+    const missingPath = path.join(missingDir, ".claude.json");
+
+    const optInRes = await execCli(
+      [
+        "doctor",
+        "--fix",
+        "--allow-live-swarms",
+        "--home",
+        headraceHome,
+        "--plist-dir",
+        plistDir,
+        "--json",
+      ],
+      deps,
+    );
+    expect(optInRes.code).toBe(0);
+    const optInJson = JSON.parse(optInRes.out) as {
+      fix: {
+        errorCount: number;
+        updatedCount: number;
+        results: Array<{ displayPath: string; action: string }>;
+      };
+    };
+    expect(optInJson.fix.errorCount).toBe(0);
+    expect(optInJson.fix.updatedCount).toBe(1);
+    expect(optInJson.fix.results).toHaveLength(1);
+    expect(optInJson.fix.results[0]?.displayPath).toBe("~/.claude-account4/.claude.json");
+
+    const account4Parsed = JSON.parse(fs.readFileSync(missingPath, "utf8")) as {
+      mcpServers: { headrace: { args: string[] } };
+    };
+    expect(account4Parsed.mcpServers.headrace.args).toEqual(["mcp", "--allow-live-swarms"]);
+
+    // Clean primary ~/.claude.json AND already-clean ~/.claude-account2 remain untouched!
+    expect(fs.readFileSync(cleanPath, "utf8")).toBe(cleanBefore);
+    expect(fs.statSync(cleanPath).mtimeMs).toBe(cleanMtimeBefore);
+    expect(fs.readdirSync(userHome).filter((f) => f.includes(".bak"))).toHaveLength(0);
+    expect(fs.readFileSync(leakPath, "utf8")).toBe(leakAfter);
+    expect(fs.readFileSync(invalidPath, "utf8")).toBe(invalidBefore);
+
+    // C. Core `applyHarnessSetup({ targetPaths: [] })` performs zero writes and returns empty results
+    const emptyApply = applyHarnessSetup({
+      homeDir: userHome,
+      harnesses: ["claude"],
+      targetPaths: [],
+      dryRun: false,
+      nowMs: NOW,
+    });
+    expect(emptyApply.results).toEqual([]);
   });
 });
 
@@ -590,5 +788,216 @@ describe("v1.6.0 Pillar 3 CLI — headrace bundle", () => {
     expect(scrubbedErrRes.code).toBe(1);
     expect(scrubbedErrRes.err).not.toContain(authToken);
     expect(scrubbedErrRes.err).toContain("[REDACTED]");
+  });
+
+  it("permits macOS /tmp direct parent for --out while still strictly refusing custom symlink parents and symlink targets", async () => {
+    const headraceHome = makeTempDir("headrace-v16-bun-tmp-hr-");
+    const userHome = makeTempDir("headrace-v16-bun-tmp-user-");
+    const stagingDir = makeTempDir("headrace-v16-bun-tmp-stage-");
+    fs.chmodSync(headraceHome, 0o700);
+
+    const deps: CliRuntimeDeps = {
+      nowMs: () => NOW,
+      platform: process.platform,
+      watchEnv: { HOME: userHome },
+    };
+
+    // Custom symlink parent inside tempDir is always refused on all platforms
+    const realSub = path.join(stagingDir, "real-sub");
+    fs.mkdirSync(realSub, { recursive: true });
+    const customSymParent = path.join(stagingDir, "sym-sub");
+    fs.symlinkSync(realSub, customSymParent);
+    const customSymRes = await execCli(
+      [
+        "bundle",
+        "--format",
+        "md",
+        "--out",
+        path.join(customSymParent, "out.md"),
+        "--home",
+        headraceHome,
+      ],
+      deps,
+    );
+    expect(customSymRes.code).toBe(1);
+    expect(customSymRes.err).toMatch(/symlink/i);
+
+    if (process.platform === "darwin") {
+      const suffix = `${process.pid}-${randomUUID()}`;
+      const directTmpFile = `/tmp/headrace-test-bundle-${suffix}.md`;
+      const tmpSymDir = `/tmp/headrace-test-symdir-${suffix}`;
+      const tmpSymFile = `/tmp/headrace-test-symfile-${suffix}.md`;
+      const realFileTarget = path.join(stagingDir, "real-target.md");
+      fs.writeFileSync(realFileTarget, "UNMODIFIED", "utf8");
+
+      try {
+        // 1. Direct parent `/tmp` succeeds atomically with 0600 permissions
+        const okRes = await execCli(
+          ["bundle", "--format", "md", "--out", directTmpFile, "--home", headraceHome],
+          deps,
+        );
+        expect(okRes.code).toBe(0);
+        expect(fs.statSync(directTmpFile).mode & 0o777).toBe(0o600);
+        expect(fs.readFileSync(directTmpFile, "utf8")).toContain("# Headrace Diagnostic Bundle");
+
+        // 2. Non-OS symlink dir under `/tmp` is strictly refused
+        fs.symlinkSync(realSub, tmpSymDir);
+        const symDirRes = await execCli(
+          [
+            "bundle",
+            "--format",
+            "md",
+            "--out",
+            path.join(tmpSymDir, "bundle.md"),
+            "--home",
+            headraceHome,
+          ],
+          deps,
+        );
+        expect(symDirRes.code).toBe(1);
+        expect(symDirRes.err).toMatch(/symlink/i);
+
+        // 3. Symlinked file under `/tmp` is strictly refused
+        fs.symlinkSync(realFileTarget, tmpSymFile);
+        const symFileRes = await execCli(
+          ["bundle", "--format", "md", "--out", tmpSymFile, "--home", headraceHome],
+          deps,
+        );
+        expect(symFileRes.code).toBe(1);
+        expect(symFileRes.err).toMatch(/symlink/i);
+        expect(fs.readFileSync(realFileTarget, "utf8")).toBe("UNMODIFIED");
+      } finally {
+        fs.rmSync(directTmpFile, { force: true });
+        fs.rmSync(tmpSymDir, { force: true });
+        fs.rmSync(tmpSymFile, { force: true });
+      }
+    }
+  });
+
+  it("scrubs authToken, hr_*/hrgw_*/glpat-*/hex secrets, home paths/username, and 7-bit/8-bit ANSI (preserving newlines) in --gateway --format md and gateway errors", async () => {
+    const headraceHome = makeTempDir("headrace-v16-bun-mdscrub-hr-");
+    const userHome = makeTempDir("headrace-v16-bun-mdscrub-user-");
+    const outDir = makeTempDir("headrace-v16-bun-mdscrub-out-");
+    fs.chmodSync(headraceHome, 0o700);
+
+    const customAuthToken = "custom-gw-bearer-secret-998877665544";
+    const tokenFile = path.join(headraceHome, "vault", "gateway-auth.token");
+    writeFileMkdir(tokenFile, `${customAuthToken}\n`, 0o600);
+
+    const hrLeak = "hr_md_secret_1234567890abcdef";
+    const hrgwLeak = "hrgw_md_secret_fedcba0987654321";
+    const glpatLeak = ["glpat", "MdSecretToken123456"].join("-");
+    const hex64Leak = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    const osUser = os.userInfo().username;
+
+    const hostileMarkdown = [
+      "# Headrace Diagnostic Bundle (v1.6.0)",
+      "",
+      `| Token | ${customAuthToken} ${hrLeak} ${hrgwLeak} ${glpatLeak} ${hex64Leak} |`,
+      `| Path | ${path.join(userHome, ".claude.json")} /Users/alice/secret/repo |`,
+      "| ANSI | \x1b[31mRED_ALERT\x1b[0m \x1b]0;evil-osc\x07 \x9b32mC1_GREEN\x9b0m \x9d0;c1-osc\x9c |",
+      ...(osUser && osUser.length >= 3 ? [`| Owner | owner=${osUser} |`] : []),
+    ].join("\n");
+
+    const mockMdFetch: typeof fetch = async () =>
+      new Response(hostileMarkdown, {
+        status: 200,
+        headers: { "content-type": "text/markdown; charset=utf-8" },
+      });
+
+    // 1. --gateway --format md to stdout
+    const stdoutRes = await execCli(
+      [
+        "bundle",
+        "--gateway",
+        "http://127.0.0.1:17842",
+        "--auth-token-file",
+        tokenFile,
+        "--format",
+        "md",
+        "--home",
+        headraceHome,
+      ],
+      { fetch: mockMdFetch, watchEnv: { HOME: userHome } },
+    );
+    expect(stdoutRes.code).toBe(0);
+
+    // 2. --gateway --format md to --out file
+    const outFile = path.join(outDir, "scrubbed-gw.md");
+    const fileRes = await execCli(
+      [
+        "bundle",
+        "--gateway",
+        "http://127.0.0.1:17842",
+        "--auth-token-file",
+        tokenFile,
+        "--format",
+        "md",
+        "--out",
+        outFile,
+        "--home",
+        headraceHome,
+      ],
+      { fetch: mockMdFetch, watchEnv: { HOME: userHome } },
+    );
+    expect(fileRes.code).toBe(0);
+    expect(fs.statSync(outFile).mode & 0o777).toBe(0o600);
+    const writtenMd = fs.readFileSync(outFile, "utf8");
+
+    for (const output of [stdoutRes.out, writtenMd]) {
+      // Preserves multiline Markdown structure
+      expect(output).toContain("# Headrace Diagnostic Bundle");
+      expect(output.split("\n").length).toBeGreaterThanOrEqual(5);
+      expect(output).toContain("RED_ALERT");
+      expect(output).toContain("C1_GREEN");
+
+      // Strips all tokens, paths, username, and 7-bit/8-bit ANSI sequences
+      expect(output).not.toContain(customAuthToken);
+      expect(output).not.toContain(hrLeak);
+      expect(output).not.toContain(hrgwLeak);
+      expect(output).not.toContain(glpatLeak);
+      expect(output).not.toContain(hex64Leak);
+      expect(output).not.toContain(userHome);
+      expect(output).not.toContain("/Users/alice");
+      expect(output).not.toContain("\x1b");
+      expect(output).not.toContain("\x9b");
+      expect(output).not.toContain("\x9d");
+      expect(output).not.toContain("\x07");
+      expect(output).not.toContain("\x9c");
+      if (
+        osUser &&
+        osUser.length >= 3 &&
+        !["root", "user", "node"].includes(osUser.toLowerCase())
+      ) {
+        expect(output.toLowerCase()).not.toContain(osUser.toLowerCase());
+      }
+    }
+
+    // 3. Gateway error scrubber also scrubs hr_*, hrgw_*, and 64-hex tokens
+    const errLeakFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({ error: `Failed: ${hrLeak} ${hrgwLeak} ${hex64Leak} \x1b[31mboom\x1b[0m` }),
+        { status: 500, headers: { "content-type": "application/json" } },
+      );
+    const errRes = await execCli(
+      [
+        "bundle",
+        "--gateway",
+        "http://127.0.0.1:17842",
+        "--auth-token-file",
+        tokenFile,
+        "--format",
+        "md",
+        "--home",
+        headraceHome,
+      ],
+      { fetch: errLeakFetch, watchEnv: { HOME: userHome } },
+    );
+    expect(errRes.code).toBe(1);
+    expect(errRes.err).not.toContain(hrLeak);
+    expect(errRes.err).not.toContain(hrgwLeak);
+    expect(errRes.err).not.toContain(hex64Leak);
+    expect(errRes.err).not.toContain("\x1b");
+    expect(errRes.err).toContain("[REDACTED]");
   });
 });

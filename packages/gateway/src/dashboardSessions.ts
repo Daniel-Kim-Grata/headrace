@@ -51,12 +51,6 @@ export function renderSessionsStylesCss(): string {
       text-transform: uppercase;
       margin-right: 2px;
     }
-    .session-handoff-sub {
-      margin-top: 3px;
-      font-size: 11px;
-      color: var(--muted);
-      font-family: var(--mono);
-    }
   `;
 }
 
@@ -89,6 +83,9 @@ export function renderSessionsScriptJs(): string {
       let cachedSessions = [];
       let knownRepos = [];
       let sessionsReqSeq = 0;
+      let sessionsInteractionEpoch = 0;
+      let sessionsFilterDirty = false;
+      let hasAuthoritativeRemoteSessions = false;
       let activeSessionsAbort = null;
 
       function sessEl(tag, className, text) {
@@ -376,7 +373,11 @@ export function renderSessionsScriptJs(): string {
           if (st.sessionId) {
             const handoffBtn = sessEl("button", "secondary small", "Handoff");
             sessOn(handoffBtn, "click", () => {
-              if (typeof globalThis !== "undefined" && globalThis.__headraceHandoffUi) {
+              if (
+                typeof globalThis !== "undefined" &&
+                globalThis.__headraceHandoffUi &&
+                typeof globalThis.__headraceHandoffUi.inspectSessionHandoff === "function"
+              ) {
                 void globalThis.__headraceHandoffUi.inspectSessionHandoff(String(st.sessionId));
               }
             });
@@ -410,32 +411,55 @@ export function renderSessionsScriptJs(): string {
         }
       }
 
+      function buildSessionsQuery(status, tool, repo, forceRefresh) {
+        const pairs = [];
+        if (status && status !== "all") {
+          pairs.push(["status", status]);
+        }
+        if (tool) {
+          pairs.push(["tool", tool]);
+        }
+        if (repo) {
+          pairs.push(["repo", repo]);
+        }
+        if (forceRefresh === true) {
+          pairs.push(["refresh", "1"]);
+        }
+        if (pairs.length === 0) return "";
+        if (typeof URLSearchParams === "function") {
+          const qs = new URLSearchParams();
+          for (let i = 0; i < pairs.length; i += 1) {
+            qs.set(pairs[i][0], pairs[i][1]);
+          }
+          return qs.toString();
+        }
+        const encoded = [];
+        for (let i = 0; i < pairs.length; i += 1) {
+          encoded.push(encodeURIComponent(pairs[i][0]) + "=" + encodeURIComponent(pairs[i][1]));
+        }
+        return encoded.join("&");
+      }
+
       async function fetchFilteredSessions(forceRefresh) {
+        const reqStatus = currentStatus;
+        const reqTool = currentTool;
+        const reqRepo = currentRepo;
         const reqSeq = (sessionsReqSeq += 1);
+        sessionsInteractionEpoch += 1;
         const reqSession = typeof sessionSeq === "number" ? sessionSeq : 0;
         abortActiveSessionsFetch();
         const controller = typeof AbortController === "function" ? new AbortController() : null;
         activeSessionsAbort = controller;
 
-        const qs = new URLSearchParams();
-        if (currentStatus && currentStatus !== "all") {
-          qs.set("status", currentStatus);
-        }
-        if (currentTool) {
-          qs.set("tool", currentTool);
-        }
-        if (currentRepo) {
-          qs.set("repo", currentRepo);
-        }
-        if (forceRefresh === true) {
-          qs.set("refresh", "1");
-        }
-        const queryStr = qs.toString();
+        const queryStr = buildSessionsQuery(reqStatus, reqTool, reqRepo, forceRefresh);
         const url = queryStr ? "/api/sessions?" + queryStr : "/api/sessions";
 
         const isCurrent = () =>
           reqSeq === sessionsReqSeq &&
-          (typeof sessionSeq !== "number" || reqSession === sessionSeq);
+          (typeof sessionSeq !== "number" || reqSession === sessionSeq) &&
+          currentStatus === reqStatus &&
+          currentTool === reqTool &&
+          currentRepo === reqRepo;
 
         try {
           let result;
@@ -489,7 +513,9 @@ export function renderSessionsScriptJs(): string {
             return null;
           }
 
-          if (currentStatus === "all" && !currentTool && !currentRepo) {
+          hasAuthoritativeRemoteSessions = true;
+
+          if (reqStatus === "all" && !reqTool && !reqRepo) {
             cachedSessions = data.sessions;
             knownRepos =
               data.summary && Array.isArray(data.summary.repos)
@@ -516,6 +542,10 @@ export function renderSessionsScriptJs(): string {
       }
 
       function setFilter(patch, opts) {
+        sessionsReqSeq += 1;
+        sessionsInteractionEpoch += 1;
+        abortActiveSessionsFetch();
+        sessionsFilterDirty = true;
         if (patch && typeof patch === "object") {
           if (
             typeof patch.status === "string" &&
@@ -541,7 +571,26 @@ export function renderSessionsScriptJs(): string {
         }
       }
 
-      function syncFromUsage(activeSessions, stalledSessions) {
+      function syncFromUsage(activeSessions, stalledSessions, meta) {
+        const hasMeta = Boolean(meta && typeof meta === "object");
+        const hasStartedEpoch = hasMeta && typeof meta.startedAtEpoch === "number";
+        const startedAtEpoch = hasStartedEpoch ? meta.startedAtEpoch : sessionsInteractionEpoch;
+        const forceRefresh = hasMeta && meta.forceRefresh === true;
+        const hasActiveFilter =
+          currentStatus !== "all" || Boolean(currentTool) || Boolean(currentRepo);
+
+        if (hasStartedEpoch && startedAtEpoch < sessionsInteractionEpoch) {
+          return;
+        }
+
+        if (hasActiveFilter || sessionsFilterDirty || hasAuthoritativeRemoteSessions) {
+          void fetchFilteredSessions(forceRefresh);
+          return;
+        }
+
+        sessionsReqSeq += 1;
+        abortActiveSessionsFetch();
+
         cachedSessions = sessNormalizeFromUsage(activeSessions, stalledSessions);
         knownRepos = sessCollectReposFromList(cachedSessions);
         if (currentRepo && knownRepos.indexOf(currentRepo) < 0) {
@@ -554,6 +603,9 @@ export function renderSessionsScriptJs(): string {
 
       function clearSessionsView() {
         sessionsReqSeq += 1;
+        sessionsInteractionEpoch += 1;
+        sessionsFilterDirty = false;
+        hasAuthoritativeRemoteSessions = false;
         abortActiveSessionsFetch();
         currentStatus = "all";
         currentTool = "";
@@ -603,6 +655,7 @@ export function renderSessionsScriptJs(): string {
           loadSessions: fetchFilteredSessions,
           setFilter,
           clearSessionsView,
+          getInteractionEpoch: () => sessionsInteractionEpoch,
           getFilterState: () => ({
             status: currentStatus,
             tool: currentTool,

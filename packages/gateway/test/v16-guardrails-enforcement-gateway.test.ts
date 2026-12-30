@@ -20,9 +20,11 @@ import {
 } from "@headrace/core";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  HEADRACE_ALERTS_MCP_TOOL,
   MACOS_OSASCRIPT_PATH,
   createAlertService,
   handleAlertsMcpCall,
+  sanitizeMacOsNotificationArg,
 } from "../src/alertService.js";
 import { HEADRACE_MCP_TOOLS, handleMcpJsonRpcRequest } from "../src/mcp.js";
 import { type RunningGateway, startGateway } from "../src/server.js";
@@ -271,8 +273,11 @@ function makeMockArenaAdapter(opts: {
 }
 
 describe("v1.6.0 Pillar 1 — Gateway Guardrail Alerts, SSE, MCP & Arena Spend Re-check", () => {
-  it("preserves the 26-tool MCP invariant", () => {
+  it("preserves the 26-tool MCP invariant and documents guardrail budget alerts on headrace_alerts", () => {
     expect(HEADRACE_MCP_TOOLS).toHaveLength(26);
+    expect(HEADRACE_ALERTS_MCP_TOOL.name).toBe("headrace_alerts");
+    expect(HEADRACE_ALERTS_MCP_TOOL.description).toContain("guardrail_soft_budget");
+    expect(HEADRACE_ALERTS_MCP_TOOL.description).toContain("guardrail_hard_budget");
   });
 
   it("emits, escalates, streams via SSE, notifies safely, and resolves guardrail budget alerts via live HTTP + offline MCP", async () => {
@@ -788,5 +793,227 @@ describe("v1.6.0 Pillar 1 — Gateway Guardrail Alerts, SSE, MCP & Arena Spend R
     );
     expect(arenaBodyB.guardrails?.hardBudgetExceeded).toBe(true);
     expect(arenaBodyB.guardrails?.action).toBe("downgrade_local");
+  });
+
+  it("enforces strict per-route query allowlists on /api/alerts* and /api/arena*, sets no-store/nosniff on SSE 429/503, strips 7-bit/8-bit ANSI in osascript sanitizer, and supports offline MCP list/ack round-trip on guardrail alerts", async () => {
+    const home = makeTempHome();
+    seedSpend(home, 150);
+
+    const authToken = "hr_v16_hardening_auth_11111";
+    const adminToken = "hr_v16_hardening_admin_22222";
+    const authHeaders = { authorization: `Bearer ${authToken}` };
+    const adminHeaders = {
+      ...authHeaders,
+      "x-headrace-admin-token": adminToken,
+      "content-type": "application/json",
+    };
+
+    const gw = await startGateway({
+      host: "127.0.0.1",
+      port: 0,
+      headraceHome: home,
+      accounts: makePool(),
+      authToken,
+      adminToken,
+      autoSyncIntervalMs: 0,
+      probeIntervalMs: 0,
+      nowMs: () => BASE_NOW,
+    });
+    gateways.push(gw);
+
+    // 1. GET /api/alerts strict allowlist: allows status/severity/limit; rejects unknown, case-variant dup, exact dup, hostile, malformed %
+    expect(
+      (
+        await fetch(`${gw.url}/api/alerts?status=open&severity=warning&limit=10`, {
+          headers: authHeaders,
+        })
+      ).status,
+    ).toBe(200);
+    for (const badAlertsQuery of [
+      "/api/alerts?unknown=1",
+      "/api/alerts?status=open&STATUS=all",
+      "/api/alerts?STATUS=open",
+      "/api/alerts?status=open&status=all",
+      "/api/alerts?cwd=/etc",
+      "/api/alerts?__proto__=1",
+      "/api/alerts?constructor=1",
+      "/api/alerts?prototype=1",
+      "/api/alerts?repoDir=/tmp",
+      "/api/alerts?status=%ZZ",
+      "/api/alerts?%E0%A4%A=1",
+      "/api/alerts?status=open%2",
+    ]) {
+      const r = await fetch(`${gw.url}${badAlertsQuery}`, { headers: authHeaders });
+      expect(r.status).toBe(400);
+    }
+
+    // 2. GET /api/alerts/events strict allowlist: allows sinceSeq; rejects unknown/case-variant/malformed with no-store & nosniff
+    for (const badEventsQuery of [
+      "/api/alerts/events?status=open",
+      "/api/alerts/events?foo=1",
+      "/api/alerts/events?sinceSeq=0&SINCESEQ=1",
+      "/api/alerts/events?sinceSeq=%ZZ",
+    ]) {
+      const r = await fetch(`${gw.url}${badEventsQuery}`, { headers: authHeaders });
+      expect(r.status).toBe(400);
+      expect(r.headers.get("cache-control")).toBe("no-store");
+      expect(r.headers.get("x-content-type-options")).toBe("nosniff");
+    }
+
+    // 3. POST /api/alerts/evaluate, /api/alerts/ack-all, /api/alerts/:id/ack reject ANY query parameters with 400
+    for (const badPost of [
+      "/api/alerts/evaluate?status=open",
+      "/api/alerts/evaluate?foo=bar",
+      "/api/alerts/evaluate?%ZZ=1",
+      "/api/alerts/ack-all?foo=1",
+      "/api/alerts/ack-all?status=open",
+      "/api/alerts/alrt_test123/ack?foo=1",
+      "/api/alerts/alrt_test123/ack?cwd=/etc",
+    ]) {
+      const r = await fetch(`${gw.url}${badPost}`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: "{}",
+      });
+      expect(r.status).toBe(400);
+    }
+
+    // 4. /api/arena strict per-route allowlist (GET /api/arena -> limit only; POST /api/arena & GET /api/arena/:id -> empty)
+    expect((await fetch(`${gw.url}/api/arena?limit=5`, { headers: authHeaders })).status).toBe(200);
+    for (const badArenaGet of [
+      "/api/arena?foo=bar",
+      "/api/arena?limit=5&LIMIT=10",
+      "/api/arena?LIMIT=5",
+      "/api/arena?limit=%ZZ",
+      "/api/arena?__proto__=1",
+      "/api/arena/arena_test_1?foo=bar",
+      "/api/arena/arena_test_1?limit=5",
+    ]) {
+      const r = await fetch(`${gw.url}${badArenaGet}`, { headers: authHeaders });
+      expect(r.status).toBe(400);
+    }
+    for (const badArenaPost of ["/api/arena?limit=5", "/api/arena?foo=bar", "/api/arena?%ZZ=1"]) {
+      const r = await fetch(`${gw.url}${badArenaPost}`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({ prompt: "Compare", count: 2, dryRun: true }),
+      });
+      expect(r.status).toBe(400);
+    }
+
+    // 5. SSE 429 (max subscribers) and 503 (shutting down) responses include Cache-Control: no-store & X-Content-Type-Options: nosniff
+    const sseHome = makeTempHome();
+    const sseStore = new HeadraceStore(sseHome);
+    sseStore.initDirs();
+    const tinySseService = createAlertService({
+      store: sseStore,
+      maxSseSubscribers: 1,
+      sseHeartbeatMs: 60_000,
+      nowMs: () => BASE_NOW,
+      env: {},
+    });
+    const http = await import("node:http");
+    const sseServer = http.createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      tinySseService.handleSseRequest(req, res, url);
+    });
+    await new Promise<void>((resolve) => sseServer.listen(0, "127.0.0.1", () => resolve()));
+    try {
+      const addr = sseServer.address();
+      const sseBase = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+      const ctrl1 = new AbortController();
+      const sub1 = await fetch(`${sseBase}/api/alerts/events?sinceSeq=0`, {
+        signal: ctrl1.signal,
+      });
+      expect(sub1.status).toBe(200);
+      const reader1 = sub1.body?.getReader();
+      if (reader1) {
+        await readSseUntil(reader1, (s) => s.includes("event: alert_snapshot"));
+      }
+
+      const res429 = await fetch(`${sseBase}/api/alerts/events`);
+      expect(res429.status).toBe(429);
+      expect(res429.headers.get("cache-control")).toBe("no-store");
+      expect(res429.headers.get("x-content-type-options")).toBe("nosniff");
+
+      ctrl1.abort();
+      await reader1?.cancel().catch(() => {});
+      tinySseService.close();
+
+      const res503 = await fetch(`${sseBase}/api/alerts/events`);
+      expect(res503.status).toBe(503);
+      expect(res503.headers.get("cache-control")).toBe("no-store");
+      expect(res503.headers.get("x-content-type-options")).toBe("nosniff");
+    } finally {
+      tinySseService.close();
+      await new Promise<void>((resolve) => sseServer.close(() => resolve()));
+    }
+
+    // 6. sanitizeMacOsNotificationArg strips 7-bit CSI/OSC + 8-bit C1 ANSI while preserving lone ESC behavior
+    const ESC = String.fromCharCode(0x1b);
+    const BEL = String.fromCharCode(0x07);
+    expect(sanitizeMacOsNotificationArg("hi\n\r\0\x1bthere")).toBe("hi there");
+    const safeOsascriptArg = sanitizeMacOsNotificationArg(
+      `${ESC}[31mBudget${ESC}[0m ${ESC}]8;;https://evil.test${BEL}alert${ESC}]8;;${BEL} \u009b32mnow\u009b0m \u009d0;c1title\u009c hr_secret123456`,
+    );
+    expect(safeOsascriptArg).toBe("Budget alert now [REDACTED]");
+
+    // 7. Offline MCP headrace_alerts evaluate -> list -> ack -> list round-trip on persisted guardrail alerts
+    const offlineHome = makeTempHome();
+    seedSpend(offlineHome, 150);
+    const offlineStore = new HeadraceStore(offlineHome);
+    await saveGuardrailsConfig(offlineStore, {
+      mode: "replace",
+      enabled: true,
+      softDailyUsd: 50,
+      hardDailyUsd: 100,
+      softMonthlyUsd: 120,
+      hardMonthlyUsd: 500,
+      onBudgetExceeded: "block_non_free",
+      nowMs: BASE_NOW,
+    });
+
+    const evalOut = await handleAlertsMcpCall(
+      { action: "evaluate" },
+      { store: offlineStore, accounts: makePool(), nowMs: BASE_NOW, homeDir: offlineHome },
+    );
+    const evalAlerts = (evalOut.alerts as QuotaAlertRecord[]) ?? [];
+    const dailyAlert = evalAlerts.find((a) => a.episodeKey === GUARDRAIL_DAILY_EPISODE_KEY);
+    const monthlyAlert = evalAlerts.find((a) => a.episodeKey === GUARDRAIL_MONTHLY_EPISODE_KEY);
+    expect(dailyAlert?.kind).toBe("guardrail_hard_budget");
+    expect(monthlyAlert?.kind).toBe("guardrail_soft_budget");
+
+    const listedActive = await handleAlertsMcpCall(
+      { action: "list", status: "active" },
+      { store: offlineStore, homeDir: offlineHome },
+    );
+    expect(((listedActive.alerts as QuotaAlertRecord[]) ?? []).map((a) => a.id)).toContain(
+      dailyAlert?.id,
+    );
+
+    const ackOut = await handleAlertsMcpCall(
+      { action: "ack", alertId: dailyAlert?.id ?? "" },
+      { store: offlineStore, nowMs: BASE_NOW + 30_000, homeDir: offlineHome },
+    );
+    expect(ackOut.action).toBe("ack");
+    expect(ackOut.acknowledged).toBe(true);
+    expect(ackOut.changed).toBe(true);
+    expect((ackOut.alert as QuotaAlertRecord | undefined)?.status).toBe("acknowledged");
+
+    const listedAcked = await handleAlertsMcpCall(
+      { action: "list", status: "acknowledged" },
+      { store: offlineStore, homeDir: offlineHome },
+    );
+    expect(((listedAcked.alerts as QuotaAlertRecord[]) ?? []).map((a) => a.id)).toEqual([
+      dailyAlert?.id,
+    ]);
+
+    const listedStillActive = await handleAlertsMcpCall(
+      { action: "list", status: "active" },
+      { store: offlineStore, homeDir: offlineHome },
+    );
+    expect(((listedStillActive.alerts as QuotaAlertRecord[]) ?? []).map((a) => a.id)).toEqual([
+      monthlyAlert?.id,
+    ]);
   });
 });

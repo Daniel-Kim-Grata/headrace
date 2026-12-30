@@ -43,6 +43,34 @@ export const VALID_UNIFIED_SESSION_STATUSES: ReadonlySet<UnifiedSessionStatusFil
   "stalled",
 ]);
 
+const VALID_PROVIDER_KINDS: ReadonlySet<ProviderKind> = new Set([
+  "openai",
+  "anthropic",
+  "google",
+  "antigravity",
+  "openrouter",
+  "local",
+  "custom",
+]);
+const VALID_UNIFIED_SESSION_STATES: ReadonlySet<UnifiedSessionState> = new Set([
+  "active",
+  "stalled",
+]);
+const VALID_ACTIVE_SESSION_STATUSES: ReadonlySet<ActiveSessionStatus> = new Set([
+  "active",
+  "idle",
+  "running",
+  "waiting",
+  "stalled",
+]);
+const VALID_STALLED_STOP_REASONS: ReadonlySet<StalledStopReason> = new Set([
+  "rate_limit_burst",
+  "rate_limit_weekly",
+  "auth_expired",
+  "needs_human",
+  "normal",
+]);
+
 export class SessionsValidationError extends Error {
   constructor(message: string) {
     super(message);
@@ -167,20 +195,175 @@ const WINDOWS_HOME_PATH_REGEX = /[A-Za-z]:[\\/]Users[\\/][^\\/\s"'`<>|;:,)]+/gi;
 const TEMP_OR_PRIVATE_PATH_REGEX = /(?:\/private)?\/(?:var\/folders|tmp)\/[^\s"'`:,;<>()[\]{}]+/g;
 
 const EMAIL_REGEX = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
-const HEADRACE_TOKEN_REGEX = /\b(?:hr|hrgw)_[A-Za-z0-9._-]{6,}\b/gi;
-const SHORT_SK_TOKEN_REGEX = /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}\b/g;
-const GLPAT_TOKEN_REGEX = /\bglpat-[A-Za-z0-9_-]{8,}\b/g;
-const HEX_TOKEN_REGEX = /\b[0-9a-f]{32,}\b/gi;
+const EMAIL_CHECK_REGEX = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
+const HEADRACE_TOKEN_REGEX = /(?<![A-Za-z0-9])(?:hr|hrgw)_[A-Za-z0-9._-]{6,}(?![A-Za-z0-9])/gi;
+const SHORT_SK_TOKEN_REGEX =
+  /(?<![A-Za-z0-9])sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}(?![A-Za-z0-9])/g;
+const SHORT_GH_TOKEN_REGEX =
+  /(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,})(?![A-Za-z0-9])/g;
+const SHORT_GOOGLE_KEY_REGEX = /(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{8,}(?![A-Za-z0-9])/g;
+const GLPAT_TOKEN_REGEX = /(?<![A-Za-z0-9])glpat-[A-Za-z0-9_-]{8,}(?![A-Za-z0-9])/g;
+const HEX_TOKEN_REGEX = /(?<![A-Za-z0-9])[0-9a-f]{32,}(?![A-Za-z0-9])/gi;
 const OPAQUE_ID_REGEX =
-  /\b(?:(?:acct|org|cus)_[A-Za-z0-9_-]{4,}|(?:account|user|sub|proj|workspace)_[A-Za-z0-9_-]{4,})\b/gi;
-const UUID_REGEX = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+  /(?<![A-Za-z0-9])(?:(?:acct|org|cus|usr)_[A-Za-z0-9_-]{4,}|(?:account|user|sub|proj|workspace)_[A-Za-z0-9_-]{4,})(?![A-Za-z0-9])/gi;
+const OPAQUE_ID_CHECK_REGEX =
+  /(?<![A-Za-z0-9])(?:(?:acct|org|cus|usr)_[A-Za-z0-9_-]{4,}|(?:account|user|sub|proj|workspace)_[A-Za-z0-9_-]{4,})(?![A-Za-z0-9])/i;
+const UUID_REGEX =
+  /(?<![A-Za-z0-9])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![A-Za-z0-9])/gi;
+const UUID_CHECK_REGEX =
+  /(?<![A-Za-z0-9])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![A-Za-z0-9])/i;
 
-const SECRET_ID_PREFIX_REGEX =
-  /^(?:hr_|hrgw_|sk-|sk_live_|sk_test_|rk_live_|rk_test_|gh[pousr]_|github_pat_|AIza|AKIA|ASIA|xox[baprs]-|glpat-|ya29\.|xai-|gsk_|hf_|eyJ[A-Za-z0-9_-]{8,}\.|acct_|org_|cus_)/i;
-const HEX_ONLY_ID_REGEX = /^[0-9a-f]{32,}$/i;
+// Unanchored segment-safe secret/opaque prefix check so colon- or separator-prefixed tokens
+// (e.g. `codex:hr_secret12345678`, `claude:sk-ant-...`) are rejected everywhere.
+const SECRET_ID_SEGMENT_REGEX =
+  /(?<![A-Za-z0-9])(?:hr_|hrgw_|sk-|sk_live_|sk_test_|rk_live_|rk_test_|gh[pousr]_|github_pat_|AIza|AKIA|ASIA|xox[baprs]-|glpat-|ya29\.|xai-|gsk_|hf_|eyJ[A-Za-z0-9_-]{8,}\.|acct_|org_|cus_|usr_|user_)/i;
+const HEX_TOKEN_CHECK_REGEX = /(?<![A-Za-z0-9])[0-9a-f]{32,}(?![A-Za-z0-9])/i;
+
+const REDACTION_PLACEHOLDER_REGEX =
+  /(?:\[(?:REDACTED|redacted(?:-[a-z0-9_-]+)?)\]|<redacted(?:-[a-z0-9_-]+)?>)/g;
+const RESERVED_SESSION_USERNAME_WORDS = new Set([
+  "antigravity",
+  "claude",
+  "codex",
+  "gemini",
+  "headrace",
+  "openai",
+  "anthropic",
+  "google",
+  "openrouter",
+  "local",
+  "custom",
+  "active",
+  "stalled",
+  "idle",
+  "running",
+  "waiting",
+  "session",
+  "account",
+  "unknown",
+  "shared",
+  "redacted",
+  "handoff",
+]);
 
 function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function extractUsernameFromHomeDir(dir: string | undefined): string | undefined {
+  if (typeof dir !== "string" || !dir.trim()) return undefined;
+  const normalized = dir.trim().replace(/[\\/]+$/, "");
+  const posixMatch = /^(?:\/private)?\/(?:Users|home)\/([^/\\]+)(?:[\\/].*)?$/i.exec(normalized);
+  if (posixMatch?.[1]) return posixMatch[1].trim();
+  const winMatch = /^[A-Za-z]:[\\/]Users[\\/]([^/\\]+)(?:[\\/].*)?$/i.exec(normalized);
+  if (winMatch?.[1]) return winMatch[1].trim();
+  return undefined;
+}
+
+function resolveHostOsUsernames(homeDir: string): string[] {
+  const candidates = new Set<string>();
+  let osUser: string | undefined;
+  try {
+    const u = os.userInfo().username?.trim();
+    if (u && u.length >= 3) {
+      osUser = u;
+      candidates.add(u);
+    }
+  } catch {
+    // Container/sandbox environments without /etc/passwd entries may throw.
+  }
+  const homeUser = extractUsernameFromHomeDir(homeDir);
+  if (homeUser && homeUser.length >= 3) {
+    candidates.add(homeUser);
+  }
+  if (!osUser) {
+    const processHomeUser = extractUsernameFromHomeDir(os.homedir());
+    if (processHomeUser && processHomeUser.length >= 3) {
+      candidates.add(processHomeUser);
+    }
+  }
+  return [...candidates]
+    .filter((u) => u.length >= 3 && !RESERVED_SESSION_USERNAME_WORDS.has(u.toLowerCase()))
+    .sort((a, b) => b.length - a.length);
+}
+
+function replaceOutsideRedactionPlaceholders(
+  text: string,
+  replacer: (segment: string) => string,
+): string {
+  let out = "";
+  let lastIndex = 0;
+  for (const match of text.matchAll(REDACTION_PLACEHOLDER_REGEX)) {
+    const idx = match.index ?? 0;
+    if (idx > lastIndex) {
+      out += replacer(text.slice(lastIndex, idx));
+    }
+    out += match[0];
+    lastIndex = idx + match[0].length;
+  }
+  if (lastIndex < text.length) {
+    out += replacer(text.slice(lastIndex));
+  }
+  return out;
+}
+
+function containsHostOsUsername(value: string, homeDir: string): boolean {
+  if (!value) return false;
+  for (const username of resolveHostOsUsernames(homeDir)) {
+    const boundaryUserRegex = new RegExp(
+      `(?<![A-Za-z0-9])${escapeRegex(username)}(?![A-Za-z0-9])`,
+      "i",
+    );
+    if (boundaryUserRegex.test(value)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasSensitiveIdentifierContent(value: string, homeDir: string): boolean {
+  if (!value) return false;
+  if (value.includes("@") || EMAIL_CHECK_REGEX.test(value)) return true;
+  if (looksLikeHostPath(value)) return true;
+  if (SECRET_ID_SEGMENT_REGEX.test(value)) return true;
+  if (HEX_TOKEN_CHECK_REGEX.test(value)) return true;
+  if (UUID_CHECK_REGEX.test(value)) return true;
+  if (OPAQUE_ID_CHECK_REGEX.test(value)) return true;
+  if (redactPotentialSecrets(value) !== value) return true;
+  if (containsHostOsUsername(value, homeDir)) return true;
+  return false;
+}
+
+function sanitizeSafePlanGroup(raw: unknown, homeDir: string): string | undefined {
+  const normalized = normalizePlanGroup(raw);
+  if (!normalized) return undefined;
+  if (hasControlChar(normalized) || hasSensitiveIdentifierContent(normalized, homeDir)) {
+    return undefined;
+  }
+  return normalized;
+}
+
+function sanitizeSafePoolId(raw: unknown, homeDir: string): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const normalized = normalizePoolId(raw);
+  if (!normalized) return undefined;
+  if (hasControlChar(normalized) || hasSensitiveIdentifierContent(normalized, homeDir)) {
+    return undefined;
+  }
+  return normalized;
+}
+
+function sanitizeSafeAccountId(raw: unknown, homeDir: string): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const cleaned = stripAnsiAndControlChars(raw).trim();
+  if (!cleaned || hasSensitiveIdentifierContent(cleaned, homeDir)) {
+    return undefined;
+  }
+  const scrubbed = sanitizeSingleLineSessionText(cleaned, homeDir);
+  if (!scrubbed || scrubbed !== cleaned) {
+    return undefined;
+  }
+  return scrubbed;
 }
 
 function round4(value: number): number {
@@ -234,26 +417,36 @@ function sanitizeSingleLineSessionText(raw: string, homeDir = os.homedir()): str
   out = redactPotentialSecrets(out)
     .replace(HEADRACE_TOKEN_REGEX, "[REDACTED]")
     .replace(SHORT_SK_TOKEN_REGEX, "[REDACTED]")
+    .replace(SHORT_GH_TOKEN_REGEX, "[REDACTED]")
+    .replace(SHORT_GOOGLE_KEY_REGEX, "[REDACTED]")
     .replace(GLPAT_TOKEN_REGEX, "[REDACTED]")
     .replace(EMAIL_REGEX, "[redacted-email]")
     .replace(OPAQUE_ID_REGEX, "[redacted-id]")
     .replace(UUID_REGEX, "[redacted-uuid]")
-    .replace(HEX_TOKEN_REGEX, "[REDACTED]")
-    .replace(/\s+/g, " ")
-    .trim();
+    .replace(HEX_TOKEN_REGEX, "[REDACTED]");
 
-  return out;
+  for (const username of resolveHostOsUsernames(homeDir)) {
+    const boundaryUserRegex = new RegExp(
+      `(?<![A-Za-z0-9])${escapeRegex(username)}(?![A-Za-z0-9])`,
+      "gi",
+    );
+    out = replaceOutsideRedactionPlaceholders(out, (segment) =>
+      segment.replace(boundaryUserRegex, "[redacted-user]"),
+    );
+  }
+
+  return out.replace(/\s+/g, " ").trim();
 }
 
 function sanitizeSafeModelSlug(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined;
   const cleaned = stripAnsiAndControlChars(raw).trim();
-  if (!cleaned || cleaned.includes("@") || UUID_REGEX.test(cleaned)) {
-    UUID_REGEX.lastIndex = 0;
+  if (!cleaned || cleaned.includes("@") || UUID_CHECK_REGEX.test(cleaned)) {
     return undefined;
   }
-  UUID_REGEX.lastIndex = 0;
-  if (HEX_ONLY_ID_REGEX.test(cleaned) || SECRET_ID_PREFIX_REGEX.test(cleaned)) return undefined;
+  if (HEX_TOKEN_CHECK_REGEX.test(cleaned) || SECRET_ID_SEGMENT_REGEX.test(cleaned)) {
+    return undefined;
+  }
   if (redactPotentialSecrets(cleaned) !== cleaned) return undefined;
   if (!SAFE_MODEL_SLUG_REGEX.test(cleaned)) return undefined;
   return cleaned;
@@ -417,8 +610,8 @@ export function assertSafeSessionFilter(raw: {
       FORBIDDEN_KEYS.has(trimmed) ||
       FORBIDDEN_KEYS.has(trimmed.toLowerCase()) ||
       looksLikeHostPath(trimmed) ||
-      SECRET_ID_PREFIX_REGEX.test(trimmed) ||
-      HEX_ONLY_ID_REGEX.test(trimmed)
+      SECRET_ID_SEGMENT_REGEX.test(trimmed) ||
+      HEX_TOKEN_CHECK_REGEX.test(trimmed)
     ) {
       throw new SessionsValidationError(
         "Invalid filter 'repo': expected a safe repository basename (no host paths, prototype keys, or secrets).",
@@ -462,8 +655,8 @@ export function assertSafeUnifiedSessionId(raw: string): string {
     trimmed.includes("@") ||
     looksLikeHostPath(trimmed) ||
     !SAFE_SESSION_ID_REGEX.test(trimmed) ||
-    SECRET_ID_PREFIX_REGEX.test(trimmed) ||
-    HEX_ONLY_ID_REGEX.test(trimmed) ||
+    SECRET_ID_SEGMENT_REGEX.test(trimmed) ||
+    HEX_TOKEN_CHECK_REGEX.test(trimmed) ||
     redactPotentialSecrets(trimmed) !== trimmed
   ) {
     throw new SessionsValidationError(
@@ -514,8 +707,8 @@ function sanitizeSafeSessionRepo(raw: unknown, homeDir: string): string {
       : sanitizeSafeRepoName(trimmed);
   if (
     base === UNKNOWN_REPO_NAME ||
-    SECRET_ID_PREFIX_REGEX.test(base) ||
-    HEX_ONLY_ID_REGEX.test(base)
+    SECRET_ID_SEGMENT_REGEX.test(base) ||
+    HEX_TOKEN_CHECK_REGEX.test(base)
   ) {
     return UNKNOWN_REPO_NAME;
   }
@@ -742,10 +935,11 @@ function computeAlternatePlanGroupHandoffTarget(params: {
     homeDir,
   );
 
+  const safeSelectedAccountId = sanitizeSafeAccountId(selected.accountId, homeDir) ?? "account";
   return {
-    accountId: selected.accountId,
+    accountId: safeSelectedAccountId,
     accountLabel:
-      sanitizeSingleLineSessionText(selected.accountLabel, homeDir) || selected.accountId,
+      sanitizeSingleLineSessionText(selected.accountLabel, homeDir) || safeSelectedAccountId,
     provider: selected.provider,
     modelId: selected.modelId,
     ...(selectedPoolId ? { poolId: selectedPoolId } : {}),
@@ -1214,6 +1408,21 @@ export function buildUnifiedSessionsReport(
   return projectSafeUnifiedSessionsReport(report, homeDir);
 }
 
+function inferToolFromValidProvider(provider: ProviderKind): UnifiedSessionTool | undefined {
+  switch (provider) {
+    case "anthropic":
+      return "claude";
+    case "openai":
+      return "codex";
+    case "antigravity":
+      return "antigravity";
+    case "google":
+      return "gemini";
+    default:
+      return undefined;
+  }
+}
+
 function projectSafeSessionRecord(
   session: UnifiedSessionRecord,
   homeDir: string,
@@ -1222,9 +1431,43 @@ function projectSafeSessionRecord(
   const safeSessionId = sanitizeStoredSessionId(session.sessionId, index + 1);
   const safeRepo = sanitizeSafeSessionRepo(session.repo, homeDir);
 
+  const hasValidTool =
+    typeof session.tool === "string" &&
+    VALID_UNIFIED_SESSION_TOOLS.has(session.tool as UnifiedSessionTool);
+  const hasValidProvider =
+    typeof session.provider === "string" &&
+    VALID_PROVIDER_KINDS.has(session.provider as ProviderKind);
+  const safeTool: UnifiedSessionTool = hasValidTool
+    ? (session.tool as UnifiedSessionTool)
+    : hasValidProvider
+      ? (inferToolFromValidProvider(session.provider as ProviderKind) ?? "claude")
+      : "claude";
+  const safeProvider: ProviderKind = hasValidProvider
+    ? (session.provider as ProviderKind)
+    : hasValidTool
+      ? toolToProvider(safeTool)
+      : "custom";
+  const safeState: UnifiedSessionState =
+    typeof session.state === "string" &&
+    VALID_UNIFIED_SESSION_STATES.has(session.state as UnifiedSessionState)
+      ? (session.state as UnifiedSessionState)
+      : "active";
+  const safeActivityState: ActiveSessionStatus =
+    typeof session.activityState === "string" &&
+    VALID_ACTIVE_SESSION_STATUSES.has(session.activityState as ActiveSessionStatus)
+      ? (session.activityState as ActiveSessionStatus)
+      : safeState === "stalled"
+        ? "stalled"
+        : "active";
+  const safeStopReason: StalledStopReason | undefined =
+    typeof session.stopReason === "string" &&
+    VALID_STALLED_STOP_REASONS.has(session.stopReason as StalledStopReason)
+      ? (session.stopReason as StalledStopReason)
+      : undefined;
+
   const safeAccountLabel =
     sanitizeSingleLineSessionText(session.accountLabel, homeDir) ||
-    defaultAccountLabelForTool(session.tool);
+    defaultAccountLabelForTool(safeTool);
   const safeProfileLabel = session.profileLabel
     ? sanitizeSingleLineSessionText(session.profileLabel, homeDir) || undefined
     : undefined;
@@ -1233,11 +1476,8 @@ function projectSafeSessionRecord(
     ? sanitizeSingleLineSessionText(session.stallDetail, homeDir) || undefined
     : undefined;
 
-  const safeSourcePlanGroup = normalizePlanGroup(session.sourcePlanGroup);
-  const safeSourceAccountId =
-    typeof session.sourceAccountId === "string" && session.sourceAccountId.trim()
-      ? sanitizeSingleLineSessionText(session.sourceAccountId, homeDir) || undefined
-      : undefined;
+  const safeSourcePlanGroup = sanitizeSafePlanGroup(session.sourcePlanGroup, homeDir);
+  const safeSourceAccountId = sanitizeSafeAccountId(session.sourceAccountId, homeDir);
 
   const safeStartedMs = parseTimestampMs(session.startedAt);
   const safeLastActivityMs = parseTimestampMs(session.lastActivityAt);
@@ -1254,14 +1494,21 @@ function projectSafeSessionRecord(
   let safeHandoffTarget: UnifiedSessionHandoffTarget | undefined;
   if (session.handoffTarget && typeof session.handoffTarget === "object") {
     const ht = session.handoffTarget;
-    const safeTargetModel = sanitizeSafeModelSlug(ht.modelId) ?? ht.modelId;
-    const safeTargetPlanGroup = normalizePlanGroup(ht.planGroup);
-    const safeTargetPoolId = ht.poolId ? normalizePoolId(ht.poolId) : undefined;
+    const safeTargetAccountId = sanitizeSafeAccountId(ht.accountId, homeDir);
+    const safeTargetAccountLabel =
+      sanitizeSingleLineSessionText(ht.accountLabel, homeDir) || safeTargetAccountId || "account";
+    const safeTargetProvider: ProviderKind =
+      typeof ht.provider === "string" && VALID_PROVIDER_KINDS.has(ht.provider as ProviderKind)
+        ? (ht.provider as ProviderKind)
+        : "custom";
+    const safeTargetModel = sanitizeSafeModelSlug(ht.modelId) ?? "unknown";
+    const safeTargetPlanGroup = sanitizeSafePlanGroup(ht.planGroup, homeDir);
+    const safeTargetPoolId = sanitizeSafePoolId(ht.poolId, homeDir);
     safeHandoffTarget = {
-      accountId: sanitizeSingleLineSessionText(ht.accountId, homeDir),
-      accountLabel: sanitizeSingleLineSessionText(ht.accountLabel, homeDir) || ht.accountId,
-      provider: ht.provider,
-      modelId: sanitizeSingleLineSessionText(safeTargetModel, homeDir),
+      accountId: safeTargetAccountId ?? "account",
+      accountLabel: safeTargetAccountLabel,
+      provider: safeTargetProvider,
+      modelId: safeTargetModel,
       ...(safeTargetPoolId ? { poolId: safeTargetPoolId } : {}),
       ...(safeTargetPlanGroup ? { planGroup: safeTargetPlanGroup } : {}),
       reason: sanitizeSingleLineSessionText(ht.reason, homeDir),
@@ -1289,11 +1536,11 @@ function projectSafeSessionRecord(
   // Build strict whitelisted projection so `cwd`, `pid`, `diskPath`, or any stray host fields are stripped!
   return {
     sessionId: safeSessionId,
-    tool: session.tool,
-    provider: session.provider,
-    state: session.state,
-    activityState: session.activityState,
-    idle: session.state === "active" && Boolean(session.idle),
+    tool: safeTool,
+    provider: safeProvider,
+    state: safeState,
+    activityState: safeActivityState,
+    idle: safeState === "active" && Boolean(session.idle),
     ageMs: safeAgeMs,
     ageHuman: sanitizeSingleLineSessionText(session.ageHuman, homeDir) || formatAgeHuman(safeAgeMs),
     repo: safeRepo,
@@ -1302,7 +1549,7 @@ function projectSafeSessionRecord(
     ...(safeModel ? { model: safeModel } : {}),
     ...(safeStartedAt ? { startedAt: safeStartedAt } : {}),
     lastActivityAt: safeLastActivityAt,
-    ...(session.stopReason ? { stopReason: session.stopReason } : {}),
+    ...(safeStopReason ? { stopReason: safeStopReason } : {}),
     ...(safeResetsAt ? { resetsAt: safeResetsAt } : {}),
     ...(safeStallDetail ? { stallDetail: safeStallDetail } : {}),
     ...(safeUsage ? { usage: safeUsage } : {}),

@@ -119,6 +119,18 @@ export interface SafeHarnessAuditReport {
 export interface ApplyHarnessSetupOptions {
   homeDir?: string;
   harnesses?: HarnessId[];
+  /**
+   * Optional allowlist of exact config file paths (normalized via `path.resolve`).
+   * When provided, `applyHarnessSetup` ONLY visits resolved targets whose normalized
+   * `absolutePath` is in this list; an empty array performs zero writes and returns empty results.
+   */
+  targetPaths?: readonly string[];
+  /**
+   * Optional allowlist of pre-apply audit statuses.
+   * When provided, `applyHarnessSetup` ONLY visits resolved targets whose current audit
+   * status matches one of these values.
+   */
+  onlyStatuses?: readonly HarnessAuditStatus[];
   binPath?: string;
   allowLiveSwarms?: boolean;
   allowAdmin?: boolean;
@@ -2872,13 +2884,34 @@ export function applyHarnessSetup(opts?: ApplyHarnessSetupOptions): ApplyHarness
     ...(opts?.allowAdmin === true ? ["--allow-admin"] : []),
   ];
 
+  const targetPathFilter =
+    opts?.targetPaths !== undefined
+      ? new Set(
+          opts.targetPaths
+            .filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+            .map((p) => path.resolve(p)),
+        )
+      : undefined;
+  const statusFilter = opts?.onlyStatuses !== undefined ? new Set(opts.onlyStatuses) : undefined;
+
   // Do NOT include read-only settings.json targets during apply mutations.
-  const targets = resolveTargetsForHarnesses(resolvedHome, requested, includeClaudeProfiles, false);
+  const targets =
+    targetPathFilter?.size === 0 || statusFilter?.size === 0
+      ? []
+      : targetPathFilter !== undefined
+        ? resolveTargetsForHarnesses(resolvedHome, requested, includeClaudeProfiles, false).filter(
+            (target) => targetPathFilter.has(path.resolve(target.absolutePath)),
+          )
+        : resolveTargetsForHarnesses(resolvedHome, requested, includeClaudeProfiles, false);
   const results: ApplyHarnessSetupResult["results"] = [];
   const epochSec = Math.floor(nowMs / 1000);
 
   for (const target of targets) {
     const before = auditTargetDescriptor(target, resolvedHome);
+
+    if (statusFilter && !statusFilter.has(before.status)) {
+      continue;
+    }
 
     if (!before.installed || before.status === "uninstalled") {
       results.push({

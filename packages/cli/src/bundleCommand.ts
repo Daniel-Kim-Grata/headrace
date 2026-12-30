@@ -14,6 +14,7 @@ import {
   redactLocalPathsInTelemetryText,
   redactPotentialSecrets,
   scrubSensitiveTelemetryText,
+  stripAnsiAndControlChars,
 } from "@headrace/core";
 import { evaluateHostHeadroom, probeHostHeadroom } from "@headrace/sandboxes";
 import { resolveLocalGatewayBridgeTarget } from "./mcpStdio.js";
@@ -21,6 +22,110 @@ import type { CliCommandHelpers, CliCommandIo, CliRuntimeDeps } from "./v09Comma
 
 const MAX_GATEWAY_BUNDLE_BYTES = 8 * 1024 * 1024;
 const VALID_BUNDLE_FORMATS = new Set<"md" | "json">(["md", "json"]);
+
+const HEADRACE_TOKEN_REGEX = /(?<![A-Za-z0-9_])(?:hrgw|hr)_[A-Za-z0-9._-]{8,}/gi;
+const GLPAT_TOKEN_REGEX = /(?<![A-Za-z0-9])glpat-[A-Za-z0-9_-]{6,}/gi;
+const API_TOKEN_REGEX =
+  /(?<![A-Za-z0-9])(?:eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}|sk-(?:ant|proj|live|test)?-?[A-Za-z0-9_-]{8,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|glpat-[A-Za-z0-9_-]{6,}|AIza[0-9A-Za-z_-]{16,}|xox[baprs]-[A-Za-z0-9-]{8,}|xai-[A-Za-z0-9]{16,}|(?:gsk|hf)_[A-Za-z0-9]{16,}|ya29\.[A-Za-z0-9_-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9]))/gi;
+const HEX_TOKEN_REGEX = /(?<![A-Za-z0-9])[0-9a-f]{32,}(?![A-Za-z0-9])/gi;
+const BEARER_INLINE_REGEX = /\bBearer[ \t]+\S{4,}/gi;
+const FILE_URI_REGEX = /file:\/\/(?:[^\s"'`<>|;:,)]|:(?![\s"'`<>|;,)]|$))+/gi;
+const POSIX_USER_PATH_REGEX = /(?:\/Users|\/home)\/[^\s"'`<>|;:,)]+/g;
+const WINDOWS_USER_PATH_REGEX = /[A-Za-z]:[\\/]Users[\\/][^\s"'`<>|;:,)]+/gi;
+const EMAIL_REGEX = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+const UUID_REGEX =
+  /(?<![A-Za-z0-9])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![A-Za-z0-9])/gi;
+const OPAQUE_ID_REGEX =
+  /(?<![A-Za-z0-9])(?:acct|account|org|user|sub|cus|proj|sess|workspace)_[A-Za-z0-9_-]{4,}(?![A-Za-z0-9])/gi;
+const REDACTION_PLACEHOLDER_REGEX = /\[(?:REDACTED|redacted(?:-[a-z0-9_-]+)?)\]/g;
+
+const RESERVED_MARKDOWN_USERNAME_WORDS = new Set([
+  "headrace",
+  "diagnostic",
+  "bundle",
+  "gateway",
+  "launchagent",
+  "node",
+  "darwin",
+  "linux",
+  "win32",
+  "arm64",
+  "x64",
+  "field",
+  "value",
+  "status",
+  "metric",
+  "summary",
+  "findings",
+  "runtime",
+  "version",
+  "severity",
+  "component",
+  "code",
+  "remediation",
+  "pool",
+  "runway",
+  "quota",
+  "guardrails",
+  "calibration",
+  "alerts",
+  "harness",
+  "mcp",
+  "vault",
+  "headroom",
+  "claude",
+  "codex",
+  "cursor",
+  "gemini",
+  "antigravity",
+  "openai",
+  "anthropic",
+  "google",
+  "openrouter",
+  "local",
+  "custom",
+  "stable",
+  "missing",
+  "valid",
+  "invalid",
+  "unconfigured",
+  "uninstalled",
+  "clean",
+  "daemon",
+  "doctor",
+  "setup",
+  "admin",
+  "auth",
+  "token",
+  "locks",
+  "json",
+  "toml",
+  "config",
+  "settings",
+  "readonly",
+  "account",
+  "accounts",
+  "subscription",
+  "credits",
+  "healthy",
+  "degraded",
+  "disabled",
+  "exhausted",
+  "root",
+  "user",
+  "home",
+  "bin",
+  "opt",
+  "usr",
+  "var",
+  "tmp",
+  "redacted",
+  "warn",
+  "error",
+  "info",
+  "yes",
+  "none",
+]);
 
 const BUNDLE_USAGE = [
   "Usage:",
@@ -68,20 +173,155 @@ async function readBoundedResponseText(res: Response, maxBytes: number): Promise
   return Buffer.concat(chunks, total).toString("utf8");
 }
 
+function escapeRegexLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function getHostOsUsername(): string | undefined {
+  try {
+    const username = os.userInfo().username?.trim();
+    if (username && username.length >= 3) {
+      return username;
+    }
+  } catch {
+    // Environments without /etc/passwd entries may throw.
+  }
+  return undefined;
+}
+
+function replaceOutsideRedactionPlaceholders(
+  text: string,
+  replacer: (segment: string) => string,
+): string {
+  let out = "";
+  let lastIndex = 0;
+  for (const match of text.matchAll(REDACTION_PLACEHOLDER_REGEX)) {
+    const idx = match.index ?? 0;
+    if (idx > lastIndex) {
+      out += replacer(text.slice(lastIndex, idx));
+    }
+    out += match[0];
+    lastIndex = idx + match[0].length;
+  }
+  if (lastIndex < text.length) {
+    out += replacer(text.slice(lastIndex));
+  }
+  return out;
+}
+
+function collectHomeDirs(homeDir: string): string[] {
+  const dirs = new Set<string>();
+  const addWithReal = (candidate: string | undefined) => {
+    if (!candidate) return;
+    const resolved = path.resolve(candidate);
+    if (resolved && resolved !== "/") dirs.add(resolved);
+    if (candidate && candidate !== "/") dirs.add(candidate);
+    try {
+      const real = fs.realpathSync(resolved);
+      if (real && real !== "/") dirs.add(real);
+    } catch {
+      // Ignore unresolvable paths.
+    }
+  };
+  addWithReal(homeDir);
+  try {
+    addWithReal(os.homedir());
+  } catch {
+    // Ignore missing home directory.
+  }
+  return [...dirs].sort((a, b) => b.length - a.length);
+}
+
+function redactHostUsername(text: string, osUsername: string | undefined): string {
+  if (
+    !osUsername ||
+    osUsername.length < 3 ||
+    RESERVED_MARKDOWN_USERNAME_WORDS.has(osUsername.toLowerCase())
+  ) {
+    return text;
+  }
+  const userRegex = new RegExp(escapeRegexLiteral(osUsername), "gi");
+  return replaceOutsideRedactionPlaceholders(text, (segment) =>
+    segment.replace(userRegex, "[redacted-user]"),
+  );
+}
+
 function makeScrubber(
   tokens: Array<string | undefined>,
   homeDir: string,
 ): (text: string) => string {
   const active = tokens.filter((t): t is string => typeof t === "string" && t.length > 0);
+  const homeDirs = collectHomeDirs(homeDir);
+  const osUsername = getHostOsUsername();
   return (text: string): string => {
-    let out = text;
+    let out = stripAnsiAndControlChars(text);
     for (const tok of active) {
       out = out.split(tok).join("[REDACTED]");
     }
-    return scrubSensitiveTelemetryText(
+    for (const dir of homeDirs) {
+      out = out.replace(
+        new RegExp(`${escapeRegexLiteral(dir)}(?:[\\\\/][^\\s"'\`<>|;:,)]*)?`, "g"),
+        "[redacted-path]",
+      );
+    }
+    out = out
+      .replace(BEARER_INLINE_REGEX, "Bearer [REDACTED]")
+      .replace(HEADRACE_TOKEN_REGEX, "[REDACTED]")
+      .replace(GLPAT_TOKEN_REGEX, "[REDACTED]")
+      .replace(API_TOKEN_REGEX, "[REDACTED]")
+      .replace(HEX_TOKEN_REGEX, "[REDACTED]");
+    out = scrubSensitiveTelemetryText(
       redactPotentialSecrets(redactLocalPathsInTelemetryText(out, homeDir)),
     );
+    return redactHostUsername(out, osUsername);
   };
+}
+
+/**
+ * Defense-in-depth multiline Markdown scrubber for `--gateway --format md` responses:
+ * strips 7-bit CSI/OSC + 8-bit C1 ANSI sequences and non-printable controls while
+ * preserving `\n`, and scrubs gateway auth tokens, secret patterns, home paths, PII,
+ * and host OS username.
+ */
+function scrubGatewayMarkdown(
+  raw: string,
+  tokens: Array<string | undefined>,
+  homeDir: string,
+): string {
+  const active = tokens.filter((t): t is string => typeof t === "string" && t.length > 0);
+  const homeDirs = collectHomeDirs(homeDir);
+  const osUsername = getHostOsUsername();
+
+  let out = stripAnsiAndControlChars(raw).replace(/\r\n/g, "\n").replace(/\r/g, "");
+  for (const tok of active) {
+    out = out.split(tok).join("[REDACTED]");
+  }
+
+  out = out
+    .replace(FILE_URI_REGEX, "[redacted-path]")
+    .replace(WINDOWS_USER_PATH_REGEX, "[redacted-path]");
+  for (const dir of homeDirs) {
+    out = out.replace(
+      new RegExp(`${escapeRegexLiteral(dir)}(?:[\\\\/][^\\s"'\`<>|;:,)]*)?`, "g"),
+      "[redacted-path]",
+    );
+  }
+  out = out
+    .replace(POSIX_USER_PATH_REGEX, "[redacted-path]")
+    .replace(WINDOWS_USER_PATH_REGEX, "[redacted-path]")
+    .replace(FILE_URI_REGEX, "[redacted-path]");
+
+  out = redactPotentialSecrets(out)
+    .replace(BEARER_INLINE_REGEX, "Bearer [REDACTED]")
+    .replace(HEADRACE_TOKEN_REGEX, "[REDACTED]")
+    .replace(GLPAT_TOKEN_REGEX, "[REDACTED]")
+    .replace(API_TOKEN_REGEX, "[REDACTED]")
+    .replace(HEX_TOKEN_REGEX, "[REDACTED]")
+    .replace(EMAIL_REGEX, "[redacted-email]")
+    .replace(UUID_REGEX, "[redacted-uuid]")
+    .replace(OPAQUE_ID_REGEX, "[redacted-id]");
+
+  return redactHostUsername(out, osUsername);
 }
 
 function isMacOsSystemRootSymlink(dirPath: string): boolean {
@@ -146,7 +386,23 @@ function assertSafeParentAndAncestors(parentDir: string): void {
     }
 
     if (st.isSymbolicLink()) {
-      if (!isFinalParent && isMacOsSystemRootSymlink(cursor)) {
+      if (isMacOsSystemRootSymlink(cursor)) {
+        let targetStat: fs.Stats;
+        try {
+          targetStat = fs.statSync(cursor);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+            throw new Error(`Output parent directory does not exist: ${parentDir}`);
+          }
+          throw err;
+        }
+        if (!targetStat.isDirectory()) {
+          throw new Error(
+            isFinalParent
+              ? `Output parent path is not a regular directory: ${parentDir}`
+              : `Output ancestor path is not a regular directory: ${cursor}`,
+          );
+        }
         continue;
       }
       throw new Error(
@@ -160,9 +416,32 @@ function assertSafeParentAndAncestors(parentDir: string): void {
     }
   }
 
-  // Final direct check on parentDir itself (covers rootDir case cleanly).
-  const finalStat = fs.lstatSync(parentDir);
+  // Final direct check on parentDir itself (covers rootDir and macOS root symlinks cleanly).
+  let finalStat: fs.Stats;
+  try {
+    finalStat = fs.lstatSync(parentDir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      throw new Error(`Output parent directory does not exist: ${parentDir}`);
+    }
+    throw err;
+  }
   if (finalStat.isSymbolicLink()) {
+    if (isMacOsSystemRootSymlink(parentDir)) {
+      let resolvedParentStat: fs.Stats;
+      try {
+        resolvedParentStat = fs.statSync(parentDir);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+          throw new Error(`Output parent directory does not exist: ${parentDir}`);
+        }
+        throw err;
+      }
+      if (!resolvedParentStat.isDirectory()) {
+        throw new Error(`Output parent path is not a regular directory: ${parentDir}`);
+      }
+      return;
+    }
     throw new Error(`Refusing to write inside symlinked parent directory: ${parentDir}`);
   }
   if (finalStat.isFIFO() || !finalStat.isDirectory()) {
@@ -440,7 +719,8 @@ export async function runBundleCommand(options: BundleCommandOptions): Promise<n
         });
       }
 
-      const mdPayload = bodyText.endsWith("\n") ? bodyText : `${bodyText}\n`;
+      const scrubbedMd = scrubGatewayMarkdown(bodyText, [target.authToken], userHomeDir);
+      const mdPayload = scrubbedMd.endsWith("\n") ? scrubbedMd : `${scrubbedMd}\n`;
       return emitPayload(mdPayload, { source: "gateway" });
     } catch (err) {
       io.stderr(scrub(err instanceof Error ? err.message : String(err)));

@@ -45,19 +45,56 @@ export const MACOS_NOTIFICATION_MAX_ARG_CHARS = 160;
 
 const VALID_ALERT_LIST_STATUSES = new Set(["open", "active", "acknowledged", "resolved", "all"]);
 const VALID_MCP_ALERT_ACTIONS = new Set(["list", "evaluate", "ack", "ack_all"]);
+const ALLOWED_ALERT_LIST_QUERY_KEYS: ReadonlySet<string> = new Set(["status", "severity", "limit"]);
+const ALLOWED_ALERT_EVENTS_QUERY_KEYS: ReadonlySet<string> = new Set(["sinceSeq"]);
+const EMPTY_ALERT_QUERY_KEYS: ReadonlySet<string> = new Set();
 const FORBIDDEN_ALERT_QUERY_KEYS = new Set([
   "cwd",
   "home",
   "path",
   "homedir",
   "workspacepath",
+  "repodir",
+  "configdir",
+  "outpath",
+  "headracehome",
   "__proto__",
   "constructor",
   "prototype",
 ]);
-const FILE_URI_REGEX = /file:\/\/[^\s"'`<>|;:,)]+/gi;
-const HEADRACE_TOKEN_REGEX = /\bhr(?:gw)?_[A-Za-z0-9_-]{8,}\b/g;
+const FILE_URI_REGEX = /file:\/\/(?:[^\s"'`<>|;:,)]|:(?![\s"'`<>|;,)]|$))+/gi;
+const POSIX_HOME_PATH_REGEX = /(?:\/private)?(?:\/Users|\/home)\/[^/\s"'`<>|;:,)]+/g;
+const WINDOWS_HOME_PATH_REGEX = /[A-Za-z]:[\\/]Users[\\/][^\\/\s"'`<>|;:,)]+/gi;
+const HEADRACE_TOKEN_REGEX = /\bhr(?:gw)?_[A-Za-z0-9_-]{6,}\b/gi;
 const LONG_HEX_TOKEN_REGEX = /\b[0-9a-f]{32,}\b/gi;
+
+const ESC = String.fromCharCode(0x1b);
+const BEL = String.fromCharCode(0x07);
+const ST_8BIT = String.fromCharCode(0x9c);
+const OSC_8BIT = String.fromCharCode(0x9d);
+const CSI_8BIT = String.fromCharCode(0x9b);
+const ST_START_8BIT = `${String.fromCharCode(0x90)}${String.fromCharCode(0x98)}${String.fromCharCode(0x9e)}${String.fromCharCode(0x9f)}`;
+
+// Full 7-bit + 8-bit C1 ANSI sequence strippers (OSC, DCS/SOS/PM/APC, CSI, 2-byte Fe ESC).
+const ANSI_7BIT_OSC_REGEX = new RegExp(
+  `${ESC}\\][^${BEL}${ESC}${ST_8BIT}]*(?:${BEL}|${ST_8BIT}|${ESC}\\\\)`,
+  "g",
+);
+const ANSI_8BIT_OSC_REGEX = new RegExp(
+  `${OSC_8BIT}[^${BEL}${ST_8BIT}${ESC}]*(?:${BEL}|${ST_8BIT}|${ESC}\\\\)`,
+  "g",
+);
+const ANSI_7BIT_ST_REGEX = new RegExp(
+  `${ESC}[PX^_][^${ESC}${ST_8BIT}]*(?:${ESC}\\\\|${ST_8BIT})`,
+  "g",
+);
+const ANSI_8BIT_ST_REGEX = new RegExp(
+  `[${ST_START_8BIT}][^${ST_8BIT}${ESC}]*(?:${ST_8BIT}|${ESC}\\\\)`,
+  "g",
+);
+const ANSI_7BIT_CSI_REGEX = new RegExp(`${ESC}\\[[0-?]*[ -/]*[@-~]`, "g");
+const ANSI_8BIT_CSI_REGEX = new RegExp(`${CSI_8BIT}[0-?]*[ -/]*[@-~]`, "g");
+const ANSI_7BIT_ESC_REGEX = new RegExp(`${ESC}[@-Z\\\\-_]`, "g");
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const METADATA_HOSTNAMES = new Set([
   "metadata.google.internal",
@@ -152,25 +189,37 @@ export interface AlertService {
 }
 
 function stripAsciiControlChars(raw: string): string {
+  if (typeof raw !== "string" || !raw) return "";
+  const withoutAnsi = raw
+    .replace(ANSI_7BIT_OSC_REGEX, "")
+    .replace(ANSI_8BIT_OSC_REGEX, "")
+    .replace(ANSI_7BIT_ST_REGEX, "")
+    .replace(ANSI_8BIT_ST_REGEX, "")
+    .replace(ANSI_7BIT_CSI_REGEX, "")
+    .replace(ANSI_8BIT_CSI_REGEX, "")
+    .replace(ANSI_7BIT_ESC_REGEX, "");
   let out = "";
-  for (let i = 0; i < raw.length; i += 1) {
-    const code = raw.charCodeAt(i);
+  for (let i = 0; i < withoutAnsi.length; i += 1) {
+    const code = withoutAnsi.charCodeAt(i);
     if (code === 0x09 || code === 0x0a || code === 0x0d) {
       out += " ";
-    } else if (code >= 0x20 && code !== 0x7f) {
-      out += raw[i];
+    } else if (code >= 0x20 && code !== 0x7f && (code < 0x80 || code > 0x9f)) {
+      out += withoutAnsi[i];
     }
   }
   return out;
 }
 
 /**
- * Scrubs paths, secrets, PII, and all ASCII control characters and caps length to 160 chars
+ * Scrubs paths, secrets, PII, and all 7-bit/8-bit ANSI & control characters and caps length to 160 chars
  * before passing values to macOS `osascript` exclusively via `on run argv` positional args.
  */
 export function sanitizeMacOsNotificationArg(raw: string, homeDir?: string): string {
   if (typeof raw !== "string" || !raw) return "";
-  const noCtl = stripAsciiControlChars(raw).replace(FILE_URI_REGEX, "[redacted-path]");
+  const noCtl = stripAsciiControlChars(raw)
+    .replace(FILE_URI_REGEX, "[redacted-path]")
+    .replace(POSIX_HOME_PATH_REGEX, "~")
+    .replace(WINDOWS_HOME_PATH_REGEX, "~");
   const cleaned = scrubSensitiveTelemetryText(
     redactPotentialSecrets(redactLocalPathsInTelemetryText(noCtl, homeDir)),
   )
@@ -181,17 +230,59 @@ export function sanitizeMacOsNotificationArg(raw: string, homeDir?: string): str
   return cleaned.slice(0, MACOS_NOTIFICATION_MAX_ARG_CHARS);
 }
 
-function assertSafeAlertQueryParams(url: URL): void {
-  const seen = new Set<string>();
+function sanitizeQueryTokenForError(raw: string): string {
+  return sanitizeMacOsNotificationArg(raw).slice(0, 48) || "(invalid)";
+}
+
+function assertSafeAlertQueryParams(url: URL, allowedKeys: ReadonlySet<string>): void {
+  const rawQuery = url.search.startsWith("?") ? url.search.slice(1) : url.search;
+  if (rawQuery.length > 0) {
+    for (const segment of rawQuery.split("&")) {
+      if (!segment) {
+        if (allowedKeys.size === 0) {
+          throw httpError(400, "Query parameters are not allowed on this endpoint.");
+        }
+        throw httpError(400, "Malformed empty query parameter segment.");
+      }
+      const eqIdx = segment.indexOf("=");
+      const rawKey = eqIdx >= 0 ? segment.slice(0, eqIdx) : segment;
+      const rawVal = eqIdx >= 0 ? segment.slice(eqIdx + 1) : undefined;
+      try {
+        decodeURIComponent(rawKey.replace(/\+/g, " "));
+        if (rawVal !== undefined) {
+          decodeURIComponent(rawVal.replace(/\+/g, " "));
+        }
+      } catch {
+        throw httpError(400, "Malformed percent-encoding in query parameter.");
+      }
+    }
+  }
+
+  const seenExact = new Set<string>();
+  const seenLower = new Set<string>();
   for (const key of url.searchParams.keys()) {
     const lower = key.trim().toLowerCase();
+    const safeKey = sanitizeQueryTokenForError(key);
     if (FORBIDDEN_ALERT_QUERY_KEYS.has(lower)) {
-      throw httpError(400, `Forbidden query parameter '${key}'.`);
+      throw httpError(400, `Forbidden query parameter '${safeKey}'.`);
     }
-    if (seen.has(key) || url.searchParams.getAll(key).length > 1) {
-      throw httpError(400, `Duplicate query parameter '${key}' is not allowed.`);
+    if (seenExact.has(key) || url.searchParams.getAll(key).length > 1) {
+      throw httpError(400, `Duplicate query parameter '${safeKey}' is not allowed.`);
     }
-    seen.add(key);
+    if (seenLower.has(lower)) {
+      throw httpError(400, `Duplicate query parameter '${safeKey}' (case variant) is not allowed.`);
+    }
+    seenExact.add(key);
+    seenLower.add(lower);
+    if (!allowedKeys.has(key)) {
+      if (allowedKeys.size === 0) {
+        throw httpError(400, `Query parameter '${safeKey}' is not allowed on this endpoint.`);
+      }
+      throw httpError(
+        400,
+        `Unknown query parameter '${safeKey}'. Allowed parameters: ${[...allowedKeys].join(", ")}.`,
+      );
+    }
   }
 }
 
@@ -526,8 +617,15 @@ export function createAlertService(deps: AlertServiceDeps): AlertService {
       }
     }
     const safeMsg = scrubSensitiveTelemetryText(
-      redactPotentialSecrets(redactLocalPathsInTelemetryText(rawMsg, homeDir)),
-    );
+      redactPotentialSecrets(
+        redactLocalPathsInTelemetryText(
+          stripAsciiControlChars(rawMsg).replace(FILE_URI_REGEX, "[redacted-path]"),
+          homeDir,
+        ),
+      ),
+    )
+      .replace(HEADRACE_TOKEN_REGEX, "[REDACTED]")
+      .replace(LONG_HEX_TOKEN_REGEX, "[REDACTED]");
     deps.onNotifierError?.(channel, safeMsg);
   };
 
@@ -808,12 +906,20 @@ export function createAlertService(deps: AlertServiceDeps): AlertService {
 
     handleSseRequest(req, res, url) {
       if (closing) {
-        res.writeHead(503, { "content-type": "application/json; charset=utf-8" });
+        res.writeHead(503, {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+        });
         res.end(JSON.stringify({ error: "Gateway alert service is shutting down." }));
         return;
       }
       if (subscribers.size >= maxSubscribers) {
-        res.writeHead(429, { "content-type": "application/json; charset=utf-8" });
+        res.writeHead(429, {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+        });
         res.end(
           JSON.stringify({
             error: `Too many concurrent Alert SSE subscribers (limit ${maxSubscribers}).`,
@@ -831,7 +937,7 @@ export function createAlertService(deps: AlertServiceDeps): AlertService {
       let urlSince: number | null;
       let headerSince: number | null;
       try {
-        assertSafeAlertQueryParams(url);
+        assertSafeAlertQueryParams(url, ALLOWED_ALERT_EVENTS_QUERY_KEYS);
         urlSince = parseNonNegSeq(rawUrlSince, "sinceSeq");
         headerSince = parseNonNegSeq(rawHeaderSince, "Last-Event-ID");
       } catch (err) {
@@ -957,13 +1063,14 @@ export async function handleAlertsHttpRequest(
       return true;
     }
 
-    assertSafeAlertQueryParams(url);
+    applySecurityHeaders(res);
+    assertSafeAlertQueryParams(url, ALLOWED_ALERT_LIST_QUERY_KEYS);
 
     const rawStatus = url.searchParams.get("status")?.trim().toLowerCase() || "open";
     if (!VALID_ALERT_LIST_STATUSES.has(rawStatus)) {
       throw httpError(
         400,
-        `Invalid status filter '${rawStatus}'. Expected one of: open, active, acknowledged, resolved, all.`,
+        `Invalid status filter '${sanitizeQueryTokenForError(rawStatus)}'. Expected one of: open, active, acknowledged, resolved, all.`,
       );
     }
 
@@ -1018,7 +1125,9 @@ export async function handleAlertsHttpRequest(
       });
       return true;
     }
+    applySecurityHeaders(res);
     helpers.assertAdminAuthorized(req);
+    assertSafeAlertQueryParams(url, EMPTY_ALERT_QUERY_KEYS);
     let thresholdOverrides: QuotaAlertThresholdOverrides | undefined;
     if (helpers.readJsonBody) {
       const body = await helpers.readJsonBody(req);
@@ -1083,9 +1192,10 @@ export async function handleAlertsHttpRequest(
       });
       return true;
     }
-    helpers.assertAdminAuthorized(req);
-    const result = service.ackAll();
     applySecurityHeaders(res);
+    helpers.assertAdminAuthorized(req);
+    assertSafeAlertQueryParams(url, EMPTY_ALERT_QUERY_KEYS);
+    const result = service.ackAll();
     helpers.sendJson(res, 200, result);
     return true;
   }
@@ -1099,7 +1209,9 @@ export async function handleAlertsHttpRequest(
       });
       return true;
     }
+    applySecurityHeaders(res);
     helpers.assertAdminAuthorized(req);
+    assertSafeAlertQueryParams(url, EMPTY_ALERT_QUERY_KEYS);
     let decodedId: string;
     try {
       decodedId = decodeURIComponent(ackMatch[1]);
@@ -1141,7 +1253,7 @@ export interface AlertsMcpToolDefinition {
 export const HEADRACE_ALERTS_MCP_TOOL: AlertsMcpToolDefinition = {
   name: "headrace_alerts",
   description:
-    "List, evaluate, or acknowledge proactive quota alerts (low quota warnings/criticals, exhaustions, reset recoveries, and expiring surplus windows).",
+    "List, evaluate, or acknowledge proactive quota and spend guardrail alerts (low quota warnings/criticals, exhaustions, reset recoveries, expiring surplus windows, and guardrail_soft_budget / guardrail_hard_budget budget breaches).",
   inputSchema: {
     type: "object",
     properties: {

@@ -57,8 +57,9 @@ const UUID_REGEX =
 const OPAQUE_ID_REGEX =
   /(?<![A-Za-z0-9])(?:acct|account|org|user|sub|cus|proj|sess|workspace)_[A-Za-z0-9_-]{4,}(?![A-Za-z0-9])/gi;
 const HEADRACE_TOKEN_REGEX = /(?<![A-Za-z0-9_])hr(?:gw)?_[A-Za-z0-9_-]{8,}\b/gi;
+const GLPAT_TOKEN_REGEX = /(?<![A-Za-z0-9])glpat-[A-Za-z0-9._-]+/gi;
 const API_TOKEN_REGEX =
-  /(?<![A-Za-z0-9])(?:eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}|sk-(?:ant|proj|live|test)?-?[A-Za-z0-9_-]{8,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|AIza[0-9A-Za-z_-]{16,}|xox[baprs]-[A-Za-z0-9-]{8,}|xai-[A-Za-z0-9]{16,}|(?:gsk|hf)_[A-Za-z0-9]{16,}|ya29\.[A-Za-z0-9_-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9]))/gi;
+  /(?<![A-Za-z0-9])(?:eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}|sk-(?:ant|proj|live|test)?-?[A-Za-z0-9_-]{8,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|glpat-[A-Za-z0-9_-]{6,}|AIza[0-9A-Za-z_-]{16,}|xox[baprs]-[A-Za-z0-9-]{8,}|xai-[A-Za-z0-9]{16,}|(?:gsk|hf)_[A-Za-z0-9]{16,}|ya29\.[A-Za-z0-9_-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9]))/gi;
 const STANDALONE_HEX_TOKEN_REGEX = /(?<![A-Za-z0-9])[a-f0-9]{32,}(?![A-Za-z0-9])/gi;
 const BEARER_INLINE_REGEX = /\bBearer\s+\S{4,}/gi;
 const REDACTION_PLACEHOLDER_REGEX = /\[(?:REDACTED|redacted(?:-[a-z0-9_-]+)?)\]/g;
@@ -980,7 +981,7 @@ function buildScrubOpts(homeDir?: string): {
   return { homeDirs, tmpDirs, osUsername };
 }
 
-function sanitizeSafePoolId(raw: string | undefined): string | undefined {
+function sanitizeSafePoolId(raw: string | undefined, osUsername?: string): string | undefined {
   const norm = normalizePoolId(raw);
   if (!norm) return undefined;
   if (!SAFE_POOL_ID_SLUG_REGEX.test(norm)) return undefined;
@@ -989,8 +990,18 @@ function sanitizeSafePoolId(raw: string | undefined): string | undefined {
     norm.search(UUID_REGEX) >= 0 ||
     norm.search(OPAQUE_ID_REGEX) >= 0 ||
     norm.search(HEADRACE_TOKEN_REGEX) >= 0 ||
+    norm.search(GLPAT_TOKEN_REGEX) >= 0 ||
     norm.search(API_TOKEN_REGEX) >= 0 ||
     norm.search(STANDALONE_HEX_TOKEN_REGEX) >= 0
+  ) {
+    return undefined;
+  }
+  const hostUser = (osUsername ?? getHostOsUsername())?.trim();
+  if (
+    hostUser &&
+    hostUser.length >= 3 &&
+    !RESERVED_DIAGNOSTIC_WORDS.has(hostUser.toLowerCase()) &&
+    norm.toLowerCase().includes(hostUser.toLowerCase())
   ) {
     return undefined;
   }
@@ -1400,7 +1411,7 @@ export function buildDiagnosticBundle(input: BuildDiagnosticBundleInput): Diagno
       topAction: buildZeroPiiTopAction(rawRunway, scrub),
     },
     entries: rawRunway.entries.map((entry) => {
-      const safePoolId = sanitizeSafePoolId(entry.poolId);
+      const safePoolId = sanitizeSafePoolId(entry.poolId, scrubOpts.osUsername);
       return {
         provider: entry.provider,
         billingKind: entry.billingKind,
@@ -1643,7 +1654,7 @@ export function projectSafeDiagnosticBundle(
   }));
 
   const safeRunwayEntries = bundle.runway.entries.map((entry) => {
-    const safePoolId = sanitizeSafePoolId(entry.poolId);
+    const safePoolId = sanitizeSafePoolId(entry.poolId, scrubOpts.osUsername);
     return {
       provider: entry.provider,
       billingKind: entry.billingKind,

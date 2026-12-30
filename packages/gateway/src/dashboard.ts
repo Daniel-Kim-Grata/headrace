@@ -2998,15 +2998,20 @@ export function renderDashboardHtml(): string {
         let leases = [];
         let signals = [];
         for (let page = 0; page < 4; page += 1) {
-          const qs = new URLSearchParams({
+          const hiveQuery = {
             workspaceId,
             maxTrustTier: maxTrustTier || "private",
             allowZeroDataRetention: maxTrustTier === "regulated" ? "true" : "false",
             includeQuarantined: includeQuarantined ? "true" : "false",
             sinceSeq: String(sinceSeq),
             limit: "100",
-          });
-          const res = await fetchJsonSafe("/v1/hive/signals?" + qs.toString());
+          };
+          const qsStr = typeof URLSearchParams === "function"
+            ? new URLSearchParams(hiveQuery).toString()
+            : Object.entries(hiveQuery)
+                .map(([k, v]) => encodeURIComponent(k) + "=" + encodeURIComponent(v))
+                .join("&");
+          const res = await fetchJsonSafe("/v1/hive/signals?" + qsStr);
           if (reqSeq !== hiveCoordSeq || reqSession !== sessionSeq) return;
           if (res.status === 401) {
             handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
@@ -3595,6 +3600,12 @@ export function renderDashboardHtml(): string {
       async function loadUsageRadar(forceRefresh) {
         const reqSeq = ++usageLoadSeq;
         const reqSession = sessionSeq;
+        const sessionsEpochAtStart =
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceSessionsUi &&
+          typeof globalThis.__headraceSessionsUi.getInteractionEpoch === "function"
+            ? globalThis.__headraceSessionsUi.getInteractionEpoch()
+            : 0;
         const btn = document.getElementById("refresh-usage-btn");
         const winSel = document.getElementById("usage-window-select");
         const windowHours = winSel && Number(winSel.value) === 168 ? 168 : 24;
@@ -3618,10 +3629,18 @@ export function renderDashboardHtml(): string {
           const sessionsEl = document.getElementById("active-sessions-list");
           kpisEl.replaceChildren();
           tableWrap.replaceChildren();
-          sessionsEl.replaceChildren();
 
           if (!res.ok) {
             renderUsageRunway(null, windowHours);
+            if (
+              typeof globalThis !== "undefined" &&
+              globalThis.__headraceSessionsUi &&
+              typeof globalThis.__headraceSessionsUi.clearSessionsView === "function"
+            ) {
+              globalThis.__headraceSessionsUi.clearSessionsView();
+            } else {
+              sessionsEl.replaceChildren();
+            }
             if (
               typeof globalThis !== "undefined" &&
               globalThis.__headraceUsageReposUi &&
@@ -3712,49 +3731,59 @@ export function renderDashboardHtml(): string {
             globalThis.__headraceSessionsUi &&
             typeof globalThis.__headraceSessionsUi.syncFromUsage === "function"
           ) {
-            globalThis.__headraceSessionsUi.syncFromUsage(activeSessions, stalledSessions);
-          } else if (activeSessions.length === 0 && stalledSessions.length === 0) {
-            sessionsEl.append(el("div", "acc-sub", "No active or stalled CLI/IDE sessions detected right now."));
+            globalThis.__headraceSessionsUi.syncFromUsage(activeSessions, stalledSessions, {
+              startedAtEpoch: sessionsEpochAtStart,
+              forceRefresh: forceRefresh === true,
+            });
           } else {
-            for (const s of activeSessions.slice(0, 8)) {
-              const box = el("div", "session-item");
-              const top = el("div", "dag-head");
-              top.append(
-                el("strong", "", s.accountLabel || s.provider),
-                el("span", "badge healthy", s.provider + " · " + s.status)
-              );
-              box.append(top);
-              const parts = ["id=" + String(s.sessionId || "").slice(0, 18)];
-              if (s.model) parts.push("model=" + s.model);
-              if (s.cwd) parts.push("dir=" + s.cwd);
-              box.append(el("div", "acc-sub", parts.join(" · ")));
-              sessionsEl.append(box);
-            }
-            for (const st of stalledSessions.slice(0, 6)) {
-              const box = el("div", "session-item");
-              const top = el("div", "dag-head");
-              const rightWrap = el("div", "hive-actions");
-              rightWrap.append(
-                el("span", "badge throttled", st.recommendedAccountId ? "handoff -> " + st.recommendedAccountId : "stalled")
-              );
-              if (st.sessionId) {
-                const handoffBtn = el("button", "secondary small", "Handoff");
-                if (typeof handoffBtn.addEventListener === "function") {
-                  handoffBtn.addEventListener("click", () => {
-                    if (typeof globalThis !== "undefined" && globalThis.__headraceHandoffUi) {
-                      void globalThis.__headraceHandoffUi.inspectSessionHandoff(String(st.sessionId));
-                    }
-                  });
-                }
-                rightWrap.append(handoffBtn);
+            sessionsEl.replaceChildren();
+            if (activeSessions.length === 0 && stalledSessions.length === 0) {
+              sessionsEl.append(el("div", "acc-sub", "No active or stalled CLI/IDE sessions detected right now."));
+            } else {
+              for (const s of activeSessions.slice(0, 8)) {
+                const box = el("div", "session-item");
+                const top = el("div", "dag-head");
+                top.append(
+                  el("strong", "", s.accountLabel || s.provider),
+                  el("span", "badge healthy", s.provider + " · " + s.status)
+                );
+                box.append(top);
+                const parts = ["id=" + String(s.sessionId || "").slice(0, 18)];
+                if (s.model) parts.push("model=" + s.model);
+                if (s.cwd) parts.push("dir=" + s.cwd);
+                box.append(el("div", "acc-sub", parts.join(" · ")));
+                sessionsEl.append(box);
               }
-              top.append(
-                el("strong", "", "STALLED (" + st.tool + "): " + st.stopReason),
-                rightWrap
-              );
-              box.append(top);
-              box.append(el("div", "acc-sub", String(st.detail || "").slice(0, 140)));
-              sessionsEl.append(box);
+              for (const st of stalledSessions.slice(0, 6)) {
+                const box = el("div", "session-item");
+                const top = el("div", "dag-head");
+                const rightWrap = el("div", "hive-actions");
+                rightWrap.append(
+                  el("span", "badge throttled", st.recommendedAccountId ? "handoff -> " + st.recommendedAccountId : "stalled")
+                );
+                if (st.sessionId) {
+                  const handoffBtn = el("button", "secondary small", "Handoff");
+                  if (typeof handoffBtn.addEventListener === "function") {
+                    handoffBtn.addEventListener("click", () => {
+                      if (
+                        typeof globalThis !== "undefined" &&
+                        globalThis.__headraceHandoffUi &&
+                        typeof globalThis.__headraceHandoffUi.inspectSessionHandoff === "function"
+                      ) {
+                        void globalThis.__headraceHandoffUi.inspectSessionHandoff(String(st.sessionId));
+                      }
+                    });
+                  }
+                  rightWrap.append(handoffBtn);
+                }
+                top.append(
+                  el("strong", "", "STALLED (" + st.tool + "): " + st.stopReason),
+                  rightWrap
+                );
+                box.append(top);
+                box.append(el("div", "acc-sub", String(st.detail || "").slice(0, 140)));
+                sessionsEl.append(box);
+              }
             }
           }
           if (

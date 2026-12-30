@@ -1,4 +1,5 @@
 import os from "node:os";
+import path from "node:path";
 import {
   type DiagnosticFinding,
   type HarnessAuditStatus,
@@ -27,6 +28,12 @@ import {
   type CliRuntimeDeps,
   collectDoctorExtras,
 } from "./v09Commands.js";
+
+const DOCTOR_USAGE = [
+  "Usage:",
+  "  headrace doctor [--fix] [--dry-run] [--allow-live-swarms]",
+  "                  [--ollama-url <url>] [--plist-dir <dir>] [--home <dir>] [--json]",
+].join("\n");
 
 export interface DoctorCommandOptions {
   positionals: string[];
@@ -125,6 +132,10 @@ function buildFixAdvisories(params: {
       advisories.push(
         `Read-only config ${entry.displayPath} contains inline secrets (${entry.secretReasons.join(", ")}); remove manually.`,
       );
+    } else if (entry.status === "invalid_config") {
+      advisories.push(
+        `Invalid harness config ${entry.displayPath} was skipped (${entry.error ?? "malformed config"}); inspect and repair manually.`,
+      );
     }
   }
 
@@ -133,9 +144,14 @@ function buildFixAdvisories(params: {
 
 export async function runDoctorCommand(options: DoctorCommandOptions): Promise<number> {
   const { flags, store, homeOverride, nowMs, io, deps } = options;
+  if (flags.help === true) {
+    io.stdout(DOCTOR_USAGE);
+    return 0;
+  }
   const asJson = flags.json === true;
   const wantsFix = flags.fix === true;
   const isDryRunFlag = flags["dry-run"] === true;
+  const allowLiveSwarms = flags["allow-live-swarms"] === true;
   const runFixFlow = wantsFix || isDryRunFlag;
   const effectiveDryRun = !wantsFix || isDryRunFlag;
   const plistDir = typeof flags["plist-dir"] === "string" ? flags["plist-dir"] : undefined;
@@ -173,26 +189,34 @@ export async function runDoctorCommand(options: DoctorCommandOptions): Promise<n
   let fixResult: DoctorFixResult | undefined;
 
   if (runFixFlow) {
-    // Target ONLY harnesses with writable configs needing repair (missing or secret-leaking)
-    // so already-clean configs remain completely untouched.
+    // Target ONLY the exact writable config files needing repair (missing or secret-leaking)
+    // so already-clean sibling profiles and invalid_config files remain completely untouched.
     const harnessesToRepair: HarnessId[] = [];
+    const failingConfigPaths: string[] = [];
+    const seenConfigPaths = new Set<string>();
     for (const entry of rawAuditBefore.entries) {
       if (entry.profileLabel === "settings-readonly") continue;
       if (entry.status === "missing" || entry.status === "configured_with_secret_leak") {
         if (!harnessesToRepair.includes(entry.harness)) {
           harnessesToRepair.push(entry.harness);
         }
+        const normalizedPath = path.resolve(entry.absolutePath);
+        if (!seenConfigPaths.has(normalizedPath)) {
+          seenConfigPaths.add(normalizedPath);
+          failingConfigPaths.push(normalizedPath);
+        }
       }
     }
 
     const results: DoctorFixHarnessRow[] = [];
-    if (harnessesToRepair.length > 0) {
+    if (harnessesToRepair.length > 0 && failingConfigPaths.length > 0) {
       const binPath = resolveRepairBinPath(extras.globalBinary, userHomeDir);
       const applyRes = applyHarnessSetup({
         homeDir: userHomeDir,
         harnesses: harnessesToRepair,
+        targetPaths: failingConfigPaths,
         binPath,
-        allowLiveSwarms: true,
+        allowLiveSwarms,
         includeClaudeProfiles: true,
         dryRun: effectiveDryRun,
         nowMs,

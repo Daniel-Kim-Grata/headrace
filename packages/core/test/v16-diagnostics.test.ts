@@ -584,4 +584,151 @@ describe("v1.6.0 Pillar 3 Core — buildDiagnosticBundle, projectSafeDiagnosticB
     expect(scrubbedMd).toContain("cell\\\\escape\\|pipe");
     expect(scrubbedMd).toContain("Fix \\\\\\| table cell cleanly");
   });
+
+  it("rejects/scrubs host osUsername (case-insensitive, length >= 3) and glpat- tokens in sanitizeSafePoolId and diagnostic strings", () => {
+    const storeHome = makeTempDir("headrace-v16-poolid-store-");
+    const userHome = makeTempDir("headrace-v16-poolid-user-");
+    const store = new HeadraceStore(storeHome);
+    store.initDirs();
+    fs.chmodSync(storeHome, 0o700);
+
+    const baseBundle = buildDiagnosticBundle({
+      store,
+      accounts: [],
+      homeDir: userHome,
+      platform: "darwin",
+      nowMs: NOW,
+    });
+
+    const userInfoSpy = vi.spyOn(os, "userInfo").mockReturnValue({
+      username: "AliceDev",
+      uid: 501,
+      gid: 20,
+      shell: "/bin/zsh",
+      homedir: userHome,
+    });
+
+    const poisoned: DiagnosticBundle = {
+      ...baseBundle,
+      runway: {
+        ...baseBundle.runway,
+        summary: {
+          ...baseBundle.runway.summary,
+          topAction: `Check ${["glpat", "SuperSecretToken12345"].join("-")} for AliceDev`,
+        },
+        entries: [
+          {
+            provider: "google",
+            billingKind: "subscription",
+            health: "healthy",
+            paceStatus: "on_pace",
+            remainingPercent: 80,
+            hoursUntilReset: 4,
+            poolId: "gemini",
+          },
+          {
+            provider: "anthropic",
+            billingKind: "subscription",
+            health: "healthy",
+            paceStatus: "on_pace",
+            remainingPercent: 75,
+            hoursUntilReset: 4,
+            poolId: "3p",
+          },
+          {
+            provider: "openai",
+            billingKind: "subscription",
+            health: "healthy",
+            paceStatus: "on_pace",
+            remainingPercent: 70,
+            hoursUntilReset: 4,
+            poolId: "alicedev",
+          },
+          {
+            provider: "openai",
+            billingKind: "subscription",
+            health: "healthy",
+            paceStatus: "on_pace",
+            remainingPercent: 65,
+            hoursUntilReset: 4,
+            poolId: "team-ALICEDEV-work",
+          },
+          {
+            provider: "anthropic",
+            billingKind: "subscription",
+            health: "healthy",
+            paceStatus: "on_pace",
+            remainingPercent: 60,
+            hoursUntilReset: 4,
+            poolId: ["glpat", "AbCdEf1234567890"].join("-"),
+          },
+          {
+            provider: "anthropic",
+            billingKind: "subscription",
+            health: "healthy",
+            paceStatus: "on_pace",
+            remainingPercent: 55,
+            hoursUntilReset: 4,
+            poolId: "pool-GLPAT-987654",
+          },
+        ],
+      },
+      findings: [
+        {
+          code: "TOKEN_TEST",
+          severity: "warn",
+          component: "pool",
+          summary: `Found ${["glpat", "AnotherLeak987654321"].join("-")} in config`,
+        },
+      ],
+    };
+
+    const scrubbed = projectSafeDiagnosticBundle(poisoned, userHome);
+    const md = formatDiagnosticBundleMarkdown(poisoned);
+
+    // Safe poolIds preserved; osUsername (exact + case-insensitive substring) and glpat- rejected
+    expect(scrubbed.runway.entries[0]?.poolId).toBe("gemini");
+    expect(scrubbed.runway.entries[1]?.poolId).toBe("3p");
+    expect(scrubbed.runway.entries[2]?.poolId).toBeUndefined();
+    expect(scrubbed.runway.entries[3]?.poolId).toBeUndefined();
+    expect(scrubbed.runway.entries[4]?.poolId).toBeUndefined();
+    expect(scrubbed.runway.entries[5]?.poolId).toBeUndefined();
+
+    for (const out of [JSON.stringify(scrubbed), md]) {
+      expect(out.toLowerCase()).not.toContain("alicedev");
+      expect(out.toLowerCase()).not.toContain("glpat-");
+      expect(out).not.toContain("SuperSecretToken12345");
+      expect(out).not.toContain("AnotherLeak987654321");
+    }
+
+    // Short (<3 chars) OS usernames must NOT over-reject unrelated poolIds like "local" or "alpha"
+    userInfoSpy.mockReturnValue({
+      username: "al",
+      uid: 501,
+      gid: 20,
+      shell: "/bin/zsh",
+      homedir: userHome,
+    });
+    const shortUserChecked = projectSafeDiagnosticBundle(
+      {
+        ...baseBundle,
+        runway: {
+          ...baseBundle.runway,
+          entries: [
+            {
+              provider: "local",
+              billingKind: "local_free",
+              health: "healthy",
+              paceStatus: "on_pace",
+              remainingPercent: 100,
+              hoursUntilReset: null,
+              poolId: "alpha",
+            },
+          ],
+        },
+      },
+      userHome,
+    );
+    expect(shortUserChecked.runway.entries[0]?.poolId).toBe("alpha");
+  });
 });

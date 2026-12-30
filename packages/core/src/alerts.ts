@@ -213,9 +213,39 @@ const GUARDRAIL_BUDGET_RANK: Record<"guardrail_soft_budget" | "guardrail_hard_bu
   guardrail_hard_budget: 2,
 };
 
-const FILE_URI_REGEX = /file:\/\/[^\s"'`<>|;:,)]+/gi;
-const HEADRACE_TOKEN_REGEX = /\bhr(?:gw)?_[A-Za-z0-9_-]{8,}\b/g;
+const FILE_URI_REGEX = /file:\/\/(?:[^\s"'`<>|;:,)]|:(?![\s"'`<>|;,)]|$))+/gi;
+const POSIX_HOME_PATH_REGEX = /(?:\/private)?(?:\/Users|\/home)\/[^/\s"'`<>|;:,)]+/g;
+const WINDOWS_HOME_PATH_REGEX = /[A-Za-z]:[\\/]Users[\\/][^\\/\s"'`<>|;:,)]+/gi;
+const HEADRACE_TOKEN_REGEX = /\bhr(?:gw)?_[A-Za-z0-9_-]{6,}\b/gi;
 const LONG_HEX_TOKEN_REGEX = /\b[0-9a-f]{32,}\b/gi;
+
+const ESC = String.fromCharCode(0x1b);
+const BEL = String.fromCharCode(0x07);
+const ST_8BIT = String.fromCharCode(0x9c);
+const OSC_8BIT = String.fromCharCode(0x9d);
+const CSI_8BIT = String.fromCharCode(0x9b);
+const ST_START_8BIT = `${String.fromCharCode(0x90)}${String.fromCharCode(0x98)}${String.fromCharCode(0x9e)}${String.fromCharCode(0x9f)}`;
+
+// Full 7-bit + 8-bit C1 ANSI sequence strippers (OSC, DCS/SOS/PM/APC, CSI, 2-byte Fe ESC).
+const ANSI_7BIT_OSC_REGEX = new RegExp(
+  `${ESC}\\][^${BEL}${ESC}${ST_8BIT}]*(?:${BEL}|${ST_8BIT}|${ESC}\\\\)`,
+  "g",
+);
+const ANSI_8BIT_OSC_REGEX = new RegExp(
+  `${OSC_8BIT}[^${BEL}${ST_8BIT}${ESC}]*(?:${BEL}|${ST_8BIT}|${ESC}\\\\)`,
+  "g",
+);
+const ANSI_7BIT_ST_REGEX = new RegExp(
+  `${ESC}[PX^_][^${ESC}${ST_8BIT}]*(?:${ESC}\\\\|${ST_8BIT})`,
+  "g",
+);
+const ANSI_8BIT_ST_REGEX = new RegExp(
+  `[${ST_START_8BIT}][^${ST_8BIT}${ESC}]*(?:${ST_8BIT}|${ESC}\\\\)`,
+  "g",
+);
+const ANSI_7BIT_CSI_REGEX = new RegExp(`${ESC}\\[[0-?]*[ -/]*[@-~]`, "g");
+const ANSI_8BIT_CSI_REGEX = new RegExp(`${CSI_8BIT}[0-?]*[ -/]*[@-~]`, "g");
+const ANSI_7BIT_ESC_REGEX = new RegExp(`${ESC}[@-Z\\\\-_]`, "g");
 
 const VALID_ALERT_SEVERITIES = new Set<QuotaAlertSeverity>(["info", "warning", "critical"]);
 const VALID_ALERT_STATUSES = new Set<QuotaAlertStatus>(["active", "acknowledged", "resolved"]);
@@ -255,13 +285,22 @@ const STATUS_SORT_RANK: Record<QuotaAlertStatus, number> = {
 };
 
 function stripControlChars(raw: string): string {
+  if (typeof raw !== "string" || !raw) return "";
+  const withoutAnsi = raw
+    .replace(ANSI_7BIT_OSC_REGEX, "")
+    .replace(ANSI_8BIT_OSC_REGEX, "")
+    .replace(ANSI_7BIT_ST_REGEX, "")
+    .replace(ANSI_8BIT_ST_REGEX, "")
+    .replace(ANSI_7BIT_CSI_REGEX, "")
+    .replace(ANSI_8BIT_CSI_REGEX, "")
+    .replace(ANSI_7BIT_ESC_REGEX, "");
   let out = "";
-  for (let i = 0; i < raw.length; i += 1) {
-    const code = raw.charCodeAt(i);
+  for (let i = 0; i < withoutAnsi.length; i += 1) {
+    const code = withoutAnsi.charCodeAt(i);
     if (code === 0x09 || code === 0x0a || code === 0x0d) {
       out += " ";
-    } else if (code >= 0x20 && code !== 0x7f) {
-      out += raw[i];
+    } else if (code >= 0x20 && code !== 0x7f && (code < 0x80 || code > 0x9f)) {
+      out += withoutAnsi[i];
     }
   }
   return out;
@@ -269,7 +308,10 @@ function stripControlChars(raw: string): string {
 
 function sanitizeAlertText(raw: string, homeDir?: string): string {
   if (typeof raw !== "string" || !raw) return "";
-  const noCtl = stripControlChars(raw).replace(FILE_URI_REGEX, "[redacted-path]");
+  const noCtl = stripControlChars(raw)
+    .replace(FILE_URI_REGEX, "[redacted-path]")
+    .replace(POSIX_HOME_PATH_REGEX, "~")
+    .replace(WINDOWS_HOME_PATH_REGEX, "~");
   return scrubSensitiveTelemetryText(
     redactPotentialSecrets(redactLocalPathsInTelemetryText(noCtl, homeDir)),
   )
@@ -468,7 +510,8 @@ export function createEmptyAlertState(
 }
 
 export function projectSafeAlertRecord(rec: QuotaAlertRecord, homeDir?: string): QuotaAlertRecord {
-  const safeAccountLabel = sanitizeAlertText(rec.accountLabel, homeDir) || rec.accountId;
+  const safeAccountId = sanitizeAlertText(rec.accountId, homeDir) || "account";
+  const safeAccountLabel = sanitizeAlertText(rec.accountLabel, homeDir) || safeAccountId;
   const safePoolId = normalizePoolId(rec.poolId);
   const safePoolLabel =
     rec.poolLabel !== undefined
@@ -479,12 +522,12 @@ export function projectSafeAlertRecord(rec: QuotaAlertRecord, homeDir?: string):
     .filter((target) => target.length > 0);
 
   return {
-    id: rec.id,
-    episodeKey: rec.episodeKey,
+    id: stripControlChars(rec.id).trim(),
+    episodeKey: stripControlChars(rec.episodeKey).trim(),
     kind: rec.kind,
     severity: rec.severity,
     status: rec.status,
-    accountId: rec.accountId,
+    accountId: safeAccountId,
     accountLabel: safeAccountLabel,
     provider: rec.provider,
     ...(safePoolId ? { poolId: safePoolId } : {}),
@@ -1946,24 +1989,26 @@ export function formatAlertsTable(
   const alerts: readonly QuotaAlertRecord[] =
     "alerts" in alertsOrPayload ? alertsOrPayload.alerts : alertsOrPayload;
   if (alerts.length === 0) {
-    return options?.emptyMessage ?? "No quota alerts.";
+    return stripControlChars(options?.emptyMessage ?? "No quota alerts.").trim();
   }
 
   const rows = alerts.map((raw) => {
     const rec = projectSafeAlertRecord(raw, options?.homeDir);
-    const target = formatTargetDisplayName(rec.accountLabel, rec.poolId, rec.poolLabel);
+    const target = stripControlChars(
+      formatTargetDisplayName(rec.accountLabel, rec.poolId, rec.poolLabel),
+    );
     const rem = rec.remainingPercent !== null ? `${rec.remainingPercent}%` : "—";
     const reset = formatHoursCompact(rec.hoursUntilReset);
     return {
-      id: rec.id,
-      sev: rec.severity.toUpperCase(),
-      status: rec.status.toUpperCase(),
-      kind: rec.kind,
+      id: stripControlChars(rec.id),
+      sev: stripControlChars(rec.severity.toUpperCase()),
+      status: stripControlChars(rec.status.toUpperCase()),
+      kind: stripControlChars(rec.kind),
       target,
-      window: rec.windowKind,
+      window: stripControlChars(rec.windowKind),
       rem,
       reset,
-      action: rec.recommendedAction || rec.message,
+      action: stripControlChars(rec.recommendedAction || rec.message),
     };
   });
 

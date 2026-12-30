@@ -1,3 +1,4 @@
+import os from "node:os";
 import { describe, expect, it } from "vitest";
 import {
   type AccountRecord,
@@ -876,13 +877,357 @@ describe("v1.6.0 Pillar 2 Core: Unified Multi-Harness Sessions Explorer", () => 
       "hrgw_secret12345678",
       "sk-ant-api03-1234567890123456",
       "a".repeat(64),
+      `codex:${"a".repeat(64)}`,
+      "codex:hr_secret12345678",
+      "claude:hrgw_secret12345678",
+      "claude:sk-ant-api03-1234567890123456",
+      "codex:ghp_1234567890abcdef1234",
+      "codex:glpat-1234567890abcdef",
+      "codex:AIzaSyDummyKey1234567890",
       "acct_secret12345",
+      "codex:acct_secret12345",
       "org_secret12345",
+      "codex:usr_secret12345",
+      "codex:user_secret12345",
       "sess\n1",
       "sess\u001b[31m",
       "a".repeat(129),
     ]) {
       expect(() => assertSafeUnifiedSessionId(badId)).toThrow(SessionsValidationError);
     }
+  });
+
+  it("scrubs bare host OS username across accountLabel/profileLabel/stallDetail while preserving redaction placeholders", () => {
+    let hostUser = "";
+    try {
+      hostUser = os.userInfo().username?.trim() ?? "";
+    } catch {
+      hostUser = "";
+    }
+    const syntheticUser = "jdoe_owner";
+    const syntheticHome = `/Users/${syntheticUser}`;
+    const hostChunk = hostUser.length >= 3 ? ` ${hostUser} ${hostUser.toUpperCase()}` : "";
+
+    const rawReport: UnifiedSessionsReport = {
+      schemaVersion: 1,
+      capturedAt: iso(NOW),
+      filter: { status: "all" },
+      sessions: [
+        {
+          sessionId: "sess-user-scrub-1",
+          tool: "claude",
+          provider: "anthropic",
+          state: "stalled",
+          activityState: "stalled",
+          idle: false,
+          ageMs: 60_000,
+          ageHuman: "1m",
+          repo: "headrace",
+          accountLabel: `Claude (${syntheticUser})${hostChunk} [REDACTED]`,
+          profileLabel: `Profile ${syntheticUser}${hostChunk} [redacted-secret] [redacted-path]`,
+          lastActivityAt: iso(NOW - 60_000),
+          stopReason: "rate_limit_burst",
+          stallDetail: `Owner ${syntheticUser}${hostChunk} kept [REDACTED] [redacted-user] [redacted-path] and non${syntheticUser}suffix`,
+        },
+      ],
+      summary: {
+        total: 1,
+        active: 0,
+        idle: 0,
+        stalled: 1,
+        byTool: { claude: 1, codex: 0, antigravity: 0, gemini: 0 },
+        repos: ["headrace"],
+      },
+    };
+
+    const safe = projectSafeUnifiedSessionsReport(rawReport, syntheticHome);
+    const s = safe.sessions[0];
+    expect(s).toBeDefined();
+    expect(s?.accountLabel).toContain("[redacted-user]");
+    expect(s?.accountLabel).toContain("[REDACTED]");
+    expect(s?.profileLabel).toContain("[redacted-user]");
+    expect(s?.profileLabel).toContain("[redacted-secret]");
+    expect(s?.profileLabel).toContain("[redacted-path]");
+    expect(s?.stallDetail).toContain("[REDACTED]");
+    expect(s?.stallDetail).toContain("[redacted-user]");
+    expect(s?.stallDetail).toContain("[redacted-path]");
+    // Boundary-safe: substrings embedded inside a larger alphanumeric word are preserved.
+    expect(s?.stallDetail).toContain(`non${syntheticUser}suffix`);
+
+    const serialized = JSON.stringify(safe);
+    expect(serialized).not.toMatch(
+      new RegExp(`(?<![A-Za-z0-9])${syntheticUser}(?![A-Za-z0-9])`, "i"),
+    );
+    if (hostUser.length >= 3) {
+      const escapedHostUser = hostUser.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      expect(serialized).not.toMatch(
+        new RegExp(`(?<![A-Za-z0-9])${escapedHostUser}(?![A-Za-z0-9])`, "i"),
+      );
+    }
+  });
+
+  it("never falls back to raw unsanitized handoffTarget.accountId when handoffTarget.accountLabel scrubs empty", () => {
+    const syntheticUser = "jdoe_owner";
+    const syntheticHome = `/Users/${syntheticUser}`;
+    const hostileAccountIds = [
+      "\u001b[31mhr_secret12345678\u001b[0m",
+      "acct_secret99999",
+      "550e8400-e29b-41d4-a716-446655440000",
+      "alice@example.com",
+      syntheticUser,
+    ];
+
+    for (const badAccountId of hostileAccountIds) {
+      const report: UnifiedSessionsReport = {
+        schemaVersion: 1,
+        capturedAt: iso(NOW),
+        filter: { status: "all" },
+        sessions: [
+          {
+            sessionId: "sess-ht-empty-label",
+            tool: "claude",
+            provider: "anthropic",
+            state: "stalled",
+            activityState: "stalled",
+            idle: false,
+            ageMs: 60_000,
+            ageHuman: "1m",
+            repo: "headrace",
+            accountLabel: "Claude Max",
+            lastActivityAt: iso(NOW - 60_000),
+            stopReason: "rate_limit_burst",
+            handoffTarget: {
+              accountId: badAccountId,
+              accountLabel: "\u001b[31m\u001b[0m",
+              provider: "anthropic",
+              modelId: "claude-opus-4-6",
+              reason: "Alternate pool",
+            },
+          },
+        ],
+        summary: {
+          total: 1,
+          active: 0,
+          idle: 0,
+          stalled: 1,
+          byTool: { claude: 1, codex: 0, antigravity: 0, gemini: 0 },
+          repos: ["headrace"],
+        },
+      };
+
+      const safe = projectSafeUnifiedSessionsReport(report, syntheticHome);
+      const ht = safe.sessions[0]?.handoffTarget;
+      expect(ht?.accountId).toBe("account");
+      expect(ht?.accountLabel).toBe("account");
+      const serialized = JSON.stringify(safe);
+      expect(serialized).not.toContain("\u001b");
+      expect(serialized).not.toContain("hr_secret12345678");
+      expect(serialized).not.toContain("acct_secret99999");
+      expect(serialized).not.toContain("550e8400-e29b-41d4-a716-446655440000");
+      expect(serialized).not.toContain("alice@example.com");
+      expect(serialized).not.toContain(syntheticUser);
+    }
+
+    // Safe accountId is preserved as sanitized fallback when accountLabel is ANSI-only.
+    const safeIdReport: UnifiedSessionsReport = {
+      schemaVersion: 1,
+      capturedAt: iso(NOW),
+      filter: { status: "all" },
+      sessions: [
+        {
+          sessionId: "sess-ht-safe-id",
+          tool: "claude",
+          provider: "anthropic",
+          state: "stalled",
+          activityState: "stalled",
+          idle: false,
+          ageMs: 60_000,
+          ageHuman: "1m",
+          repo: "headrace",
+          accountLabel: "Claude Max",
+          lastActivityAt: iso(NOW - 60_000),
+          stopReason: "rate_limit_burst",
+          handoffTarget: {
+            accountId: "claude-max-2",
+            accountLabel: "\u001b[31m\u001b[0m",
+            provider: "anthropic",
+            modelId: "claude-opus-4-6",
+            reason: "Alternate pool",
+          },
+        },
+      ],
+      summary: {
+        total: 1,
+        active: 0,
+        idle: 0,
+        stalled: 1,
+        byTool: { claude: 1, codex: 0, antigravity: 0, gemini: 0 },
+        repos: ["headrace"],
+      },
+    };
+    const safeFallback = projectSafeUnifiedSessionsReport(safeIdReport, syntheticHome);
+    expect(safeFallback.sessions[0]?.handoffTarget?.accountId).toBe("claude-max-2");
+    expect(safeFallback.sessions[0]?.handoffTarget?.accountLabel).toBe("claude-max-2");
+  });
+
+  it("rejects secrets, hex tokens, UUIDs, opaque IDs, emails, and OS username in sourcePlanGroup, handoffTarget.planGroup, and handoffTarget.poolId", () => {
+    const syntheticUser = "jdoe_owner";
+    const syntheticHome = `/Users/${syntheticUser}`;
+    const hex64 = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    const uuid = "550e8400-e29b-41d4-a716-446655440000";
+
+    const hostileIdentifiers = [
+      "hr_secret12345678",
+      "anthropic:hr_secret12345678",
+      "hrgw_secret12345678",
+      "sk-ant-api03-1234567890",
+      "ghp_1234567890abcdef1234",
+      "gho_1234567890abcdef1234",
+      "github_pat_1234567890abcdef",
+      "glpat-1234567890abcdef",
+      "AIzaSyDummyKey1234567890123",
+      hex64,
+      uuid,
+      "acct_secret12345",
+      "org_secret12345",
+      "usr_secret12345",
+      "user_secret12345",
+      "alice@example.com",
+      syntheticUser,
+      `anthropic:${syntheticUser}`,
+    ];
+
+    for (const hostile of hostileIdentifiers) {
+      const report: UnifiedSessionsReport = {
+        schemaVersion: 1,
+        capturedAt: iso(NOW),
+        filter: { status: "all" },
+        sessions: [
+          {
+            sessionId: "sess-pg-audit",
+            tool: "claude",
+            provider: "anthropic",
+            state: "stalled",
+            activityState: "stalled",
+            idle: false,
+            ageMs: 60_000,
+            ageHuman: "1m",
+            repo: "headrace",
+            accountLabel: "Claude Max",
+            lastActivityAt: iso(NOW - 60_000),
+            stopReason: "rate_limit_burst",
+            sourcePlanGroup: hostile,
+            handoffTarget: {
+              accountId: "claude-max-2",
+              accountLabel: "Claude Max 2",
+              provider: "anthropic",
+              modelId: "claude-opus-4-6",
+              planGroup: hostile,
+              poolId: hostile,
+              reason: "Alternate pool",
+            },
+          },
+        ],
+        summary: {
+          total: 1,
+          active: 0,
+          idle: 0,
+          stalled: 1,
+          byTool: { claude: 1, codex: 0, antigravity: 0, gemini: 0 },
+          repos: ["headrace"],
+        },
+      };
+
+      const safe = projectSafeUnifiedSessionsReport(report, syntheticHome);
+      const s = safe.sessions[0];
+      expect(
+        s?.sourcePlanGroup,
+        `expected sourcePlanGroup rejected for ${hostile}`,
+      ).toBeUndefined();
+      expect(
+        s?.handoffTarget?.planGroup,
+        `expected handoffTarget.planGroup rejected for ${hostile}`,
+      ).toBeUndefined();
+      expect(
+        s?.handoffTarget?.poolId,
+        `expected handoffTarget.poolId rejected for ${hostile}`,
+      ).toBeUndefined();
+      expect(JSON.stringify(safe)).not.toContain(hostile);
+    }
+  });
+
+  it("validates/sanitizes enum fields so ANSI-injected tool/provider/state/activityState/stopReason/handoffTarget.provider never inject terminal escapes into formatSessionDetail", () => {
+    const poisonedRecord = {
+      sessionId: "sess-enum-ansi-1",
+      tool: "\u001b[31mclaude\u001b[0m",
+      provider: "\u009b32manthropic\u009b0m",
+      state: "\u001b]0;evil-state\u0007stalled",
+      activityState: "\u009d0;evil-act\u009crunning",
+      idle: false,
+      ageMs: 90_000,
+      ageHuman: "1m",
+      repo: "headrace",
+      accountLabel: "Claude Max",
+      lastActivityAt: iso(NOW - 90_000),
+      stopReason: "\u001b[31mrate_limit_burst\u001b[0m",
+      handoffTarget: {
+        accountId: "claude-max-2",
+        accountLabel: "Claude Max 2",
+        provider: "\u001b[31manthropic\u001b[0m",
+        modelId: "claude-opus-4-6",
+        reason: "Alternate pool",
+      },
+    } as unknown as UnifiedSessionsReport["sessions"][number];
+
+    const poisonedReport: UnifiedSessionsReport = {
+      schemaVersion: 1,
+      capturedAt: iso(NOW),
+      filter: { status: "all" },
+      sessions: [poisonedRecord],
+      summary: {
+        total: 1,
+        active: 0,
+        idle: 0,
+        stalled: 1,
+        byTool: { claude: 1, codex: 0, antigravity: 0, gemini: 0 },
+        repos: ["headrace"],
+      },
+    };
+
+    const safe = projectSafeUnifiedSessionsReport(poisonedReport);
+    const s = safe.sessions[0];
+    expect(s).toBeDefined();
+    expect(s?.tool).toBe("claude");
+    expect(s?.provider).toBe("custom");
+    expect(s?.state).toBe("active");
+    expect(s?.activityState).toBe("active");
+    expect(s?.stopReason).toBeUndefined();
+    expect(s?.handoffTarget?.provider).toBe("custom");
+
+    const detail = formatSessionDetail(poisonedRecord);
+    const table = formatSessionsTable(poisonedReport);
+    for (const out of [JSON.stringify(safe), detail, table]) {
+      expect(out).not.toContain("\u001b");
+      expect(out).not.toContain("\u009b");
+      expect(out).not.toContain("\u009d");
+      expect(out).not.toContain("\u009c");
+      expect(out).not.toContain("\u0007");
+      expect(out).not.toContain("evil-state");
+      expect(out).not.toContain("evil-act");
+    }
+
+    // Also verify stalled record with ANSI-injected stopReason renders safe canonical "stalled (unknown)".
+    const stalledPoisonedStop = {
+      ...poisonedRecord,
+      tool: "codex",
+      provider: "openai",
+      state: "stalled",
+      activityState: "stalled",
+      stopReason: "\u001b[31mFAKE_REASON\u001b[0m",
+    } as unknown as UnifiedSessionsReport["sessions"][number];
+    const stalledDetail = formatSessionDetail(stalledPoisonedStop);
+    expect(stalledDetail).toContain("State:           stalled (unknown)");
+    expect(stalledDetail).not.toContain("\u001b");
+    expect(stalledDetail).not.toContain("FAKE_REASON");
   });
 });

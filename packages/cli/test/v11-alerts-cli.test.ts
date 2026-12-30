@@ -10,7 +10,13 @@ vi.mock("@headrace/core", async (importOriginal) => {
   return { ...core, ...alerts };
 });
 
-import { type AccountRecord, HeadraceStore } from "@headrace/core";
+import {
+  type AccountRecord,
+  GUARDRAIL_DAILY_EPISODE_KEY,
+  GUARDRAIL_MONTHLY_EPISODE_KEY,
+  HeadraceStore,
+  saveGuardrailsConfig,
+} from "@headrace/core";
 import {
   type AlertService,
   createAlertService,
@@ -642,5 +648,156 @@ describe("v1.1.0 Pillar 2 — CLI `headrace alerts` Command", () => {
     );
     expect(localFailCode).toBe(1);
     expect(localFailIo.err.join("\n")).toMatch(/strictly less/i);
+  });
+
+  it("emits guardrail budget alerts in offline --evaluate mode when enabled and does NOT clobber persisted guardrail alerts", async () => {
+    const home = makeTempHome();
+    const store = new HeadraceStore(home);
+    store.initDirs();
+    // Healthy pool (high remaining quota) so only guardrail budget alerts fire
+    store.savePool(makeSamplePool(BASE_NOW, 0.85, 0.9));
+
+    // Seed $15 daily spend in ledger
+    store.appendLedgerEntry({
+      timestamp: new Date(BASE_NOW - 1_800_000).toISOString(),
+      accountId: "claude-primary",
+      accountLabel: "Claude Max #1",
+      provider: "anthropic",
+      billingKind: "subscription",
+      modelId: "claude-opus-4-6",
+      taskClass: "backend_implementation",
+      promptTokens: 500_000,
+      completionTokens: 500_000,
+      totalTokens: 1_000_000,
+      spilloverUrgency: 0.2,
+      paceRatio: 0.9,
+      rescuedSpillover: false,
+      estimatedAvoidedPaygUsd: 15,
+    });
+
+    await saveGuardrailsConfig(store, {
+      mode: "replace",
+      enabled: true,
+      softDailyUsd: 10,
+      hardDailyUsd: 25,
+      softMonthlyUsd: 12,
+      hardMonthlyUsd: 100,
+      onBudgetExceeded: "downgrade_local",
+      nowMs: BASE_NOW,
+    });
+
+    // 1. Offline `headrace alerts --evaluate` emits persisted soft daily + soft monthly guardrail alerts
+    const eval1Io = makeIo();
+    const eval1Code = await runAlertsCommand(
+      { evaluate: true, json: true },
+      [],
+      store,
+      eval1Io.io,
+      { nowMs: () => BASE_NOW },
+    );
+    expect(eval1Code).toBe(0);
+    const eval1Payload = JSON.parse(eval1Io.out.join("\n")) as {
+      alerts: Array<{
+        id: string;
+        episodeKey: string;
+        kind: string;
+        status: string;
+        severity: string;
+      }>;
+    };
+    const dailySoft = eval1Payload.alerts.find((a) => a.episodeKey === GUARDRAIL_DAILY_EPISODE_KEY);
+    const monthlySoft = eval1Payload.alerts.find(
+      (a) => a.episodeKey === GUARDRAIL_MONTHLY_EPISODE_KEY,
+    );
+    expect(dailySoft?.kind).toBe("guardrail_soft_budget");
+    expect(dailySoft?.severity).toBe("warning");
+    expect(monthlySoft?.kind).toBe("guardrail_soft_budget");
+
+    // 2. Acknowledge daily guardrail alert, then re-run offline `--evaluate`:
+    // MUST preserve the persisted guardrail alert & its acknowledged status (never clobber!)
+    const ackIo = makeIo();
+    expect(
+      await runAlertsCommand({ ack: dailySoft?.id ?? "" }, [], store, ackIo.io, {
+        nowMs: () => BASE_NOW + 60_000,
+      }),
+    ).toBe(0);
+
+    const eval2Io = makeIo();
+    expect(
+      await runAlertsCommand({ evaluate: true, json: true }, [], store, eval2Io.io, {
+        nowMs: () => BASE_NOW + 120_000,
+      }),
+    ).toBe(0);
+    const eval2Payload = JSON.parse(eval2Io.out.join("\n")) as {
+      alerts: Array<{
+        id: string;
+        episodeKey: string;
+        kind: string;
+        status: string;
+        occurrenceCount: number;
+      }>;
+    };
+    const preservedDaily = eval2Payload.alerts.find(
+      (a) => a.episodeKey === GUARDRAIL_DAILY_EPISODE_KEY,
+    );
+    expect(preservedDaily?.id).toBe(dailySoft?.id);
+    expect(preservedDaily?.kind).toBe("guardrail_soft_budget");
+    expect(preservedDaily?.status).toBe("acknowledged");
+    expect(preservedDaily?.occurrenceCount).toBe(2);
+
+    // 3. Additional spend crosses hardDailyUsd ($25) -> offline `--evaluate` escalates to guardrail_hard_budget
+    store.appendLedgerEntry({
+      timestamp: new Date(BASE_NOW + 150_000).toISOString(),
+      accountId: "claude-primary",
+      accountLabel: "Claude Max #1",
+      provider: "anthropic",
+      billingKind: "subscription",
+      modelId: "claude-opus-4-6",
+      taskClass: "backend_implementation",
+      promptTokens: 500_000,
+      completionTokens: 500_000,
+      totalTokens: 1_000_000,
+      spilloverUrgency: 0.2,
+      paceRatio: 0.9,
+      rescuedSpillover: false,
+      estimatedAvoidedPaygUsd: 15,
+    });
+
+    const eval3Io = makeIo();
+    expect(
+      await runAlertsCommand({ evaluate: true, json: true }, [], store, eval3Io.io, {
+        nowMs: () => BASE_NOW + 180_000,
+      }),
+    ).toBe(0);
+    const eval3Payload = JSON.parse(eval3Io.out.join("\n")) as {
+      alerts: Array<{ id: string; episodeKey: string; kind: string; status: string }>;
+    };
+    const dailyHard = eval3Payload.alerts.find((a) => a.episodeKey === GUARDRAIL_DAILY_EPISODE_KEY);
+    expect(dailyHard?.kind).toBe("guardrail_hard_budget");
+    expect(dailyHard?.status).toBe("active");
+    expect(dailyHard?.id).not.toBe(dailySoft?.id);
+
+    // 4. Disabling guardrails -> offline `--evaluate` resolves guardrail alerts cleanly
+    await saveGuardrailsConfig(store, {
+      mode: "merge",
+      enabled: false,
+      nowMs: BASE_NOW + 240_000,
+    });
+    const eval4Io = makeIo();
+    expect(
+      await runAlertsCommand({ evaluate: true, json: true }, [], store, eval4Io.io, {
+        nowMs: () => BASE_NOW + 240_000,
+      }),
+    ).toBe(0);
+    const eval4Payload = JSON.parse(eval4Io.out.join("\n")) as {
+      alerts: Array<{ episodeKey: string }>;
+    };
+    expect(
+      eval4Payload.alerts.filter(
+        (a) =>
+          a.episodeKey === GUARDRAIL_DAILY_EPISODE_KEY ||
+          a.episodeKey === GUARDRAIL_MONTHLY_EPISODE_KEY,
+      ),
+    ).toHaveLength(0);
   });
 });
