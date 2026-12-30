@@ -987,41 +987,73 @@ describe("v1.3.0 Pillar 3 — liveTelemetry 4-provider repo attribution & zero-P
         type: "PLANNER_RESPONSE",
         timestamp: new Date(NOW - 20_000).toISOString(),
         model: "gemini-4-neon-xhigh",
-        usage: { input_tokens: 400, output_tokens: 100 },
+        input_tokens: 400,
+        output_tokens: 100,
       })}\n`,
       "utf8",
     );
+
+    const mockExecFileEdge: ExecFileFn = async (cmd, args) => {
+      if (cmd === "agy" && args[0] === "usage") {
+        return { stdout: JSON.stringify({ status: "SUCCESS", groups: [] }), stderr: "" };
+      }
+      if (cmd === "agy" && args[0] === "models") {
+        return { stdout: "gemini-4-neon-xhigh\n", stderr: "" };
+      }
+      const err = new Error(`ENOENT ${cmd}`) as NodeJS.ErrnoException;
+      err.code = "ENOENT";
+      throw err;
+    };
+    const mockFetchEdge: FetchFn = async () => ({
+      ok: false,
+      status: 503,
+      json: async () => ({}),
+      text: async () => "",
+    });
 
     const snap = await collectLocalTelemetry({
       homeDir: fakeHome,
       nowMs: NOW,
       windowHours: 24,
-      execCommand: async () => ({ ok: false, stdout: "", stderr: "" }),
-      fetchFn: async () => new Response("{}", { status: 503 }),
+      execFile: mockExecFileEdge,
+      fetch: mockFetchEdge,
     });
 
     const gemProvider = snap.providers.find((p) => p.provider === "google");
     expect(gemProvider?.usageByRepo?.some((r) => r.repo === "~home")).toBe(true);
+    const agyProvider1 = snap.providers.find((p) => p.provider === "antigravity");
+    const agyUnknown1 = agyProvider1?.usageByRepo?.find((r) => r.repo === "unknown");
+    expect(agyUnknown1).toBeDefined();
+    expect(agyUnknown1?.totalTokens).toBe(500);
+    expect(agyUnknown1?.turns).toBe(1);
     const snapJson = JSON.stringify(snap.usageByRepo);
     expect(snapJson).not.toContain(secretUser);
     expect(snapJson).not.toContain("oversized-meta-repo");
 
-    // 5. Wave 26B security edge cases: dot-segment traversal, macOS APFS Data volume, WSL UNC homes, and in-home metadata.json O_NOFOLLOW symlink
+    // 5. Wave 26B/26C security edge cases: dot-segment traversal, macOS APFS Data volume, WSL UNC + file:// + /mnt/<drive> homes, and in-home metadata.json O_NOFOLLOW symlink
     expect(extractSafeRepoName("/Users/danielkim/headrace/..")).toBe("~home");
     expect(extractSafeRepoName("/Users/danielkim/../danielkim")).toBe("~home");
     expect(extractSafeRepoName("/System/Volumes/Data/Users/danielkim")).toBe("~home");
+    expect(extractSafeRepoName("/foo/../System/Volumes/Data/Users/danielkim")).toBe("~home");
     expect(extractSafeRepoName("/System/Volumes/Data/Users/danielkim/headrace")).toBe("headrace");
     expect(extractSafeRepoName("/private/var/root")).toBe("~home");
     expect(extractSafeRepoName("\\\\wsl$\\Ubuntu\\home\\danielkim")).toBe("~home");
     expect(extractSafeRepoName("\\\\wsl.localhost\\Ubuntu-24.04\\home\\danielkim\\headrace")).toBe(
       "headrace",
     );
+    expect(extractSafeRepoName("file://wsl.localhost/Ubuntu/home/alice")).toBe("~home");
+    expect(extractSafeRepoName("file://wsl%24/Ubuntu/home/alice")).toBe("~home");
+    expect(extractSafeRepoName("file://wsl.localhost/Ubuntu/home/alice/headrace")).toBe("headrace");
+    expect(extractSafeRepoName("/mnt/c/Users/alice")).toBe("~home");
+    expect(extractSafeRepoName("/mnt/c/Users/alice/headrace")).toBe("headrace");
     expect(extractSafeRepoNameFromClaudeProjectDir("-System-Volumes-Data-Users-danielkim")).toBe(
       "~home",
     );
     expect(
       extractSafeRepoNameFromClaudeProjectDir("-System-Volumes-Data-Users-danielkim-headrace"),
     ).toBe("headrace");
+    expect(extractSafeRepoNameFromClaudeProjectDir("-mnt-c-Users-alice")).toBe("~home");
+    expect(extractSafeRepoNameFromClaudeProjectDir("-mnt-c-Users-alice-headrace")).toBe("headrace");
 
     // In-home symlink for Antigravity metadata.json MUST be rejected by O_NOFOLLOW even when target is inside homeDir
     const inHomeTarget = path.join(fakeHome, "safe-in-home-meta.json");
@@ -1045,7 +1077,8 @@ describe("v1.3.0 Pillar 3 — liveTelemetry 4-provider repo attribution & zero-P
         type: "PLANNER_RESPONSE",
         timestamp: new Date(NOW - 10_000).toISOString(),
         model: "gemini-4-neon-xhigh",
-        usage: { input_tokens: 300, output_tokens: 100 },
+        input_tokens: 300,
+        output_tokens: 100,
       })}\n`,
       "utf8",
     );
@@ -1054,9 +1087,14 @@ describe("v1.3.0 Pillar 3 — liveTelemetry 4-provider repo attribution & zero-P
       homeDir: fakeHome,
       nowMs: NOW,
       windowHours: 24,
-      execCommand: async () => ({ ok: false, stdout: "", stderr: "" }),
-      fetchFn: async () => new Response("{}", { status: 503 }),
+      execFile: mockExecFileEdge,
+      fetch: mockFetchEdge,
     });
+    const agyProvider2 = snap2.providers.find((p) => p.provider === "antigravity");
+    const agyUnknown2 = agyProvider2?.usageByRepo?.find((r) => r.repo === "unknown");
+    expect(agyUnknown2).toBeDefined();
+    expect(agyUnknown2?.totalTokens).toBe(900); // 500 + 400 parsed cleanly as unknown
+    expect(agyUnknown2?.turns).toBe(2);
     expect(JSON.stringify(snap2.usageByRepo)).not.toContain("in-home-symlink-repo");
   });
 });

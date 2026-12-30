@@ -156,10 +156,10 @@ export function renderUsageReposScriptJs(): string {
           let barPct = 0;
           if (maxCost > 0 && cost > 0) {
             barPct = Math.max(4, Math.min(100, Math.round((cost / maxCost) * 100)));
-          } else if (maxTokens > 0 && toks > 0) {
+          } else if (maxCost === 0 && maxTokens > 0 && toks > 0) {
             barPct = Math.max(4, Math.min(100, Math.round((toks / maxTokens) * 100)));
-          } else if (active > 0 || stalled > 0) {
-            barPct = 6;
+          } else if (toks > 0 || active > 0 || stalled > 0) {
+            barPct = 4;
           }
 
           const card = usageReposEl("div", "usage-repo-row");

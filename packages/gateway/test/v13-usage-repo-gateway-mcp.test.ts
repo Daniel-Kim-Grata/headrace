@@ -712,7 +712,13 @@ describe("v1.3.0 Pillar 3 — Gateway /api/usage, MCP headrace_usage, PII projec
         activeSessions: 0,
         stalledSessions: 0,
         providers: ["anthropic"],
-        topModels: ["claude-opus-4-6", "sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456"],
+        topModels: [
+          "claude-opus-4-6",
+          "sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456",
+          "/Users/secretperson/models/llama.gguf",
+          "C:/Users/secretperson/models/qwen.gguf",
+          "file:///Users/secretperson/models/qwen.gguf",
+        ],
         byProvider: [
           {
             provider: "anthropic",
@@ -723,6 +729,9 @@ describe("v1.3.0 Pillar 3 — Gateway /api/usage, MCP headrace_usage, PII projec
               "claude-opus-4-6",
               "alice@example.com",
               "sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456",
+              "/Users/secretperson/models/llama.gguf",
+              "C:/Users/secretperson/models/qwen.gguf",
+              "file:///Users/secretperson/models/qwen.gguf",
             ],
           },
         ],
@@ -732,6 +741,9 @@ describe("v1.3.0 Pillar 3 — Gateway /api/usage, MCP headrace_usage, PII projec
     const safeStr = JSON.stringify(safeProjected.usageByRepo);
     expect(safeStr).not.toContain("alice@example.com");
     expect(safeStr).not.toContain("sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456");
+    expect(safeStr).not.toContain("secretperson");
+    expect(safeStr).not.toContain("llama.gguf");
+    expect(safeProjected.usageByRepo?.[0]?.topModels).toEqual(["claude-opus-4-6"]);
     expect(safeProjected.usageByRepo?.[0]?.byProvider[0]?.topModels).toEqual(["claude-opus-4-6"]);
   });
 });

@@ -4690,22 +4690,31 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           fanoutCount = body.fanoutCount;
         }
 
-        const hasRoundsField = body.rounds !== undefined || body.debateRounds !== undefined;
-        const rawRounds = body.rounds !== undefined ? body.rounds : body.debateRounds;
-        let debateRounds: number | undefined;
-        if (hasRoundsField) {
+        const validateDebateRoundsValue = (raw: unknown, fieldName: string): number => {
           if (topology !== "debate") {
-            throw httpError(400, "Field 'rounds' is only supported when topology is 'debate'.");
+            throw httpError(
+              400,
+              `Field '${fieldName}' is only supported when topology is 'debate'.`,
+            );
           }
-          if (
-            typeof rawRounds !== "number" ||
-            !Number.isInteger(rawRounds) ||
-            rawRounds < 1 ||
-            rawRounds > 4
-          ) {
-            throw httpError(400, "Field 'rounds' must be an integer between 1 and 4.");
+          if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 1 || raw > 4) {
+            throw httpError(400, `Field '${fieldName}' must be an integer between 1 and 4.`);
           }
-          debateRounds = rawRounds;
+          return raw;
+        };
+        let debateRounds: number | undefined;
+        if (body.rounds !== undefined) {
+          debateRounds = validateDebateRoundsValue(body.rounds, "rounds");
+        }
+        if (body.debateRounds !== undefined) {
+          const parsedAlt = validateDebateRoundsValue(body.debateRounds, "debateRounds");
+          if (debateRounds !== undefined && debateRounds !== parsedAlt) {
+            throw httpError(
+              400,
+              "Fields 'rounds' and 'debateRounds' must match when both are provided.",
+            );
+          }
+          debateRounds = parsedAlt;
         }
 
         const rawTasks = parseStrictStringArrayField(body.tasks, "tasks", 16);

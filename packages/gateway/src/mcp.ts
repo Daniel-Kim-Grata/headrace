@@ -844,8 +844,17 @@ export function projectSafeLocalTelemetry(
   const scrubModelList = (models: readonly string[] | undefined): string[] =>
     Array.isArray(models)
       ? models
-          .map((m) => scrubSensitiveTelemetryText(m).trim())
-          .filter((m) => Boolean(m) && !/\[redacted/i.test(m) && !m.includes("@"))
+          .map((m) => scrubSensitiveTelemetryText(redactLocalPathsInTelemetryText(m)).trim())
+          .filter(
+            (m) =>
+              Boolean(m) &&
+              !/\[redacted|<redacted/i.test(m) &&
+              !m.includes("@") &&
+              !m.includes("\\") &&
+              !m.includes("~/") &&
+              !/^(?:[A-Za-z]:[\\/~]|\/|file:\/\/)/i.test(m) &&
+              !/(?:^|\/)(?:Users|home)\//i.test(m),
+          )
       : [];
 
   const scrubRepoRows = (rows: LocalTelemetrySnapshot["usageByRepo"]) =>

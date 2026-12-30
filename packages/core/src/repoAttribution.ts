@@ -48,7 +48,7 @@ const WINDOWS_SYSTEM_ROOT_RE =
   /^[a-z]:(?:\/(?:temp|tmp|windows|users|program files(?: \(x86\))?|programdata))?$/i;
 
 const GENERIC_HOME_DIR_RE =
-  /^(?:\/(?:Users|home)\/[^/]+|\/(?:private\/)?(?:var\/)?root|\/(?:wsl\$|wsl\.localhost)\/[^/]+\/home\/[^/]+|[A-Za-z]:\/Users\/[^/]+)$/i;
+  /^(?:\/(?:Users|home)\/[^/]+|\/(?:private\/)?(?:var\/)?root|\/(?:wsl\$|wsl\.localhost)\/[^/]+\/home\/[^/]+|\/mnt\/[a-z]\/Users\/[^/]+|[A-Za-z]:\/Users\/[^/]+)$/i;
 
 const CLAUDE_CONTAINER_PREFIXES = [
   "--gemini-antigravity-cli-scratch",
@@ -94,11 +94,6 @@ function normalizePosixPath(raw: string): string {
   let s = raw.trim().replace(/\\+/g, "/");
   // Collapse multiple consecutive slashes while preserving leading slash.
   s = s.replace(/\/+/g, "/");
-  // Strip macOS APFS Data volume prefix so `/System/Volumes/Data/Users/<user>` normalizes to `/Users/<user>`.
-  if (/^\/System\/Volumes\/Data(?:\/|$)/i.test(s)) {
-    const stripped = s.replace(/^\/System\/Volumes\/Data/i, "");
-    s = stripped || "/";
-  }
   const winDriveMatch = /^([A-Za-z]:)(\/.*)?$/.exec(s);
   const isAbsPosix = !winDriveMatch && s.startsWith("/");
   const prefix = winDriveMatch ? `${winDriveMatch[1]}/` : isAbsPosix ? "/" : "";
@@ -121,10 +116,17 @@ function normalizePosixPath(raw: string): string {
     }
     stack.push(part);
   }
-  if (prefix) {
-    return stack.length > 0 ? `${prefix}${stack.join("/")}` : prefix;
+  let resolved = prefix
+    ? stack.length > 0
+      ? `${prefix}${stack.join("/")}`
+      : prefix
+    : stack.join("/");
+  // Strip macOS APFS Data volume prefix AFTER dot-segment resolution so `/foo/../System/Volumes/Data/Users/<user>` also normalizes to `/Users/<user>`.
+  if (/^\/System\/Volumes\/Data(?:\/|$)/i.test(resolved)) {
+    const stripped = resolved.replace(/^\/System\/Volumes\/Data/i, "");
+    resolved = stripped || "/";
   }
-  return stack.join("/");
+  return resolved;
 }
 
 function pathsEqual(a: string, b: string): boolean {
@@ -250,9 +252,15 @@ export function extractSafeRepoName(rawPath: string | undefined, homeDir?: strin
   let working = rawPath.trim();
   if (!working) return UNKNOWN_REPO_NAME;
 
-  // Strip file:// URI prefix (including file:///Users/..., file://localhost/..., and file://host/...).
+  // Strip file:// URI prefix (preserving WSL URI authorities like file://wsl.localhost/<distro>/home/<user> and file://wsl%24/...).
   if (/^file:\/\//i.test(working)) {
-    working = working.replace(/^file:\/\/[^/]*(?=\/)/i, "").replace(/[?#].*$/, "");
+    const noQuery = working.replace(/[?#].*$/, "");
+    const wslUriMatch = /^file:\/\/(wsl\.localhost|wsl\$|wsl%24)(\/.*)$/i.exec(noQuery);
+    if (wslUriMatch?.[1] && wslUriMatch[2]) {
+      working = `/${wslUriMatch[1]}${wslUriMatch[2]}`;
+    } else {
+      working = noQuery.replace(/^file:\/\/[^/]*(?=\/)/i, "");
+    }
     try {
       working = decodeURIComponent(working);
     } catch {
@@ -380,10 +388,10 @@ export function extractSafeRepoNameFromClaudeProjectDir(
     }
   }
 
-  // Always strip generic macOS/Linux/Windows home prefixes so foreign OS usernames never leak.
+  // Always strip generic macOS/Linux/Windows/WSL home prefixes so foreign OS usernames never leak.
   if (!strippedHome) {
     const genericHomeMatch =
-      /^-(?:Users|home)-[^-]+(?=-|$)|^-(?:private-)?(?:var-)?root(?=-|$)|^[A-Za-z]--Users-[^-]+(?=-|$)/i.exec(
+      /^-(?:Users|home)-[^-]+(?=-|$)|^-(?:private-)?(?:var-)?root(?=-|$)|^-mnt-[a-z]-Users-[^-]+(?=-|$)|^[A-Za-z]--Users-[^-]+(?=-|$)/i.exec(
         rest,
       );
     if (genericHomeMatch) {

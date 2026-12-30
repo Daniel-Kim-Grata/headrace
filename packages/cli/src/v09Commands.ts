@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   AdapterRegistry,
@@ -1132,6 +1133,7 @@ export async function runUsageCommand(params: {
       ...(providerFilter ? { providerFilter } : {}),
       ...(repoFilter ? { repoFilter } : {}),
       windowHours,
+      homeDir: os.homedir(),
     });
 
     const report = {
@@ -1770,7 +1772,7 @@ export async function runSwarmCommand(params: {
     const goal = positionals.slice(2).join(" ").trim();
     if (!goal) {
       io.stderr(
-        'Usage: headrace swarm run "<goal>" [--mode dag|fanout|pipeline] [--pack <id>] [--preset <p>] [--parallel <1..8>] [--models <csv>] [--cross-family] [--dry-run] [--gateway <url>] [--auth-token-file <path>] [--admin-token-file <path>] [--home <dir>] [--json]',
+        'Usage: headrace swarm run "<goal>" [--mode dag|fanout|pipeline|debate] [--rounds <1..4>] [--pack <id>] [--preset <p>] [--parallel <1..8>] [--models <csv>] [--cross-family] [--dry-run] [--gateway <url>] [--auth-token-file <path>] [--admin-token-file <path>] [--home <dir>] [--json]',
       );
       return 1;
     }
