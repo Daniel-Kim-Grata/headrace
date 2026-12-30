@@ -13,6 +13,8 @@ import {
   type ComposedPlan,
   type EffortLevel,
   type EmpiricalObservation,
+  type GuardrailCurrentSpend,
+  type GuardrailsConfig,
   type HandoffCapsule,
   type HeadraceStore,
   HiveCoordinationStore,
@@ -37,6 +39,7 @@ import {
   type SwarmWorkerSpec,
   type TaskClass,
   type TaskWeight,
+  type TrafficClass,
   type TrustTier,
   type WorkflowPackId,
   assertSafeWorkspaceId,
@@ -46,17 +49,22 @@ import {
   compactTextToCharBudget,
   composeGoal,
   computeBurstHeadroomScore,
+  computeCurrentSpendFromStore,
+  computePoolTightestRemainingFraction,
   computeTopologicalDepths,
+  evaluateGuardrails,
   filterWindowsForPool,
   getQuotaWindowDurationMs,
   hasPoolScopedQuota,
   inventoryPoolCapabilities,
   isAccountUnavailable,
+  loadGuardrailsConfig,
   lookupModelSpec,
   mergeQuotaSnapshot,
   normalizePoolId,
   recordEmpiricalOutcome,
   redactPotentialSecrets,
+  resolveAccountReserveFloor,
   resolveModelQuotaPool,
   resolveWorkspaceId,
   routeTask,
@@ -222,6 +230,16 @@ export interface ExecuteSwarmOptions {
   consolidateOnComplete?: boolean | "local" | "spillover" | "auto";
   /** Optional human approval digests for DAG runs with approval gates. */
   approvedDigests?: ReadonlySet<string>;
+  /** Optional static autonomous guardrails configuration applied to every swarm routing call. */
+  guardrails?: GuardrailsConfig;
+  /** Optional live guardrails configuration getter (evaluated dynamically on each route). */
+  getGuardrailsConfig?: () => GuardrailsConfig;
+  /** Optional static UTC spend snapshot for guardrail budget checks. */
+  currentSpend?: GuardrailCurrentSpend;
+  /** Optional live UTC spend getter (invoked only when guardrails are enabled). */
+  getCurrentSpend?: (nowMs?: number) => GuardrailCurrentSpend;
+  /** Traffic class for guardrail reserve-floor checks (defaults to `"swarm"` when guardrails are active). */
+  trafficClass?: TrafficClass;
 }
 
 export interface SwarmPlannedWorker {
@@ -462,6 +480,90 @@ function buildFilteredPoolView(
   return out;
 }
 
+function resolveSwarmGuardrailRouterOptions(
+  options: Pick<
+    ExecuteSwarmOptions,
+    | "guardrails"
+    | "getGuardrailsConfig"
+    | "currentSpend"
+    | "getCurrentSpend"
+    | "trafficClass"
+    | "store"
+  >,
+  atMs: number,
+): Pick<RouterOptions, "guardrails" | "currentSpend" | "trafficClass"> {
+  const guardrails = options.getGuardrailsConfig
+    ? options.getGuardrailsConfig()
+    : (options.guardrails ??
+      (options.store && typeof options.store.guardrailsPath === "string"
+        ? loadGuardrailsConfig(options.store)
+        : undefined));
+  if (!guardrails) {
+    return options.trafficClass ? { trafficClass: options.trafficClass } : {};
+  }
+  const trafficClass: TrafficClass = options.trafficClass ?? "swarm";
+  const currentSpend = guardrails.enabled
+    ? options.getCurrentSpend
+      ? options.getCurrentSpend(atMs)
+      : (options.currentSpend ??
+        (options.store && typeof options.store.iterateLedgerEntries === "function"
+          ? computeCurrentSpendFromStore(options.store, atMs)
+          : undefined))
+    : undefined;
+  return {
+    guardrails,
+    trafficClass,
+    ...(currentSpend ? { currentSpend } : {}),
+  };
+}
+
+function isAccountPoolAllowedByGuardrails(
+  account: AccountRecord,
+  poolId: string | undefined,
+  allAccounts: readonly AccountRecord[],
+  routerOpts: RouterOptions,
+  atMs: number,
+): boolean {
+  const cfg = routerOpts.guardrails;
+  if (!cfg || !cfg.enabled) return true;
+  const trafficClass: TrafficClass = routerOpts.trafficClass ?? "swarm";
+  const evaluation = evaluateGuardrails({
+    accounts: allAccounts,
+    config: cfg,
+    trafficClass,
+    currentSpend: routerOpts.currentSpend,
+    nowMs: atMs,
+    quotaReservations: routerOpts.quotaReservations,
+  });
+  if (
+    evaluation.hardBudgetExceeded &&
+    (evaluation.policy === "downgrade_local" || evaluation.policy === "block_non_free") &&
+    account.billingKind !== "local_free"
+  ) {
+    return false;
+  }
+  if (trafficClass !== "interactive" && account.billingKind !== "local_free") {
+    const resolvedFloor = resolveAccountReserveFloor(cfg, account, poolId);
+    if (resolvedFloor && resolvedFloor.floorPct > 0) {
+      const strictUnscoped = hasPoolScopedQuota(account) && poolId === undefined;
+      const tightest = computePoolTightestRemainingFraction(
+        account,
+        poolId,
+        atMs,
+        routerOpts.quotaReservations,
+        strictUnscoped,
+      );
+      if (tightest !== null) {
+        const remPct = Math.round(tightest * 10_000) / 100;
+        if (remPct <= resolvedFloor.floorPct) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
 function routeWithPreferences(params: {
   accounts: readonly AccountRecord[];
   worker: SwarmWorkerSpec;
@@ -525,6 +627,7 @@ function routeWithPreferences(params: {
           opts.exclAccounts && opts.exclAccounts.length > 0 ? opts.exclAccounts : undefined,
         trustTier,
         requireZeroDataRetention,
+        ...(routerOptions.trafficClass ? { trafficClass: routerOptions.trafficClass } : {}),
       },
       routerOptions,
     );
@@ -895,6 +998,7 @@ export function buildSwarmSpec(
   options: Pick<
     ExecuteSwarmOptions,
     | "accounts"
+    | "store"
     | "fanoutCount"
     | "debateRounds"
     | "runSynthesizer"
@@ -904,6 +1008,11 @@ export function buildSwarmSpec(
     | "nowMs"
     | "respectPlanLimits"
     | "allowedModels"
+    | "guardrails"
+    | "getGuardrailsConfig"
+    | "currentSpend"
+    | "getCurrentSpend"
+    | "trafficClass"
   >,
 ): { spec: SwarmSpec; composedPlan?: ComposedPlan } {
   const goal = typeof input.goal === "string" ? input.goal.trim() : "";
@@ -925,10 +1034,12 @@ export function buildSwarmSpec(
     ? assertSafeSwarmId(input.swarmId)
     : `swarm-${randomUUID().slice(0, 10)}`;
   const preset: RoutingPreset = input.preset ?? "balanced";
+  const atMs = options.nowMs?.() ?? Date.now();
   const routerOptions: RouterOptions = {
-    nowMs: options.nowMs?.() ?? Date.now(),
+    nowMs: atMs,
     respectPlanLimits: options.respectPlanLimits,
     ...(options.allowedModels ? { allowedModels: options.allowedModels } : {}),
+    ...resolveSwarmGuardrailRouterOptions(options, atMs),
   };
 
   let workers: SwarmWorkerSpec[];
@@ -1556,6 +1667,7 @@ export async function executeSwarm(
 
   const { spec, composedPlan: initialComposedPlan } = buildSwarmSpec(specInput, {
     accounts: getLiveAccounts(),
+    store: options.store,
     fanoutCount: options.fanoutCount,
     debateRounds: options.debateRounds,
     runSynthesizer: options.runSynthesizer,
@@ -1565,6 +1677,11 @@ export async function executeSwarm(
     nowMs: nowFn,
     respectPlanLimits: options.respectPlanLimits,
     allowedModels: options.allowedModels,
+    guardrails: options.guardrails,
+    getGuardrailsConfig: options.getGuardrailsConfig,
+    currentSpend: options.currentSpend,
+    getCurrentSpend: options.getCurrentSpend,
+    trafficClass: options.trafficClass,
   });
 
   const swarmId = spec.swarmId as string;
@@ -1733,6 +1850,7 @@ export async function executeSwarm(
     quotaReservations,
     respectPlanLimits: options.respectPlanLimits,
     ...(options.allowedModels ? { allowedModels: options.allowedModels } : {}),
+    ...resolveSwarmGuardrailRouterOptions(options, atMs),
   });
 
   // ---------------------------------------------------------------------------
@@ -1750,6 +1868,7 @@ export async function executeSwarm(
       providerHealthMultipliers: authBroker.getProviderHealthMultipliers(startMs),
       respectPlanLimits: options.respectPlanLimits,
       ...(options.allowedModels ? { allowedModels: options.allowedModels } : {}),
+      ...resolveSwarmGuardrailRouterOptions(options, startMs),
     };
 
     runStatus = "running";
@@ -2654,7 +2773,8 @@ export async function executeSwarm(
             modelId: initialCandidate.modelId,
             poolId: initPoolId,
             respectPlanLimits: options.respectPlanLimits,
-          });
+          }) &&
+          isAccountPoolAllowedByGuardrails(initAcc, initPoolId, liveAccounts, routerOpts, tickNow);
         const initHasSlot = Boolean(initAcc && initAcc.activeTasks < initAcc.maxConcurrency);
         if (initEligible && initHasSlot) {
           selected = initialCandidate;
@@ -3411,6 +3531,70 @@ export async function executeSwarm(
         }
       };
 
+      const getDagGuardrailAccounts = (): AccountRecord[] => {
+        const live = getLiveAccounts();
+        const tick = nowFn();
+        const rOpts = buildRouterOptions(tick);
+        const cfg = rOpts.guardrails;
+        if (!cfg || !cfg.enabled) return live;
+        const trafficClass: TrafficClass = rOpts.trafficClass ?? "swarm";
+        const evaluation = evaluateGuardrails({
+          accounts: live,
+          config: cfg,
+          trafficClass,
+          currentSpend: rOpts.currentSpend,
+          nowMs: tick,
+          quotaReservations,
+        });
+        const hardBlockingPolicy =
+          evaluation.hardBudgetExceeded &&
+          (evaluation.policy === "downgrade_local" || evaluation.policy === "block_non_free")
+            ? evaluation.policy
+            : null;
+        return live.filter((acc) => {
+          if (hardBlockingPolicy && acc.billingKind !== "local_free") {
+            return false;
+          }
+          if (hardBlockingPolicy === "block_non_free") {
+            return spec.workers.some((w) => {
+              const d = routeTask(
+                [acc],
+                {
+                  promptSummary: `${w.title}: ${spec.goal}`,
+                  taskClass: taskClassForWorker(w),
+                  weight: weightForWorker(w),
+                  preset,
+                  trustTier: effectiveTrustTier,
+                  requireZeroDataRetention: effectiveRequireZdr,
+                  trafficClass,
+                },
+                rOpts,
+              );
+              return d.selected !== null;
+            });
+          }
+          if (trafficClass !== "interactive" && acc.billingKind !== "local_free") {
+            if (!hasPoolScopedQuota(acc)) {
+              return isAccountPoolAllowedByGuardrails(acc, undefined, live, rOpts, tick);
+            }
+            const unsup = new Set(acc.unsupportedModels ?? []);
+            const liveModels = acc.models.filter((m) => !unsup.has(m));
+            if (liveModels.length > 0) {
+              return liveModels.some((m) =>
+                isAccountPoolAllowedByGuardrails(
+                  acc,
+                  resolveModelQuotaPool(acc, m),
+                  live,
+                  rOpts,
+                  tick,
+                ),
+              );
+            }
+          }
+          return true;
+        });
+      };
+
       const dagReport = await executeComposedPlan(planToRun, {
         runId: `dag-${swarmId}`,
         workspaceId: resolvedWorkspaceId,
@@ -3421,8 +3605,8 @@ export async function executeSwarm(
         quotaReservations,
         maxParallelStages: maxParallel,
         store: options.store,
-        accounts: getLiveAccounts(),
-        getAccounts: getLiveAccounts,
+        accounts: getDagGuardrailAccounts(),
+        getAccounts: getDagGuardrailAccounts,
         isAccountActive,
         adapters,
         authBroker,

@@ -57,10 +57,12 @@ import {
   compileSwarmRecipe,
   composeGoal,
   computeAccountSpilloverUrgency,
+  computeCurrentSpendFromStore,
   computePoolRunwayReport,
   consolidateHiveMemory,
   extractSafeRepoName,
   getSwarmRecipe,
+  loadGuardrailsConfig,
   lookupModelSpec,
   normalizePlanGroup,
   parseSafeRepoFilter,
@@ -1174,6 +1176,14 @@ export async function handleMcpJsonRpcRequest(
           "trafficClass",
           "interactive",
         );
+        const guardrailsCfg = ctx.guardrailsService
+          ? ctx.guardrailsService.getConfig()
+          : loadGuardrailsConfig(ctx.store);
+        const currentSpend = guardrailsCfg.enabled
+          ? ctx.guardrailsService
+            ? ctx.guardrailsService.getCurrentSpend(ctx.nowMs)
+            : computeCurrentSpendFromStore(ctx.store, ctx.nowMs)
+          : undefined;
         payload = routeTask(
           ctx.accounts,
           {
@@ -1194,13 +1204,9 @@ export async function handleMcpJsonRpcRequest(
             trajectories,
             providerHealthMultipliers: ctx.authBroker.getProviderHealthMultipliers(ctx.nowMs),
             quotaReservations: ctx.quotaReservations,
-            ...(ctx.guardrailsService
-              ? {
-                  guardrails: ctx.guardrailsService.getConfig(),
-                  trafficClass,
-                  currentSpend: ctx.guardrailsService.getCurrentSpend(ctx.nowMs),
-                }
-              : {}),
+            guardrails: guardrailsCfg,
+            trafficClass,
+            ...(currentSpend ? { currentSpend } : {}),
           },
         );
       } else if (toolName === "headrace_compose_goal") {
@@ -2160,6 +2166,16 @@ export async function handleMcpJsonRpcRequest(
               judgeModel: startInput.judgeModel,
               judgeAccountId: startInput.judgeAccountId,
               packId: startInput.packId,
+              ...(ctx.guardrailsService
+                ? (() => {
+                    const grSvc = ctx.guardrailsService;
+                    return {
+                      getGuardrailsConfig: () => grSvc.getConfig(),
+                      getCurrentSpend: (t?: number) => grSvc.getCurrentSpend(t),
+                    };
+                  })()
+                : {}),
+              trafficClass: "swarm",
               nowMs: () => ctx.nowMs,
             },
           );

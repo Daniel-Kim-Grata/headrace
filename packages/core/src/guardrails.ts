@@ -33,7 +33,6 @@ export const MAX_RESERVE_FLOOR_PCT = 95;
 export const MAX_DAILY_BUDGET_USD = 100_000;
 export const MAX_MONTHLY_BUDGET_USD = 1_000_000;
 export const MAX_POOL_RESERVE_FLOOR_ENTRIES = 128;
-const MAX_LEDGER_SPEND_SCAN = 250_000;
 const MAX_ENTRY_USD_BOUND = 10_000_000;
 
 export const VALID_TRAFFIC_CLASSES: ReadonlySet<TrafficClass> = new Set<TrafficClass>([
@@ -441,7 +440,15 @@ export function validateGuardrailsConfig(
   }
 
   const parseCap = (val: unknown, name: string, maxUsd: number): number | undefined => {
-    if (val === undefined || val === null) return undefined;
+    if (val === undefined) return undefined;
+    if (val === null) {
+      if (!allowNullClears) {
+        throw new GuardrailsValidationError(
+          `Field '${name}' cannot be null outside merge/clear updates.`,
+        );
+      }
+      return undefined;
+    }
     return validateBudgetCapValue(val, name, maxUsd);
   };
 
@@ -593,7 +600,12 @@ export async function saveGuardrailsConfig(
     maxUsd: number,
   ): number | null | undefined => {
     if (val === undefined) return undefined;
-    if (val === null) return null;
+    if (val === null) {
+      if (!allowNullClears) {
+        throw new GuardrailsValidationError(`Field '${fieldName}' cannot be null in replace mode.`);
+      }
+      return null;
+    }
     return validateBudgetCapValue(val, fieldName, maxUsd);
   };
 
@@ -766,6 +778,8 @@ export async function resetGuardrailsConfig(
 
 function extractLedgerEntryUsd(entry: SpilloverLedgerEntry): number {
   if (!entry || typeof entry !== "object") return 0;
+  // Free local inference (e.g. Ollama) must never count as USD spend or trip budget caps.
+  if (entry.billingKind === "local_free") return 0;
   const rec = entry as unknown as Record<string, unknown>;
   const avoided =
     typeof entry.estimatedAvoidedPaygUsd === "number" &&
@@ -782,8 +796,11 @@ function extractLedgerEntryUsd(entry: SpilloverLedgerEntry): number {
     }
   }
 
-  if (avoided > 0 || explicitCost > 0) {
-    return avoided + explicitCost;
+  if (explicitCost > 0) {
+    return explicitCost;
+  }
+  if (avoided > 0) {
+    return avoided;
   }
 
   // PAYG entries intentionally store estimatedAvoidedPaygUsd = 0 in buildSpilloverLedgerEntry;
@@ -829,11 +846,8 @@ export function computeCurrentSpendFromStore(
 
   let dailySum = 0;
   let monthlySum = 0;
-  let scanned = 0;
 
   for (const entry of store.iterateLedgerEntries()) {
-    scanned += 1;
-    if (scanned > MAX_LEDGER_SPEND_SCAN) break;
     if (!entry || typeof entry.timestamp !== "string") continue;
     const tsMs = Date.parse(entry.timestamp);
     if (!Number.isFinite(tsMs)) continue;

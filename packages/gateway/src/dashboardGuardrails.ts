@@ -402,17 +402,22 @@ export function renderGuardrailsScriptJs(): string {
       function grUpdateSpendBar(barId, spendUsd, softUsd, hardUsd) {
         const bar = document.getElementById(barId);
         if (!bar || !bar.style) return;
-        const limit =
-          typeof hardUsd === "number" && hardUsd > 0
-            ? hardUsd
-            : typeof softUsd === "number" && softUsd > 0
-              ? softUsd
-              : 0;
-        const pct = limit > 0 ? Math.min(100, Math.round((spendUsd / limit) * 100)) : 0;
+        const hasHard = typeof hardUsd === "number" && Number.isFinite(hardUsd) && hardUsd >= 0;
+        const hasSoft = typeof softUsd === "number" && Number.isFinite(softUsd) && softUsd >= 0;
+        const hasLimit = hasHard || hasSoft;
+        const limit = hasHard ? hardUsd : hasSoft ? softUsd : 0;
+        let pct = 0;
+        if (hasLimit) {
+          if (limit > 0) {
+            pct = Math.min(100, Math.round((spendUsd / limit) * 100));
+          } else if (spendUsd > 0) {
+            pct = 100;
+          }
+        }
         bar.style.width = String(pct) + "%";
-        if (typeof hardUsd === "number" && spendUsd >= hardUsd) {
+        if (hasHard && spendUsd >= hardUsd) {
           bar.className = "bar-fill exhausted";
-        } else if (typeof softUsd === "number" && spendUsd >= softUsd) {
+        } else if (hasSoft && spendUsd >= softUsd) {
           bar.className = "bar-fill critical";
         } else {
           bar.className = "bar-fill healthy";
@@ -593,6 +598,7 @@ export function renderGuardrailsScriptJs(): string {
           return false;
         }
         const preserveStatus = Boolean(opts && opts.preserveStatus);
+        const syncInputs = !(opts && opts.syncInputs === false);
         const reqSeq = (guardrailsLoadSeq += 1);
         const reqGrSession = guardrailsSessionSeq;
         const reqSession = typeof sessionSeq === "number" ? sessionSeq : 0;
@@ -631,7 +637,7 @@ export function renderGuardrailsScriptJs(): string {
         if (!preserveStatus) {
           grSetStatus("");
         }
-        renderGuardrailsState(res.data, { syncInputs: true });
+        renderGuardrailsState(res.data, { syncInputs });
         return true;
       }
 
@@ -657,6 +663,7 @@ export function renderGuardrailsScriptJs(): string {
         const tc = grReadTrafficClass();
         guardrailsActionBusy = true;
         grSyncAdminState();
+        let evalRendered = false;
         try {
           const res = await fetchJsonSafe(
             "/api/guardrails/evaluate",
@@ -687,6 +694,7 @@ export function renderGuardrailsScriptJs(): string {
             return false;
           }
           renderGuardrailsState(res.data, { syncInputs: false });
+          evalRendered = true;
           const ev = res.data && res.data.evaluation ? res.data.evaluation : null;
           const recs = ev && Array.isArray(ev.recommendedActions) ? ev.recommendedActions : [];
           grSetStatus(
@@ -707,7 +715,9 @@ export function renderGuardrailsScriptJs(): string {
             grSyncAdminState();
             if (guardrailsPendingReload) {
               guardrailsPendingReload = false;
-              void loadGuardrails({ preserveStatus: true });
+              if (!evalRendered) {
+                void loadGuardrails({ preserveStatus: false, syncInputs: false });
+              }
             }
           }
         }
@@ -739,12 +749,13 @@ export function renderGuardrailsScriptJs(): string {
           activeGuardrailsAbort = null;
         }
 
+        const tc = grReadTrafficClass();
         const body = Object.assign({ mode: "replace" }, parsed.payload);
         guardrailsActionBusy = true;
         grSyncAdminState();
         try {
           const res = await fetchJsonSafe(
-            "/api/guardrails",
+            "/api/guardrails?trafficClass=" + encodeURIComponent(tc),
             {
               method: "PUT",
               headers: { "content-type": "application/json" },
@@ -820,11 +831,12 @@ export function renderGuardrailsScriptJs(): string {
           activeGuardrailsAbort = null;
         }
 
+        const tc = grReadTrafficClass();
         guardrailsActionBusy = true;
         grSyncAdminState();
         try {
           const res = await fetchJsonSafe(
-            "/api/guardrails",
+            "/api/guardrails?trafficClass=" + encodeURIComponent(tc),
             {
               method: "PUT",
               headers: { "content-type": "application/json" },

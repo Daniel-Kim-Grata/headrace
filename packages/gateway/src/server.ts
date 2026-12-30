@@ -1988,6 +1988,13 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     });
   };
 
+  const guardrailsService = createGuardrailsService({
+    store,
+    getAccounts: activeAccountsView,
+    quotaReservations,
+    nowMs: nowFn,
+  });
+
   const arenaService = createArenaService({
     accounts,
     store,
@@ -1996,6 +2003,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     pacer,
     quotaReservations,
     trajectoryTracker,
+    getGuardrailsConfig: () => guardrailsService.getConfig(),
+    getCurrentSpend: (atMs) => guardrailsService.getCurrentSpend(atMs),
     nowMs: nowFn,
     onStateMutated: scheduleAuthStatePersist,
   });
@@ -2044,6 +2053,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     pacer,
     quotaReservations,
     trajectoryTracker,
+    getGuardrailsConfig: () => guardrailsService.getConfig(),
+    getCurrentSpend: (atMs) => guardrailsService.getCurrentSpend(atMs),
     getLocalTelemetry: (opts) =>
       getCachedLocalTelemetry(nowFn(), {
         forceRefresh: opts?.refresh,
@@ -2711,6 +2722,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           stages: effectiveStages,
           packId: params.packId,
           ...(allowedModelsForDag ? { allowedModels: allowedModelsForDag } : {}),
+          getGuardrailsConfig: () => guardrailsService.getConfig(),
+          getCurrentSpend: (t) => guardrailsService.getCurrentSpend(t),
+          trafficClass: "swarm",
           nowMs: nowFn,
         });
       } catch (err) {
@@ -2760,12 +2774,16 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         },
         {
           accounts: visibleAccounts,
+          store,
           fanoutCount: params.fanoutCount,
           ...(params.debateRounds !== undefined ? { debateRounds: params.debateRounds } : {}),
           tasks: params.tasks,
           stages: effectiveStages,
           packId: params.packId,
           ...(allowedModelsForDag ? { allowedModels: allowedModelsForDag } : {}),
+          getGuardrailsConfig: () => guardrailsService.getConfig(),
+          getCurrentSpend: (t) => guardrailsService.getCurrentSpend(t),
+          trafficClass: "swarm",
           nowMs: nowFn,
         },
       );
@@ -2848,6 +2866,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         packId: params.packId,
         ...(allowedModelsForDag ? { allowedModels: allowedModelsForDag } : {}),
         consolidateOnComplete: params.consolidateOnComplete,
+        getGuardrailsConfig: () => guardrailsService.getConfig(),
+        getCurrentSpend: (t) => guardrailsService.getCurrentSpend(t),
+        trafficClass: "swarm",
         signal: controller.signal,
         nowMs: nowFn,
         onEvent: (ev) => {
@@ -2904,12 +2925,6 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
   const recipesService = createRecipesService({
     store,
     launchSwarm: (params) => launchOrSimulateSwarm(params),
-    nowMs: nowFn,
-  });
-
-  const guardrailsService = createGuardrailsService({
-    store,
-    getAccounts: activeAccountsView,
     nowMs: nowFn,
   });
 
@@ -3120,6 +3135,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         authBroker.reconcileClock(visibleAccounts, tickNow);
 
         const customModels = store.loadCustomModels();
+        const activeGuardrailsCfg = guardrailsService.getConfig();
         const sharedRouterOptions = {
           nowMs: tickNow,
           supportsClientTools: (a: AccountRecord) => adapters.supportsClientTools(a),
@@ -3129,9 +3145,11 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           trajectories: trajectoryTracker.forecastPool(visibleAccounts, tickNow),
           providerHealthMultipliers: authBroker.getProviderHealthMultipliers(tickNow),
           quotaReservations,
-          guardrails: guardrailsService.getConfig(),
+          guardrails: activeGuardrailsCfg,
           trafficClass: "interactive" as const,
-          currentSpend: guardrailsService.getCurrentSpend(tickNow),
+          ...(activeGuardrailsCfg.enabled
+            ? { currentSpend: guardrailsService.getCurrentSpend(tickNow) }
+            : {}),
         };
         const excludedAccountIds =
           deletingAccountIds.size > 0
@@ -5275,15 +5293,18 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         };
 
         const customModels = store.loadCustomModels();
+        const activeGuardrailsCfg = guardrailsService.getConfig();
         const decision = routeTask(visibleAccounts, routingRequest, {
           nowMs,
           observations: store.loadObservations(),
           customModelCatalog: customModels.models,
           customBenchmarkPriors: customModels.benchmarkPriors,
           trajectories: trajectoryTracker.forecastPool(visibleAccounts, nowMs),
-          guardrails: guardrailsService.getConfig(),
+          guardrails: activeGuardrailsCfg,
           trafficClass,
-          currentSpend: guardrailsService.getCurrentSpend(nowMs),
+          ...(activeGuardrailsCfg.enabled
+            ? { currentSpend: guardrailsService.getCurrentSpend(nowMs) }
+            : {}),
           providerHealthMultipliers: authBroker.getProviderHealthMultipliers(nowMs),
           quotaReservations,
         });

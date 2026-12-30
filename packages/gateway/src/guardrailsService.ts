@@ -7,6 +7,7 @@ import {
   type GuardrailsUpdateInput,
   GuardrailsValidationError,
   type HeadraceStore,
+  type QuotaReservationBook,
   type RoutingPreset,
   type TaskClass,
   type TrafficClass,
@@ -21,6 +22,7 @@ import {
 export interface GuardrailsServiceDeps {
   store: HeadraceStore;
   getAccounts: () => AccountRecord[];
+  quotaReservations?: QuotaReservationBook;
   nowMs?: () => number;
 }
 
@@ -150,7 +152,7 @@ function assertCleanObjectKeys(
 }
 
 function parseTrafficClassParam(raw: unknown, fieldName: string): TrafficClass {
-  if (raw === undefined || raw === null || raw === "") {
+  if (raw === undefined) {
     return "interactive";
   }
   if (typeof raw !== "string" || !VALID_TRAFFIC_CLASSES.has(raw as TrafficClass)) {
@@ -344,10 +346,13 @@ export async function handleGuardrailsHttpRequest(
       const parsed = parseEvaluateGuardrailsBody(rawBody);
       const tick = nowMs();
       const effectiveConfig = parsed.configOverride ?? service.getConfig();
-      const storeSpend = service.getCurrentSpend(tick);
+      const needsStoreSpend =
+        parsed.currentSpend?.dailyUsd === undefined ||
+        parsed.currentSpend?.monthlyUsd === undefined;
+      const storeSpend = needsStoreSpend ? service.getCurrentSpend(tick) : undefined;
       const effectiveSpend = {
-        dailyUsd: parsed.currentSpend?.dailyUsd ?? storeSpend.dailyUsd,
-        monthlyUsd: parsed.currentSpend?.monthlyUsd ?? storeSpend.monthlyUsd,
+        dailyUsd: parsed.currentSpend?.dailyUsd ?? storeSpend?.dailyUsd ?? 0,
+        monthlyUsd: parsed.currentSpend?.monthlyUsd ?? storeSpend?.monthlyUsd ?? 0,
       };
       const evaluation = service.evaluate({
         trafficClass: parsed.trafficClass,
@@ -405,6 +410,7 @@ export function createGuardrailsService(deps: GuardrailsServiceDeps): Guardrails
         trafficClass: opts?.trafficClass,
         currentSpend: spend,
         nowMs: tick,
+        quotaReservations: deps.quotaReservations,
       });
     },
 

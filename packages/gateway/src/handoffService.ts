@@ -10,6 +10,8 @@ import {
 import {
   type AccountRecord,
   type AuthBroker,
+  type GuardrailCurrentSpend,
+  type GuardrailsConfig,
   HandoffSessionNotFoundError,
   type HeadraceStore,
   type HiveMemoryStore,
@@ -28,9 +30,11 @@ import {
   VALID_RECOVERABLE_SESSION_TOOLS,
   assertSafeAccountId,
   buildSpilloverLedgerEntry,
+  computeCurrentSpendFromStore,
   computePlanGroupFailoverExclusions,
   discoverRecoverableStalledSessions,
   isAccountUnavailable,
+  loadGuardrailsConfig,
   mergeQuotaSnapshot,
   normalizePoolId,
   planSessionHandoff,
@@ -148,6 +152,8 @@ export interface HandoffServiceDeps {
   pacer: RequestPacer;
   quotaReservations: QuotaReservationBook;
   trajectoryTracker: QuotaTrajectoryTracker;
+  getGuardrailsConfig?: () => GuardrailsConfig;
+  getCurrentSpend?: (nowMs?: number) => GuardrailCurrentSpend;
   getLocalTelemetry: (opts?: {
     refresh?: boolean;
     windowHours?: number;
@@ -538,6 +544,14 @@ export function createHandoffService(deps: HandoffServiceDeps): HandoffService {
 
   const buildRouterOptions = (accounts: AccountRecord[], nowMs: number) => {
     const customModels = deps.store.loadCustomModels();
+    const guardrails = deps.getGuardrailsConfig
+      ? deps.getGuardrailsConfig()
+      : loadGuardrailsConfig(deps.store);
+    const currentSpend = guardrails.enabled
+      ? deps.getCurrentSpend
+        ? deps.getCurrentSpend(nowMs)
+        : computeCurrentSpendFromStore(deps.store, nowMs)
+      : undefined;
     return {
       nowMs,
       observations: deps.store.loadObservations(),
@@ -546,6 +560,9 @@ export function createHandoffService(deps: HandoffServiceDeps): HandoffService {
       trajectories: deps.trajectoryTracker.forecastPool(accounts, nowMs),
       providerHealthMultipliers: deps.authBroker.getProviderHealthMultipliers(nowMs),
       quotaReservations: deps.quotaReservations,
+      guardrails,
+      trafficClass: "interactive" as const,
+      ...(currentSpend ? { currentSpend } : {}),
     };
   };
 
@@ -1253,6 +1270,11 @@ export async function handleSessionHandoffMcpCall(
     : undefined;
 
   const customModels = ctx.store?.loadCustomModels();
+  const offlineGuardrails = ctx.store ? loadGuardrailsConfig(ctx.store) : undefined;
+  const offlineCurrentSpend =
+    ctx.store && offlineGuardrails?.enabled
+      ? computeCurrentSpendFromStore(ctx.store, nowMs)
+      : undefined;
   const routerOptions = {
     nowMs,
     ...(ctx.store ? { observations: ctx.store.loadObservations() } : {}),
@@ -1267,6 +1289,10 @@ export async function handleSessionHandoffMcpCall(
       ? { providerHealthMultipliers: ctx.authBroker.getProviderHealthMultipliers(nowMs) }
       : {}),
     ...(ctx.quotaReservations ? { quotaReservations: ctx.quotaReservations } : {}),
+    ...(offlineGuardrails
+      ? { guardrails: offlineGuardrails, trafficClass: "interactive" as const }
+      : {}),
+    ...(offlineCurrentSpend ? { currentSpend: offlineCurrentSpend } : {}),
   };
 
   if (action === "list") {

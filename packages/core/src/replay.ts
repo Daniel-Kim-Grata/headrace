@@ -22,8 +22,9 @@ const EMAIL_REGEX = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z]{2,}\b/gi;
 const OPAQUE_ID_REGEX =
   /\b(?:(?:acct|org|cus)_[A-Za-z0-9_-]{4,}|(?:account|user|sub|proj|workspace)_(?:(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{4,}|[A-Za-z0-9_-]{6,}))\b/gi;
 const UUID_REGEX = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+const FILE_URI_REGEX = /file:\/\/(?:[^\s"'`<>|;:,)]|:(?![\s"'`<>|;,)]|$))+/gi;
 const POSIX_USER_PATH_REGEX = /(?:\/Users|\/home)\/[^\s"'`<>|;:,)]+/g;
-const WINDOWS_USER_PATH_REGEX = /[A-Za-z]:[\\/]Users[\\/][^\s"'`<>|;:,)]+/g;
+const WINDOWS_USER_PATH_REGEX = /[A-Za-z]:[\\/]Users[\\/][^\s"'`<>|;:,)]+/gi;
 
 const DEFAULT_MAX_SUMMARY_CHARS = 1_200;
 const MAX_HIGHLIGHTS_PER_BUCKET = 6;
@@ -201,7 +202,7 @@ function truncateText(text: string, maxChars: number): string {
 }
 
 /**
- * Strips ANSI CSI/OSC/ESC terminal sequences and non-printable control characters in O(n) time.
+ * Strips 7-bit and 8-bit C1 ANSI CSI/OSC/ESC terminal sequences and non-printable control characters in O(n) time.
  */
 export function stripAnsiAndControlChars(raw: string): string {
   if (typeof raw !== "string" || !raw) return "";
@@ -213,21 +214,19 @@ export function stripAnsiAndControlChars(raw: string): string {
     if (code === 0x1b) {
       const next = i + 1 < len ? raw.charCodeAt(i + 1) : -1;
       if (next === 0x5b) {
-        // CSI sequence: ESC [ [0-?]* [ -/]* [@-~]
+        // 7-bit CSI sequence: ESC [ [0-?]* [ -/]* [@-~]
         i += 2;
-        while (i < len) {
-          const c = raw.charCodeAt(i);
-          i += 1;
-          if (c >= 0x40 && c <= 0x7e) break;
-        }
+        while (i < len && raw.charCodeAt(i) >= 0x30 && raw.charCodeAt(i) <= 0x3f) i += 1;
+        while (i < len && raw.charCodeAt(i) >= 0x20 && raw.charCodeAt(i) <= 0x2f) i += 1;
+        if (i < len && raw.charCodeAt(i) >= 0x40 && raw.charCodeAt(i) <= 0x7e) i += 1;
         continue;
       }
       if (next === 0x5d) {
-        // OSC sequence: ESC ] ... (BEL | ST)
+        // 7-bit OSC sequence: ESC ] ... (BEL | 8-bit ST | ESC \)
         i += 2;
         while (i < len) {
           const c = raw.charCodeAt(i);
-          if (c === 0x07) {
+          if (c === 0x07 || c === 0x9c) {
             i += 1;
             break;
           }
@@ -243,7 +242,36 @@ export function stripAnsiAndControlChars(raw: string): string {
       i += next >= 0x40 && next <= 0x7e ? 2 : 1;
       continue;
     }
-    if ((code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) || code === 0x7f) {
+    if (code === 0x9b) {
+      // 8-bit C1 CSI sequence: 0x9B [0-?]* [ -/]* [@-~]
+      i += 1;
+      while (i < len && raw.charCodeAt(i) >= 0x30 && raw.charCodeAt(i) <= 0x3f) i += 1;
+      while (i < len && raw.charCodeAt(i) >= 0x20 && raw.charCodeAt(i) <= 0x2f) i += 1;
+      if (i < len && raw.charCodeAt(i) >= 0x40 && raw.charCodeAt(i) <= 0x7e) i += 1;
+      continue;
+    }
+    if (code === 0x9d) {
+      // 8-bit C1 OSC sequence: 0x9D ... (BEL | 8-bit ST | ESC \)
+      i += 1;
+      while (i < len) {
+        const c = raw.charCodeAt(i);
+        if (c === 0x07 || c === 0x9c) {
+          i += 1;
+          break;
+        }
+        if (c === 0x1b && i + 1 < len && raw.charCodeAt(i + 1) === 0x5c) {
+          i += 2;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (
+      (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) ||
+      code === 0x7f ||
+      (code >= 0x80 && code <= 0x9f)
+    ) {
       i += 1;
       continue;
     }
@@ -254,7 +282,9 @@ export function stripAnsiAndControlChars(raw: string): string {
 }
 
 function redactHostUserPaths(text: string, homeDir: string): string {
-  let out = text;
+  let out = text
+    .replace(FILE_URI_REGEX, "[redacted-path]")
+    .replace(WINDOWS_USER_PATH_REGEX, "[redacted-path]");
   const resolvedHome = path.resolve(homeDir);
   if (resolvedHome && resolvedHome !== "/" && resolvedHome.length > 1) {
     out = out.replace(
@@ -268,9 +298,7 @@ function redactHostUserPaths(text: string, homeDir: string): string {
       "[redacted-path]",
     );
   }
-  out = out
-    .replace(POSIX_USER_PATH_REGEX, "[redacted-path]")
-    .replace(WINDOWS_USER_PATH_REGEX, "[redacted-path]");
+  out = out.replace(POSIX_USER_PATH_REGEX, "[redacted-path]");
   return out;
 }
 
@@ -291,8 +319,9 @@ export function scrubReplayText(
   text = scrubSensitiveTelemetryText(text);
   text = redactPotentialSecrets(text);
   text = text
-    .replace(POSIX_USER_PATH_REGEX, "[redacted-path]")
+    .replace(FILE_URI_REGEX, "[redacted-path]")
     .replace(WINDOWS_USER_PATH_REGEX, "[redacted-path]")
+    .replace(POSIX_USER_PATH_REGEX, "[redacted-path]")
     .replace(EMAIL_REGEX, "[redacted-email]")
     .replace(OPAQUE_ID_REGEX, "[redacted-id]")
     .replace(UUID_REGEX, "[redacted-uuid]")
@@ -316,8 +345,9 @@ function scrubMultilineRawForParsing(raw: string, homeDir: string): string {
         scrubSensitiveTelemetryText(redactLocalPathsInTelemetryText(line, homeDir)),
       );
       return cleaned
-        .replace(POSIX_USER_PATH_REGEX, "[redacted-path]")
+        .replace(FILE_URI_REGEX, "[redacted-path]")
         .replace(WINDOWS_USER_PATH_REGEX, "[redacted-path]")
+        .replace(POSIX_USER_PATH_REGEX, "[redacted-path]")
         .replace(EMAIL_REGEX, "[redacted-email]")
         .replace(OPAQUE_ID_REGEX, "[redacted-id]")
         .replace(UUID_REGEX, "[redacted-uuid]");
@@ -807,7 +837,7 @@ export function buildSwarmReplay(
     const totalTokens =
       nonNegInt(result.usage?.totalTokens) || inputTokens + outputTokens + thinkingTokens;
     const costs = estimateSwarmSpanCosts(result, totalTokens);
-    const cleanId = stripAnsiAndControlChars(result.workerId).trim() || "worker";
+    const cleanId = scrubReplayText(result.workerId, { homeDir, maxChars: 96 }) || "worker";
     const safeLabel =
       scrubReplayText(result.title || cleanId, { homeDir, maxChars: 140 }) || cleanId;
     const safeModelId = scrubReplayText(result.modelId, { homeDir, maxChars: 120 });
@@ -860,7 +890,8 @@ export function buildSwarmReplay(
     const totalTokens =
       nonNegInt(s.usage?.totalTokens) || inputTokens + outputTokens + thinkingTokens;
     const costs = estimateSwarmSpanCosts(s, totalTokens);
-    const cleanId = stripAnsiAndControlChars(s.workerId || "synthesizer").trim() || "synthesizer";
+    const cleanId =
+      scrubReplayText(s.workerId || "synthesizer", { homeDir, maxChars: 96 }) || "synthesizer";
     const safeLabel =
       scrubReplayText(s.title || "Synthesizer / Judge", { homeDir, maxChars: 140 }) ||
       "Synthesizer / Judge";
@@ -1022,14 +1053,17 @@ export function buildArenaReplay(
   let judgeSection: ReplayDocument["judge"] | undefined;
   if (record.judge) {
     const j = record.judge;
-    if (j.status !== "skipped" || j.judgeModelId) {
+    const safeJudgeModelId = j.judgeModelId
+      ? scrubReplayText(j.judgeModelId, { homeDir, maxChars: 120 }) || undefined
+      : undefined;
+    if (j.status !== "skipped" || safeJudgeModelId) {
       const judgeDurationMs = nonNegInt(j.durationMs);
       const safeJudgeAccount = scrubReplayText(j.judgeAccountLabel, { homeDir, maxChars: 96 });
       const safeJudgeError = scrubReplayText(j.error, { homeDir, maxChars: 240 });
       spans.push({
         id: "judge",
         label:
-          scrubReplayText(`Blind Judge${j.judgeModelId ? ` (${j.judgeModelId})` : ""}`, {
+          scrubReplayText(`Blind Judge${safeJudgeModelId ? ` (${safeJudgeModelId})` : ""}`, {
             homeDir,
             maxChars: 140,
           }) || "Blind Judge",
@@ -1038,7 +1072,7 @@ export function buildArenaReplay(
         status: j.status,
         ...(j.judgeProvider ? { provider: j.judgeProvider } : {}),
         ...(j.judgeFamily ? { family: j.judgeFamily } : {}),
-        ...(j.judgeModelId ? { modelId: j.judgeModelId } : {}),
+        ...(safeJudgeModelId ? { modelId: safeJudgeModelId } : {}),
         ...(safeJudgeAccount ? { accountLabel: safeJudgeAccount } : {}),
         startOffsetMs: maxContestantEnd,
         durationMs: judgeDurationMs,
@@ -1056,7 +1090,6 @@ export function buildArenaReplay(
       j.winnerModelId ??
       record.winners?.highestQuality?.modelId ??
       record.winners?.bestQuality?.modelId;
-    const safeJudgeModelId = scrubReplayText(j.judgeModelId, { homeDir, maxChars: 120 });
     const safeWinnerModelId = scrubReplayText(rawWinnerModelId, { homeDir, maxChars: 120 });
 
     judgeSection = {
@@ -1114,6 +1147,7 @@ function escapeMdCell(raw: string | undefined): string {
   if (!raw) return "-";
   const cleaned = stripAnsiAndControlChars(raw)
     .replace(/[\r\n]+/g, " ")
+    .replace(/\\/g, "\\\\")
     .replace(/\|/g, "\\|")
     .trim();
   return cleaned || "-";

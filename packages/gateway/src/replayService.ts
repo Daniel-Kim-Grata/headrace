@@ -98,9 +98,14 @@ export function createReplayService(deps: ReplayServiceDeps): ReplayService {
         return true;
       }
 
-      const hasFormat = url.searchParams.has("format");
-      const rawFormat = url.searchParams.get("format");
-      const format = hasFormat ? (rawFormat ?? "") : "md";
+      const formatValues = url.searchParams.getAll("format");
+      if (formatValues.length > 1) {
+        helpers.sendJson(res, 400, {
+          error: "Duplicate query parameter 'format' is not allowed.",
+        });
+        return true;
+      }
+      const format = formatValues.length === 1 ? (formatValues[0] ?? "") : "md";
       if (format !== "md" && format !== "json") {
         helpers.sendJson(res, 400, {
           error: "Query parameter 'format' must be 'md' or 'json'.",

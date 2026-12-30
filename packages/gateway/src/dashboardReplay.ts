@@ -634,6 +634,9 @@ export function renderReplayScriptJs(): string {
       async function copyReplayMarkdown() {
         const copyBtn = document.getElementById("replay-copy-md-btn");
         if (!latestReplayMd) return false;
+        const reqSeq = replayReqSeq;
+        const reqSession = replaySessionSeq();
+        const isCurrent = () => reqSeq === replayReqSeq && reqSession === replaySessionSeq();
         try {
           if (
             typeof navigator !== "undefined" &&
@@ -642,10 +645,12 @@ export function renderReplayScriptJs(): string {
             typeof navigator.clipboard.writeText === "function"
           ) {
             await navigator.clipboard.writeText(latestReplayMd);
+            if (!isCurrent()) return false;
             if (copyBtn) copyBtn.textContent = "Copied!";
             return true;
           }
         } catch {}
+        if (!isCurrent()) return false;
         if (copyBtn) copyBtn.textContent = "Copy Markdown";
         return false;
       }
@@ -680,7 +685,15 @@ export function renderReplayScriptJs(): string {
           return true;
         } finally {
           if (typeof URL.revokeObjectURL === "function") {
-            URL.revokeObjectURL(objUrl);
+            if (typeof setTimeout === "function") {
+              setTimeout(() => {
+                try {
+                  URL.revokeObjectURL(objUrl);
+                } catch {}
+              }, 1000);
+            } else {
+              URL.revokeObjectURL(objUrl);
+            }
           }
         }
       }

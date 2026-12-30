@@ -96,6 +96,21 @@ async function readBoundedText(res: Response, maxBytes: number): Promise<string>
   return Buffer.concat(chunks, total).toString("utf8");
 }
 
+function parseOptionalBooleanFlag(
+  raw: string | boolean | undefined,
+  flagName: string,
+): { ok: true; value: boolean | undefined } | { ok: false; error: string } {
+  if (raw === undefined) return { ok: true, value: undefined };
+  if (typeof raw === "boolean") return { ok: true, value: raw };
+  const lower = raw.trim().toLowerCase();
+  if (lower === "true") return { ok: true, value: true };
+  if (lower === "false") return { ok: true, value: false };
+  return {
+    ok: false,
+    error: `Invalid '--${flagName}' value '${raw}': expected 'true' or 'false'.`,
+  };
+}
+
 function parseClearableNumberFlag(
   raw: string | boolean | undefined,
   flagName: string,
@@ -356,7 +371,17 @@ export async function runGuardrailsCommand(options: GuardrailsCommandOptions): P
   let setUpdate: GuardrailsUpdateInput | undefined;
 
   if (subcommand === "set") {
-    if (flags.enable === true && flags.disable === true) {
+    const enableRes = parseOptionalBooleanFlag(flags.enable, "enable");
+    if (!enableRes.ok) {
+      io.stderr(enableRes.error);
+      return 1;
+    }
+    const disableRes = parseOptionalBooleanFlag(flags.disable, "disable");
+    if (!disableRes.ok) {
+      io.stderr(disableRes.error);
+      return 1;
+    }
+    if (enableRes.value !== undefined && disableRes.value !== undefined) {
       io.stderr("Flags '--enable' and '--disable' cannot be used together.");
       return 1;
     }
@@ -446,11 +471,11 @@ export async function runGuardrailsCommand(options: GuardrailsCommandOptions): P
     const update: GuardrailsUpdateInput = { mode };
     let hasMutationField = false;
 
-    if (flags.enable === true) {
-      update.enabled = true;
+    if (enableRes.value !== undefined) {
+      update.enabled = enableRes.value;
       hasMutationField = true;
-    } else if (flags.disable === true) {
-      update.enabled = false;
+    } else if (disableRes.value !== undefined) {
+      update.enabled = !disableRes.value;
       hasMutationField = true;
     }
     if (reserveRes.value !== undefined) {
@@ -567,15 +592,21 @@ export async function runGuardrailsCommand(options: GuardrailsCommandOptions): P
     let requestUrl = `${target.url}/api/guardrails`;
     let method: "GET" | "PUT" | "POST" = "GET";
     let bodyObj: unknown;
+    const trafficQuery =
+      flags["traffic-class"] !== undefined
+        ? `?trafficClass=${encodeURIComponent(trafficClass)}`
+        : "";
 
     if (subcommand === "show") {
       requestUrl = `${target.url}/api/guardrails?trafficClass=${encodeURIComponent(trafficClass)}`;
       method = "GET";
     } else if (subcommand === "set" && setUpdate) {
+      requestUrl = `${target.url}/api/guardrails${trafficQuery}`;
       method = "PUT";
       bodyObj = setUpdate;
       headers["content-type"] = "application/json";
     } else if (subcommand === "reset") {
+      requestUrl = `${target.url}/api/guardrails${trafficQuery}`;
       method = "PUT";
       bodyObj = { mode: "reset" };
       headers["content-type"] = "application/json";

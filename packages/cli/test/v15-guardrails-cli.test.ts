@@ -222,7 +222,42 @@ describe("v1.5.0 Pillar 1 — CLI `headrace guardrails` Command", () => {
         .sort(),
     ).toEqual(["antigravity-1:3p", "claude-1"]);
 
-    // 4. Reset restores defaults
+    // 4. --enable=false cleanly disables guardrails (both boolean false and string "false")
+    const disableBoolIo = makeIo();
+    expect(
+      await runGuardrailsCommand({
+        positionals: ["set"],
+        flags: { enable: false, json: true },
+        store,
+        io: disableBoolIo.io,
+        deps: { nowMs: () => BASE_NOW },
+      }),
+    ).toBe(0);
+    expect(loadGuardrailsConfig(store).enabled).toBe(false);
+
+    // Re-enable then disable via string "false"
+    expect(
+      await runGuardrailsCommand({
+        positionals: ["set"],
+        flags: { enable: "true", json: true },
+        store,
+        io: makeIo().io,
+        deps: { nowMs: () => BASE_NOW },
+      }),
+    ).toBe(0);
+    expect(loadGuardrailsConfig(store).enabled).toBe(true);
+    expect(
+      await runGuardrailsCommand({
+        positionals: ["set"],
+        flags: { enable: "false", json: true },
+        store,
+        io: makeIo().io,
+        deps: { nowMs: () => BASE_NOW },
+      }),
+    ).toBe(0);
+    expect(loadGuardrailsConfig(store).enabled).toBe(false);
+
+    // 5. Reset restores defaults
     const resetIo = makeIo();
     expect(
       await runGuardrailsCommand({
@@ -236,7 +271,7 @@ describe("v1.5.0 Pillar 1 — CLI `headrace guardrails` Command", () => {
     expect(loadGuardrailsConfig(store).enabled).toBe(false);
     expect(loadGuardrailsConfig(store).onBudgetExceeded).toBe("warn");
 
-    // 5. Invalid commands & flags return exit code 1
+    // 6. Invalid commands & flags return exit code 1
     const invalidCases: Array<{ pos: string[]; flags?: Record<string, string | boolean> }> = [
       { pos: ["bogus"] },
       { pos: ["show", "extra"] },
@@ -313,6 +348,7 @@ describe("v1.5.0 Pillar 1 — CLI `headrace guardrails` Command", () => {
           "reserve-floor": "22",
           "hard-daily": "15",
           "on-exceeded": "block_non_free",
+          "traffic-class": "swarm",
           json: true,
         },
         store,
@@ -322,6 +358,11 @@ describe("v1.5.0 Pillar 1 — CLI `headrace guardrails` Command", () => {
     ).toBe(0);
     expect(loadGuardrailsConfig(store).enabled).toBe(true);
     expect(loadGuardrailsConfig(store).defaultReserveFloorPct).toBe(22);
+    const setJson = JSON.parse(setIo.out.join("\n")) as {
+      evaluation: GuardrailEvaluationResult;
+    };
+    expect(setJson.evaluation.trafficClass).toBe("swarm");
+    expect(setJson.evaluation.protectedPools.length).toBeGreaterThanOrEqual(2);
 
     const checkIo = makeIo();
     expect(
@@ -343,13 +384,17 @@ describe("v1.5.0 Pillar 1 — CLI `headrace guardrails` Command", () => {
     expect(
       await runGuardrailsCommand({
         positionals: ["reset"],
-        flags: { gateway: gw.url, json: true },
+        flags: { gateway: gw.url, "traffic-class": "arena", json: true },
         store,
         io: resetIo.io,
         deps: { nowMs: () => BASE_NOW, watchEnv: {} },
       }),
     ).toBe(0);
     expect(loadGuardrailsConfig(store).enabled).toBe(false);
+    const resetJson = JSON.parse(resetIo.out.join("\n")) as {
+      evaluation: GuardrailEvaluationResult;
+    };
+    expect(resetJson.evaluation.trafficClass).toBe("arena");
 
     // 2. Verify read-only show/check NEVER attach X-Headrace-Admin-Token and errors scrub secrets
     const seenAdminOnRead: Array<string | undefined> = [];

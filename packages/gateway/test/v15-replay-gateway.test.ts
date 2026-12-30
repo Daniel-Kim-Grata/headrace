@@ -352,7 +352,11 @@ describe("Headrace v1.5.0 Gateway Replay Export & Cockpit Modal", () => {
       "/api/arena/..%2Fetc/export",
       "/api/swarms/swarm-exp-01/export?format=html",
       "/api/swarms/swarm-exp-01/export?format=",
+      "/api/swarms/swarm-exp-01/export?format=md&format=json",
+      "/api/swarms/swarm-exp-01/export?format=md&format=md",
       "/api/arena/arena-exp-01/export?format=yaml",
+      "/api/arena/arena-exp-01/export?format=md&format=json",
+      "/api/arena/arena-exp-01/export?format=json&format=md",
     ]) {
       const badRes = await fetch(`${gw.url}${badPath}`, { headers: authHeaders });
       expect(badRes.status, `expected 400 for ${badPath}`).toBe(400);
@@ -416,6 +420,10 @@ describe("Headrace v1.5.0 Gateway Replay Export & Cockpit Modal", () => {
     expect(inlineScript).toBeTruthy();
     expect(inlineScript).not.toContain("querySelector");
     expect(inlineScript).not.toContain("classList");
+    expect(html).toContain('<span class="kbd">1</span>–<span class="kbd">0</span> Jump Sections');
+    expect(html).not.toContain(
+      '<span class="kbd">1</span>–<span class="kbd">8</span> Jump Sections',
+    );
     expect(() => new vm.Script(inlineScript, { filename: "v15-replay-cockpit.js" })).not.toThrow();
 
     interface MockEl {
@@ -499,10 +507,15 @@ describe("Headrace v1.5.0 Gateway Replay Export & Cockpit Modal", () => {
     getEl("replay-modal").style.display = "none";
 
     const copiedTexts: string[] = [];
+    let pendingClipboardResolve: (() => void) | null = null;
+    let holdNextClipboard = false;
     const createdUrls: string[] = [];
     const revokedUrls: string[] = [];
+    const deferredRevokeTimers: Array<() => void> = [];
     const slowResolvers: Array<(value: unknown) => void> = [];
     const capturedSlowSignals: AbortSignal[] = [];
+    let failNextSwarmLaunch = false;
+    let nextSwarmLaunchCounter = 0;
 
     const mockSwarmDoc = {
       schemaVersion: 1,
@@ -683,6 +696,159 @@ describe("Headrace v1.5.0 Gateway Replay Export & Cockpit Modal", () => {
           text: async () => mockSwarmMd,
         });
       }
+      if (url === "/api/swarms/swarm-live-1/export?format=json") {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: async () => ({ ...mockSwarmDoc, id: "swarm-live-1" }),
+        });
+      }
+      if (url === "/api/swarms/swarm-live-1/export?format=md") {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          text: async () => "# Headrace Swarm Replay: `swarm-live-1`\n",
+        });
+      }
+      if (url === "/api/swarms/swarm-401-json/export?format=json") {
+        return Promise.resolve({
+          ok: false,
+          status: 401,
+          headers: new Headers(),
+          json: async () => ({ error: "Unauthorized" }),
+        });
+      }
+      if (url === "/api/swarms/swarm-401-json/export?format=md") {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          text: async () => mockSwarmMd,
+        });
+      }
+      if (url === "/api/arena/arena-401-md/export?format=json") {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: async () => mockArenaDoc,
+        });
+      }
+      if (url === "/api/arena/arena-401-md/export?format=md") {
+        return Promise.resolve({
+          ok: false,
+          status: 401,
+          headers: new Headers(),
+          json: async () => ({ error: "Unauthorized" }),
+          text: async () => "",
+        });
+      }
+      if (url === "/api/swarms" && init?.method === "POST") {
+        if (failNextSwarmLaunch) {
+          failNextSwarmLaunch = false;
+          return Promise.resolve({
+            ok: false,
+            status: 500,
+            headers: new Headers(),
+            json: async () => ({ error: "Simulated swarm failure" }),
+          });
+        }
+        const body = JSON.parse(String(init.body ?? "{}")) as {
+          dryRun?: boolean;
+          topology?: string;
+          preset?: string;
+        };
+        nextSwarmLaunchCounter += 1;
+        if (body.dryRun) {
+          const swarmId = `swarm-dry-${nextSwarmLaunchCounter}`;
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            headers: new Headers(),
+            json: async () => ({
+              dryRun: true,
+              swarmId,
+              record: { swarmId, status: "dry_run", results: [] },
+              plan: {
+                topology: body.topology ?? "fanout",
+                preset: body.preset ?? "balanced",
+                modelFamilies: ["anthropic"],
+                totalEstimatedCostUsd: 0,
+                totalEstimatedAvoidedPaygUsd: 0.01,
+                workers: [],
+              },
+            }),
+          });
+        }
+        const swarmId = "swarm-live-1";
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: async () => ({
+            dryRun: false,
+            swarmId,
+            record: { swarmId, status: "running", results: [] },
+          }),
+        });
+      }
+      if (url === "/api/swarms/swarm-live-1/events") {
+        return Promise.resolve({
+          ok: false,
+          status: 204,
+          headers: new Headers(),
+          body: null,
+        });
+      }
+      if (url === "/api/swarms?limit=8") {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: async () => ({
+            activeCount: 0,
+            maxActiveSwarms: 4,
+            swarms: [
+              {
+                swarmId: "swarm-vm-1",
+                topology: "debate",
+                status: "completed",
+                completedWorkers: 1,
+                workerCount: 1,
+              },
+            ],
+          }),
+        });
+      }
+      if (url === "/api/swarms/swarm-vm-1") {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: async () => ({
+            swarmId: "swarm-vm-1",
+            status: "completed",
+            results: [],
+            events: [],
+          }),
+        });
+      }
+      if (url === "/api/arena/arena-vm-1") {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: async () => ({
+            arenaId: "arena-vm-1",
+            dryRun: false,
+            status: "completed",
+            contestants: [],
+            winners: {},
+          }),
+        });
+      }
       if (url === "/api/arena/arena-vm-1/export?format=json") {
         return Promise.resolve({
           ok: true,
@@ -730,9 +896,17 @@ describe("Headrace v1.5.0 Gateway Replay Export & Cockpit Modal", () => {
       },
     );
 
+    const sandboxSetTimeout = (fn: () => void, ms?: number) => {
+      if (ms === 1000) {
+        deferredRevokeTimers.push(fn);
+        return deferredRevokeTimers.length;
+      }
+      return setTimeout(fn, ms);
+    };
+
     const sandbox: Record<string, unknown> = {
       console,
-      setTimeout,
+      setTimeout: sandboxSetTimeout,
       clearTimeout,
       URL: MockUrl,
       URLSearchParams,
@@ -746,6 +920,12 @@ describe("Headrace v1.5.0 Gateway Replay Export & Cockpit Modal", () => {
         clipboard: {
           writeText: async (text: string) => {
             copiedTexts.push(text);
+            if (holdNextClipboard) {
+              holdNextClipboard = false;
+              await new Promise<void>((resolve) => {
+                pendingClipboardResolve = resolve;
+              });
+            }
           },
         },
       },
@@ -777,8 +957,50 @@ describe("Headrace v1.5.0 Gateway Replay Export & Cockpit Modal", () => {
     expect(getEl("swarm-replay-btn").disabled).toBe(true);
     expect(getEl("arena-replay-btn").disabled).toBe(true);
 
-    // Enable swarm trigger and click it
-    replayUi.setActiveSwarm("swarm-vm-1");
+    // Real dashboard.ts launchSwarm() + renderSwarmRecordView() transitions:
+    // dry-run -> live -> dry-run -> inspectSwarm -> failed launch
+    getEl("swarm-goal").value = "Audit auth pipeline";
+    getEl("swarm-topology").value = "fanout";
+    getEl("swarm-preset").value = "balanced";
+    getEl("swarm-parallel").value = "2";
+    getEl("swarm-cross-family").checked = true;
+
+    // 1) Dry-run launch keeps #swarm-replay-btn disabled
+    getEl("swarm-dry-run").checked = true;
+    for (const fn of getEl("swarm-launch-btn").listeners.click ?? []) fn();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(getEl("swarm-replay-btn").disabled).toBe(true);
+
+    // 2) Live launch enables #swarm-replay-btn via real renderSwarmRecordView()
+    getEl("swarm-dry-run").checked = false;
+    for (const fn of getEl("swarm-launch-btn").listeners.click ?? []) fn();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(getEl("swarm-replay-btn").disabled).toBe(false);
+
+    // 3) Dry-run launch after live flips #swarm-replay-btn back to disabled
+    getEl("swarm-dry-run").checked = true;
+    for (const fn of getEl("swarm-launch-btn").listeners.click ?? []) fn();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(getEl("swarm-replay-btn").disabled).toBe(true);
+
+    // 4) Clicking a recent swarm chip invokes real inspectSwarm() -> renderSwarmRecordView() -> enables button
+    const recentChip = getEl("swarms-recent-strip").children.find((c) => c.tag === "button");
+    expect(recentChip).toBeDefined();
+    for (const fn of recentChip?.listeners.click ?? []) fn();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(getEl("swarm-replay-btn").disabled).toBe(false);
+
+    // 5) Failed launch clears #swarm-replay-btn so it never stays stuck on previous swarm
+    failNextSwarmLaunch = true;
+    getEl("swarm-dry-run").checked = false;
+    for (const fn of getEl("swarm-launch-btn").listeners.click ?? []) fn();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(getEl("swarm-replay-btn").disabled).toBe(true);
+
+    // Re-inspect swarm-vm-1 via recent chip and open replay modal via real button click
+    const recentChipAgain = getEl("swarms-recent-strip").children.find((c) => c.tag === "button");
+    for (const fn of recentChipAgain?.listeners.click ?? []) fn();
+    await new Promise((r) => setTimeout(r, 30));
     expect(getEl("swarm-replay-btn").disabled).toBe(false);
     for (const fn of getEl("swarm-replay-btn").listeners.click ?? []) fn();
     await new Promise((r) => setTimeout(r, 30));
@@ -790,15 +1012,33 @@ describe("Headrace v1.5.0 Gateway Replay Export & Cockpit Modal", () => {
     expect(getEl("replay-waterfall").children).toHaveLength(3);
     expect(getEl("replay-md-pre").textContent).toBe(mockSwarmMd);
 
-    // Copy Markdown button
+    // Copy Markdown button (normal resolution)
     for (const fn of getEl("replay-copy-md-btn").listeners.click ?? []) fn();
     await new Promise((r) => setTimeout(r, 10));
     expect(copiedTexts).toEqual([mockSwarmMd]);
     expect(getEl("replay-copy-md-btn").textContent).toBe("Copied!");
 
-    // Download .md button uses Blob + createObjectURL + revokeObjectURL cleanup
+    // Copy Markdown concurrency guard: late clipboard resolve after closing/reopening modal must not clobber button label
+    getEl("replay-copy-md-btn").textContent = "Copy Markdown";
+    holdNextClipboard = true;
+    const lateCopyPromise = (
+      replayUi as unknown as { copyReplayMarkdown: () => Promise<boolean> }
+    ).copyReplayMarkdown();
+    expect(replayUi.closeReplayModal()).toBe(true);
+    expect(pendingClipboardResolve).toBeTypeOf("function");
+    (pendingClipboardResolve as (() => void) | null)?.();
+    const lateCopyOk = await lateCopyPromise;
+    expect(lateCopyOk).toBe(false);
+    expect(getEl("replay-copy-md-btn").textContent).toBe("Copy Markdown");
+
+    // Re-open swarm modal to verify deferred Download .md revocation (via setTimeout 1000ms)
+    await replayUi.openReplay("swarm", "swarm-vm-1");
     for (const fn of getEl("replay-download-md-btn").listeners.click ?? []) fn();
     expect(createdUrls).toEqual(["blob:headrace-1"]);
+    // Must be deferred (not revoked synchronously on click!)
+    expect(revokedUrls).toEqual([]);
+    expect(deferredRevokeTimers).toHaveLength(1);
+    deferredRevokeTimers.shift()?.();
     expect(revokedUrls).toEqual(["blob:headrace-1"]);
     expect(createdLinks[0]?.download).toBe("headrace-swarm-swarm-vm-1.md");
     expect(createdLinks[0]?.clicked).toBe(true);
@@ -811,9 +1051,12 @@ describe("Headrace v1.5.0 Gateway Replay Export & Cockpit Modal", () => {
     expect(getEl("replay-modal").style.display).toBe("none");
     expect(replayUi.closeReplayModal()).toBe(false);
 
-    // Dry-run arena keeps trigger disabled; live arena enables it and renders Blind Judge rubric
+    // Real renderArenaResult() + loadArenaById() + clearArenaView() transitions:
+    // dry-run -> live -> dry-run -> loadArenaById -> clearArenaView
     const arenaUi = sandbox.__headraceArenaUi as {
       renderArenaResult: (record: Record<string, unknown>) => void;
+      loadArenaById: (arenaId: string) => Promise<void>;
+      clearArenaView: () => void;
     };
     arenaUi.renderArenaResult({
       arenaId: "arena-dry-1",
@@ -832,6 +1075,22 @@ describe("Headrace v1.5.0 Gateway Replay Export & Cockpit Modal", () => {
       winners: {},
     });
     expect(getEl("arena-replay-btn").disabled).toBe(false);
+
+    // Live -> dry-run disables #arena-replay-btn
+    arenaUi.renderArenaResult({
+      arenaId: "arena-dry-2",
+      dryRun: true,
+      status: "dry_run",
+      contestants: [],
+      winners: {},
+    });
+    expect(getEl("arena-replay-btn").disabled).toBe(true);
+
+    // dry-run -> loadArenaById re-enables #arena-replay-btn
+    await arenaUi.loadArenaById("arena-vm-1");
+    expect(getEl("arena-replay-btn").disabled).toBe(false);
+
+    // Clicking #arena-replay-btn opens Arena replay modal with Blind Judge rubric
     for (const fn of getEl("arena-replay-btn").listeners.click ?? []) fn();
     await new Promise((r) => setTimeout(r, 30));
     expect(getEl("replay-modal").style.display).toBe("flex");
@@ -839,6 +1098,30 @@ describe("Headrace v1.5.0 Gateway Replay Export & Cockpit Modal", () => {
     expect(getEl("replay-md-pre").textContent).toBe(mockArenaMd);
     expect(getEl("replay-details").children.length).toBeGreaterThanOrEqual(1);
     expect(replayUi.closeReplayModal()).toBe(true);
+
+    // live -> clearArenaView disables #arena-replay-btn
+    arenaUi.clearArenaView();
+    expect(getEl("arena-replay-btn").disabled).toBe(true);
+
+    // HTTP 401 on ?format=json triggers handleAuthExpired() and clears modal/triggers
+    getEl("auth-banner").style.display = "none";
+    getEl("auth-banner-msg").textContent = "";
+    await replayUi.openReplay("swarm", "swarm-401-json");
+    expect(getEl("auth-banner").style.display).toBe("block");
+    expect(getEl("auth-banner-msg").textContent).toContain("401");
+    expect(getEl("replay-modal").style.display).toBe("none");
+    expect(getEl("swarm-replay-btn").disabled).toBe(true);
+    expect(getEl("arena-replay-btn").disabled).toBe(true);
+
+    // HTTP 401 on ?format=md (with 200 on ?format=json) also triggers handleAuthExpired()
+    getEl("auth-banner").style.display = "none";
+    getEl("auth-banner-msg").textContent = "";
+    await replayUi.openReplay("arena", "arena-401-md");
+    expect(getEl("auth-banner").style.display).toBe("block");
+    expect(getEl("auth-banner-msg").textContent).toContain("401");
+    expect(getEl("replay-modal").style.display).toBe("none");
+    expect(getEl("swarm-replay-btn").disabled).toBe(true);
+    expect(getEl("arena-replay-btn").disabled).toBe(true);
 
     // In-flight arena fetch aborted & triggers disabled on Lock Session (`clearReplayModal`)
     replayUi.setActiveArena("arena-slow-1");

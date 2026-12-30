@@ -8,6 +8,7 @@ import {
   type GuardrailsConfig,
   GuardrailsValidationError,
   HeadraceStore,
+  QuotaReservationBook,
   type SpilloverLedgerEntry,
   computeCurrentSpendFromStore,
   evaluateGuardrails,
@@ -369,6 +370,157 @@ describe("v1.5.0 Pillar 1 — Core Autonomous Quota & Spend Guardrails", () => {
     const spend = computeCurrentSpendFromStore(store, BASE_NOW);
     expect(spend.dailyUsd).toBe(15.5); // 6.5 + 9.0
     expect(spend.monthlyUsd).toBe(29.75); // 14.25 + 6.5 + 9.0
+  });
+
+  it("excludes local_free ledger entries from USD spend, avoids explicit+avoided double counting, and enforces null cap rejection in replace mode", async () => {
+    const store = makeTempStore();
+    const mkEntry = (
+      overrides: Partial<SpilloverLedgerEntry> & Record<string, unknown>,
+    ): SpilloverLedgerEntry =>
+      ({
+        timestamp: new Date(BASE_NOW).toISOString(),
+        accountId: "claude-primary",
+        accountLabel: "Claude Max",
+        provider: "anthropic",
+        billingKind: "subscription",
+        modelId: "claude-opus-4-6",
+        taskClass: "backend_implementation",
+        promptTokens: 500_000,
+        completionTokens: 500_000,
+        totalTokens: 1_000_000,
+        spilloverUrgency: 0.7,
+        paceRatio: 1.5,
+        rescuedSpillover: true,
+        estimatedAvoidedPaygUsd: 0,
+        ...overrides,
+      }) as SpilloverLedgerEntry;
+
+    // local_free entries MUST always return $0 even when estimatedAvoidedPaygUsd or explicit cost is non-zero
+    store.appendLedgerEntry(
+      mkEntry({
+        accountId: "ollama-local",
+        accountLabel: "Ollama Local",
+        provider: "local",
+        billingKind: "local_free",
+        modelId: "deepseek-r1",
+        estimatedAvoidedPaygUsd: 42.5,
+      }),
+    );
+    store.appendLedgerEntry(
+      mkEntry({
+        accountId: "ollama-local",
+        accountLabel: "Ollama Local",
+        provider: "local",
+        billingKind: "local_free",
+        modelId: "qwen2.5-coder:32b",
+        estimatedAvoidedPaygUsd: 19.99,
+        estimatedCostUsd: 12.34,
+      }),
+    );
+
+    const localOnlySpend = computeCurrentSpendFromStore(store, BASE_NOW);
+    expect(localOnlySpend.dailyUsd).toBe(0);
+    expect(localOnlySpend.monthlyUsd).toBe(0);
+
+    // Entry with BOTH estimatedAvoidedPaygUsd and explicit estimatedCostUsd MUST prefer explicitCost (no double count!)
+    store.appendLedgerEntry(
+      mkEntry({
+        accountId: "claude-primary",
+        billingKind: "subscription",
+        estimatedAvoidedPaygUsd: 18,
+        estimatedCostUsd: 12.5,
+      }),
+    );
+    const noDoubleCountSpend = computeCurrentSpendFromStore(store, BASE_NOW);
+    expect(noDoubleCountSpend.dailyUsd).toBe(12.5);
+    expect(noDoubleCountSpend.monthlyUsd).toBe(12.5);
+
+    // Replace mode and validateGuardrailsConfig() reject null budget caps consistently with reserve floors
+    expect(() => validateGuardrailsConfig({ softDailyUsd: null })).toThrow(
+      GuardrailsValidationError,
+    );
+    expect(() => validateGuardrailsConfig({ hardDailyUsd: null })).toThrow(
+      GuardrailsValidationError,
+    );
+    await expect(
+      saveGuardrailsConfig(store, { mode: "replace", enabled: true, hardDailyUsd: null }),
+    ).rejects.toThrow(GuardrailsValidationError);
+  });
+
+  it("deducts in-flight quotaReservations in evaluateGuardrails() with exact parity to routeTask()", () => {
+    const accounts = makeDualPoolAndLocalAccounts();
+    const claude = accounts[0] as AccountRecord;
+    // Set remaining to 26% with 20% reserve floor -> safe when idle, protected once 10% is reserved in-flight
+    claude.quota.windows[0] = {
+      kind: "weekly",
+      remainingFraction: 0.26,
+      windowDurationMs: 7 * DAY_MS,
+      resetsAt: new Date(BASE_NOW + 3 * DAY_MS).toISOString(),
+    };
+    const ag = accounts[1] as AccountRecord;
+    // Keep antigravity:3p above 20% too so only claude-primary triggers when reserved
+    ag.quota.windows[1] = {
+      kind: "weekly",
+      poolId: "3p",
+      remainingFraction: 0.5,
+      windowDurationMs: 7 * DAY_MS,
+      resetsAt: new Date(BASE_NOW + 3 * DAY_MS).toISOString(),
+    };
+
+    const config: GuardrailsConfig = {
+      schemaVersion: 1,
+      enabled: true,
+      defaultReserveFloorPct: 20,
+      onBudgetExceeded: "warn",
+    };
+
+    const reservations = new QuotaReservationBook();
+    const idleEval = evaluateGuardrails({
+      accounts,
+      config,
+      trafficClass: "swarm",
+      nowMs: BASE_NOW,
+      quotaReservations: reservations,
+    });
+    expect(idleEval.protectedPools).toHaveLength(0);
+
+    // Reserve 10% of claude-primary's weekly window -> effective remaining = 16% <= 20% floor
+    const handle = reservations.reserve("claude-primary", { weekly: 0.1 }, 60_000, BASE_NOW);
+
+    const burstEval = evaluateGuardrails({
+      accounts,
+      config,
+      trafficClass: "swarm",
+      nowMs: BASE_NOW,
+      quotaReservations: reservations,
+    });
+    expect(burstEval.protectedPools).toHaveLength(1);
+    expect(burstEval.protectedPools[0]?.accountId).toBe("claude-primary");
+    expect(burstEval.protectedPools[0]?.remainingPercent).toBe(16);
+
+    const routeDecision = routeTask(
+      accounts,
+      {
+        promptSummary: "Concurrent swarm task",
+        taskClass: "backend_implementation",
+        preferredModel: "claude-opus-4-6",
+        requireModel: true,
+        trafficClass: "swarm",
+      },
+      {
+        nowMs: BASE_NOW,
+        guardrails: config,
+        quotaReservations: reservations,
+      },
+    );
+    expect(routeDecision.selected).toBeNull();
+    expect(
+      routeDecision.disqualified.some(
+        (d) => d.accountId === "claude-primary" && d.reasonCode === "guardrail_reserve_floor",
+      ),
+    ).toBe(true);
+
+    reservations.release(handle.id);
   });
 
   it("enforces exact reserve-floor precedence (account:pool > account > provider:pool > provider > default) and exempts local_free", () => {

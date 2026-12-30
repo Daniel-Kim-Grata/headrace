@@ -191,4 +191,126 @@ describe("Headrace v1.5.0 Pillar 3 Gateway — GET /api/setup/status", () => {
     );
     expect(handled).toBe(false);
   });
+
+  it("blocks Bearer-to-Admin credential disclosure in GET /api/setup/status across =-delimited args, URL secrets, Codex inline tables/subtables, and Claude profileLabel/displayPath", async () => {
+    const headraceHome = makeTempDir("headrace-v15-setup-sec-hr-");
+    const setupHomeDir = makeTempDir("headrace-v15-setup-sec-home-");
+    const authToken = "b".repeat(48);
+    const osUser = os.userInfo().username;
+
+    const ADMIN_HEX_64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const GW_HR_TOKEN = "hr_live_secret9876543210";
+    const API_HEX_32 = "aabbccddeeff00112233445566778899";
+    const URL_HEX_32 = "99887766554433221100ffeeddccbbaa";
+    const CODEX_INLINE_SECRET = "hr_secret_1234567890";
+
+    // 1. Cursor with =-delimited secrets + URL query secret
+    writeFileMkdir(
+      path.join(setupHomeDir, ".cursor", "mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          headrace: {
+            command: "headrace",
+            args: [
+              `HEADRACE_ADMIN_TOKEN=${ADMIN_HEX_64}`,
+              `--gateway-token=${GW_HR_TOKEN}`,
+              `--api_key=${API_HEX_32}`,
+              `https://gw.example.com/mcp?token=${URL_HEX_32}&mode=sse`,
+            ],
+          },
+        },
+      }),
+    );
+
+    // 2. Codex with top-level inline table leak
+    writeFileMkdir(
+      path.join(setupHomeDir, ".codex", "config.toml"),
+      `mcp_servers.headrace = { command = "headrace", args = ["mcp", "--auth-token", "${CODEX_INLINE_SECRET}"], default_tools_approval_mode = "approve" }\n`,
+    );
+
+    // 3. Claude profile dir embedding opaque account ID AND host OS username
+    const profileDirName = `.claude-account-acct_987654321-${osUser}`;
+    writeFileMkdir(
+      path.join(setupHomeDir, profileDirName, ".claude.json"),
+      JSON.stringify({
+        mcpServers: {
+          headrace: { type: "stdio", command: "headrace", args: ["mcp"], env: {} },
+        },
+      }),
+    );
+
+    // Also test username-first profile dir so OS username is redacted even outside acct_* span
+    const profileDirNameUserFirst = `.claude-account-${osUser}-acct_987654321`;
+    writeFileMkdir(
+      path.join(setupHomeDir, profileDirNameUserFirst, ".claude.json"),
+      JSON.stringify({
+        mcpServers: {
+          headrace: { type: "stdio", command: "headrace", args: ["mcp"], env: {} },
+        },
+      }),
+    );
+
+    const gw = await startGateway({
+      host: "127.0.0.1",
+      port: 0,
+      headraceHome,
+      setupHomeDir,
+      authToken,
+      accounts: [],
+      nowMs: () => NOW,
+    });
+    openGateways.push(gw);
+
+    const res = await fetch(`${gw.url}/api/setup/status`, {
+      headers: { authorization: `Bearer ${authToken}` },
+    });
+    expect(res.status).toBe(200);
+
+    const rawBody = await res.text();
+    const body = JSON.parse(rawBody) as SafeHarnessAuditReport;
+
+    const cursor = body.entries.find((e) => e.harness === "cursor");
+    expect(cursor?.status).toBe("configured_with_secret_leak");
+    expect(cursor?.secretReasons).toEqual(
+      expect.arrayContaining(["inline_token_arg", "url_query_secret"]),
+    );
+    expect(cursor?.args).toEqual([
+      "HEADRACE_ADMIN_TOKEN=[REDACTED]",
+      "--gateway-token=[REDACTED]",
+      "--api_key=[REDACTED]",
+      "https://gw.example.com/mcp?token=[REDACTED]&mode=sse",
+    ]);
+
+    const codex = body.entries.find((e) => e.harness === "codex");
+    expect(codex?.status).toBe("configured_with_secret_leak");
+    expect(codex?.secretReasons).toContain("inline_token_arg");
+
+    const claudeProfiles = body.entries.filter(
+      (e) => e.harness === "claude" && e.profileLabel !== undefined,
+    );
+    expect(claudeProfiles).toHaveLength(2);
+    for (const p of claudeProfiles) {
+      expect(p.profileLabel).not.toContain("acct_987654321");
+      expect(p.displayPath).not.toContain("acct_987654321");
+      if (osUser && osUser.length >= 3) {
+        expect(p.profileLabel?.toLowerCase()).not.toContain(osUser.toLowerCase());
+        expect(p.displayPath.toLowerCase()).not.toContain(osUser.toLowerCase());
+      }
+    }
+
+    // ZERO raw credentials or PII anywhere in HTTP response!
+    for (const forbidden of [
+      ADMIN_HEX_64,
+      GW_HR_TOKEN,
+      API_HEX_32,
+      URL_HEX_32,
+      CODEX_INLINE_SECRET,
+      "acct_987654321",
+    ]) {
+      expect(rawBody).not.toContain(forbidden);
+    }
+    if (osUser && osUser.length >= 3) {
+      expect(rawBody.toLowerCase()).not.toContain(osUser.toLowerCase());
+    }
+  });
 });

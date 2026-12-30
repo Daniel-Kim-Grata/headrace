@@ -21,6 +21,8 @@ import {
   type ArenaRunRecord,
   type AuthBroker,
   type CustomModelCatalogConfig,
+  type GuardrailCurrentSpend,
+  type GuardrailsConfig,
   type HeadraceStore,
   type QuotaReservationBook,
   type QuotaReservationHandle,
@@ -37,6 +39,8 @@ import {
   buildSpilloverLedgerEntry,
   computeArenaCostEstimate,
   computeArenaQuotaImpact,
+  computeCurrentSpendFromStore,
+  loadGuardrailsConfig,
   mergeQuotaSnapshot,
   parseArenaAccountSpec,
   parseArenaJudgeResponse,
@@ -130,6 +134,8 @@ export interface ArenaServiceDeps {
   quotaReservations: QuotaReservationBook;
   trajectoryTracker?: QuotaTrajectoryTracker;
   customModels?: CustomModelCatalogConfig;
+  getGuardrailsConfig?: () => GuardrailsConfig;
+  getCurrentSpend?: (nowMs?: number) => GuardrailCurrentSpend;
   nowMs?: () => number;
   maxPersistedRuns?: number;
   onStateMutated?: () => void;
@@ -922,6 +928,21 @@ export function createArenaService(deps: ArenaServiceDeps): ArenaService {
     deps.authBroker.reconcileClock(deps.accounts, runStartMs);
     const customModels = deps.customModels ?? deps.store.loadCustomModels();
     const trajectories = deps.trajectoryTracker?.forecastPool(deps.accounts, runStartMs);
+    const resolveArenaGuardrails = (atMs: number) => {
+      const guardrails = deps.getGuardrailsConfig
+        ? deps.getGuardrailsConfig()
+        : loadGuardrailsConfig(deps.store);
+      const currentSpend = guardrails.enabled
+        ? deps.getCurrentSpend
+          ? deps.getCurrentSpend(atMs)
+          : computeCurrentSpendFromStore(deps.store, atMs)
+        : undefined;
+      return {
+        guardrails,
+        trafficClass: "arena" as const,
+        ...(currentSpend ? { currentSpend } : {}),
+      };
+    };
     const routerOptions = {
       nowMs: runStartMs,
       observations: deps.store.loadObservations(),
@@ -930,6 +951,7 @@ export function createArenaService(deps: ArenaServiceDeps): ArenaService {
       trajectories,
       providerHealthMultipliers: deps.authBroker.getProviderHealthMultipliers(runStartMs),
       quotaReservations: deps.quotaReservations,
+      ...resolveArenaGuardrails(runStartMs),
     };
 
     const selection = selectArenaContestants(deps.accounts, {
@@ -1247,6 +1269,7 @@ export function createArenaService(deps: ArenaServiceDeps): ArenaService {
               nowMs: judgeNowMs,
               trajectories: judgeTrajectories,
               providerHealthMultipliers: deps.authBroker.getProviderHealthMultipliers(judgeNowMs),
+              ...resolveArenaGuardrails(judgeNowMs),
             },
             nowMs: judgeNowMs,
           });

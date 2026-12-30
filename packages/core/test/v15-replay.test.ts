@@ -7,6 +7,8 @@ import {
   buildSwarmReplay,
   formatReplayMarkdown,
   formatReplayText,
+  scrubReplayText,
+  stripAnsiAndControlChars,
 } from "../src/index.js";
 
 const BASE_MS = Date.parse("2026-12-29T18:00:00.000Z");
@@ -569,5 +571,276 @@ describe("Headrace v1.5.0 Core Replay, Waterfall & Markdown Export", () => {
     ]) {
       expect(() => assertSafeReplayId(bad)).toThrow();
     }
+  });
+
+  it("scrubs hostile judgeModelId before building judge span, modelSummary, and all exports", () => {
+    const rec = makeArenaRecord();
+    const hostilePathJudgeModelId =
+      "/Users/alice/models/alice@corp.com-sk-proj-1234567890abcdef1234\u001b[31m";
+    if (rec.judge) {
+      rec.judge = { ...rec.judge, judgeModelId: hostilePathJudgeModelId };
+    }
+
+    const doc = buildArenaReplay(rec, { homeDir: "/Users/alice" });
+    const md = formatReplayMarkdown(doc);
+    const txt = formatReplayText(doc);
+    const judgeSpan = doc.waterfall.find((s) => s.kind === "judge");
+    expect(judgeSpan).toBeDefined();
+    expect(judgeSpan?.modelId).toBe(doc.judge?.judgeModelId);
+    expect(judgeSpan?.modelId).toBe("[redacted-path]");
+
+    const forbidden = [
+      "/Users/alice",
+      "alice@corp.com",
+      "sk-proj-1234567890abcdef1234",
+      "\u001b",
+      "\u009b",
+    ];
+    for (const payload of [
+      judgeSpan?.modelId ?? "",
+      judgeSpan?.label ?? "",
+      JSON.stringify(doc.modelSummary),
+      JSON.stringify(doc),
+      md,
+      txt,
+    ]) {
+      for (const secret of forbidden) {
+        expect(payload).not.toContain(secret);
+      }
+    }
+
+    // Also verify space-separated hostile tokens + 8-bit C1 ANSI inside judgeModelId
+    const rec2 = makeArenaRecord();
+    if (rec2.judge) {
+      rec2.judge = {
+        ...rec2.judge,
+        judgeModelId:
+          "local-gguf /Users/alice/weights.gguf alice@corp.com sk-proj-1234567890abcdef1234 \u009b31mRED\u009b0m",
+      };
+    }
+    const doc2 = buildArenaReplay(rec2, { homeDir: "/Users/alice" });
+    const judgeSpan2 = doc2.waterfall.find((s) => s.kind === "judge");
+    expect(judgeSpan2?.modelId).toBe(doc2.judge?.judgeModelId);
+    expect(judgeSpan2?.modelId).toContain("RED");
+    for (const payload of [
+      JSON.stringify(doc2),
+      formatReplayMarkdown(doc2),
+      formatReplayText(doc2),
+    ]) {
+      for (const secret of [...forbidden, "weights.gguf"]) {
+        expect(payload).not.toContain(secret);
+      }
+    }
+  });
+
+  it("redacts file:// host URIs and Windows drive-letter user paths in single-line and multiline scrubbing", () => {
+    const samples = [
+      "Read file:///etc/passwd for details",
+      "Leak file:///private/var/folders/ab/1234/secret.ts here",
+      "Local file:///Users/alice/app.ts opened",
+      "Win URI file:///C:/Users/bob/Desktop/key.txt found",
+      "Win sys file:///C:/Windows/System32/config found",
+      "Win slash C:/Users/alice/app.ts opened",
+      "Win backslash C:\\Users\\carol\\repo\\secret.env opened",
+    ];
+    for (const sample of samples) {
+      const cleaned = scrubReplayText(sample, { homeDir: "/Users/alice" });
+      expect(cleaned).toContain("[redacted-path]");
+      for (const leaked of [
+        "file://",
+        "/etc/passwd",
+        "/private/var",
+        "secret.ts",
+        "/Users/alice",
+        "app.ts",
+        "C:",
+        "bob",
+        "key.txt",
+        "System32",
+        "carol",
+        "secret.env",
+      ]) {
+        expect(cleaned, `sample "${sample}" leaked "${leaked}" -> "${cleaned}"`).not.toContain(
+          leaked,
+        );
+      }
+    }
+
+    // Verify multiline debate synthesis parsing (`scrubMultilineRawForParsing`) redacts all of them too
+    const debateRec = makeDebateSwarmRecord();
+    if (debateRec.synthesis) {
+      debateRec.synthesis = {
+        ...debateRec.synthesis,
+        output: [
+          "## 1. Consensus",
+          "- Checked file:///etc/passwd and file:///Users/alice/app.ts cleanly.",
+          "## 2. Blind Spots",
+          "- Avoid reading file:///C:/Users/bob/Desktop/key.txt or C:/Users/alice/app.ts directly.",
+        ].join("\n"),
+      };
+    }
+    const doc = buildSwarmReplay(debateRec, { homeDir: "/Users/alice" });
+    const payloads = [JSON.stringify(doc), formatReplayMarkdown(doc), formatReplayText(doc)];
+    for (const payload of payloads) {
+      for (const leaked of [
+        "file://",
+        "/etc/passwd",
+        "/Users/alice",
+        "C:/Users",
+        "C:[redacted-path]",
+        "key.txt",
+        "app.ts",
+      ]) {
+        expect(payload).not.toContain(leaked);
+      }
+    }
+  });
+
+  it("scrubs hostile swarm workerId/synthesizer.workerId and strips 8-bit C1 ANSI control sequences", () => {
+    // Direct 8-bit C1 CSI / OSC / C1 control byte tests
+    expect(stripAnsiAndControlChars("\u009b31mRED\u009b0m")).toBe("RED");
+    expect(stripAnsiAndControlChars("\u009d0;title\u009cVisible")).toBe("Visible");
+    expect(stripAnsiAndControlChars("\u009d0;title\u0007Visible")).toBe("Visible");
+    expect(stripAnsiAndControlChars("\u009d0;title\u001b\\Visible")).toBe("Visible");
+    expect(stripAnsiAndControlChars("\u0080\u0085\u0090\u009fClean")).toBe("Clean");
+    expect(scrubReplayText("\u009b31mRED\u009b0m \u009d0;title\u009cOK")).toBe("RED OK");
+
+    const rec = makeFanoutSwarmRecord();
+    const [firstResult, secondResult] = rec.results;
+    expect(firstResult).toBeDefined();
+    expect(secondResult).toBeDefined();
+    if (!firstResult || !secondResult) return;
+    rec.results = [
+      {
+        ...firstResult,
+        workerId: "worker-alice@corp.com-acct_123456-550e8400-e29b-41d4-a716-446655440000",
+        title: "",
+      },
+      {
+        ...secondResult,
+        workerId: "\u009b31m\u009b0m",
+        title: "\u009b31mRED\u009b0m \u009d0;evil-title\u009cCheck",
+      },
+    ];
+    if (rec.synthesis) {
+      rec.synthesis = {
+        ...rec.synthesis,
+        workerId: "synth-bob@corp.com-file:///etc/passwd-\u009d0;title\u009c",
+      };
+    }
+
+    const doc = buildSwarmReplay(rec, { homeDir: "/Users/alice" });
+    const md = formatReplayMarkdown(doc);
+    const txt = formatReplayText(doc);
+
+    // Worker whose ID consisted purely of C1 ANSI falls back to "worker"
+    expect(doc.waterfall.some((s) => s.id === "worker")).toBe(true);
+    expect(doc.waterfall.some((s) => s.label === "RED Check")).toBe(true);
+
+    const forbidden = [
+      "alice@corp.com",
+      "bob@corp.com",
+      "acct_123456",
+      "550e8400-e29b-41d4-a716-446655440000",
+      "file://",
+      "/etc/passwd",
+      "evil-title",
+      "0;title",
+      "\u009b",
+      "\u009d",
+      "\u009c",
+      "\u001b",
+    ];
+    for (const payload of [JSON.stringify(doc), md, txt]) {
+      for (const secret of forbidden) {
+        expect(payload).not.toContain(secret);
+      }
+    }
+  });
+
+  it("escapes backslashes before pipes in GFM Markdown tables so a\\|b never splits columns", () => {
+    const countGfmColumns = (row: string): number => {
+      const trimmed = row.trim();
+      if (!trimmed.startsWith("|") || !trimmed.endsWith("|")) return 0;
+      let cols = 0;
+      let backslashes = 0;
+      for (let i = 1; i < trimmed.length; i += 1) {
+        const ch = trimmed[i];
+        if (ch === "\\") {
+          backslashes += 1;
+          continue;
+        }
+        if (ch === "|" && backslashes % 2 === 0) {
+          cols += 1;
+        }
+        backslashes = 0;
+      }
+      return cols;
+    };
+
+    const assertEveryTableHasUniformColumns = (md: string): void => {
+      const lines = md.split("\n");
+      let inFence = false;
+      let headerCols: number | null = null;
+      let tableCount = 0;
+      for (const line of lines) {
+        if (line.trim().startsWith("```")) {
+          inFence = !inFence;
+          headerCols = null;
+          continue;
+        }
+        if (inFence) continue;
+        const trimmed = line.trim();
+        if (trimmed.startsWith("|") && trimmed.endsWith("|")) {
+          const cols = countGfmColumns(trimmed);
+          if (headerCols === null) {
+            headerCols = cols;
+            tableCount += 1;
+          } else {
+            expect(cols, `GFM column split in row: ${trimmed}`).toBe(headerCols);
+          }
+        } else {
+          headerCols = null;
+        }
+      }
+      expect(tableCount).toBeGreaterThanOrEqual(3);
+    };
+
+    const swarmRec = makeFanoutSwarmRecord();
+    swarmRec.goal = "Audit regex a\\|b and pipe x|y";
+    const [swFirst, swSecond] = swarmRec.results;
+    expect(swFirst).toBeDefined();
+    expect(swSecond).toBeDefined();
+    if (!swFirst || !swSecond) return;
+    swarmRec.results = [
+      {
+        ...swFirst,
+        title: "Check a\\|b and c|d and trail\\",
+      },
+      {
+        ...swSecond,
+        error: "Parser failed on a\\|b and e\\\\|f",
+      },
+    ];
+    const swarmMd = formatReplayMarkdown(buildSwarmReplay(swarmRec, { homeDir: "/Users/alice" }));
+    expect(swarmMd).toContain("a\\\\\\|b");
+    expect(swarmMd).toContain("c\\|d");
+    assertEveryTableHasUniformColumns(swarmMd);
+
+    const arenaRec = makeArenaRecord();
+    if (arenaRec.judge) {
+      arenaRec.judge = {
+        ...arenaRec.judge,
+        verdictSummary: "Handled regex a\\|b cleanly.",
+        scores: arenaRec.judge.scores.map((s) => ({
+          ...s,
+          rationale: "Parsed a\\|b and x|y without breaking table",
+        })),
+      };
+    }
+    const arenaMd = formatReplayMarkdown(buildArenaReplay(arenaRec, { homeDir: "/Users/alice" }));
+    expect(arenaMd).toContain("a\\\\\\|b");
+    expect(arenaMd).toContain("x\\|y");
+    assertEveryTableHasUniformColumns(arenaMd);
   });
 });

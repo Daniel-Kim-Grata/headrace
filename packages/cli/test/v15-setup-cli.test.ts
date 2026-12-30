@@ -382,4 +382,96 @@ describe("Headrace v1.5.0 Pillar 3 CLI — `headrace setup`", () => {
     ).toBe(0);
     expect(helpCap.out.join("\n")).toContain("headrace setup");
   });
+
+  it("never leaks =-delimited/URL secrets in `headrace setup --json` and cleanly remediates Codex top-level inline tables & [mcp_servers.headrace.auth]", async () => {
+    const userHome = makeTempDir("headrace-v15-cli-sec-");
+    const store = new HeadraceStore(makeTempDir("headrace-v15-cli-sec-store-"));
+    const helpers = makeHelpers();
+
+    const ADMIN_HEX_64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const GW_HR_TOKEN = "hr_live_secret9876543210";
+    const API_HEX_32 = "aabbccddeeff00112233445566778899";
+    const URL_HEX_32 = "99887766554433221100ffeeddccbbaa";
+    const CODEX_SECRET = "hr_secret_1234567890";
+
+    writeFileMkdir(
+      path.join(userHome, ".cursor", "mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          headrace: {
+            command: "headrace",
+            args: [
+              `HEADRACE_ADMIN_TOKEN=${ADMIN_HEX_64}`,
+              `--gateway-token=${GW_HR_TOKEN}`,
+              `--api_key=${API_HEX_32}`,
+              `https://gw.example.com/mcp?token=${URL_HEX_32}&mode=sse`,
+            ],
+          },
+        },
+      }),
+    );
+
+    const codexPath = path.join(userHome, ".codex", "config.toml");
+    writeFileMkdir(
+      codexPath,
+      [
+        `mcp_servers.headrace = { command = "headrace", args = ["mcp", "--auth-token", "${CODEX_SECRET}"], default_tools_approval_mode = "approve" }`,
+        "",
+        "[mcp_servers.headrace.auth]",
+        `token = "${CODEX_SECRET}"`,
+        "",
+      ].join("\n"),
+    );
+
+    // 1. Dry-run `--json` MUST detect leaks AND emit ZERO raw secrets!
+    const dryCap = makeIo();
+    const dryCode = await runSetupCommand({
+      positionals: [],
+      flags: { harnesses: "cursor,codex", json: true },
+      store,
+      userHomeDir: userHome,
+      io: dryCap.io,
+      helpers,
+      deps: { nowMs: () => NOW },
+    });
+    expect(dryCode).toBe(0);
+    const dryJsonText = dryCap.out.join("\n");
+    for (const secret of [ADMIN_HEX_64, GW_HR_TOKEN, API_HEX_32, URL_HEX_32, CODEX_SECRET]) {
+      expect(dryJsonText).not.toContain(secret);
+    }
+    const dryParsed = JSON.parse(dryJsonText) as ApplyHarnessSetupResult & {
+      audit: HarnessAuditReport;
+    };
+    expect(dryParsed.audit.summary.configured_with_secret_leak).toBe(2);
+
+    // 2. `--apply --json` cleans BOTH Cursor & Codex (stripping top-level inline table & [mcp_servers.headrace.auth])
+    const applyCap = makeIo();
+    const applyCode = await runSetupCommand({
+      positionals: [],
+      flags: { apply: true, harnesses: "cursor,codex", json: true },
+      store,
+      userHomeDir: userHome,
+      io: applyCap.io,
+      helpers,
+      deps: { nowMs: () => NOW },
+    });
+    expect(applyCode).toBe(0);
+    const applyParsed = JSON.parse(applyCap.out.join("\n")) as ApplyHarnessSetupResult & {
+      audit: HarnessAuditReport;
+    };
+    expect(
+      applyParsed.results.every(
+        (r) => r.action === "updated" && r.statusAfter === "configured_clean",
+      ),
+    ).toBe(true);
+    expect(applyParsed.audit.summary.configured_clean).toBe(2);
+    expect(applyParsed.audit.summary.configured_with_secret_leak).toBe(0);
+
+    const cleanedCodex = fs.readFileSync(codexPath, "utf8");
+    expect(cleanedCodex).not.toContain("mcp_servers.headrace =");
+    expect(cleanedCodex).not.toContain("[mcp_servers.headrace.auth]");
+    expect(cleanedCodex).not.toContain(CODEX_SECRET);
+    expect(cleanedCodex).toContain("[mcp_servers.headrace]");
+    expect(cleanedCodex).toContain('default_tools_approval_mode = "approve"');
+  });
 });

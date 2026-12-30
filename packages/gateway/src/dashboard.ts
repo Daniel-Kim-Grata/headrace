@@ -626,7 +626,7 @@ export function renderDashboardHtml(): string {
       <span><span class="kbd">K</span> / <span class="kbd">Cmd+K</span> Quick Action</span>
       <span><span class="kbd">R</span> Refresh All</span>
       <span><span class="kbd">S</span> Sync Local Now</span>
-      <span><span class="kbd">1</span>–<span class="kbd">8</span> Jump Sections</span>
+      <span><span class="kbd">1</span>–<span class="kbd">0</span> Jump Sections</span>
       <span><span class="kbd">?</span> Shortcuts</span>
       <span><span class="kbd">Esc</span> Close Drawer</span>
     </div>
@@ -4150,6 +4150,13 @@ export function renderDashboardHtml(): string {
 
         launchBtn.disabled = true;
         launchBtn.textContent = dryRun ? "Planning..." : "Launching...";
+        if (
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceReplayUi &&
+          typeof globalThis.__headraceReplayUi.setActiveSwarm === "function"
+        ) {
+          globalThis.__headraceReplayUi.setActiveSwarm("");
+        }
         liveSwarmWorkers = new Map();
         liveSwarmEvents = [];
         document.getElementById("swarm-workers-grid").replaceChildren();
@@ -4192,6 +4199,13 @@ export function renderDashboardHtml(): string {
             return;
           }
           if (!res.ok) {
+            if (
+              typeof globalThis !== "undefined" &&
+              globalThis.__headraceReplayUi &&
+              typeof globalThis.__headraceReplayUi.setActiveSwarm === "function"
+            ) {
+              globalThis.__headraceReplayUi.setActiveSwarm("");
+            }
             setSwarmStatusPill("error", "throttled");
             synthOut.textContent = "Swarm launch error: " + res.error;
             synthOut.style.display = "block";
@@ -4220,6 +4234,13 @@ export function renderDashboardHtml(): string {
           void streamSwarmEvents(activeSwarmId, reqSession, reqStreamSeq);
         } catch (err) {
           if (reqSession !== sessionSeq || reqStreamSeq !== swarmStreamSeq) return;
+          if (
+            typeof globalThis !== "undefined" &&
+            globalThis.__headraceReplayUi &&
+            typeof globalThis.__headraceReplayUi.setActiveSwarm === "function"
+          ) {
+            globalThis.__headraceReplayUi.setActiveSwarm("");
+          }
           setSwarmStatusPill("error", "throttled");
           synthOut.textContent = "Swarm error: " + (err && err.message ? err.message : String(err));
           synthOut.style.display = "block";
@@ -4487,6 +4508,13 @@ export function renderDashboardHtml(): string {
         }
         const swarmLaunchBtn = document.getElementById("swarm-launch-btn");
         const swarmCancelBtn = document.getElementById("swarm-cancel-btn");
+        if (
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceReplayUi &&
+          typeof globalThis.__headraceReplayUi.setActiveSwarm === "function"
+        ) {
+          globalThis.__headraceReplayUi.setActiveSwarm("");
+        }
         liveSwarmWorkers = new Map();
         liveSwarmEvents = [];
         const workersGrid = document.getElementById("swarm-workers-grid");

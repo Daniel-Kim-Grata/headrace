@@ -3,10 +3,20 @@ import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
 import {
+  AdapterRegistry,
+  type CompletionRequest,
+  type CompletionStreamCallbacks,
+  type ProviderAdapter,
+} from "@headrace/adapters";
+import {
   type AccountRecord,
+  AuthBroker,
   type GuardrailEvaluationResult,
   type GuardrailsConfig,
   HeadraceStore,
+  HiveMemoryStore,
+  QuotaReservationBook,
+  saveGuardrailsConfig,
 } from "@headrace/core";
 import { afterEach, describe, expect, it } from "vitest";
 import { renderDashboardHtml } from "../src/dashboard.js";
@@ -15,7 +25,8 @@ import {
   renderGuardrailsScriptJs,
   renderGuardrailsStylesCss,
 } from "../src/dashboardGuardrails.js";
-import { HEADRACE_MCP_TOOLS } from "../src/mcp.js";
+import { createGuardrailsService } from "../src/guardrailsService.js";
+import { HEADRACE_MCP_TOOLS, handleMcpJsonRpcRequest } from "../src/mcp.js";
 import { type RunningGateway, startGateway } from "../src/server.js";
 
 const BASE_NOW = Date.parse("2026-12-29T19:00:00.000Z");
@@ -445,6 +456,554 @@ describe("v1.5.0 Pillar 1 — Gateway /api/guardrails, MCP route enforcement & C
       })
     ).json()) as { selected?: { accountId?: string } };
     expect(explainBudgetBlocked.selected?.accountId).toBe("ollama-1");
+
+    // Invalid & duplicate trafficClass on GET /api/guardrails -> 400
+    for (const query of [
+      "?trafficClass=bogus",
+      "?trafficClass=__proto__",
+      "?trafficClass=",
+      "?trafficClass=interactive&trafficClass=swarm",
+    ]) {
+      const badGet = await fetch(`${adminGw.url}/api/guardrails${query}`, {
+        headers: { authorization: `Bearer ${authToken}` },
+      });
+      expect(badGet.status, `expected 400 for GET /api/guardrails${query}`).toBe(400);
+    }
+
+    // Invalid/non-string/__proto__ trafficClass on POST /api/route/explain -> 400
+    for (const badTc of ["bogus", "__proto__", "", 123, null]) {
+      const badExplain = await fetch(`${adminGw.url}/api/route/explain`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${authToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ promptSummary: "Test", trafficClass: badTc }),
+      });
+      expect(badExplain.status, `expected 400 for explain trafficClass=${String(badTc)}`).toBe(400);
+    }
+
+    // Invalid/non-string/__proto__ trafficClass on MCP headrace_route_task -> -32602
+    for (const badTc of ["bogus", "__proto__", "", 123, null]) {
+      const badMcpRes = await fetch(`${adminGw.url}/mcp`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${authToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 99,
+          method: "tools/call",
+          params: {
+            name: "headrace_route_task",
+            arguments: { promptSummary: "Test", trafficClass: badTc },
+          },
+        }),
+      });
+      const badMcpBody = (await badMcpRes.json()) as { error?: { code?: number } };
+      expect(badMcpBody.error?.code, `expected -32602 for MCP trafficClass=${String(badTc)}`).toBe(
+        -32602,
+      );
+    }
+
+    // POST /api/guardrails/evaluate: unauthenticated 401 + 400 on unknown keys/__proto__/cwd/invalid spend/invalid configOverride
+    expect(
+      (
+        await fetch(`${adminGw.url}/api/guardrails/evaluate`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ trafficClass: "swarm" }),
+        })
+      ).status,
+    ).toBe(401);
+
+    for (const rawEvalBody of [
+      '{"unknownKey":true}',
+      '{"__proto__":{"polluted":true}}',
+      '{"cwd":"/Users/alice/repo"}',
+      '{"trafficClass":"__proto__"}',
+      '{"trafficClass":123}',
+      '{"currentSpend":{"dailyUsd":-1}}',
+      '{"currentSpend":{"dailyUsd":999999999}}',
+      '{"currentSpend":{"extra":1}}',
+      '{"configOverride":{"defaultReserveFloorPct":99}}',
+      '{"configOverride":{"softDailyUsd":100,"hardDailyUsd":50}}',
+    ]) {
+      const badEval = await fetch(`${adminGw.url}/api/guardrails/evaluate`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${authToken}`,
+          "content-type": "application/json",
+        },
+        body: rawEvalBody,
+      });
+      expect(badEval.status, `expected 400 for evaluate ${rawEvalBody}`).toBe(400);
+    }
+  });
+
+  it("enforces guardrails on LIVE /v1/chat/completions, LIVE /api/swarms, LIVE /api/arena, direct/offline MCP, and quotaReservations parity", async () => {
+    const authToken = "hr_v15_live_auth_secret_33333";
+    const adminToken = "hr_v15_live_admin_secret_44444";
+    const dispatchedCalls: Array<{ accountId: string; modelId: string }> = [];
+
+    const trackingAdapter: ProviderAdapter = {
+      name: "v15-guardrails-tracking-adapter",
+      supports: () => true,
+      async complete(account: AccountRecord, request: CompletionRequest) {
+        dispatchedCalls.push({ accountId: account.id, modelId: request.model });
+        const isJudge = request.messages.some((m) => m.role === "system");
+        const content = isJudge
+          ? JSON.stringify({
+              scores: [
+                {
+                  label: "A",
+                  accuracy: 9,
+                  completeness: 9,
+                  clarity: 9,
+                  conciseness: 8,
+                  overallScore: 9,
+                  rationale: "Good.",
+                },
+                {
+                  label: "B",
+                  accuracy: 8,
+                  completeness: 8,
+                  clarity: 8,
+                  conciseness: 8,
+                  overallScore: 8,
+                  rationale: "Solid.",
+                },
+              ],
+              winnerLabel: "A",
+              verdictSummary: "Candidate A wins.",
+            })
+          : `OK from ${account.id}/${request.model}`;
+        return {
+          ok: true,
+          response: {
+            id: `resp_${account.id}_${dispatchedCalls.length}`,
+            model: request.model,
+            content,
+            finishReason: "stop",
+            usage: { promptTokens: 20, completionTokens: 20, totalTokens: 40 },
+          },
+        };
+      },
+      async completeStream(
+        account: AccountRecord,
+        request: CompletionRequest,
+        callbacks: CompletionStreamCallbacks,
+      ) {
+        const res = await this.complete(account, request);
+        if (res.ok) {
+          callbacks.onStart?.({ id: res.response.id, model: res.response.model });
+          callbacks.onDelta(res.response.content);
+          callbacks.onDone?.(res.response);
+        }
+        return res;
+      },
+    };
+
+    const home = makeTempHome();
+    seedSpend(home); // $25 UTC daily spend already in ledger
+    const pool = makePool();
+    // Add a second below-qualityFloor local_free model so local-only Arena can run under downgrade_local
+    // while block_non_free under quality_first still fails closed!
+    const ollama = pool.find((a) => a.id === "ollama-1") as AccountRecord;
+    ollama.models = ["qwen3-coder-local", "llama3.3-local"];
+
+    const gw = await startGateway({
+      host: "127.0.0.1",
+      port: 0,
+      headraceHome: home,
+      accounts: pool,
+      adapters: new AdapterRegistry([trackingAdapter]),
+      authToken,
+      adminToken,
+      autoSyncIntervalMs: 0,
+      probeIntervalMs: 0,
+      nowMs: () => BASE_NOW,
+    });
+    gateways.push(gw);
+
+    const authHeaders = {
+      authorization: `Bearer ${authToken}`,
+      "content-type": "application/json",
+    };
+    const adminHeaders = {
+      ...authHeaders,
+      "x-headrace-admin-token": adminToken,
+    };
+
+    // 1. LIVE POST /v1/chat/completions under hardDailyUsd ($20 < $25 spend) + downgrade_local -> routes to ollama-1!
+    expect(
+      (
+        await fetch(`${gw.url}/api/guardrails`, {
+          method: "PUT",
+          headers: adminHeaders,
+          body: JSON.stringify({
+            mode: "replace",
+            enabled: true,
+            hardDailyUsd: 20,
+            onBudgetExceeded: "downgrade_local",
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    dispatchedCalls.length = 0;
+    const chatDowngrade = await fetch(`${gw.url}/v1/chat/completions`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        model: "headrace/quality_first",
+        messages: [{ role: "user", content: "Write a helper" }],
+      }),
+    });
+    expect(chatDowngrade.status).toBe(200);
+    expect(chatDowngrade.headers.get("x-headrace-account")).toBe("ollama-1");
+    expect(dispatchedCalls).toHaveLength(1);
+    expect(dispatchedCalls[0]?.accountId).toBe("ollama-1");
+
+    // 2. LIVE POST /v1/chat/completions under hardDailyUsd + block_non_free (quality_first fails closed, 0 calls!)
+    expect(
+      (
+        await fetch(`${gw.url}/api/guardrails`, {
+          method: "PUT",
+          headers: adminHeaders,
+          body: JSON.stringify({
+            mode: "replace",
+            enabled: true,
+            hardDailyUsd: 20,
+            onBudgetExceeded: "block_non_free",
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    dispatchedCalls.length = 0;
+    const chatBlocked = await fetch(`${gw.url}/v1/chat/completions`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        model: "headrace/quality_first",
+        messages: [{ role: "user", content: "Write a helper" }],
+      }),
+    });
+    expect(chatBlocked.status).toBe(503);
+    expect(dispatchedCalls).toHaveLength(0);
+
+    // 3. LIVE POST /api/swarms under reserve floor (25% -> protects claude-1 @ 15%, allows gemini-1 @ 40% & ollama-1)
+    expect(
+      (
+        await fetch(`${gw.url}/api/guardrails`, {
+          method: "PUT",
+          headers: adminHeaders,
+          body: JSON.stringify({
+            mode: "replace",
+            enabled: true,
+            defaultReserveFloorPct: 25,
+            onBudgetExceeded: "warn",
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    dispatchedCalls.length = 0;
+    const swarmLaunch = await fetch(`${gw.url}/api/swarms`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        goal: "Audit caching layer",
+        topology: "fanout",
+        preset: "quality_first",
+        fanoutCount: 2,
+        runSynthesizer: true,
+        dryRun: false,
+      }),
+    });
+    expect(swarmLaunch.status).toBe(202);
+    const { swarmId } = (await swarmLaunch.json()) as { swarmId: string };
+    let swarmStatus = "pending";
+    for (let i = 0; i < 40; i += 1) {
+      const poll = (await (
+        await fetch(`${gw.url}/api/swarms/${encodeURIComponent(swarmId)}`, {
+          headers: authHeaders,
+        })
+      ).json()) as { status: string };
+      swarmStatus = poll.status;
+      if (swarmStatus === "completed" || swarmStatus === "failed") break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(swarmStatus).toBe("completed");
+    expect(dispatchedCalls.length).toBeGreaterThanOrEqual(2);
+    // claude-1 (15% <= 25% reserve floor) MUST NEVER be touched by live swarm!
+    expect(dispatchedCalls.some((c) => c.accountId === "claude-1")).toBe(false);
+
+    // 4. LIVE POST /api/arena under reserve floor (25%) -> claude-1 excluded from BOTH contestants & blind judge!
+    dispatchedCalls.length = 0;
+    const arenaFloorRes = await fetch(`${gw.url}/api/arena`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        prompt: "Compare mutex vs lock-free queue",
+        count: 2,
+        preset: "quality_first",
+        judge: true,
+        dryRun: false,
+      }),
+    });
+    expect(arenaFloorRes.status).toBe(200);
+    const arenaFloorBody = (await arenaFloorRes.json()) as {
+      status: string;
+      contestants: Array<{ accountId: string }>;
+      judge?: { judgeAccountId?: string };
+    };
+    expect(arenaFloorBody.status).toBe("completed");
+    expect(arenaFloorBody.contestants.some((c) => c.accountId === "claude-1")).toBe(false);
+    expect(arenaFloorBody.judge?.judgeAccountId).not.toBe("claude-1");
+    expect(dispatchedCalls.some((c) => c.accountId === "claude-1")).toBe(false);
+
+    // 5. LIVE POST /api/swarms & /api/arena under hardDailyUsd ($20 < $25 spend) + downgrade_local -> ONLY ollama-1!
+    expect(
+      (
+        await fetch(`${gw.url}/api/guardrails`, {
+          method: "PUT",
+          headers: adminHeaders,
+          body: JSON.stringify({
+            mode: "replace",
+            enabled: true,
+            hardDailyUsd: 20,
+            onBudgetExceeded: "downgrade_local",
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    dispatchedCalls.length = 0;
+    const swarmCapLaunch = await fetch(`${gw.url}/api/swarms`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        goal: "Refactor parser",
+        topology: "fanout",
+        preset: "quality_first",
+        fanoutCount: 2,
+        runSynthesizer: false,
+        dryRun: false,
+      }),
+    });
+    expect(swarmCapLaunch.status).toBe(202);
+    const { swarmId: capSwarmId } = (await swarmCapLaunch.json()) as { swarmId: string };
+    let capStatus = "pending";
+    for (let i = 0; i < 40; i += 1) {
+      const poll = (await (
+        await fetch(`${gw.url}/api/swarms/${encodeURIComponent(capSwarmId)}`, {
+          headers: authHeaders,
+        })
+      ).json()) as { status: string };
+      capStatus = poll.status;
+      if (capStatus === "completed" || capStatus === "failed") break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(capStatus).toBe("completed");
+    expect(dispatchedCalls.length).toBe(2);
+    expect(dispatchedCalls.every((c) => c.accountId === "ollama-1")).toBe(true);
+
+    dispatchedCalls.length = 0;
+    const arenaCapRes = await fetch(`${gw.url}/api/arena`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        prompt: "Compare hash maps",
+        count: 2,
+        preset: "quality_first",
+        judge: true,
+        dryRun: false,
+      }),
+    });
+    expect(arenaCapRes.status).toBe(200);
+    expect(dispatchedCalls.length).toBeGreaterThanOrEqual(2);
+    expect(dispatchedCalls.every((c) => c.accountId === "ollama-1")).toBe(true);
+
+    // 5b. LIVE POST /api/swarms (DAG topology) under hardDailyUsd + block_non_free (quality_first):
+    // fails cleanly without dispatching ANY paid/subscription adapter!
+    expect(
+      (
+        await fetch(`${gw.url}/api/guardrails`, {
+          method: "PUT",
+          headers: adminHeaders,
+          body: JSON.stringify({
+            mode: "replace",
+            enabled: true,
+            hardDailyUsd: 20,
+            onBudgetExceeded: "block_non_free",
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    dispatchedCalls.length = 0;
+    const blockedDagLaunch = await fetch(`${gw.url}/api/swarms`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        goal: "Ship payments migration",
+        topology: "dag",
+        preset: "quality_first",
+        dryRun: false,
+      }),
+    });
+    expect(blockedDagLaunch.status).toBe(202);
+    const { swarmId: blockedDagId } = (await blockedDagLaunch.json()) as { swarmId: string };
+    let blockedDagStatus = "pending";
+    for (let i = 0; i < 40; i += 1) {
+      const poll = (await (
+        await fetch(`${gw.url}/api/swarms/${encodeURIComponent(blockedDagId)}`, {
+          headers: authHeaders,
+        })
+      ).json()) as { status: string };
+      blockedDagStatus = poll.status;
+      if (blockedDagStatus === "completed" || blockedDagStatus === "failed") break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(blockedDagStatus).toBe("failed");
+    expect(dispatchedCalls.some((c) => c.accountId !== "ollama-1")).toBe(false);
+
+    // LIVE POST /api/arena under hardDailyUsd + block_non_free (quality_first): fails closed with 400 and 0 adapter calls!
+    dispatchedCalls.length = 0;
+    const arenaBlockedRes = await fetch(`${gw.url}/api/arena`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        prompt: "Compare hash maps",
+        count: 2,
+        preset: "quality_first",
+        judge: true,
+        dryRun: false,
+      }),
+    });
+    expect(arenaBlockedRes.status).toBe(400);
+    expect(dispatchedCalls).toHaveLength(0);
+
+    // 6. Direct/offline MCP headrace_route_task (WITHOUT ctx.guardrailsService) enforces persisted guardrails.json
+    const offlineHome = makeTempHome();
+    seedSpend(offlineHome);
+    const offlineStore = new HeadraceStore(offlineHome);
+    await saveGuardrailsConfig(offlineStore, {
+      mode: "replace",
+      enabled: true,
+      defaultReserveFloorPct: 25,
+      onBudgetExceeded: "warn",
+      nowMs: BASE_NOW,
+    });
+    const offlinePool = makePool();
+    const offlineRes = await handleMcpJsonRpcRequest(
+      {
+        jsonrpc: "2.0",
+        id: 10,
+        method: "tools/call",
+        params: {
+          name: "headrace_route_task",
+          arguments: {
+            promptSummary: "Offline swarm worker",
+            taskClass: "backend_implementation",
+            preset: "quality_first",
+            trafficClass: "swarm",
+          },
+        },
+      },
+      {
+        accounts: offlinePool,
+        authBroker: new AuthBroker(),
+        store: offlineStore,
+        hiveStore: new HiveMemoryStore(offlineStore),
+        nowMs: BASE_NOW,
+        getCachedRadar: () => ({
+          scannedAt: new Date(BASE_NOW).toISOString(),
+          scannedFiles: 0,
+          stalledSessions: [],
+        }),
+        // Intentionally omit guardrailsService to test direct/offline fallback!
+      },
+    );
+    const offlineText = (offlineRes.response as { result?: { content?: Array<{ text: string }> } })
+      ?.result?.content?.[0]?.text;
+    const offlineDecision = JSON.parse(offlineText ?? "{}") as {
+      selected?: { accountId?: string };
+      guardrails?: GuardrailEvaluationResult;
+    };
+    expect(offlineDecision.selected?.accountId).toBe("gemini-1");
+    expect(offlineDecision.guardrails?.protectedPools).toHaveLength(1);
+    expect(offlineDecision.guardrails?.protectedPools[0]?.accountId).toBe("claude-1");
+
+    // Persist hardDailyUsd=$20 + downgrade_local -> offline MCP falls back to ollama-1!
+    await saveGuardrailsConfig(offlineStore, {
+      mode: "merge",
+      hardDailyUsd: 20,
+      onBudgetExceeded: "downgrade_local",
+      nowMs: BASE_NOW,
+    });
+    const offlineCapRes = await handleMcpJsonRpcRequest(
+      {
+        jsonrpc: "2.0",
+        id: 11,
+        method: "tools/call",
+        params: {
+          name: "headrace_route_task",
+          arguments: {
+            promptSummary: "Offline over-budget route",
+            taskClass: "backend_implementation",
+            preset: "quality_first",
+          },
+        },
+      },
+      {
+        accounts: offlinePool,
+        authBroker: new AuthBroker(),
+        store: offlineStore,
+        hiveStore: new HiveMemoryStore(offlineStore),
+        nowMs: BASE_NOW,
+        getCachedRadar: () => ({
+          scannedAt: new Date(BASE_NOW).toISOString(),
+          scannedFiles: 0,
+          stalledSessions: [],
+        }),
+      },
+    );
+    const offlineCapText = (
+      offlineCapRes.response as { result?: { content?: Array<{ text: string }> } }
+    )?.result?.content?.[0]?.text;
+    const offlineCapDecision = JSON.parse(offlineCapText ?? "{}") as {
+      selected?: { accountId?: string };
+      guardrails?: GuardrailEvaluationResult;
+    };
+    expect(offlineCapDecision.selected?.accountId).toBe("ollama-1");
+    expect(offlineCapDecision.guardrails?.hardBudgetExceeded).toBe(true);
+
+    // 7. GuardrailsService quotaReservations parity
+    const reservations = new QuotaReservationBook();
+    const grSvc = createGuardrailsService({
+      store: offlineStore,
+      getAccounts: () => offlinePool,
+      quotaReservations: reservations,
+      nowMs: () => BASE_NOW,
+    });
+    // gemini-1 has 40% weekly remaining vs 25% reserve floor -> safe initially
+    expect(
+      grSvc
+        .evaluate({ trafficClass: "swarm", nowMs: BASE_NOW })
+        .protectedPools.some((p) => p.accountId === "gemini-1"),
+    ).toBe(false);
+    // Reserve 20% on gemini-1 weekly -> effective remaining = 20% <= 25% -> protected!
+    const qHandle = reservations.reserve("gemini-1", { weekly: 0.2 }, 60_000, BASE_NOW);
+    expect(
+      grSvc
+        .evaluate({ trafficClass: "swarm", nowMs: BASE_NOW })
+        .protectedPools.some((p) => p.accountId === "gemini-1"),
+    ).toBe(true);
+    reservations.release(qHandle.id);
   });
 
   it("enforces zero-XSS & node:vm invariants on dashboardGuardrails (shortcut 0, admin lock/unlock, actionSeq race guard, and Lock wipe)", async () => {
@@ -569,7 +1128,10 @@ describe("v1.5.0 Pillar 1 — Gateway /api/guardrails, MCP route enforcement & C
     let routeExplainCalls = 0;
     const grRequests: Array<{ method: string; url: string; body?: unknown }> = [];
     let holdNextPut = false;
+    let holdNextEval = false;
+    let forceNextGr401 = false;
     const heldPuts: Array<() => void> = [];
+    const heldEvals: Array<() => void> = [];
 
     let serverState = {
       config: {
@@ -644,7 +1206,16 @@ describe("v1.5.0 Pillar 1 — Gateway /api/guardrails, MCP route enforcement & C
       if (url.startsWith("/api/guardrails/evaluate")) {
         const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
         grRequests.push({ method, url, body });
-        return {
+        if (forceNextGr401) {
+          forceNextGr401 = false;
+          return {
+            ok: false,
+            status: 401,
+            headers: new Headers(),
+            json: async () => ({ error: "Unauthorized" }),
+          };
+        }
+        const buildEvalResp = () => ({
           ok: true,
           status: 200,
           headers: new Headers(),
@@ -666,13 +1237,51 @@ describe("v1.5.0 Pillar 1 — Gateway /api/guardrails, MCP route enforcement & C
               ],
             },
           }),
-        };
+        });
+        if (holdNextEval) {
+          holdNextEval = false;
+          return new Promise((resolve) => {
+            heldEvals.push(() => resolve(buildEvalResp()));
+          });
+        }
+        return buildEvalResp();
       }
       if (url.startsWith("/api/guardrails")) {
         const body = init?.body
           ? (JSON.parse(String(init.body)) as Record<string, unknown>)
           : undefined;
         grRequests.push({ method, url, body });
+        if (forceNextGr401) {
+          forceNextGr401 = false;
+          return {
+            ok: false,
+            status: 401,
+            headers: new Headers(),
+            json: async () => ({ error: "Unauthorized" }),
+          };
+        }
+        const queryTc =
+          new URL(url, "http://127.0.0.1:7842").searchParams.get("trafficClass") ?? "interactive";
+        const buildStateForTc = (tc: string) => ({
+          ...serverState,
+          evaluation: {
+            ...serverState.evaluation,
+            trafficClass: tc,
+            protectedPools:
+              serverState.config.enabled && tc !== "interactive"
+                ? [
+                    {
+                      accountId: "claude-1",
+                      accountLabel: "Claude Max",
+                      provider: "anthropic",
+                      remainingPercent: 15,
+                      reserveFloorPct: 20,
+                      source: "default",
+                    },
+                  ]
+                : [],
+          },
+        });
         if (method === "PUT") {
           const buildPutResp = () => {
             if (body?.mode === "reset") {
@@ -698,7 +1307,7 @@ describe("v1.5.0 Pillar 1 — Gateway /api/guardrails, MCP route enforcement & C
               ok: true,
               status: 200,
               headers: new Headers(),
-              json: async () => serverState,
+              json: async () => buildStateForTc(queryTc),
             };
           };
           if (holdNextPut) {
@@ -713,7 +1322,7 @@ describe("v1.5.0 Pillar 1 — Gateway /api/guardrails, MCP route enforcement & C
           ok: true,
           status: 200,
           headers: new Headers(),
-          json: async () => serverState,
+          json: async () => buildStateForTc(queryTc),
         };
       }
       return {
@@ -796,11 +1405,64 @@ describe("v1.5.0 Pillar 1 — Gateway /api/guardrails, MCP route enforcement & C
     ).toBe(true);
     expect(getEl("guardrails-protected-list").children.length).toBe(1);
 
-    // Save calls PUT /api/guardrails and triggers route refresh
+    // Save forwards ?trafficClass=swarm on PUT /api/guardrails, preserves protected pools, and triggers route refresh
     const routesBefore = routeExplainCalls;
     await grUi.saveGuardrails();
-    expect(grRequests.some((r) => r.method === "PUT" && r.url === "/api/guardrails")).toBe(true);
+    expect(
+      grRequests.some((r) => r.method === "PUT" && r.url === "/api/guardrails?trafficClass=swarm"),
+    ).toBe(true);
+    expect(getEl("guardrails-protected-val").textContent).toBe("1");
+    expect(getEl("guardrails-protected-sub").textContent).toContain("swarm");
     expect(routeExplainCalls).toBeGreaterThan(routesBefore);
+
+    // $0 hard cap with positive spend renders 100% bar width and exhausted class
+    const grUiFull = sandbox.__headraceGuardrailsUi as {
+      renderGuardrailsState: (data: unknown, opts?: unknown) => void;
+    };
+    grUiFull.renderGuardrailsState(
+      {
+        config: {
+          schemaVersion: 1,
+          enabled: true,
+          hardDailyUsd: 0,
+          onBudgetExceeded: "downgrade_local",
+        },
+        currentSpend: { dailyUsd: 4.25, monthlyUsd: 4.25 },
+        evaluation: {
+          ...serverState.evaluation,
+          hardBudgetExceeded: true,
+          action: "downgrade_local",
+        },
+      },
+      { syncInputs: false },
+    );
+    expect(getEl("guardrails-daily-bar-fill").style.width).toBe("100%");
+    expect(getEl("guardrails-daily-bar-fill").className).toBe("bar-fill exhausted");
+
+    // evaluateGuardrailsUi() with background loadGuardrails() queued mid-flight MUST NOT clobber unsaved draft inputs
+    getEl("guardrails-default-floor-input").value = "33";
+    holdNextEval = true;
+    const inflightEval = grUi.evaluateGuardrailsUi();
+    // Queue a deferred reload while evaluate is busy
+    expect(await grUi.loadGuardrails()).toBe(false);
+    for (const release of heldEvals) release();
+    expect(await inflightEval).toBe(true);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(getEl("guardrails-default-floor-input").value).toBe("33");
+    expect(getEl("guardrails-status-out").textContent).toContain("Simulated (swarm)");
+
+    // resetGuardrails() forwards ?trafficClass=swarm and restores disabled state
+    const resetOk = await grUi.resetGuardrails();
+    expect(resetOk).toBe(true);
+    expect(
+      grRequests.some(
+        (r) =>
+          r.method === "PUT" &&
+          r.url === "/api/guardrails?trafficClass=swarm" &&
+          (r.body as { mode?: string } | undefined)?.mode === "reset",
+      ),
+    ).toBe(true);
+    expect(getEl("guardrails-status-badge").textContent).toBe("disabled");
 
     // Action race guard: start a held PUT, then clearGuardrailsView() (Lock Session) mid-flight
     holdNextPut = true;
@@ -818,13 +1480,53 @@ describe("v1.5.0 Pillar 1 — Gateway /api/guardrails, MCP route enforcement & C
     expect(getEl("guardrails-status-badge").textContent).toBe("locked");
     expect(getEl("guardrails-default-floor-input").disabled).toBe(false);
 
-    // Admin lock toggle (cli_only disables Save & Reset and shows note)
+    const triggerPoolReload = async () => {
+      for (const fn of getEl("admin-token-clear-btn").listeners.click ?? []) {
+        fn();
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    };
+
+    // Real cli_only admin lock via loadPool() / updatePoolAdminControls() / syncAdminState() WITHOUT calling clearGuardrailsView()
     currentAdminMode = "cli_only";
-    const refreshPoolBtn = getEl("refresh-telemetry-btn");
-    expect(refreshPoolBtn).toBeDefined();
-    // Re-load pool status via Refresh button / syncAdminState flow
+    await triggerPoolReload();
     await grUi.loadGuardrails();
-    grUi.clearGuardrailsView();
+    grUi.syncAdminState();
+    expect(getEl("guardrails-admin-note").style.display).toBe("block");
+    expect(getEl("guardrails-admin-note").textContent).toContain("cli_only");
+    expect(getEl("guardrails-save-btn").disabled).toBe(true);
     expect(getEl("guardrails-reset-btn").disabled).toBe(true);
+
+    // Restore open_loopback and test HTTP 401 -> handleAuthExpired() on loadGuardrails, evaluateGuardrailsUi, saveGuardrails, resetGuardrails
+    currentAdminMode = "open_loopback";
+    await triggerPoolReload();
+    await grUi.loadGuardrails();
+    expect(getEl("guardrails-save-btn").disabled).toBe(false);
+
+    // 401 on loadGuardrails()
+    forceNextGr401 = true;
+    expect(await grUi.loadGuardrails()).toBe(false);
+    expect(getEl("guardrails-status-badge").textContent).toBe("locked");
+    expect(getEl("auth-banner").style.display).toBe("block");
+
+    // 401 on evaluateGuardrailsUi()
+    await grUi.loadGuardrails();
+    forceNextGr401 = true;
+    expect(await grUi.evaluateGuardrailsUi()).toBe(false);
+    expect(getEl("guardrails-status-badge").textContent).toBe("locked");
+
+    // 401 on saveGuardrails()
+    await triggerPoolReload();
+    await grUi.loadGuardrails();
+    forceNextGr401 = true;
+    expect(await grUi.saveGuardrails()).toBe(false);
+    expect(getEl("guardrails-status-badge").textContent).toBe("locked");
+
+    // 401 on resetGuardrails()
+    await triggerPoolReload();
+    await grUi.loadGuardrails();
+    forceNextGr401 = true;
+    expect(await grUi.resetGuardrails()).toBe(false);
+    expect(getEl("guardrails-status-badge").textContent).toBe("locked");
   });
 });
