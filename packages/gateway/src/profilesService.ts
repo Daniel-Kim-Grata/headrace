@@ -124,6 +124,11 @@ const ALLOWED_PUT_BODY_KEYS = new Set([
 ]);
 
 const SAFE_KEY_DISPLAY_REGEX = /^[a-zA-Z0-9_.-]{1,40}$/;
+const SECRET_KEY_CHECK_REGEX =
+  /(?<![A-Za-z0-9])(?:hr_|hrgw_|sk-|sk_live_|sk_test_|sk_|rk_|pk_|gh[pousr]_|github_pat_|glpat-|AIza|AKIA|ASIA|xox[baprs]-|ya29\.|xai-|gsk_|hf_|eyJ|acct_|account_|org_|usr_|user_|sub_|cus_|proj_|sess_|workspace_)/i;
+const HEX_KEY_CHECK_REGEX = /[0-9a-f]{32,}/i;
+const UUID_KEY_CHECK_REGEX =
+  /(?<![A-Za-z0-9])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![A-Za-z0-9])/i;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -131,8 +136,17 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-function formatKeyForError(rawKey: string): string {
-  return SAFE_KEY_DISPLAY_REGEX.test(rawKey) ? `'${rawKey}'` : "supplied";
+function formatKeyForError(rawKey: string, homeDir?: string): string {
+  if (
+    !SAFE_KEY_DISPLAY_REGEX.test(rawKey) ||
+    SECRET_KEY_CHECK_REGEX.test(rawKey) ||
+    HEX_KEY_CHECK_REGEX.test(rawKey) ||
+    UUID_KEY_CHECK_REGEX.test(rawKey) ||
+    scrubProfileText(rawKey, homeDir) !== rawKey
+  ) {
+    return "supplied";
+  }
+  return `'${rawKey}'`;
 }
 
 function decodeStrictQueryComponent(raw: string): { ok: true; value: string } | { ok: false } {
@@ -153,6 +167,7 @@ function parseStrictQueryParams(
   url: URL,
   rawReqUrl: string | undefined,
   allowlist: ReadonlySet<string>,
+  homeDir: string,
 ): { ok: true; params: Map<string, string> } | { ok: false; error: string } {
   const params = new Map<string, string>();
   const seenLowerKeys = new Set<string>();
@@ -197,19 +212,19 @@ function parseStrictQueryParams(
     if (FORBIDDEN_PROTO_KEYS.has(key) || FORBIDDEN_PROTO_KEYS.has(lowerKey)) {
       return {
         ok: false,
-        error: `Forbidden prototype query parameter ${formatKeyForError(key)}.`,
+        error: `Forbidden prototype query parameter ${formatKeyForError(key, homeDir)}.`,
       };
     }
     if (FORBIDDEN_HOST_PATH_KEYS.has(lowerKey)) {
       return {
         ok: false,
-        error: `Forbidden host-path query parameter ${formatKeyForError(key)} is not allowed.`,
+        error: `Forbidden host-path query parameter ${formatKeyForError(key, homeDir)} is not allowed.`,
       };
     }
     if (seenLowerKeys.has(lowerKey)) {
       return {
         ok: false,
-        error: `Duplicate query parameter ${formatKeyForError(key)} is not allowed.`,
+        error: `Duplicate query parameter ${formatKeyForError(key, homeDir)} is not allowed.`,
       };
     }
     seenLowerKeys.add(lowerKey);
@@ -220,8 +235,8 @@ function parseStrictQueryParams(
         ok: false,
         error:
           allowedList.length > 0
-            ? `Unknown query parameter ${formatKeyForError(key)} is not allowed. Allowed: ${allowedList.join(", ")}.`
-            : `Unknown query parameter ${formatKeyForError(key)} is not allowed on this endpoint.`,
+            ? `Unknown query parameter ${formatKeyForError(key, homeDir)} is not allowed. Allowed: ${allowedList.join(", ")}.`
+            : `Unknown query parameter ${formatKeyForError(key, homeDir)} is not allowed on this endpoint.`,
       };
     }
 
@@ -234,10 +249,11 @@ function parseStrictQueryParams(
 function parseCatalogQuery(
   url: URL,
   rawReqUrl: string | undefined,
+  homeDir: string,
 ):
   | { ok: true; taskClass?: TaskClass; provider?: ProviderKind; availableOnly: boolean }
   | { ok: false; error: string } {
-  const qp = parseStrictQueryParams(url, rawReqUrl, CATALOG_QUERY_ALLOWLIST);
+  const qp = parseStrictQueryParams(url, rawReqUrl, CATALOG_QUERY_ALLOWLIST, homeDir);
   if (!qp.ok) return qp;
 
   let taskClass: TaskClass | undefined;
@@ -297,7 +313,11 @@ function decodeProfileIdSegment(rawSegment: string, homeDir: string): string {
   return assertSafeProfileId(decoded, homeDir);
 }
 
-function assertCleanPutProfileBody(rawBody: unknown, safeId: string): Record<string, unknown> {
+function assertCleanPutProfileBody(
+  rawBody: unknown,
+  safeId: string,
+  homeDir: string,
+): Record<string, unknown> {
   if (!isPlainObject(rawBody)) {
     throw new ProfileValidationError("Request body must be a plain JSON object.");
   }
@@ -306,22 +326,22 @@ function assertCleanPutProfileBody(rawBody: unknown, safeId: string): Record<str
     const lower = key.trim().toLowerCase();
     if (FORBIDDEN_PROTO_KEYS.has(key) || FORBIDDEN_PROTO_KEYS.has(lower)) {
       throw new ProfileValidationError(
-        `Forbidden prototype key ${formatKeyForError(key)} in PUT /api/profiles/:id body.`,
+        `Forbidden prototype key ${formatKeyForError(key, homeDir)} in PUT /api/profiles/:id body.`,
       );
     }
     if (FORBIDDEN_HOST_PATH_KEYS.has(lower)) {
       throw new ProfileValidationError(
-        `Forbidden host-path field ${formatKeyForError(key)} in PUT /api/profiles/:id body.`,
+        `Forbidden host-path field ${formatKeyForError(key, homeDir)} in PUT /api/profiles/:id body.`,
       );
     }
     if (FORBIDDEN_EXEC_KEYS.has(lower)) {
       throw new ProfileValidationError(
-        `Forbidden execution field ${formatKeyForError(key)} in PUT /api/profiles/:id body.`,
+        `Forbidden execution field ${formatKeyForError(key, homeDir)} in PUT /api/profiles/:id body.`,
       );
     }
     if (!ALLOWED_PUT_BODY_KEYS.has(key)) {
       throw new ProfileValidationError(
-        `Unknown field ${formatKeyForError(key)} in PUT /api/profiles/:id body.`,
+        `Unknown field ${formatKeyForError(key, homeDir)} in PUT /api/profiles/:id body.`,
       );
     }
   }
@@ -466,9 +486,14 @@ export function createProfilesService(deps: ProfilesServiceDeps): ProfilesServic
           sendMethodNotAllowed(res, helpers, method, CATALOG_ROUTE_PATH, "GET");
           return true;
         }
-        const query = parseCatalogQuery(url, req.url);
+        const query = parseCatalogQuery(url, req.url, homeDir);
         if (!query.ok) {
-          helpers.sendJson(res, 400, { error: query.error }, SAFE_HEADERS);
+          helpers.sendJson(
+            res,
+            400,
+            { error: scrubProfileText(query.error, homeDir) || "Invalid catalog query." },
+            SAFE_HEADERS,
+          );
           return true;
         }
         try {
@@ -500,9 +525,14 @@ export function createProfilesService(deps: ProfilesServiceDeps): ProfilesServic
           sendMethodNotAllowed(res, helpers, method, PROFILES_BASE_PATH, "GET");
           return true;
         }
-        const query = parseStrictQueryParams(url, req.url, EMPTY_QUERY_ALLOWLIST);
+        const query = parseStrictQueryParams(url, req.url, EMPTY_QUERY_ALLOWLIST, homeDir);
         if (!query.ok) {
-          helpers.sendJson(res, 400, { error: query.error }, SAFE_HEADERS);
+          helpers.sendJson(
+            res,
+            400,
+            { error: scrubProfileText(query.error, homeDir) || "Invalid query string." },
+            SAFE_HEADERS,
+          );
           return true;
         }
         try {
@@ -517,7 +547,12 @@ export function createProfilesService(deps: ProfilesServiceDeps): ProfilesServic
       const tail = pathname.slice(PROFILES_PREFIX.length);
       const segments = tail.split("/");
       if (segments.length !== 1 || !segments[0]) {
-        helpers.sendJson(res, 404, { error: `Not found: ${method} ${pathname}` }, SAFE_HEADERS);
+        helpers.sendJson(
+          res,
+          404,
+          { error: scrubProfileText(`Not found: ${method} ${pathname}`, homeDir) || "Not found." },
+          SAFE_HEADERS,
+        );
         return true;
       }
 
@@ -529,9 +564,14 @@ export function createProfilesService(deps: ProfilesServiceDeps): ProfilesServic
       }
 
       if (method === "GET") {
-        const query = parseStrictQueryParams(url, req.url, EMPTY_QUERY_ALLOWLIST);
+        const query = parseStrictQueryParams(url, req.url, EMPTY_QUERY_ALLOWLIST, homeDir);
         if (!query.ok) {
-          helpers.sendJson(res, 400, { error: query.error }, SAFE_HEADERS);
+          helpers.sendJson(
+            res,
+            400,
+            { error: scrubProfileText(query.error, homeDir) || "Invalid query string." },
+            SAFE_HEADERS,
+          );
           return true;
         }
         let safeId: string;
@@ -575,9 +615,14 @@ export function createProfilesService(deps: ProfilesServiceDeps): ProfilesServic
           return true;
         }
 
-        const query = parseStrictQueryParams(url, req.url, EMPTY_QUERY_ALLOWLIST);
+        const query = parseStrictQueryParams(url, req.url, EMPTY_QUERY_ALLOWLIST, homeDir);
         if (!query.ok) {
-          helpers.sendJson(res, 400, { error: query.error }, SAFE_HEADERS);
+          helpers.sendJson(
+            res,
+            400,
+            { error: scrubProfileText(query.error, homeDir) || "Invalid query string." },
+            SAFE_HEADERS,
+          );
           return true;
         }
 
@@ -616,7 +661,7 @@ export function createProfilesService(deps: ProfilesServiceDeps): ProfilesServic
         }
 
         try {
-          const payload = assertCleanPutProfileBody(rawBody, safeId);
+          const payload = assertCleanPutProfileBody(rawBody, safeId, homeDir);
           const saved = await saveUserRoutingProfile(deps.store, payload, nowFn(), homeDir);
           helpers.sendJson(
             res,
@@ -653,9 +698,14 @@ export function createProfilesService(deps: ProfilesServiceDeps): ProfilesServic
         return true;
       }
 
-      const query = parseStrictQueryParams(url, req.url, EMPTY_QUERY_ALLOWLIST);
+      const query = parseStrictQueryParams(url, req.url, EMPTY_QUERY_ALLOWLIST, homeDir);
       if (!query.ok) {
-        helpers.sendJson(res, 400, { error: query.error }, SAFE_HEADERS);
+        helpers.sendJson(
+          res,
+          400,
+          { error: scrubProfileText(query.error, homeDir) || "Invalid query string." },
+          SAFE_HEADERS,
+        );
         return true;
       }
 

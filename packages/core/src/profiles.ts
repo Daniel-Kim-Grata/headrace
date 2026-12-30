@@ -730,7 +730,7 @@ export function assertSafeProfileId(raw: string, homeDir = os.homedir()): string
 /**
  * Validates a user-supplied model ID for catalog lookup (`models show <modelId>`).
  */
-export function assertSafeCatalogModelId(raw: string): string {
+export function assertSafeCatalogModelId(raw: string, homeDir = os.homedir()): string {
   if (typeof raw !== "string" || raw !== raw.trim()) {
     throw new ProfileValidationError("Invalid model ID: expected a trimmed non-empty model slug.");
   }
@@ -743,13 +743,31 @@ export function assertSafeCatalogModelId(raw: string): string {
     SECRET_CHECK_REGEX.test(raw) ||
     HEX_CHECK_REGEX.test(raw) ||
     UUID_CHECK_REGEX.test(raw) ||
-    redactPotentialSecrets(raw) !== raw
+    redactPotentialSecrets(raw) !== raw ||
+    containsHostOsUsername(raw, homeDir)
   ) {
     throw new ProfileValidationError(
-      "Invalid model ID: must be a safe model slug without paths, emails, or secrets.",
+      "Invalid model ID: must be a safe model slug without paths, emails, secrets, or host usernames.",
     );
   }
   return raw;
+}
+
+const SAFE_PROFILE_KEY_DISPLAY_RE = /^[a-zA-Z0-9_.-]{1,40}$/;
+
+function formatSafeProfileKeyForError(rawKey: string, homeDir: string): string {
+  if (
+    !SAFE_PROFILE_KEY_DISPLAY_RE.test(rawKey) ||
+    SECRET_CHECK_REGEX.test(rawKey) ||
+    HEX_CHECK_REGEX.test(rawKey) ||
+    UUID_CHECK_REGEX.test(rawKey) ||
+    redactPotentialSecrets(rawKey) !== rawKey ||
+    containsHostOsUsername(rawKey, homeDir) ||
+    scrubProfileText(rawKey, homeDir) !== rawKey
+  ) {
+    return "supplied";
+  }
+  return `'${rawKey}'`;
 }
 
 function cloneProfile(profile: RoutingProfile): RoutingProfile {
@@ -795,7 +813,7 @@ function parseProviderList(raw: unknown, fieldName: string): ProviderKind[] | un
   for (const item of raw) {
     if (typeof item !== "string" || !VALID_PROVIDERS.has(item as ProviderKind)) {
       throw new ProfileValidationError(
-        `Invalid provider '${String(item)}' in '${fieldName}'. Expected one of: ${[...VALID_PROVIDERS].join(", ")}.`,
+        `Invalid provider in '${fieldName}'. Expected one of: ${[...VALID_PROVIDERS].join(", ")}.`,
       );
     }
     const provider = item as ProviderKind;
@@ -822,7 +840,7 @@ function parseFamilyList(raw: unknown, fieldName: string): ModelFamily[] | undef
   for (const item of raw) {
     if (typeof item !== "string" || !VALID_FAMILIES.has(item as ModelFamily)) {
       throw new ProfileValidationError(
-        `Invalid model family '${String(item)}' in '${fieldName}'. Expected one of: ${[...VALID_FAMILIES].join(", ")}.`,
+        `Invalid model family in '${fieldName}'. Expected one of: ${[...VALID_FAMILIES].join(", ")}.`,
       );
     }
     const family = item as ModelFamily;
@@ -842,16 +860,24 @@ export function validateRoutingProfileInput(raw: unknown, homeDir = os.homedir()
   for (const key of Object.getOwnPropertyNames(raw)) {
     const lower = key.trim().toLowerCase();
     if (FORBIDDEN_PROTO_KEYS.has(key) || FORBIDDEN_PROTO_KEYS.has(lower)) {
-      throw new ProfileValidationError(`Forbidden prototype key '${key}' in routing profile.`);
+      throw new ProfileValidationError(
+        `Forbidden prototype key ${formatSafeProfileKeyForError(key, homeDir)} in routing profile.`,
+      );
     }
     if (FORBIDDEN_HOST_PATH_KEYS.has(lower)) {
-      throw new ProfileValidationError(`Forbidden host-path field '${key}' in routing profile.`);
+      throw new ProfileValidationError(
+        `Forbidden host-path field ${formatSafeProfileKeyForError(key, homeDir)} in routing profile.`,
+      );
     }
     if (FORBIDDEN_EXEC_KEYS.has(lower)) {
-      throw new ProfileValidationError(`Forbidden execution field '${key}' in routing profile.`);
+      throw new ProfileValidationError(
+        `Forbidden execution field ${formatSafeProfileKeyForError(key, homeDir)} in routing profile.`,
+      );
     }
     if (!ALLOWED_PROFILE_KEYS.has(key)) {
-      throw new ProfileValidationError(`Unknown field '${key}' in routing profile.`);
+      throw new ProfileValidationError(
+        `Unknown field ${formatSafeProfileKeyForError(key, homeDir)} in routing profile.`,
+      );
     }
   }
 
@@ -896,7 +922,7 @@ export function validateRoutingProfileInput(raw: unknown, homeDir = os.homedir()
   if (raw.taskClass !== undefined) {
     if (typeof raw.taskClass !== "string" || !VALID_TASK_CLASSES.has(raw.taskClass as TaskClass)) {
       throw new ProfileValidationError(
-        `Invalid 'taskClass' '${String(raw.taskClass)}'. Expected one of: ${CANONICAL_TASK_CLASSES.join(", ")}.`,
+        `Invalid 'taskClass'. Expected one of: ${CANONICAL_TASK_CLASSES.join(", ")}.`,
       );
     }
     taskClass = raw.taskClass as TaskClass;
@@ -906,7 +932,7 @@ export function validateRoutingProfileInput(raw: unknown, homeDir = os.homedir()
   if (raw.weight !== undefined) {
     if (typeof raw.weight !== "string" || !VALID_WEIGHTS.has(raw.weight as TaskWeight)) {
       throw new ProfileValidationError(
-        `Invalid 'weight' '${String(raw.weight)}'. Expected one of: ${[...VALID_WEIGHTS].join(", ")}.`,
+        `Invalid 'weight'. Expected one of: ${[...VALID_WEIGHTS].join(", ")}.`,
       );
     }
     weight = raw.weight as TaskWeight;
@@ -916,7 +942,7 @@ export function validateRoutingProfileInput(raw: unknown, homeDir = os.homedir()
   if (raw.trustTier !== undefined) {
     if (typeof raw.trustTier !== "string" || !VALID_TRUST_TIERS.has(raw.trustTier as TrustTier)) {
       throw new ProfileValidationError(
-        `Invalid 'trustTier' '${String(raw.trustTier)}'. Expected one of: ${[...VALID_TRUST_TIERS].join(", ")}.`,
+        `Invalid 'trustTier'. Expected one of: ${[...VALID_TRUST_TIERS].join(", ")}.`,
       );
     }
     trustTier = raw.trustTier as TrustTier;
@@ -951,7 +977,7 @@ export function validateRoutingProfileInput(raw: unknown, homeDir = os.homedir()
       !VALID_TRAFFIC_CLASSES.has(raw.trafficClass as TrafficClass)
     ) {
       throw new ProfileValidationError(
-        `Invalid 'trafficClass' '${String(raw.trafficClass)}'. Expected one of: ${[...VALID_TRAFFIC_CLASSES].join(", ")}.`,
+        `Invalid 'trafficClass'. Expected one of: ${[...VALID_TRAFFIC_CLASSES].join(", ")}.`,
       );
     }
     trafficClass = raw.trafficClass as TrafficClass;

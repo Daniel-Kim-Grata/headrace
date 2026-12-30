@@ -515,4 +515,110 @@ describe("v1.8.0 Pillar 1 Gateway — /api/models/catalog & /api/profiles*", () 
       expectSafeHeaders(delRes);
     }
   });
+
+  it("masks and scrubs secret, PII, UUID, 32-hex, path, and OS-username reflections across HTTP 400/404 profile errors", async () => {
+    const adminToken = ["hr", "v18", "profiles", "mask", "88888"].join("_");
+    const storeDir = makeTempHome();
+    const osUser = "alicedev";
+    const { url } = await startProfilesTestServer({
+      homeDir: storeDir,
+      osHomeDir: `/Users/${osUser}`,
+      accounts: makePool(),
+      adminToken,
+    });
+
+    const adminHeaders = {
+      "x-headrace-admin-token": adminToken,
+      "content-type": "application/json",
+    };
+
+    const synSkProj = ["sk", "proj", "secret123456"].join("-");
+    const synHrgw = ["hrgw", "secret999999"].join("_");
+    const synSkAnt = ["sk", "ant", "secret12345678"].join("-");
+    const synShortSk = ["sk", "custom", "1234"].join("_");
+    const synShortGh = ["ghp", "1234"].join("_");
+    const synUuid = "550e8400-e29b-41d4-a716-446655440000";
+    const synHex32 = "0123456789abcdef".repeat(2);
+
+    // 1. Secret / OS-username / UUID / 32-hex query keys across all 5 endpoints
+    const badQueryCases: Array<{
+      method: string;
+      path: string;
+      secret: string;
+      headers?: Record<string, string>;
+      body?: string;
+    }> = [
+      { method: "GET", path: `/api/profiles?${synSkProj}=1`, secret: synSkProj },
+      { method: "GET", path: `/api/models/catalog?${synHrgw}=1`, secret: synHrgw },
+      { method: "GET", path: `/api/profiles?${osUser}=1`, secret: osUser },
+      { method: "GET", path: `/api/profiles/default-balanced?${synUuid}=1`, secret: synUuid },
+      { method: "GET", path: `/api/profiles/default-balanced?${synHex32}=1`, secret: synHex32 },
+      {
+        method: "PUT",
+        path: `/api/profiles/custom-one?${synSkProj}=1`,
+        secret: synSkProj,
+        headers: adminHeaders,
+        body: JSON.stringify({ preset: "balanced" }),
+      },
+      {
+        method: "DELETE",
+        path: `/api/profiles/custom-one?${osUser}=1`,
+        secret: osUser,
+        headers: { "x-headrace-admin-token": adminToken },
+      },
+    ];
+
+    for (const tc of badQueryCases) {
+      const res = await fetch(`${url}${tc.path}`, {
+        method: tc.method,
+        headers: tc.headers,
+        body: tc.body,
+      });
+      expect(res.status, `${tc.method} ${tc.path}`).toBe(400);
+      expectSafeHeaders(res);
+      const text = await res.text();
+      expect(text).not.toContain(tc.secret);
+    }
+
+    // 2. Multi-segment 404 pathnames scrub OS usernames, secrets, and emails
+    const bad404Paths = [
+      { path: `/api/profiles/Users/${osUser}/secrets.txt`, forbidden: osUser },
+      { path: `/api/profiles/${synSkAnt}/extra`, forbidden: synSkAnt },
+      { path: "/api/profiles/alice@example.com/extra", forbidden: "alice@example.com" },
+    ];
+    for (const tc of bad404Paths) {
+      const res = await fetch(`${url}${tc.path}`);
+      expect(res.status, `404 ${tc.path}`).toBe(404);
+      expectSafeHeaders(res);
+      const text = await res.text();
+      expect(text).not.toContain(tc.forbidden);
+    }
+
+    // 3. Unknown body key & invalid enum values never reflect short secret prefixes, ANSI, or OS usernames
+    const badBodyCases: Array<{ body: Record<string, unknown>; forbidden: string }> = [
+      { body: { preset: "balanced", [synSkProj]: true }, forbidden: synSkProj },
+      { body: { preset: "balanced", [osUser]: true }, forbidden: osUser },
+      { body: { preset: "balanced", taskClass: synShortSk }, forbidden: synShortSk },
+      { body: { preset: "balanced", weight: synShortGh }, forbidden: synShortGh },
+      { body: { preset: "balanced", trustTier: `${osUser}-tier` }, forbidden: osUser },
+      {
+        body: { preset: "balanced", trafficClass: `\u001b[31m${synShortSk}\u001b[0m` },
+        forbidden: synShortSk,
+      },
+      { body: { preset: "balanced", preferredProviders: [synShortSk] }, forbidden: synShortSk },
+      { body: { preset: "balanced", excludedFamilies: [synShortGh] }, forbidden: synShortGh },
+    ];
+    for (const tc of badBodyCases) {
+      const res = await fetch(`${url}/api/profiles/custom-mask-test`, {
+        method: "PUT",
+        headers: adminHeaders,
+        body: JSON.stringify(tc.body),
+      });
+      expect(res.status).toBe(400);
+      expectSafeHeaders(res);
+      const text = await res.text();
+      expect(text).not.toContain(tc.forbidden);
+      expect(text).not.toContain("\u001b");
+    }
+  });
 });

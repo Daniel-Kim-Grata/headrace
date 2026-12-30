@@ -120,6 +120,7 @@ import {
   sanitizeRelatedFiles,
   scanStalledSessions,
   scopePathsOverlap,
+  scrubProfileText,
   scrubSensitiveTelemetryText,
   summarizePoolSpillover,
   summarizeStoreLedger,
@@ -3157,12 +3158,13 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     nowMs: nowFn,
   });
 
+  const profilesHomeDir = options.setupHomeDir ?? os.homedir();
   const profilesService = createProfilesService({
     store,
     getAccounts: activeAccountsView,
     getTrajectories: () => trajectoryTracker.forecastPool(activeAccountsView(), nowFn()),
     quotaReservations,
-    homeDir: options.setupHomeDir ?? os.homedir(),
+    homeDir: profilesHomeDir,
     nowMs: nowFn,
   });
 
@@ -3261,11 +3263,16 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       }
       let safeProfileId: string;
       try {
-        safeProfileId = assertSafeProfileId(rawProfileHeader);
+        safeProfileId = assertSafeProfileId(rawProfileHeader, profilesHomeDir);
+        activeProfile = profilesService.getProfile(safeProfileId);
       } catch (err) {
-        throw httpError(400, err instanceof Error ? err.message : "Invalid routing profile ID.");
+        throw httpError(
+          400,
+          err instanceof Error
+            ? scrubProfileText(err.message, profilesHomeDir) || "Invalid routing profile ID."
+            : "Invalid routing profile ID.",
+        );
       }
-      activeProfile = profilesService.getProfile(safeProfileId);
       if (!activeProfile) {
         throw httpError(400, `Unknown routing profile '${safeProfileId}'.`);
       }
@@ -5649,14 +5656,16 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           }
           let safeProfileId: string;
           try {
-            safeProfileId = assertSafeProfileId(body.profile);
+            safeProfileId = assertSafeProfileId(body.profile, profilesHomeDir);
+            explainProfile = profilesService.getProfile(safeProfileId);
           } catch (err) {
             throw httpError(
               400,
-              err instanceof Error ? err.message : "Invalid routing profile ID.",
+              err instanceof Error
+                ? scrubProfileText(err.message, profilesHomeDir) || "Invalid routing profile ID."
+                : "Invalid routing profile ID.",
             );
           }
-          explainProfile = profilesService.getProfile(safeProfileId);
           if (!explainProfile) {
             throw httpError(400, `Unknown routing profile '${safeProfileId}'.`);
           }

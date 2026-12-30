@@ -911,7 +911,19 @@ export function createSchedulerService(deps: SchedulerServiceDeps): SchedulerSer
           return true;
         }
 
-        const rawBody = await helpers.readJsonBody(req);
+        let rawBody: Record<string, unknown>;
+        try {
+          rawBody = await helpers.readJsonBody(req);
+        } catch (err) {
+          const status =
+            typeof (err as { statusCode?: unknown })?.statusCode === "number"
+              ? (err as { statusCode: number }).statusCode
+              : 400;
+          const msg =
+            status < 500 ? safeHttpError(err, "Invalid JSON body.") : "Internal server error.";
+          helpers.sendJson(res, status, { error: msg }, SAFE_RESPONSE_HEADERS);
+          return true;
+        }
         if (closed) {
           helpers.sendJson(
             res,
@@ -1071,7 +1083,19 @@ export function createSchedulerService(deps: SchedulerServiceDeps): SchedulerSer
         }
 
         // PUT /api/schedules/:id
-        const rawBody = await helpers.readJsonBody(req);
+        let rawBody: Record<string, unknown>;
+        try {
+          rawBody = await helpers.readJsonBody(req);
+        } catch (err) {
+          const status =
+            typeof (err as { statusCode?: unknown })?.statusCode === "number"
+              ? (err as { statusCode: number }).statusCode
+              : 400;
+          const msg =
+            status < 500 ? safeHttpError(err, "Invalid JSON body.") : "Internal server error.";
+          helpers.sendJson(res, status, { error: msg }, SAFE_RESPONSE_HEADERS);
+          return true;
+        }
         if (closed) {
           helpers.sendJson(
             res,
@@ -1189,7 +1213,19 @@ export function createSchedulerService(deps: SchedulerServiceDeps): SchedulerSer
           return true;
         }
 
-        const rawBody = await helpers.readJsonBody(req);
+        let rawBody: Record<string, unknown>;
+        try {
+          rawBody = await helpers.readJsonBody(req);
+        } catch (err) {
+          const status =
+            typeof (err as { statusCode?: unknown })?.statusCode === "number"
+              ? (err as { statusCode: number }).statusCode
+              : 400;
+          const msg =
+            status < 500 ? safeHttpError(err, "Invalid JSON body.") : "Internal server error.";
+          helpers.sendJson(res, status, { error: msg }, SAFE_RESPONSE_HEADERS);
+          return true;
+        }
         if (closed) {
           helpers.sendJson(
             res,

@@ -31,6 +31,7 @@ import {
   routeTask,
   saveUserRoutingProfile,
   scrubProfileText,
+  validateRoutingProfileInput,
 } from "../src/index.js";
 
 const HOUR_MS = 3_600_000;
@@ -872,5 +873,60 @@ describe("v1.8.0 Pillar 1 Core — Model Catalog Matrix & Named Routing Profiles
     expect(profRendered).not.toContain(skAntTok);
     expect(profRendered).not.toContain("\u001b");
     expect(profRendered).not.toContain("\u009b");
+  });
+
+  it("masks unknown keys and omits raw invalid enum values in validateRoutingProfileInput and rejects host OS usernames in assertSafeCatalogModelId", () => {
+    const fakeHome = "/Users/alicedev";
+    const synSkShort = ["sk", "custom", "1234"].join("_");
+    const synGhShort = ["ghp", "1234"].join("_");
+    const synSkProj = ["sk", "proj", "secret123456"].join("-");
+
+    expect(() => assertSafeCatalogModelId("alicedev", fakeHome)).toThrow(ProfileValidationError);
+    expect(() => assertSafeCatalogModelId("team-alicedev", fakeHome)).toThrow(
+      ProfileValidationError,
+    );
+
+    const invalidInputs: Array<{ input: Record<string, unknown>; forbidden: string }> = [
+      { input: { id: "custom-a", preset: "balanced", [synSkProj]: true }, forbidden: synSkProj },
+      { input: { id: "custom-a", preset: "balanced", alicedev: true }, forbidden: "alicedev" },
+      {
+        input: { id: "custom-a", preset: "balanced", taskClass: synSkShort },
+        forbidden: synSkShort,
+      },
+      { input: { id: "custom-a", preset: "balanced", weight: synGhShort }, forbidden: synGhShort },
+      {
+        input: { id: "custom-a", preset: "balanced", trustTier: "alicedev" },
+        forbidden: "alicedev",
+      },
+      {
+        input: {
+          id: "custom-a",
+          preset: "balanced",
+          trafficClass: `\u001b[31m${synSkShort}\u001b[0m`,
+        },
+        forbidden: synSkShort,
+      },
+      {
+        input: { id: "custom-a", preset: "balanced", preferredProviders: [synSkShort] },
+        forbidden: synSkShort,
+      },
+      {
+        input: { id: "custom-a", preset: "balanced", excludedFamilies: [synGhShort] },
+        forbidden: synGhShort,
+      },
+    ];
+
+    for (const tc of invalidInputs) {
+      let caught: unknown;
+      try {
+        validateRoutingProfileInput(tc.input, fakeHome);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(ProfileValidationError);
+      const message = (caught as Error).message;
+      expect(message).not.toContain(tc.forbidden);
+      expect(message).not.toContain("\u001b");
+    }
   });
 });
