@@ -1359,4 +1359,137 @@ describe("Headrace v1.5.0 Pillar 3 Core — Cross-Harness MCP Audit & Auto-Setup
       expect(serialized.toLowerCase()).not.toContain(osUser.toLowerCase());
     }
   });
+
+  it("redacts dash-prefixed secret values after explicit secret flags, strips Codex auth/credentials subtables with secret parent path, and scrubs segmented opaque IDs/JWTs/entry.error", () => {
+    const home = makeTempHome("headrace-v15-final-sec-");
+
+    // 1. Dash-prefixed secrets after explicit SECRET_ARG_FLAGS must ALWAYS be redacted
+    const dashSecrets = [
+      "-Xy9zK2mP4qR7sT0vW3nB6c",
+      "-hunter2",
+      "-k123456789",
+      "--aB3dE5fG7hI9jK1lM3nO5pQrStUvWxYz",
+      "-secret-pass-123",
+    ];
+    writeFileMkdir(
+      path.join(home, ".cursor", "mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          headrace: {
+            command: "headrace",
+            args: [
+              "mcp",
+              "--require-auth",
+              "--token",
+              dashSecrets[0],
+              "--password",
+              dashSecrets[1],
+              "--api-key",
+              dashSecrets[2],
+              "--token",
+              dashSecrets[3],
+              "--require-auth",
+              "--token",
+              dashSecrets[4],
+              "--allow-live-swarms",
+            ],
+          },
+        },
+      }),
+    );
+
+    // 2. Codex TOML secret-named subtables ([mcp_servers.headrace.auth], [mcp_servers.headrace.credentials])
+    const codexPath = path.join(home, ".codex", "config.toml");
+    writeFileMkdir(
+      codexPath,
+      [
+        "[mcp_servers.headrace]",
+        'command = "headrace"',
+        'args = ["mcp"]',
+        "",
+        "[mcp_servers.headrace.auth]",
+        'value = "my-short-pass"',
+        'oauth = { value = "my-nested-short-pass" }',
+        "",
+        "[mcp_servers.headrace.credentials]",
+        'user = "alice"',
+        'pass = "my-cred-pass"',
+        "",
+      ].join("\n"),
+    );
+
+    // 3. Underscore-delimited segmented opaque IDs & JWT in Claude profile directories
+    const JWT_TOK =
+      "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+    const segDirs = [
+      ".claude-account_acct_1234-5678",
+      ".claude-account_org_my-team-123",
+      ".claude-account_user_ab_cd_ef",
+      `.claude-account_${JWT_TOK}`,
+    ];
+    for (const d of segDirs) {
+      writeFileMkdir(
+        path.join(home, d, ".claude.json"),
+        JSON.stringify({
+          mcpServers: { headrace: { type: "stdio", command: "headrace", args: ["mcp"], env: {} } },
+        }),
+      );
+    }
+
+    const audit = auditHarnesses({
+      homeDir: home,
+      harnesses: ["cursor", "codex", "claude"],
+      nowMs: NOW,
+    });
+    const safe = projectSafeHarnessAudit({
+      ...audit,
+      entries: [
+        ...audit.entries,
+        {
+          harness: "claude",
+          profileLabel: "claude-account-work_acct_12345678",
+          displayPath: "~/.claude-account-work_acct_12345678/.claude.json",
+          absolutePath: path.join(home, ".claude-account-work_acct_12345678", ".claude.json"),
+          installed: true,
+          status: "invalid_config",
+          secretReasons: [],
+          error: `EACCES reading ${path.join(home, ".claude-account-work_acct_12345678", ".claude.json")} and ~/.claude-account-work_hr_secret12345678/.claude.json`,
+        },
+      ],
+    });
+
+    const serializedSafe = JSON.stringify(safe);
+    for (const forbidden of [
+      ...dashSecrets,
+      "acct_1234-5678",
+      "org_my-team-123",
+      "user_ab_cd_ef",
+      JWT_TOK,
+      "acct_12345678",
+      "hr_secret12345678",
+    ]) {
+      expect(serializedSafe).not.toContain(forbidden);
+    }
+
+    // Cursor keeps --allow-live-swarms while redacting every dash-prefixed secret
+    const cursorSafe = safe.entries.find((e) => e.harness === "cursor");
+    expect(cursorSafe?.status).toBe("configured_with_secret_leak");
+    expect(cursorSafe?.args).toContain("--allow-live-swarms");
+
+    // Codex flags secret-named subtables and --apply strips them to configured_clean
+    const codexBefore = audit.entries.find((e) => e.harness === "codex");
+    expect(codexBefore?.status).toBe("configured_with_secret_leak");
+    const applied = applyHarnessSetup({
+      homeDir: home,
+      harnesses: ["codex"],
+      binPath: "/usr/local/bin/headrace",
+      dryRun: false,
+      nowMs: NOW,
+    });
+    expect(applied.results[0]?.statusAfter).toBe("configured_clean");
+    const codexAfterText = fs.readFileSync(codexPath, "utf8");
+    expect(codexAfterText).not.toContain("my-short-pass");
+    expect(codexAfterText).not.toContain("my-nested-short-pass");
+    expect(codexAfterText).not.toContain("my-cred-pass");
+  });
 });

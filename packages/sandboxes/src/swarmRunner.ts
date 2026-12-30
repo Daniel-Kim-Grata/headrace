@@ -2876,7 +2876,7 @@ export async function executeSwarm(
           (routingDecision?.disqualified.some(
             (d) =>
               d.reasonCode === "concurrency_full" ||
-              (d.reasonCode === "burst_exhausted" &&
+              ((d.reasonCode === "burst_exhausted" || d.reasonCode === "guardrail_reserve_floor") &&
                 quotaReservations.activeCount(d.accountId, tickNow) > 0),
           ) ??
             false);
@@ -2973,9 +2973,18 @@ export async function executeSwarm(
 
         if (!pacingAborted && !skippedAfterWake && !isCancelled()) {
           const wakeNow = nowFn();
+          const wakeLiveAccounts = getLiveAccounts();
+          const wakeGuardrailOk = isAccountPoolAllowedByGuardrails(
+            account,
+            poolId,
+            wakeLiveAccounts,
+            { ...buildRouterOptions(wakeNow), quotaReservations: undefined },
+            wakeNow,
+            selected.belowQualityFloor === true,
+          );
           if (
             !isAccountActive(account) ||
-            isAccountUnavailable(account, getLiveAccounts(), wakeNow, {
+            isAccountUnavailable(account, wakeLiveAccounts, wakeNow, {
               modelId: selected.modelId,
               poolId,
               respectPlanLimits: options.respectPlanLimits,
@@ -2988,6 +2997,9 @@ export async function executeSwarm(
               excludedAccountPools.add(`${account.id}:${poolId}`);
             }
             lastError = `Account '${account.id}' became unavailable while waiting for pacing slot.`;
+          } else if (!wakeGuardrailOk) {
+            skippedAfterWake = true;
+            lastError = `Account '${account.id}' became blocked by guardrails while waiting for pacing slot.`;
           } else {
             leaseHandle = await claimWorkerLease(worker, family);
             if (isCancelled()) {

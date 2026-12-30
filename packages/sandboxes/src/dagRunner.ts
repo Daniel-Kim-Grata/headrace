@@ -924,7 +924,8 @@ export async function executeComposedPlan(
             (liveNode?.routing.disqualified.some(
               (d) =>
                 d.reasonCode === "concurrency_full" ||
-                (d.reasonCode === "burst_exhausted" &&
+                ((d.reasonCode === "burst_exhausted" ||
+                  d.reasonCode === "guardrail_reserve_floor") &&
                   quotaReservations.activeCount(d.accountId, tickNow) > 0),
             ) ??
               false);

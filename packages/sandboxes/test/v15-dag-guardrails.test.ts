@@ -801,4 +801,105 @@ describe("v1.5.0 Live DAG & Fanout Guardrail Enforcement", () => {
     expect(interactiveReg.calls).toHaveLength(1);
     expect(interactiveReg.calls[0]?.modelId).toBe("claude-opus-5-5-high");
   });
+
+  it("waits on transient guardrail_reserve_floor in-flight reservations during parallel DAG waves instead of aborting the wave", async () => {
+    // 30% burst remaining with 25% reserve floor: 1 medium task reserves 8% -> 22% <= 25%
+    // Stage 2 must wait on slot release rather than failing immediately & aborting Stage 1!
+    const acc: AccountRecord = {
+      ...makeDualPoolAntigravityAccount("agy-tight-burst", {
+        threeP5h: 0.3,
+        threePWeekly: 0.85,
+        gemini5h: 0.3,
+        geminiWeekly: 0.85,
+      }),
+      models: ["claude-opus-5-5-high"],
+      maxConcurrency: 2,
+    };
+    const basePlan = composeGoal("Parallel tight burst wave", [acc], {
+      packId: "backend-cicd",
+      preset: "balanced",
+      nowMs: NOW,
+    });
+    const firstStage = basePlan.nodes[0];
+    if (!firstStage) throw new Error("expected first stage");
+    const parallelPlan = {
+      ...basePlan,
+      nodes: [
+        { ...firstStage, id: "stage-a", dependsOn: [], weight: "medium" as const },
+        { ...firstStage, id: "stage-b", dependsOn: [], weight: "medium" as const },
+      ],
+    };
+
+    const reg = makeScriptedAdapterRegistry(async (account, request) => {
+      await new Promise((r) => setTimeout(r, 25));
+      return okResult(account, request.model, `done:${request.model}`);
+    });
+
+    const report = await executeComposedPlan(parallelPlan, {
+      accounts: [acc],
+      adapters: reg.adapters,
+      maxParallelStages: 2,
+      guardrails: {
+        schemaVersion: 1,
+        enabled: true,
+        poolReserveFloors: { "antigravity:3p": 25 },
+        onBudgetExceeded: "warn",
+      },
+      trafficClass: "swarm",
+      nowMs: () => NOW,
+    });
+
+    expect(report.status).toBe("completed");
+    expect(reg.calls).toHaveLength(2);
+  });
+
+  it("re-checks live guardrails after pacing wake in fanout swarms and blocks hard-budget-breached dispatches", async () => {
+    const paidAcc: AccountRecord = {
+      ...makeDualPoolAntigravityAccount("paid-paced", {
+        threeP5h: 0.9,
+        threePWeekly: 0.9,
+      }),
+      models: ["claude-opus-5-5-high"],
+      maxConcurrency: 2,
+      minPacingMs: 30,
+    };
+    let currentDailyUsd = 0;
+    const reg = makeScriptedAdapterRegistry(async (account, request) => {
+      // Worker 1 pushes daily spend over hardDailyUsd before Worker 2 finishes pacing!
+      currentDailyUsd = 100;
+      return okResult(account, request.model, "worker1-done");
+    });
+
+    const res = await executeSwarm(
+      {
+        goal: "Two paced fanout workers under hard budget",
+        topology: "fanout",
+        preset: "balanced",
+        workers: [
+          { id: "w-1", role: "implementer", title: "Worker 1", prompt: "First" },
+          { id: "w-2", role: "implementer", title: "Worker 2", prompt: "Second" },
+        ],
+      },
+      {
+        accounts: [paidAcc],
+        adapters: reg.adapters,
+        maxParallel: 2,
+        guardrails: {
+          schemaVersion: 1,
+          enabled: true,
+          hardDailyUsd: 50,
+          onBudgetExceeded: "block_non_free",
+        },
+        getCurrentSpend: () => ({ dailyUsd: currentDailyUsd, monthlyUsd: currentDailyUsd }),
+        trafficClass: "swarm",
+      },
+    );
+
+    // Worker 1 succeeded; Worker 2 woke from pacing, saw spend=100 > 50, and refused to dispatch onto paidAcc!
+    expect(reg.calls).toHaveLength(1);
+    const w1 = res.record.results.find((r) => r.workerId === "w-1");
+    const w2 = res.record.results.find((r) => r.workerId === "w-2");
+    expect(w1?.status).toBe("completed");
+    expect(w2?.status).toBe("failed");
+  });
 });

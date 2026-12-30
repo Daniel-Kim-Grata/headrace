@@ -360,12 +360,18 @@ function isStandaloneSecretHeaderLine(arg: string): boolean {
 function sanitizeArgsForOutput(args: readonly string[] | undefined): string[] | undefined {
   if (!args) return undefined;
   const out: string[] = [];
-  let redactNext = false;
+  let redactNext: "strict" | "heuristic" | null = null;
   for (const arg of args) {
     const trimmed = arg.trim();
     const lower = trimmed.toLowerCase();
 
-    if (redactNext) {
+    if (redactNext === "strict") {
+      out.push("[REDACTED]");
+      redactNext = null;
+      continue;
+    }
+
+    if (redactNext === "heuristic") {
       if (
         trimmed.startsWith("-") &&
         !looksLikeSecretValue(arg) &&
@@ -374,10 +380,10 @@ function sanitizeArgsForOutput(args: readonly string[] | undefined): string[] | 
       ) {
         // Previous flag was a boolean flag (e.g. --require-auth, --enable-auth, --no-auth).
         // Clear redactNext and fall through so the following flag is inspected normally.
-        redactNext = false;
+        redactNext = null;
       } else {
         out.push("[REDACTED]");
-        redactNext = false;
+        redactNext = null;
         continue;
       }
     }
@@ -419,13 +425,14 @@ function sanitizeArgsForOutput(args: readonly string[] | undefined): string[] | 
     }
 
     // 3. Space-separated --flag <val> pairs
-    if (
-      SECRET_ARG_FLAGS.has(lower) ||
-      isHeaderArgFlag(trimmed) ||
-      (trimmed.startsWith("-") && SECRET_KEY_REGEX.test(trimmed))
-    ) {
+    if (SECRET_ARG_FLAGS.has(lower) || isHeaderArgFlag(trimmed)) {
       out.push(redactSetupSecrets(arg));
-      redactNext = true;
+      redactNext = "strict";
+      continue;
+    }
+    if (trimmed.startsWith("-") && SECRET_KEY_REGEX.test(trimmed)) {
+      out.push(redactSetupSecrets(arg));
+      redactNext = "heuristic";
       continue;
     }
 
@@ -2087,7 +2094,8 @@ function extractCodexHeadraceAudit(doc: ParsedTomlDocument): CodexHeadraceAuditE
         subReasons.add("toml_http_headers_subtable");
       }
     } else {
-      inspectEnvMapForSecrets(mapObj, subReasons, false);
+      const subPathIsSecret = sub.path.slice(2).some((seg) => SECRET_KEY_REGEX.test(seg));
+      inspectEnvMapForSecrets(mapObj, subReasons, false, 0, subPathIsSecret);
       for (const v of Object.values(mapObj)) {
         inspectNestedValueForSecrets(v, subReasons);
       }
@@ -3079,10 +3087,11 @@ const REDACTION_PLACEHOLDER_REGEX = /\[(?:REDACTED|redacted(?:-[a-z0-9_-]+)?)\]/
 const PROFILE_UUID_REGEX =
   /(?<![A-Za-z0-9])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![A-Za-z0-9])/gi;
 const PROFILE_OPAQUE_ID_REGEX =
-  /(?<![A-Za-z0-9])(?:acct|account|org|user|sub|cus|proj|sess)_[A-Za-z0-9]{6,}(?![A-Za-z0-9])/gi;
+  /(?<![A-Za-z0-9])(?:acct|account|org|user|sub|cus|proj|sess)_[A-Za-z0-9_-]{6,}(?![A-Za-z0-9])/gi;
 const PROFILE_HEADRACE_TOKEN_REGEX = /(?<![A-Za-z0-9])(?:hrgw|hr)_[A-Za-z0-9_-]{8,}/gi;
 const PROFILE_API_TOKEN_REGEX =
-  /(?<![A-Za-z0-9])(?:sk-(?:ant|proj|live|test)?-?[A-Za-z0-9_-]{8,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|AIza[0-9A-Za-z_-]{16,}|xox[baprs]-[A-Za-z0-9-]{8,}|xai-[A-Za-z0-9]{16,}|(?:gsk|hf)_[A-Za-z0-9]{16,}|ya29\.[A-Za-z0-9_-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9]))/gi;
+  /(?<![A-Za-z0-9])(?:eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|sk-(?:ant|proj|live|test)?-?[A-Za-z0-9_-]{8,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|AIza[0-9A-Za-z_-]{16,}|xox[baprs]-[A-Za-z0-9-]{8,}|xai-[A-Za-z0-9]{16,}|(?:gsk|hf)_[A-Za-z0-9]{16,}|ya29\.[A-Za-z0-9_-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9]))/gi;
+const INLINE_CLAUDE_PROFILE_SEGMENT_REGEX = /(\.?claude-account)([^/\s'"`]+)/gi;
 
 function replaceOutsideRedactionPlaceholders(
   text: string,
@@ -3119,30 +3128,7 @@ function redactOsUsernameInText(
   );
 }
 
-function scrubTextForSafeProjection(
-  text: string,
-  homeDirs: readonly string[],
-  opts?: { osUsername?: string; forceRedactUsername?: boolean },
-): string {
-  let out = text;
-  for (const dir of homeDirs) {
-    out = redactLocalPathsInTelemetryText(out, dir);
-  }
-  const tmpDir = path.resolve(os.tmpdir());
-  if (tmpDir && tmpDir !== "/" && tmpDir.length > 1) {
-    out = out.split(tmpDir).join("[redacted-tmp]");
-  }
-  out = scrubSensitiveTelemetryText(out);
-  out = redactSetupSecrets(out);
-  out = redactOsUsernameInText(out, opts?.osUsername, opts?.forceRedactUsername === true);
-  return out;
-}
-
-function scrubProfileSuffixForSafeProjection(
-  suffix: string,
-  homeDirs: readonly string[],
-  osUsername: string | undefined,
-): string {
+function applyProfileSuffixPatterns(suffix: string, osUsername: string | undefined): string {
   let out = suffix
     .replace(PROFILE_HEADRACE_TOKEN_REGEX, "[REDACTED]")
     .replace(PROFILE_API_TOKEN_REGEX, "[REDACTED]")
@@ -3159,7 +3145,39 @@ function scrubProfileSuffixForSafeProjection(
       segment.replace(boundaryUserRegex, "[redacted-user]"),
     );
   }
+  return out;
+}
 
+function scrubTextForSafeProjection(
+  text: string,
+  homeDirs: readonly string[],
+  opts?: { osUsername?: string; forceRedactUsername?: boolean },
+): string {
+  let out = text;
+  for (const dir of homeDirs) {
+    out = redactLocalPathsInTelemetryText(out, dir);
+  }
+  const tmpDir = path.resolve(os.tmpdir());
+  if (tmpDir && tmpDir !== "/" && tmpDir.length > 1) {
+    out = out.split(tmpDir).join("[redacted-tmp]");
+  }
+  out = out.replace(
+    INLINE_CLAUDE_PROFILE_SEGMENT_REGEX,
+    (_m, prefix: string, suffix: string) =>
+      `${prefix}${applyProfileSuffixPatterns(suffix, opts?.osUsername)}`,
+  );
+  out = scrubSensitiveTelemetryText(out);
+  out = redactSetupSecrets(out);
+  out = redactOsUsernameInText(out, opts?.osUsername, opts?.forceRedactUsername === true);
+  return out;
+}
+
+function scrubProfileSuffixForSafeProjection(
+  suffix: string,
+  homeDirs: readonly string[],
+  osUsername: string | undefined,
+): string {
+  const out = applyProfileSuffixPatterns(suffix, osUsername);
   return scrubTextForSafeProjection(out, homeDirs, {
     osUsername,
     forceRedactUsername: true,
