@@ -17,9 +17,11 @@ import {
   type RoutingRequest,
   type SwarmEvent,
   type SwarmRunRecord,
+  type SwarmWorkerResult,
   type TaskClass,
   type TaskWeight,
   assertSafeAccountId,
+  assertSafeAskProfileId,
   buildAskGatewayRequest,
   buildAskMessages,
   buildConsensusSwarmRequest,
@@ -33,17 +35,30 @@ import {
   lookupModelSpec,
   mergeQuotaSnapshot,
   parseVirtualModelAlias,
+  redactPotentialSecrets,
   resolveMonotonicTrustTier,
   routeTask,
   scrubAskText,
 } from "@headrace/core";
 import { type SwarmSpecInput, executeSwarm } from "@headrace/sandboxes";
-import { resolveLocalGatewayBridgeTarget } from "./mcpStdio.js";
+import { isLoopbackUrl, resolveLocalGatewayBridgeTarget } from "./mcpStdio.js";
 import type { CliCommandHelpers, CliCommandIo, CliRuntimeDeps } from "./v09Commands.js";
 
 const MAX_GATEWAY_RESPONSE_BYTES = 8 * 1024 * 1024;
 const GATEWAY_CONTROL_TIMEOUT_MS = 10_000;
 const GATEWAY_COMPLETION_TIMEOUT_MS = 120_000;
+const SSE_POST_TERMINAL_GRACE_MS = 5_000;
+const SWARM_FINALIZE_MAX_ATTEMPTS = 5;
+const SWARM_FINALIZE_RETRY_DELAY_MS = 100;
+
+const STREAM_BEARER_INLINE_REGEX = /\bBearer\s+\S{4,}/gi;
+const STREAM_HEADRACE_TOKEN_REGEX =
+  /(?<![A-Za-z0-9])(?:hr|hrgw)_[A-Za-z0-9._-]{6,}(?![A-Za-z0-9])/gi;
+const STREAM_SK_TOKEN_REGEX =
+  /(?<![A-Za-z0-9])(?:sk-(?:ant|proj|live|test)?-?[A-Za-z0-9_-]{8,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9_-]{6,}|xox[baprs]-[A-Za-z0-9_-]{8,}|xai-[A-Za-z0-9_-]{12,}|(?:gsk|hf)_[A-Za-z0-9_-]{12,}|ya29\.[A-Za-z0-9_.-]{12,})(?![A-Za-z0-9])/gi;
+const STREAM_GH_TOKEN_REGEX =
+  /(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,})(?![A-Za-z0-9])/gi;
+const STREAM_GLPAT_TOKEN_REGEX = /(?<![A-Za-z0-9])glpat-[A-Za-z0-9._-]{6,}(?![A-Za-z0-9])/gi;
 
 const VALID_TASK_CLASSES: ReadonlySet<TaskClass> = new Set([
   "architecture_planning",
@@ -88,9 +103,6 @@ const ALLOWED_ASK_FLAGS = new Set([
   "parallel",
   "cross-family",
 ]);
-
-const SAFE_PROFILE_ID_REGEX = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
-const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 const ASK_USAGE = [
   "Usage:",
@@ -145,14 +157,16 @@ async function readBoundedResponseText(res: Response, maxBytes: number): Promise
   return Buffer.concat(chunks, total).toString("utf8");
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 function parsePlainJsonObject(rawText: string): Record<string, unknown> | null {
   const trimmed = rawText.trim();
   if (!trimmed) return null;
   try {
     const parsed: unknown = JSON.parse(trimmed);
-    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : null;
+    return isPlainObject(parsed) ? parsed : null;
   } catch {
     return null;
   }
@@ -172,6 +186,15 @@ function makeScrubber(
   };
 }
 
+function scrubOptionalString(
+  value: string | undefined,
+  scrubFn: (text: string) => string,
+): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const cleaned = scrubFn(value);
+  return cleaned || undefined;
+}
+
 function redactSecretTokensOnly(text: string, tokens: Array<string | undefined>): string {
   let out = text;
   for (const tok of tokens) {
@@ -183,34 +206,34 @@ function redactSecretTokensOnly(text: string, tokens: Array<string | undefined>)
 }
 
 /**
- * Strips ANSI/C1 control sequences from a single streamed delta chunk WITHOUT trimming
- * leading/trailing spaces (which are semantically significant in token streams).
+ * Strips ANSI/C1 control sequences and inline secret/gateway tokens from a single
+ * streamed delta chunk WITHOUT trimming leading/trailing spaces (which are
+ * semantically significant in token streams).
  */
 function sanitizeStreamDelta(raw: string, tokens: Array<string | undefined>): string {
-  const redacted = redactSecretTokensOnly(raw, tokens);
   let out = "";
   let i = 0;
-  const len = redacted.length;
+  const len = raw.length;
   while (i < len) {
-    const code = redacted.charCodeAt(i);
+    const code = raw.charCodeAt(i);
     if (code === 0x1b) {
-      const next = i + 1 < len ? redacted.charCodeAt(i + 1) : -1;
+      const next = i + 1 < len ? raw.charCodeAt(i + 1) : -1;
       if (next === 0x5b) {
         i += 2;
-        while (i < len && redacted.charCodeAt(i) >= 0x30 && redacted.charCodeAt(i) <= 0x3f) i += 1;
-        while (i < len && redacted.charCodeAt(i) >= 0x20 && redacted.charCodeAt(i) <= 0x2f) i += 1;
-        if (i < len && redacted.charCodeAt(i) >= 0x40 && redacted.charCodeAt(i) <= 0x7e) i += 1;
+        while (i < len && raw.charCodeAt(i) >= 0x30 && raw.charCodeAt(i) <= 0x3f) i += 1;
+        while (i < len && raw.charCodeAt(i) >= 0x20 && raw.charCodeAt(i) <= 0x2f) i += 1;
+        if (i < len && raw.charCodeAt(i) >= 0x40 && raw.charCodeAt(i) <= 0x7e) i += 1;
         continue;
       }
       if (next === 0x5d || next === 0x50 || next === 0x58 || next === 0x5e || next === 0x5f) {
         i += 2;
         while (i < len) {
-          const c = redacted.charCodeAt(i);
+          const c = raw.charCodeAt(i);
           if (c === 0x07 || c === 0x9c) {
             i += 1;
             break;
           }
-          if (c === 0x1b && i + 1 < len && redacted.charCodeAt(i + 1) === 0x5c) {
+          if (c === 0x1b && i + 1 < len && raw.charCodeAt(i + 1) === 0x5c) {
             i += 2;
             break;
           }
@@ -223,20 +246,20 @@ function sanitizeStreamDelta(raw: string, tokens: Array<string | undefined>): st
     }
     if (code === 0x9b) {
       i += 1;
-      while (i < len && redacted.charCodeAt(i) >= 0x30 && redacted.charCodeAt(i) <= 0x3f) i += 1;
-      while (i < len && redacted.charCodeAt(i) >= 0x20 && redacted.charCodeAt(i) <= 0x2f) i += 1;
-      if (i < len && redacted.charCodeAt(i) >= 0x40 && redacted.charCodeAt(i) <= 0x7e) i += 1;
+      while (i < len && raw.charCodeAt(i) >= 0x30 && raw.charCodeAt(i) <= 0x3f) i += 1;
+      while (i < len && raw.charCodeAt(i) >= 0x20 && raw.charCodeAt(i) <= 0x2f) i += 1;
+      if (i < len && raw.charCodeAt(i) >= 0x40 && raw.charCodeAt(i) <= 0x7e) i += 1;
       continue;
     }
     if (code === 0x9d || code === 0x90 || code === 0x98 || code === 0x9e || code === 0x9f) {
       i += 1;
       while (i < len) {
-        const c = redacted.charCodeAt(i);
+        const c = raw.charCodeAt(i);
         if (c === 0x07 || c === 0x9c) {
           i += 1;
           break;
         }
-        if (c === 0x1b && i + 1 < len && redacted.charCodeAt(i + 1) === 0x5c) {
+        if (c === 0x1b && i + 1 < len && raw.charCodeAt(i + 1) === 0x5c) {
           i += 2;
           break;
         }
@@ -248,19 +271,54 @@ function sanitizeStreamDelta(raw: string, tokens: Array<string | undefined>): st
       i += 1;
       continue;
     }
-    out += redacted[i] ?? "";
+    out += raw[i] ?? "";
     i += 1;
   }
-  return out;
+  const tokenScrubbed = redactSecretTokensOnly(out, tokens);
+  return redactPotentialSecrets(tokenScrubbed)
+    .replace(STREAM_BEARER_INLINE_REGEX, "Bearer [REDACTED]")
+    .replace(STREAM_HEADRACE_TOKEN_REGEX, "[REDACTED]")
+    .replace(STREAM_SK_TOKEN_REGEX, "[REDACTED]")
+    .replace(STREAM_GLPAT_TOKEN_REGEX, "[REDACTED]")
+    .replace(STREAM_GH_TOKEN_REGEX, "[REDACTED]");
+}
+
+function combineAbortSignals(signals: AbortSignal[]): AbortSignal {
+  if (signals.length === 1 && signals[0]) return signals[0];
+  if (typeof AbortSignal.any === "function") {
+    return AbortSignal.any(signals);
+  }
+  const controller = new AbortController();
+  for (const sig of signals) {
+    if (sig.aborted) {
+      controller.abort(sig.reason);
+      return controller.signal;
+    }
+    sig.addEventListener("abort", () => controller.abort(sig.reason), { once: true });
+  }
+  return controller.signal;
 }
 
 function buildRequestSignal(callerSignal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   if (!callerSignal) return timeoutSignal;
-  if (typeof AbortSignal.any === "function") {
-    return AbortSignal.any([callerSignal, timeoutSignal]);
-  }
-  return callerSignal;
+  return combineAbortSignals([callerSignal, timeoutSignal]);
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function extractErrorMessage(parsed: Record<string, unknown> | null, fallback: string): string {
@@ -283,37 +341,384 @@ function extractErrorMessage(parsed: Record<string, unknown> | null, fallback: s
   return fallback;
 }
 
+/**
+ * Scrubs full JSON error messages or raw non-JSON HTTP error bodies BEFORE
+ * truncating so secret tokens/paths straddling the truncation boundary are
+ * never partially leaked.
+ */
+function extractScrubbedHttpError(
+  parsed: Record<string, unknown> | null,
+  rawText: string,
+  scrubFn: (text: string) => string,
+  maxChars: number,
+  emptyFallback: string,
+): string {
+  const parsedMsg = extractErrorMessage(parsed, "");
+  if (parsedMsg) {
+    const scrubbed = scrubFn(parsedMsg);
+    return scrubbed ? scrubbed.slice(0, maxChars) : emptyFallback;
+  }
+  const scrubbedRaw = scrubFn(rawText);
+  return scrubbedRaw ? scrubbedRaw.slice(0, maxChars) : emptyFallback;
+}
+
+function isTerminalSwarmStatus(status: unknown): status is "completed" | "failed" | "cancelled" {
+  return status === "completed" || status === "failed" || status === "cancelled";
+}
+
+function hasPopulatedConsensusOutputs(record: SwarmRunRecord): boolean {
+  if (typeof record.synthesis?.output === "string" && record.synthesis.output.trim().length > 0) {
+    return true;
+  }
+  if (typeof record.summary === "string" && record.summary.trim().length > 0) {
+    return true;
+  }
+  if (
+    Array.isArray(record.results) &&
+    record.results.some((r) => typeof r.output === "string" && r.output.trim().length > 0)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isFinalizedSwarmRecord(record: SwarmRunRecord): boolean {
+  if (!isTerminalSwarmStatus(record.status)) return false;
+  if (hasPopulatedConsensusOutputs(record)) return true;
+  if (record.status === "failed" || record.status === "cancelled") {
+    return Boolean(
+      (typeof record.error === "string" && record.error.trim().length > 0) ||
+        (typeof record.completedAt === "string" && record.completedAt.trim().length > 0),
+    );
+  }
+  return false;
+}
+
+function projectFiniteNumbers(raw: Record<string, unknown>): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v === "number" && Number.isFinite(v)) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function projectScrubbedWorkerResult(
+  worker: SwarmWorkerResult,
+  scrubFn: (text: string) => string,
+): SwarmWorkerResult {
+  const safeUsage = isPlainObject(worker.usage)
+    ? (projectFiniteNumbers(worker.usage as Record<string, unknown>) as SwarmWorkerResult["usage"])
+    : undefined;
+  const safeModifiedFiles = Array.isArray(worker.modifiedFiles)
+    ? worker.modifiedFiles.map((f) => scrubFn(String(f))).filter((f): f is string => Boolean(f))
+    : undefined;
+  return {
+    workerId: scrubFn(String(worker.workerId ?? "worker")) || "worker",
+    role: (scrubFn(String(worker.role ?? "researcher")) ||
+      "researcher") as SwarmWorkerResult["role"],
+    title: scrubFn(String(worker.title ?? "")),
+    status: (scrubFn(String(worker.status ?? "unknown")) ||
+      "unknown") as SwarmWorkerResult["status"],
+    ...(typeof worker.round === "number" && Number.isFinite(worker.round)
+      ? { round: worker.round }
+      : {}),
+    ...(typeof worker.debaterSlot === "number" && Number.isFinite(worker.debaterSlot)
+      ? { debaterSlot: worker.debaterSlot }
+      : {}),
+    ...(typeof worker.accountId === "string" && worker.accountId
+      ? { accountId: scrubFn(worker.accountId) }
+      : {}),
+    ...(typeof worker.accountLabel === "string" && worker.accountLabel
+      ? { accountLabel: scrubFn(worker.accountLabel) }
+      : {}),
+    ...(typeof worker.provider === "string" && worker.provider
+      ? { provider: scrubFn(worker.provider) as SwarmWorkerResult["provider"] }
+      : {}),
+    ...(typeof worker.modelId === "string" && worker.modelId
+      ? { modelId: scrubFn(worker.modelId) }
+      : {}),
+    ...(typeof worker.family === "string" && worker.family
+      ? { family: scrubFn(worker.family) as SwarmWorkerResult["family"] }
+      : {}),
+    ...(typeof worker.branchName === "string" && worker.branchName
+      ? { branchName: scrubFn(worker.branchName) }
+      : {}),
+    ...(typeof worker.startedAt === "string" && worker.startedAt
+      ? { startedAt: scrubFn(worker.startedAt) }
+      : {}),
+    ...(typeof worker.completedAt === "string" && worker.completedAt
+      ? { completedAt: scrubFn(worker.completedAt) }
+      : {}),
+    ...(typeof worker.durationMs === "number" && Number.isFinite(worker.durationMs)
+      ? { durationMs: worker.durationMs }
+      : {}),
+    attempts:
+      typeof worker.attempts === "number" && Number.isFinite(worker.attempts) ? worker.attempts : 0,
+    ...(typeof worker.output === "string" ? { output: scrubFn(worker.output) } : {}),
+    ...(typeof worker.error === "string" ? { error: scrubFn(worker.error) } : {}),
+    ...(safeUsage && Object.keys(safeUsage).length > 0 ? { usage: safeUsage } : {}),
+    ...(safeModifiedFiles && safeModifiedFiles.length > 0
+      ? { modifiedFiles: safeModifiedFiles }
+      : {}),
+  };
+}
+
+function projectScrubbedSwarmRecord(
+  record: SwarmRunRecord,
+  scrubFn: (text: string) => string,
+): SwarmRunRecord {
+  const safeResults = Array.isArray(record.results)
+    ? record.results
+        .filter((r): r is SwarmWorkerResult => isPlainObject(r))
+        .map((r) => projectScrubbedWorkerResult(r, scrubFn))
+    : [];
+  const safeSynthesis = isPlainObject(record.synthesis)
+    ? projectScrubbedWorkerResult(record.synthesis as SwarmWorkerResult, scrubFn)
+    : undefined;
+  const safeEvents: SwarmEvent[] = Array.isArray(record.events)
+    ? record.events
+        .filter((ev): ev is SwarmEvent => isPlainObject(ev))
+        .map((ev) => ({
+          timestamp: scrubFn(String(ev.timestamp ?? "")),
+          swarmId: scrubFn(String(ev.swarmId ?? record.swarmId ?? "swarm")) || "swarm",
+          kind: (scrubFn(String(ev.kind ?? "")) || "swarm_started") as SwarmEvent["kind"],
+          ...(typeof ev.workerId === "string" && ev.workerId
+            ? { workerId: scrubFn(ev.workerId) }
+            : {}),
+          ...(typeof ev.role === "string" && ev.role
+            ? { role: scrubFn(ev.role) as SwarmEvent["role"] }
+            : {}),
+          ...(typeof ev.accountId === "string" && ev.accountId
+            ? { accountId: scrubFn(ev.accountId) }
+            : {}),
+          ...(typeof ev.modelId === "string" && ev.modelId ? { modelId: scrubFn(ev.modelId) } : {}),
+          message: scrubFn(String(ev.message ?? "")),
+        }))
+    : [];
+  const safeTopology = (scrubFn(String(record.topology ?? "fanout")) ||
+    "fanout") as SwarmRunRecord["topology"];
+  const safePreset = (scrubFn(String(record.preset ?? "balanced")) ||
+    "balanced") as SwarmRunRecord["preset"];
+  const safeStatus = (scrubFn(String(record.status ?? "unknown")) ||
+    "unknown") as SwarmRunRecord["status"];
+  const safeGoal = scrubFn(String(record.goal ?? ""));
+  return {
+    schemaVersion: 1,
+    swarmId: scrubFn(String(record.swarmId ?? "swarm")) || "swarm",
+    goal: safeGoal,
+    topology: safeTopology,
+    status: safeStatus,
+    ...(typeof record.workspaceId === "string" && record.workspaceId
+      ? { workspaceId: scrubFn(record.workspaceId) }
+      : {}),
+    preset: safePreset,
+    createdAt: scrubFn(String(record.createdAt ?? "")),
+    updatedAt: scrubFn(String(record.updatedAt ?? "")),
+    ...(typeof record.completedAt === "string" && record.completedAt
+      ? { completedAt: scrubFn(record.completedAt) }
+      : {}),
+    spec: {
+      goal: safeGoal,
+      topology: safeTopology,
+      preset: safePreset,
+      workers: [],
+    },
+    results: safeResults,
+    ...(safeSynthesis ? { synthesis: safeSynthesis } : {}),
+    events: safeEvents,
+    ...(typeof record.summary === "string" ? { summary: scrubFn(record.summary) } : {}),
+    ...(typeof record.error === "string" ? { error: scrubFn(record.error) } : {}),
+  };
+}
+
+function projectScrubbedCandidate(
+  raw: unknown,
+  scrubFn: (text: string) => string,
+): Record<string, unknown> | null {
+  if (!isPlainObject(raw)) return null;
+  const out: Record<string, unknown> = {};
+  if (typeof raw.accountId === "string") out.accountId = scrubFn(raw.accountId);
+  if (typeof raw.accountLabel === "string") out.accountLabel = scrubFn(raw.accountLabel);
+  if (typeof raw.provider === "string") out.provider = scrubFn(raw.provider);
+  if (typeof raw.family === "string") out.family = scrubFn(raw.family);
+  if (typeof raw.modelId === "string") out.modelId = scrubFn(raw.modelId);
+  if (typeof raw.poolId === "string") out.poolId = scrubFn(raw.poolId);
+  if (typeof raw.billingKind === "string") out.billingKind = scrubFn(raw.billingKind);
+  if (typeof raw.belowQualityFloor === "boolean") {
+    out.belowQualityFloor = raw.belowQualityFloor;
+  }
+  if (isPlainObject(raw.breakdown)) {
+    out.breakdown = projectFiniteNumbers(raw.breakdown);
+  }
+  if (Array.isArray(raw.windowUrgencies)) {
+    out.windowUrgencies = raw.windowUrgencies.filter(isPlainObject).map((u) => ({
+      ...(typeof u.windowKind === "string" ? { windowKind: scrubFn(u.windowKind) } : {}),
+      ...(typeof u.label === "string" ? { label: scrubFn(u.label) } : {}),
+      ...projectFiniteNumbers(u),
+    }));
+  }
+  if (Array.isArray(raw.reasons)) {
+    out.reasons = raw.reasons.map((r) => scrubFn(String(r)));
+  }
+  return out;
+}
+
+function projectScrubbedDisqualified(
+  raw: unknown,
+  scrubFn: (text: string) => string,
+): Record<string, unknown> | null {
+  if (!isPlainObject(raw)) return null;
+  const out: Record<string, unknown> = {};
+  if (typeof raw.accountId === "string") out.accountId = scrubFn(raw.accountId);
+  if (typeof raw.accountLabel === "string") out.accountLabel = scrubFn(raw.accountLabel);
+  if (typeof raw.modelId === "string") out.modelId = scrubFn(raw.modelId);
+  if (typeof raw.reasonCode === "string") out.reasonCode = scrubFn(raw.reasonCode);
+  if (typeof raw.detail === "string") out.detail = scrubFn(raw.detail);
+  return out;
+}
+
+function projectScrubbedRoutingDecision(
+  raw: Record<string, unknown>,
+  scrubFn: (text: string) => string,
+): Record<string, unknown> {
+  const selected = raw.selected ? projectScrubbedCandidate(raw.selected, scrubFn) : null;
+  const rankedCandidates = Array.isArray(raw.rankedCandidates)
+    ? raw.rankedCandidates
+        .map((c) => projectScrubbedCandidate(c, scrubFn))
+        .filter((c): c is Record<string, unknown> => c !== null)
+    : [];
+  const disqualified = Array.isArray(raw.disqualified)
+    ? raw.disqualified
+        .map((d) => projectScrubbedDisqualified(d, scrubFn))
+        .filter((d): d is Record<string, unknown> => d !== null)
+    : [];
+  return {
+    ...(typeof raw.decidedAt === "string" ? { decidedAt: scrubFn(raw.decidedAt) } : {}),
+    ...(typeof raw.preset === "string" ? { preset: scrubFn(raw.preset) } : {}),
+    ...(typeof raw.taskClass === "string" ? { taskClass: scrubFn(raw.taskClass) } : {}),
+    selected,
+    rankedCandidates,
+    disqualified,
+    ...(typeof raw.usedQualityFloorFallback === "boolean"
+      ? { usedQualityFloorFallback: raw.usedQualityFloorFallback }
+      : {}),
+    explanation: typeof raw.explanation === "string" ? scrubFn(raw.explanation) : "",
+  };
+}
+
+function projectScrubbedPlannedWorker(
+  raw: unknown,
+  scrubFn: (text: string) => string,
+): Record<string, unknown> | null {
+  if (!isPlainObject(raw)) return null;
+  const out: Record<string, unknown> = {
+    workerId: typeof raw.workerId === "string" ? scrubFn(raw.workerId) || "worker" : "worker",
+  };
+  if (typeof raw.role === "string") out.role = scrubFn(raw.role);
+  if (typeof raw.title === "string") out.title = scrubFn(raw.title);
+  if (typeof raw.round === "number" && Number.isFinite(raw.round)) out.round = raw.round;
+  if (typeof raw.debaterSlot === "number" && Number.isFinite(raw.debaterSlot)) {
+    out.debaterSlot = raw.debaterSlot;
+  }
+  if (typeof raw.taskClass === "string") out.taskClass = scrubFn(raw.taskClass);
+  if (typeof raw.weight === "string") out.weight = scrubFn(raw.weight);
+  if (typeof raw.accountId === "string") out.accountId = scrubFn(raw.accountId);
+  if (typeof raw.accountLabel === "string") out.accountLabel = scrubFn(raw.accountLabel);
+  if (typeof raw.provider === "string") out.provider = scrubFn(raw.provider);
+  if (typeof raw.modelId === "string") out.modelId = scrubFn(raw.modelId);
+  if (typeof raw.family === "string") out.family = scrubFn(raw.family);
+  if (typeof raw.poolId === "string") out.poolId = scrubFn(raw.poolId);
+  if (typeof raw.billingKind === "string") out.billingKind = scrubFn(raw.billingKind);
+  if (typeof raw.spilloverUrgency === "number" && Number.isFinite(raw.spilloverUrgency)) {
+    out.spilloverUrgency = raw.spilloverUrgency;
+  }
+  if (typeof raw.estimatedCostUsd === "number" && Number.isFinite(raw.estimatedCostUsd)) {
+    out.estimatedCostUsd = raw.estimatedCostUsd;
+  }
+  if (
+    typeof raw.estimatedAvoidedPaygUsd === "number" &&
+    Number.isFinite(raw.estimatedAvoidedPaygUsd)
+  ) {
+    out.estimatedAvoidedPaygUsd = raw.estimatedAvoidedPaygUsd;
+  }
+  if (typeof raw.explanation === "string") out.explanation = scrubFn(raw.explanation);
+  return out;
+}
+
+function projectScrubbedConsensusDryRunPlan(
+  rawPlan: Record<string, unknown>,
+  scrubFn: (text: string) => string,
+): Record<string, unknown> {
+  const workers = Array.isArray(rawPlan.workers)
+    ? rawPlan.workers
+        .map((w) => projectScrubbedPlannedWorker(w, scrubFn))
+        .filter((w): w is Record<string, unknown> => w !== null)
+    : [];
+  const synthesizer = rawPlan.synthesizer
+    ? projectScrubbedPlannedWorker(rawPlan.synthesizer, scrubFn)
+    : undefined;
+  const modelFamilies = Array.isArray(rawPlan.modelFamilies)
+    ? rawPlan.modelFamilies.map((f) => scrubFn(String(f))).filter(Boolean)
+    : [];
+  const advisories = Array.isArray(rawPlan.advisories)
+    ? rawPlan.advisories.map((a) => scrubFn(String(a))).filter(Boolean)
+    : undefined;
+  return {
+    topology: typeof rawPlan.topology === "string" ? scrubFn(rawPlan.topology) : "fanout",
+    preset: typeof rawPlan.preset === "string" ? scrubFn(rawPlan.preset) : "balanced",
+    ...(typeof rawPlan.debateRounds === "number" && Number.isFinite(rawPlan.debateRounds)
+      ? { debateRounds: rawPlan.debateRounds }
+      : {}),
+    modelFamilies,
+    workers,
+    ...(synthesizer ? { synthesizer } : {}),
+    ...(typeof rawPlan.totalEstimatedCostUsd === "number" &&
+    Number.isFinite(rawPlan.totalEstimatedCostUsd)
+      ? { totalEstimatedCostUsd: rawPlan.totalEstimatedCostUsd }
+      : {}),
+    ...(typeof rawPlan.totalEstimatedAvoidedPaygUsd === "number" &&
+    Number.isFinite(rawPlan.totalEstimatedAvoidedPaygUsd)
+      ? { totalEstimatedAvoidedPaygUsd: rawPlan.totalEstimatedAvoidedPaygUsd }
+      : {}),
+    ...(advisories ? { advisories } : {}),
+  };
+}
+
 function formatDryRunDecision(
   decision: Partial<RoutingDecision>,
   meta: {
     profile?: string;
     viaGateway?: string;
     homeDir: string;
+    scrubFn?: (text: string) => string;
   },
 ): string {
+  const scrubText = meta.scrubFn ?? ((text: string) => scrubAskText(text, meta.homeDir));
   const lines: string[] = [];
   const prefix = meta.viaGateway ? "ASK DRY-RUN (gateway)" : "ASK DRY-RUN";
-  const profTag = meta.profile ? ` · profile=${scrubAskText(meta.profile, meta.homeDir)}` : "";
+  const profTag = meta.profile ? ` · profile=${scrubText(meta.profile)}` : "";
   lines.push(`${prefix}${profTag}`);
   if (decision.selected) {
     const sel = decision.selected;
     const score = sel.breakdown?.totalScore;
     const spill = sel.breakdown?.spilloverUrgency;
     lines.push(
-      `  Selected: ${scrubAskText(sel.provider, meta.homeDir)}/${scrubAskText(sel.modelId, meta.homeDir)} (${scrubAskText(sel.accountId, meta.homeDir)})${typeof score === "number" ? ` · score=${score.toFixed(3)}` : ""}${typeof spill === "number" ? ` · spillover=${spill.toFixed(2)}` : ""}`,
+      `  Selected: ${scrubText(sel.provider)}/${scrubText(sel.modelId)} (${scrubText(sel.accountId)})${typeof score === "number" ? ` · score=${score.toFixed(3)}` : ""}${typeof spill === "number" ? ` · spillover=${spill.toFixed(2)}` : ""}`,
     );
   } else {
     lines.push("  Selected: none (no eligible account)");
   }
   if (typeof decision.explanation === "string" && decision.explanation.trim()) {
-    lines.push(`  Reason:   ${scrubAskText(decision.explanation, meta.homeDir)}`);
+    lines.push(`  Reason:   ${scrubText(decision.explanation)}`);
   }
   const ranked = Array.isArray(decision.rankedCandidates) ? decision.rankedCandidates : [];
   if (ranked.length > 1) {
     lines.push("  Alternatives:");
     for (const c of ranked.slice(1, 4)) {
       lines.push(
-        `    - ${scrubAskText(c.provider, meta.homeDir)}/${scrubAskText(c.modelId, meta.homeDir)} (${scrubAskText(c.accountId, meta.homeDir)}) score=${c.breakdown.totalScore.toFixed(3)}`,
+        `    - ${scrubText(c.provider)}/${scrubText(c.modelId)} (${scrubText(c.accountId)}) score=${c.breakdown.totalScore.toFixed(3)}`,
       );
     }
   }
@@ -324,34 +729,31 @@ function formatConsensusDryRunText(
   plan: Record<string, unknown>,
   profileId: string | undefined,
   homeDir: string,
+  scrubFn?: (text: string) => string,
 ): string {
+  const scrubText = scrubFn ?? ((text: string) => scrubAskText(text, homeDir));
   const lines: string[] = [];
-  const profTag = profileId ? ` · profile=${scrubAskText(profileId, homeDir)}` : "";
-  const preset = typeof plan.preset === "string" ? scrubAskText(plan.preset, homeDir) : "balanced";
+  const profTag = profileId ? ` · profile=${scrubText(profileId)}` : "";
+  const preset = typeof plan.preset === "string" ? scrubText(plan.preset) : "balanced";
   const families = Array.isArray(plan.modelFamilies)
-    ? plan.modelFamilies.map((f) => scrubAskText(String(f), homeDir)).join(", ")
+    ? plan.modelFamilies.map((f) => scrubText(String(f))).join(", ")
     : "";
   lines.push(
     `CONSENSUS DRY-RUN PLAN (fanout · preset=${preset}${profTag}${families ? ` · families=[${families}]` : ""})`,
   );
   const workers = Array.isArray(plan.workers) ? plan.workers : [];
   for (const rawW of workers) {
-    if (!rawW || typeof rawW !== "object" || Array.isArray(rawW)) continue;
-    const w = rawW as Record<string, unknown>;
-    const wid = scrubAskText(String(w.workerId ?? "worker"), homeDir);
-    const acc = w.accountId ? scrubAskText(String(w.accountId), homeDir) : "UNASSIGNED";
-    const mod = w.modelId ? scrubAskText(String(w.modelId), homeDir) : "?";
-    const fam = w.family ? ` [${scrubAskText(String(w.family), homeDir)}]` : "";
+    if (!isPlainObject(rawW)) continue;
+    const wid = scrubText(String(rawW.workerId ?? "worker"));
+    const acc = rawW.accountId ? scrubText(String(rawW.accountId)) : "UNASSIGNED";
+    const mod = rawW.modelId ? scrubText(String(rawW.modelId)) : "?";
+    const fam = rawW.family ? ` [${scrubText(String(rawW.family))}]` : "";
     lines.push(`  • ${wid}: ${acc}/${mod}${fam}`);
   }
-  if (
-    plan.synthesizer &&
-    typeof plan.synthesizer === "object" &&
-    !Array.isArray(plan.synthesizer)
-  ) {
-    const s = plan.synthesizer as Record<string, unknown>;
-    const sacc = s.accountId ? scrubAskText(String(s.accountId), homeDir) : "?";
-    const smod = s.modelId ? scrubAskText(String(s.modelId), homeDir) : "?";
+  if (isPlainObject(plan.synthesizer)) {
+    const s = plan.synthesizer;
+    const sacc = s.accountId ? scrubText(String(s.accountId)) : "?";
+    const smod = s.modelId ? scrubText(String(s.modelId)) : "?";
     lines.push(`  ◆ synthesizer: ${sacc}/${smod}`);
   }
   return lines.join("\n");
@@ -389,6 +791,7 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
 
   const userHomeDir =
     deps?.watchEnv?.HOME ?? deps?.mcpEnv?.HOME ?? deps?.wrapEnv?.HOME ?? os.homedir();
+  const offlineScrub = (text: string): string => scrubAskText(text, userHomeDir);
   const nowFn = deps?.nowMs ?? (() => opts.nowMs);
   const fetchFn = deps?.fetch ?? fetch;
   const asJson = flags.json === true;
@@ -400,7 +803,7 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
 
   for (const key of Object.keys(flags)) {
     if (!ALLOWED_ASK_FLAGS.has(key)) {
-      const safeKey = scrubAskText(key, userHomeDir) || "unknown";
+      const safeKey = offlineScrub(key) || "unknown";
       io.stderr(`Unknown or unsupported flag '--${safeKey}' for 'headrace ask'.\n${ASK_USAGE}`);
       return 1;
     }
@@ -425,7 +828,7 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
     "backend_implementation",
   );
   if (!taskClassRes.ok) {
-    io.stderr(taskClassRes.error);
+    io.stderr(offlineScrub(taskClassRes.error));
     return 1;
   }
   const presetRes = helpers.validateEnumFlag(
@@ -435,12 +838,12 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
     "balanced",
   );
   if (!presetRes.ok) {
-    io.stderr(presetRes.error);
+    io.stderr(offlineScrub(presetRes.error));
     return 1;
   }
   const weightRes = helpers.validateEnumFlag(flags.weight, VALID_WEIGHTS, "weight", "medium");
   if (!weightRes.ok) {
-    io.stderr(weightRes.error);
+    io.stderr(offlineScrub(weightRes.error));
     return 1;
   }
   const trustRes = helpers.validateEnumFlag(
@@ -450,7 +853,7 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
     "private",
   );
   if (!trustRes.ok) {
-    io.stderr(trustRes.error);
+    io.stderr(offlineScrub(trustRes.error));
     return 1;
   }
 
@@ -458,7 +861,7 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
   try {
     parsedModel = parseVirtualModelAlias(typeof flags.model === "string" ? flags.model : undefined);
   } catch (err) {
-    io.stderr(err instanceof Error ? err.message : "Invalid '--model'.");
+    io.stderr(offlineScrub(err instanceof Error ? err.message : "Invalid '--model'."));
     return 1;
   }
 
@@ -471,7 +874,7 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
     try {
       preferredAccountId = assertSafeAccountId(flags.account.trim());
     } catch (err) {
-      io.stderr(err instanceof Error ? err.message : "Invalid '--account'.");
+      io.stderr(offlineScrub(err instanceof Error ? err.message : "Invalid '--account'."));
       return 1;
     }
   }
@@ -494,7 +897,7 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
       ASK_MAX_TOKENS_MAX,
     );
     if (!maxTokRes.ok) {
-      io.stderr(maxTokRes.error);
+      io.stderr(offlineScrub(maxTokRes.error));
       return 1;
     }
     maxTokens = maxTokRes.value;
@@ -502,16 +905,16 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
 
   let profileId: string | undefined;
   if (flags.profile !== undefined) {
-    if (typeof flags.profile !== "string" || !flags.profile.trim()) {
+    if (typeof flags.profile !== "string" || !flags.profile) {
       io.stderr("Flag '--profile' requires a valid routing profile ID.");
       return 1;
     }
-    const candidate = flags.profile.trim();
-    if (!SAFE_PROFILE_ID_REGEX.test(candidate) || UNSAFE_KEYS.has(candidate.toLowerCase())) {
-      io.stderr("Invalid '--profile' ID. Use 1..64 characters matching [a-zA-Z0-9._-].");
+    try {
+      profileId = assertSafeAskProfileId(flags.profile, userHomeDir);
+    } catch (err) {
+      io.stderr(offlineScrub(err instanceof Error ? err.message : "Invalid '--profile' ID."));
       return 1;
     }
-    profileId = candidate;
   }
 
   const consensus = flags.consensus === true;
@@ -536,7 +939,7 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
       ASK_CONSENSUS_PARALLEL_MAX,
     );
     if (!parRes.ok) {
-      io.stderr(parRes.error);
+      io.stderr(offlineScrub(parRes.error));
       return 1;
     }
     consensusParallel = parRes.value;
@@ -545,91 +948,86 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
   const crossFamily = flags["cross-family"] !== false;
   const hasGatewayFlag = flags.gateway !== undefined;
 
-  // Resolve named profile offline (or locally when available for consensus)
-  let resolvedProfile: RoutingProfile | null = null;
-  if (profileId && !hasGatewayFlag) {
-    resolvedProfile = resolveProfile ? resolveProfile(profileId) : null;
-    if (!resolvedProfile) {
-      io.stderr(`Unknown routing profile '${scrubAskText(profileId, userHomeDir)}'.`);
-      return 1;
-    }
-  } else if (profileId && consensus && resolveProfile) {
-    resolvedProfile = resolveProfile(profileId);
+  if (preferredAccountId && (hasGatewayFlag || consensus)) {
+    io.stderr(
+      "--account is only supported in offline single-model 'headrace ask' mode (not with --gateway or --consensus).",
+    );
+    return 1;
   }
 
-  const effectiveTaskClass: TaskClass = explicitClass
-    ? taskClassRes.value
-    : (parsedModel.taskClass ?? resolvedProfile?.taskClass ?? taskClassRes.value);
-  const effectivePreset = explicitPreset
-    ? presetRes.value
-    : (parsedModel.preset ?? resolvedProfile?.preset ?? presetRes.value);
-  const effectiveWeight: TaskWeight = explicitWeight
-    ? weightRes.value
-    : (resolvedProfile?.weight ?? weightRes.value);
-  const effectiveTrustTier = resolveMonotonicTrustTier(
-    explicitTrust ? trustRes.value : undefined,
-    resolvedProfile?.trustTier,
-  );
-  const requireZeroDataRetention =
-    flags["zero-retention"] === true || resolvedProfile?.requireZeroDataRetention === true;
-
-  // Optional Hive context compilation (`--with-hive`)
-  let compiledPrompt = prompt;
-  let hiveContextRecordIds: string[] = [];
   let workspaceId: string | undefined;
   if (typeof flags.workspace === "string" || typeof flags.cwd === "string") {
     try {
       workspaceId = helpers.resolveCliWorkspace(flags);
     } catch (err) {
-      io.stderr(err instanceof Error ? err.message : String(err));
+      io.stderr(offlineScrub(err instanceof Error ? err.message : String(err)));
       return 1;
     }
   }
-  if (flags["with-hive"] === true) {
-    let wsId: string;
+  if (flags["with-hive"] === true && !workspaceId) {
     try {
-      wsId = workspaceId ?? helpers.resolveCliWorkspace(flags);
-      workspaceId = wsId;
+      workspaceId = helpers.resolveCliWorkspace(flags);
     } catch (err) {
-      io.stderr(err instanceof Error ? err.message : String(err));
+      io.stderr(offlineScrub(err instanceof Error ? err.message : String(err)));
       return 1;
     }
+  }
+
+  const computeEffectiveRouting = (profile: RoutingProfile | null) => ({
+    taskClass: (explicitClass
+      ? taskClassRes.value
+      : (parsedModel.taskClass ?? profile?.taskClass ?? taskClassRes.value)) as TaskClass,
+    preset: explicitPreset
+      ? presetRes.value
+      : (parsedModel.preset ?? profile?.preset ?? presetRes.value),
+    weight: (explicitWeight ? weightRes.value : (profile?.weight ?? weightRes.value)) as TaskWeight,
+    trustTier: resolveMonotonicTrustTier(
+      explicitTrust ? trustRes.value : undefined,
+      profile?.trustTier,
+    ),
+    requireZeroDataRetention:
+      flags["zero-retention"] === true || profile?.requireZeroDataRetention === true,
+  });
+
+  const compileAskPromptWithHive = (routing: {
+    taskClass: TaskClass;
+    trustTier: "public" | "private" | "regulated";
+    requireZeroDataRetention: boolean;
+  }): { compiledPrompt: string; hiveContextRecordIds: string[] } => {
+    if (flags["with-hive"] !== true || !workspaceId) {
+      return { compiledPrompt: prompt, hiveContextRecordIds: [] };
+    }
     const hiveStore = new HiveMemoryStore(store);
-    const allowZdrRecords = requireZeroDataRetention || effectiveTrustTier === "regulated";
+    const allowZdrRecords = routing.requireZeroDataRetention || routing.trustTier === "regulated";
     const hits = hiveStore.query({
-      workspaceId: wsId,
+      workspaceId,
       query: prompt,
-      maxTrustTier: effectiveTrustTier,
+      maxTrustTier: routing.trustTier,
       allowZeroDataRetention: allowZdrRecords,
       includeQuarantined: false,
       limit: 8,
     });
-    if (hits.length > 0) {
-      const packet = compileStageContext({
-        goal: prompt,
-        stage: {
-          id: "ask",
-          title: "Direct CLI Prompt",
-          description: prompt,
-          taskClass: effectiveTaskClass,
-        },
-        trustTier: effectiveTrustTier,
-        accountZeroDataRetention: allowZdrRecords,
-        dependencies: [],
-        hiveHits: hits,
-      });
-      compiledPrompt = packet.prompt;
-      hiveContextRecordIds = packet.includedRecordIds;
+    if (hits.length === 0) {
+      return { compiledPrompt: prompt, hiveContextRecordIds: [] };
     }
-  }
-
-  let messages: ReturnType<typeof buildAskMessages>;
-  try {
-    messages = buildAskMessages(compiledPrompt, systemPrompt);
-  } catch (err) {
-    io.stderr(err instanceof Error ? err.message : "Invalid prompt.");
-    return 1;
-  }
+    const packet = compileStageContext({
+      goal: prompt,
+      stage: {
+        id: "ask",
+        title: "Direct CLI Prompt",
+        description: prompt,
+        taskClass: routing.taskClass,
+      },
+      trustTier: routing.trustTier,
+      accountZeroDataRetention: allowZdrRecords,
+      dependencies: [],
+      hiveHits: hits,
+    });
+    return {
+      compiledPrompt: packet.prompt,
+      hiveContextRecordIds: packet.includedRecordIds,
+    };
+  };
 
   // =========================================================================
   // GATEWAY MODE (`--gateway <url>`)
@@ -641,8 +1039,9 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
     }
     const scrubInit = makeScrubber([], userHomeDir);
     const rawGatewayUrl = flags.gateway.trim();
+    let parsedGatewayUrl: URL;
     try {
-      validateUpstreamBaseUrl(rawGatewayUrl);
+      parsedGatewayUrl = validateUpstreamBaseUrl(rawGatewayUrl);
     } catch (err) {
       io.stderr(scrubInit(err instanceof Error ? err.message : "Invalid '--gateway' URL."));
       return 1;
@@ -660,6 +1059,18 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
       io.stderr("Flag '--admin-token-file' requires a valid file path.");
       return 1;
     }
+
+    // Refuse non-loopback token file attachment BEFORE reading any token file from disk.
+    const isLoopbackGateway = isLoopbackUrl(parsedGatewayUrl);
+    if (!isLoopbackGateway && authTokenFile) {
+      io.stderr("Refusing to attach gateway auth token to a non-loopback '--gateway' URL.");
+      return 1;
+    }
+    if (!isLoopbackGateway && adminTokenFile) {
+      io.stderr("Refusing to attach gateway admin token to a non-loopback '--gateway' URL.");
+      return 1;
+    }
+
     const plistDir =
       typeof flags["plist-dir"] === "string" && flags["plist-dir"].trim()
         ? flags["plist-dir"].trim()
@@ -697,55 +1108,93 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
     const bearerForLoopback = target.isLoopback ? target.authToken : undefined;
     const adminForLoopback = target.isLoopback ? target.adminToken : undefined;
 
+    // Resolve authoritative profile from gateway (never local shadowing!) whenever
+    // gateway `--consensus` OR gateway `--with-hive` needs profile constraints/trust tier.
+    let gatewayProfile: RoutingProfile | null = null;
+    if (profileId && (consensus || flags["with-hive"] === true)) {
+      try {
+        const profRes = await fetchFn(
+          `${target.url}/api/profiles/${encodeURIComponent(profileId)}`,
+          {
+            method: "GET",
+            headers: {
+              accept: "application/json",
+              ...(bearerForLoopback ? { authorization: `Bearer ${bearerForLoopback}` } : {}),
+            },
+            redirect: "error",
+            signal: buildRequestSignal(io.signal, GATEWAY_CONTROL_TIMEOUT_MS),
+          },
+        );
+        const profText = await readBoundedResponseText(profRes, MAX_GATEWAY_RESPONSE_BYTES);
+        const profObj = parsePlainJsonObject(profText);
+        if (!profRes.ok) {
+          io.stderr(
+            extractScrubbedHttpError(
+              profObj,
+              profText,
+              scrub,
+              400,
+              `Failed to load profile '${scrub(profileId)}' from gateway (HTTP ${profRes.status}).`,
+            ),
+          );
+          return 1;
+        }
+        const candidate =
+          profObj && isValidRoutingProfile(profObj.profile)
+            ? profObj.profile
+            : isValidRoutingProfile(profObj)
+              ? profObj
+              : null;
+        if (!candidate) {
+          io.stderr("Gateway returned an invalid profile payload.");
+          return 1;
+        }
+        gatewayProfile = candidate;
+      } catch (err) {
+        io.stderr(scrub(err instanceof Error ? err.message : String(err)));
+        return 1;
+      }
+    }
+
+    if (
+      consensus &&
+      profileId &&
+      gatewayProfile &&
+      ((Array.isArray(gatewayProfile.excludedProviders) &&
+        gatewayProfile.excludedProviders.length > 0) ||
+        (Array.isArray(gatewayProfile.excludedFamilies) &&
+          gatewayProfile.excludedFamilies.length > 0) ||
+        (Array.isArray(gatewayProfile.preferredProviders) &&
+          gatewayProfile.preferredProviders.length > 0))
+    ) {
+      io.stderr(
+        scrub(
+          `Profile '${profileId}' defines provider/family routing constraints that POST /api/swarms does not enforce in gateway --consensus mode; omit --gateway to run offline --consensus with full profile filtering, or choose a profile without provider/family filters.`,
+        ),
+      );
+      return 1;
+    }
+
+    let gwEffective: ReturnType<typeof computeEffectiveRouting>;
+    try {
+      gwEffective = computeEffectiveRouting(gatewayProfile);
+    } catch (err) {
+      io.stderr(scrub(err instanceof Error ? err.message : String(err)));
+      return 1;
+    }
+
+    const { compiledPrompt, hiveContextRecordIds } = compileAskPromptWithHive(gwEffective);
+    try {
+      buildAskMessages(compiledPrompt, systemPrompt);
+    } catch (err) {
+      io.stderr(scrub(err instanceof Error ? err.message : "Invalid prompt."));
+      return 1;
+    }
+
     // -----------------------------------------------------------------------
     // Gateway `--consensus` mode (`POST /api/swarms` -> SSE -> `GET /api/swarms/:id`)
     // -----------------------------------------------------------------------
     if (consensus) {
-      // If a named profile wasn't found locally, resolve it from gateway `/api/profiles/:id`
-      if (profileId && !resolvedProfile) {
-        try {
-          const profRes = await fetchFn(
-            `${target.url}/api/profiles/${encodeURIComponent(profileId)}`,
-            {
-              method: "GET",
-              headers: {
-                accept: "application/json",
-                ...(bearerForLoopback ? { authorization: `Bearer ${bearerForLoopback}` } : {}),
-              },
-              redirect: "error",
-              signal: buildRequestSignal(io.signal, GATEWAY_CONTROL_TIMEOUT_MS),
-            },
-          );
-          const profText = await readBoundedResponseText(profRes, MAX_GATEWAY_RESPONSE_BYTES);
-          const profObj = parsePlainJsonObject(profText);
-          if (!profRes.ok) {
-            io.stderr(
-              scrub(
-                extractErrorMessage(
-                  profObj,
-                  `Failed to load profile '${profileId}' from gateway (HTTP ${profRes.status}).`,
-                ),
-              ),
-            );
-            return 1;
-          }
-          const candidate =
-            profObj && isValidRoutingProfile(profObj.profile)
-              ? profObj.profile
-              : isValidRoutingProfile(profObj)
-                ? profObj
-                : null;
-          if (!candidate) {
-            io.stderr("Gateway returned an invalid profile payload.");
-            return 1;
-          }
-          resolvedProfile = candidate;
-        } catch (err) {
-          io.stderr(scrub(err instanceof Error ? err.message : String(err)));
-          return 1;
-        }
-      }
-
       let swarmBody: ReturnType<typeof buildConsensusSwarmRequest>;
       try {
         swarmBody = buildConsensusSwarmRequest({
@@ -757,7 +1206,7 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
           preset: explicitPreset ? presetRes.value : parsedModel.preset,
           trustTier: explicitTrust ? trustRes.value : undefined,
           requireZeroDataRetention: explicitZdr ? flags["zero-retention"] === true : undefined,
-          profile: resolvedProfile,
+          profile: gatewayProfile,
           workspaceId,
         });
       } catch (err) {
@@ -788,11 +1237,14 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
           const rawText = await readBoundedResponseText(res, MAX_GATEWAY_RESPONSE_BYTES);
           const body = parsePlainJsonObject(rawText);
           if (!res.ok) {
-            io.stderr(
-              scrub(
-                `Gateway consensus error (HTTP ${res.status}): ${extractErrorMessage(body, rawText.slice(0, 400))}`,
-              ),
+            const errDetail = extractScrubbedHttpError(
+              body,
+              rawText,
+              scrub,
+              400,
+              `HTTP ${res.status}`,
             );
+            io.stderr(`Gateway consensus error (HTTP ${res.status}): ${errDetail}`);
             return 1;
           }
           if (!body) {
@@ -802,28 +1254,36 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
 
           // Dry-run (`200`)
           if (dryRun) {
+            const planObj = isPlainObject(body.plan)
+              ? body.plan
+              : isPlainObject(body.dryRunPlan)
+                ? body.dryRunPlan
+                : body;
             if (asJson) {
+              const safePlan = projectScrubbedConsensusDryRunPlan(planObj, scrub);
+              const safeRecord = isSwarmRecordObject(body.record)
+                ? projectScrubbedSwarmRecord(body.record, scrub)
+                : undefined;
               io.stdout(
                 JSON.stringify(
                   {
                     viaGateway: target.url,
                     consensus: true,
                     dryRun: true,
-                    ...(profileId ? { profile: profileId } : {}),
-                    ...body,
+                    ...(profileId ? { profile: scrub(profileId) } : {}),
+                    ...(typeof body.swarmId === "string" ? { swarmId: scrub(body.swarmId) } : {}),
+                    ...(typeof body.status === "string" ? { status: scrub(body.status) } : {}),
+                    ...(typeof body.summary === "string" ? { summary: scrub(body.summary) } : {}),
+                    hiveContextRecordIds: hiveContextRecordIds.map((id) => scrub(id)),
+                    plan: safePlan,
+                    ...(safeRecord ? { record: safeRecord } : {}),
                   },
                   null,
                   2,
                 ),
               );
             } else {
-              const planObj =
-                body.dryRunPlan &&
-                typeof body.dryRunPlan === "object" &&
-                !Array.isArray(body.dryRunPlan)
-                  ? (body.dryRunPlan as Record<string, unknown>)
-                  : body;
-              io.stdout(formatConsensusDryRunText(planObj, profileId, userHomeDir));
+              io.stdout(formatConsensusDryRunText(planObj, profileId, userHomeDir, scrub));
             }
             return 0;
           }
@@ -835,13 +1295,9 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
               : undefined;
 
           // Synchronous terminal record (`200`)
-          if (
-            inlineRecord &&
-            (inlineRecord.status === "completed" ||
-              inlineRecord.status === "failed" ||
-              inlineRecord.status === "cancelled")
-          ) {
-            const summary = extractConsensusSummary(inlineRecord, userHomeDir);
+          if (inlineRecord && isTerminalSwarmStatus(inlineRecord.status)) {
+            const safeRecord = projectScrubbedSwarmRecord(inlineRecord, scrub);
+            const summary = extractConsensusSummary(safeRecord, userHomeDir);
             if (asJson) {
               io.stdout(
                 JSON.stringify(
@@ -849,11 +1305,11 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
                     viaGateway: target.url,
                     consensus: true,
                     dryRun: false,
-                    ...(profileId ? { profile: profileId } : {}),
+                    ...(profileId ? { profile: scrub(profileId) } : {}),
                     swarmId: summary.swarmId,
                     status: summary.status,
                     summary,
-                    record: inlineRecord,
+                    record: safeRecord,
                   },
                   null,
                   2,
@@ -865,7 +1321,9 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
             return inlineRecord.status === "completed" ? 0 : 1;
           }
 
-          // Async swarm (`202`): stream `/api/swarms/:id/events` then fetch `GET /api/swarms/:id`
+          // Async swarm (`202`): stream `/api/swarms/:id/events`, wait for finalized
+          // `event: swarm_snapshot` or natural EOF (with bounded post-terminal grace),
+          // then use captured finalized snapshot or retry `GET /api/swarms/:id` until finalized.
           const swarmId =
             typeof body.swarmId === "string" && body.swarmId.trim()
               ? body.swarmId.trim()
@@ -883,6 +1341,14 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
               : `/api/swarms/${encodeURIComponent(swarmId)}/events`;
 
           let terminalStatus: SwarmRunRecord["status"] | undefined;
+          let snapshotRecord: SwarmRunRecord | undefined;
+          const sseController = new AbortController();
+          const sseSignal = combineAbortSignals([
+            signal,
+            sseController.signal,
+            AbortSignal.timeout(GATEWAY_COMPLETION_TIMEOUT_MS),
+          ]);
+
           let eventsRes: Response | null = null;
           try {
             eventsRes = await fetchFn(`${target.url}${rawEventsPath}`, {
@@ -892,7 +1358,7 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
                 ...(bearerForLoopback ? { authorization: `Bearer ${bearerForLoopback}` } : {}),
               },
               redirect: "error",
-              signal: buildRequestSignal(signal, GATEWAY_COMPLETION_TIMEOUT_MS),
+              signal: sseSignal,
             });
           } catch (err) {
             if (!signal.aborted) throw err;
@@ -903,25 +1369,98 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
             const decoder = new TextDecoder();
             let buf = "";
             let totalBytes = 0;
+            let currentEvent = "";
+            let sawTerminalEvent = false;
+            let finalizedSnapshotCaptured = false;
+            let graceExpired = false;
+            let graceTimer: ReturnType<typeof setTimeout> | undefined;
+            let resolveGrace: (() => void) | undefined;
+            const gracePromise = new Promise<"grace_timeout">((resolve) => {
+              resolveGrace = () => resolve("grace_timeout");
+            });
+            const armGraceTimer = () => {
+              if (graceTimer) return;
+              graceTimer = setTimeout(() => {
+                graceExpired = true;
+                sseController.abort();
+                resolveGrace?.();
+              }, SSE_POST_TERMINAL_GRACE_MS);
+              graceTimer.unref?.();
+            };
+
             const handleSseLine = (rawLine: string) => {
               const line = rawLine.trim();
+              if (!line) {
+                currentEvent = "";
+                return;
+              }
+              if (line.startsWith(":")) return;
+              if (line.startsWith("event:")) {
+                currentEvent = line.slice(6).trim();
+                return;
+              }
               if (!line.startsWith("data:")) return;
               const payload = line.slice(5).trim();
               if (!payload || payload === "[DONE]") return;
               const evObj = parsePlainJsonObject(payload);
               if (!evObj) return;
+
+              if (currentEvent === "swarm_snapshot") {
+                const candidate = isSwarmRecordObject(evObj.record)
+                  ? evObj.record
+                  : isSwarmRecordObject(evObj)
+                    ? evObj
+                    : undefined;
+                if (candidate) {
+                  snapshotRecord = candidate;
+                  if (isTerminalSwarmStatus(candidate.status)) {
+                    terminalStatus = candidate.status;
+                    sawTerminalEvent = true;
+                    armGraceTimer();
+                  }
+                  if (isFinalizedSwarmRecord(candidate)) {
+                    finalizedSnapshotCaptured = true;
+                  }
+                }
+                return;
+              }
+
               const ev = evObj as unknown as SwarmEvent;
-              if (ev.kind === "swarm_completed") terminalStatus = "completed";
-              else if (ev.kind === "swarm_failed") terminalStatus = "failed";
-              else if (ev.kind === "swarm_cancelled") terminalStatus = "cancelled";
+              if (ev.kind === "swarm_completed") {
+                terminalStatus = "completed";
+                sawTerminalEvent = true;
+                armGraceTimer();
+              } else if (ev.kind === "swarm_failed") {
+                terminalStatus = "failed";
+                sawTerminalEvent = true;
+                armGraceTimer();
+              } else if (ev.kind === "swarm_cancelled") {
+                terminalStatus = "cancelled";
+                sawTerminalEvent = true;
+                armGraceTimer();
+              }
             };
+
             try {
               while (true) {
                 if (signal.aborted) {
                   await reader.cancel().catch(() => {});
                   break;
                 }
-                const { value, done } = await reader.read();
+                const readPromise = reader.read().catch((err) => {
+                  if (graceExpired || signal.aborted) {
+                    return { value: undefined, done: true as const };
+                  }
+                  throw err;
+                });
+                const readResult = sawTerminalEvent
+                  ? await Promise.race([readPromise, gracePromise])
+                  : await readPromise;
+                if (readResult === "grace_timeout") {
+                  await reader.cancel().catch(() => {});
+                  break;
+                }
+                const { value, done } = readResult;
                 if (done) break;
                 if (value) {
                   totalBytes += value.byteLength;
@@ -934,7 +1473,7 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
                   buf = lines.pop() ?? "";
                   for (const line of lines) handleSseLine(line);
                 }
-                if (terminalStatus) {
+                if (finalizedSnapshotCaptured) {
                   await reader.cancel().catch(() => {});
                   break;
                 }
@@ -942,14 +1481,15 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
               buf += decoder.decode();
               if (buf.trim()) handleSseLine(buf);
             } catch (err) {
-              if (!signal.aborted) throw err;
+              if (!signal.aborted && !graceExpired) throw err;
               await reader.cancel().catch(() => {});
             } finally {
+              if (graceTimer) clearTimeout(graceTimer);
               reader.releaseLock();
             }
           }
 
-          if (signal.aborted) {
+          const cancelRemoteSwarm = async (): Promise<number> => {
             await fetchFn(`${target.url}/api/swarms/${encodeURIComponent(swarmId)}/cancel`, {
               method: "POST",
               headers: {
@@ -963,41 +1503,77 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
             }).catch(() => {});
             io.stderr(`Consensus swarm '${scrub(swarmId)}' cancelled.`);
             return 1;
+          };
+
+          if (signal.aborted) {
+            return cancelRemoteSwarm();
           }
 
-          const finalRes = await fetchFn(
-            `${target.url}/api/swarms/${encodeURIComponent(swarmId)}`,
-            {
-              method: "GET",
-              headers: {
-                accept: "application/json",
-                ...(bearerForLoopback ? { authorization: `Bearer ${bearerForLoopback}` } : {}),
-              },
-              redirect: "error",
-              signal: buildRequestSignal(signal, GATEWAY_CONTROL_TIMEOUT_MS),
-            },
-          );
-          const finalText = await readBoundedResponseText(finalRes, MAX_GATEWAY_RESPONSE_BYTES);
-          const finalObj = parsePlainJsonObject(finalText);
-          if (!finalRes.ok) {
-            io.stderr(
-              scrub(
-                `Failed to fetch consensus swarm '${swarmId}' (HTTP ${finalRes.status}): ${extractErrorMessage(finalObj, finalText.slice(0, 300))}`,
-              ),
-            );
-            return 1;
+          let finalRecord: SwarmRunRecord | undefined =
+            snapshotRecord && isFinalizedSwarmRecord(snapshotRecord) ? snapshotRecord : undefined;
+
+          if (!finalRecord) {
+            let lastFetchedRecord: SwarmRunRecord | undefined = snapshotRecord;
+            for (let attempt = 1; attempt <= SWARM_FINALIZE_MAX_ATTEMPTS; attempt += 1) {
+              if (signal.aborted) {
+                return cancelRemoteSwarm();
+              }
+              const finalRes = await fetchFn(
+                `${target.url}/api/swarms/${encodeURIComponent(swarmId)}`,
+                {
+                  method: "GET",
+                  headers: {
+                    accept: "application/json",
+                    ...(bearerForLoopback ? { authorization: `Bearer ${bearerForLoopback}` } : {}),
+                  },
+                  redirect: "error",
+                  signal: buildRequestSignal(signal, GATEWAY_CONTROL_TIMEOUT_MS),
+                },
+              );
+              const finalText = await readBoundedResponseText(finalRes, MAX_GATEWAY_RESPONSE_BYTES);
+              const finalObj = parsePlainJsonObject(finalText);
+              if (!finalRes.ok) {
+                const errDetail = extractScrubbedHttpError(
+                  finalObj,
+                  finalText,
+                  scrub,
+                  300,
+                  `HTTP ${finalRes.status}`,
+                );
+                io.stderr(
+                  `Failed to fetch consensus swarm '${scrub(swarmId)}' (HTTP ${finalRes.status}): ${errDetail}`,
+                );
+                return 1;
+              }
+              const fetchedRecord = isSwarmRecordObject(finalObj?.record)
+                ? finalObj.record
+                : isSwarmRecordObject(finalObj)
+                  ? finalObj
+                  : undefined;
+              if (fetchedRecord) {
+                lastFetchedRecord = fetchedRecord;
+                if (isFinalizedSwarmRecord(fetchedRecord)) {
+                  finalRecord = fetchedRecord;
+                  break;
+                }
+              }
+              if (attempt < SWARM_FINALIZE_MAX_ATTEMPTS) {
+                await sleepWithAbort(SWARM_FINALIZE_RETRY_DELAY_MS, signal);
+              }
+            }
+            if (signal.aborted) {
+              return cancelRemoteSwarm();
+            }
+            finalRecord ??= lastFetchedRecord ?? inlineRecord;
           }
-          const finalRecord = isSwarmRecordObject(finalObj?.record)
-            ? finalObj.record
-            : isSwarmRecordObject(finalObj)
-              ? finalObj
-              : inlineRecord;
+
           if (!finalRecord) {
             io.stderr("Gateway returned an invalid consensus swarm record.");
             return 1;
           }
 
-          const summary = extractConsensusSummary(finalRecord, userHomeDir);
+          const safeFinalRecord = projectScrubbedSwarmRecord(finalRecord, scrub);
+          const summary = extractConsensusSummary(safeFinalRecord, userHomeDir);
           if (asJson) {
             io.stdout(
               JSON.stringify(
@@ -1005,11 +1581,11 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
                   viaGateway: target.url,
                   consensus: true,
                   dryRun: false,
-                  ...(profileId ? { profile: profileId } : {}),
+                  ...(profileId ? { profile: scrub(profileId) } : {}),
                   swarmId: summary.swarmId,
                   status: summary.status,
                   summary,
-                  record: finalRecord,
+                  record: safeFinalRecord,
                 },
                 null,
                 2,
@@ -1048,7 +1624,7 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
             ? parsedModel.preset
             : profileId
               ? undefined
-              : effectivePreset,
+              : gwEffective.preset,
         taskClass: explicitTaskClassHeader,
         weight: explicitWeight ? weightRes.value : profileId ? undefined : weightRes.value,
         trustTier: explicitTrust ? trustRes.value : profileId ? undefined : trustRes.value,
@@ -1061,6 +1637,7 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
         maxTokens,
         dryRun,
         bearerToken: bearerForLoopback,
+        homeDir: userHomeDir,
       });
     } catch (err) {
       io.stderr(scrub(err instanceof Error ? err.message : String(err)));
@@ -1079,11 +1656,14 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
         const rawText = await readBoundedResponseText(res, MAX_GATEWAY_RESPONSE_BYTES);
         const parsed = parsePlainJsonObject(rawText);
         if (!res.ok) {
-          io.stderr(
-            scrub(
-              `Gateway route explain failed (HTTP ${res.status}): ${extractErrorMessage(parsed, rawText.slice(0, 400))}`,
-            ),
+          const errDetail = extractScrubbedHttpError(
+            parsed,
+            rawText,
+            scrub,
+            400,
+            `HTTP ${res.status}`,
           );
+          io.stderr(`Gateway route explain failed (HTTP ${res.status}): ${errDetail}`);
           return 1;
         }
         if (!parsed) {
@@ -1092,14 +1672,15 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
         }
         const decision = parsed as unknown as Partial<RoutingDecision>;
         if (asJson) {
+          const safeDecision = projectScrubbedRoutingDecision(parsed, scrub);
           io.stdout(
             JSON.stringify(
               {
                 viaGateway: target.url,
                 dryRun: true,
-                ...(profileId ? { profile: profileId } : {}),
-                hiveContextRecordIds,
-                ...parsed,
+                ...(profileId ? { profile: scrub(profileId) } : {}),
+                hiveContextRecordIds: hiveContextRecordIds.map((id) => scrub(id)),
+                ...safeDecision,
               },
               null,
               2,
@@ -1111,6 +1692,7 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
               profile: profileId,
               viaGateway: target.url,
               homeDir: userHomeDir,
+              scrubFn: scrub,
             }),
           );
         }
@@ -1134,18 +1716,26 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
           signal: buildRequestSignal(signal, GATEWAY_COMPLETION_TIMEOUT_MS),
         });
 
-        const accountId = res.headers.get("x-headrace-account") ?? undefined;
-        const modelId = res.headers.get("x-headrace-model") ?? undefined;
-        const provider = res.headers.get("x-headrace-provider") ?? undefined;
-        const responsePreset = res.headers.get("x-headrace-preset") ?? effectivePreset;
-        const responseTaskClass = res.headers.get("x-headrace-task-class") ?? effectiveTaskClass;
+        let accountId = res.headers.get("x-headrace-account") ?? undefined;
+        let modelId = res.headers.get("x-headrace-model") ?? undefined;
+        let provider = res.headers.get("x-headrace-provider") ?? undefined;
+        const headerProfile = res.headers.get("x-headrace-profile")?.trim() || undefined;
+        let responseProfile = headerProfile ?? profileId;
+        const responsePreset = res.headers.get("x-headrace-preset") ?? gwEffective.preset;
+        const responseTaskClass = res.headers.get("x-headrace-task-class") ?? gwEffective.taskClass;
         const score = res.headers.get("x-headrace-score") ?? undefined;
         const spilloverUrgency = res.headers.get("x-headrace-spillover-urgency") ?? undefined;
 
         if (!res.ok) {
           const errRaw = await readBoundedResponseText(res, 16 * 1024).catch(() => "");
           const errParsed = parsePlainJsonObject(errRaw);
-          const errText = scrub(extractErrorMessage(errParsed, errRaw.slice(0, 500)));
+          const errText = extractScrubbedHttpError(
+            errParsed,
+            errRaw,
+            scrub,
+            500,
+            `HTTP ${res.status}`,
+          );
           return { ok: false as const, error: `Gateway error (HTTP ${res.status}): ${errText}` };
         }
 
@@ -1258,17 +1848,40 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
               error: "Gateway returned an invalid completion JSON payload.",
             };
           }
+          const headraceMeta = isPlainObject(json.headrace) ? json.headrace : undefined;
+          if (
+            !provider &&
+            typeof headraceMeta?.provider === "string" &&
+            headraceMeta.provider.trim()
+          ) {
+            provider = headraceMeta.provider.trim();
+          }
+          if (
+            !headerProfile &&
+            typeof headraceMeta?.profileId === "string" &&
+            headraceMeta.profileId.trim()
+          ) {
+            responseProfile = headraceMeta.profileId.trim();
+          }
+          if (
+            !accountId &&
+            typeof headraceMeta?.accountId === "string" &&
+            headraceMeta.accountId.trim()
+          ) {
+            accountId = headraceMeta.accountId.trim();
+          }
+          if (
+            !modelId &&
+            typeof headraceMeta?.modelId === "string" &&
+            headraceMeta.modelId.trim()
+          ) {
+            modelId = headraceMeta.modelId.trim();
+          }
           const choices = Array.isArray(json.choices) ? json.choices : [];
-          const firstChoice =
-            choices[0] && typeof choices[0] === "object" && !Array.isArray(choices[0])
-              ? (choices[0] as Record<string, unknown>)
-              : undefined;
-          const firstMessage =
-            firstChoice?.message &&
-            typeof firstChoice.message === "object" &&
-            !Array.isArray(firstChoice.message)
-              ? (firstChoice.message as Record<string, unknown>)
-              : undefined;
+          const firstChoice = isPlainObject(choices[0]) ? choices[0] : undefined;
+          const firstMessage = isPlainObject(firstChoice?.message)
+            ? firstChoice.message
+            : undefined;
           content =
             typeof firstMessage?.content === "string"
               ? redactSecretTokensOnly(firstMessage.content, secretTokens)
@@ -1281,6 +1894,7 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
           accountId,
           modelId,
           provider,
+          responseProfile,
           responsePreset,
           responseTaskClass,
           score,
@@ -1296,23 +1910,32 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
         return 1;
       }
 
+      const safeAccountId = scrubOptionalString(gwResult.accountId, scrub);
+      const safeModelId = scrubOptionalString(gwResult.modelId, scrub);
+      const safeProvider = scrubOptionalString(gwResult.provider, scrub);
+      const safeProfile = scrubOptionalString(gwResult.responseProfile, scrub);
+      const safePreset = scrubOptionalString(gwResult.responsePreset, scrub);
+      const safeTaskClass = scrubOptionalString(gwResult.responseTaskClass, scrub);
+      const safeScore = scrubOptionalString(gwResult.score, scrub);
+      const safeSpillover = scrubOptionalString(gwResult.spilloverUrgency, scrub);
+
       if (asJson) {
         io.stdout(
           JSON.stringify(
             {
               viaGateway: target.url,
               streamed: stream,
-              accountId: gwResult.accountId,
-              modelId: gwResult.modelId,
-              ...(gwResult.provider ? { provider: gwResult.provider } : {}),
-              ...(profileId ? { profile: profileId } : {}),
-              preset: gwResult.responsePreset,
-              taskClass: gwResult.responseTaskClass,
-              score: gwResult.score,
-              spilloverUrgency: gwResult.spilloverUrgency,
+              accountId: safeAccountId,
+              modelId: safeModelId,
+              ...(safeProvider ? { provider: safeProvider } : {}),
+              ...(safeProfile ? { profile: safeProfile } : {}),
+              preset: safePreset,
+              taskClass: safeTaskClass,
+              score: safeScore,
+              spilloverUrgency: safeSpillover,
               ...(gwResult.usage ? { usage: gwResult.usage } : {}),
-              hiveContextRecordIds,
-              content: gwResult.content,
+              hiveContextRecordIds: hiveContextRecordIds.map((id) => scrub(id)),
+              content: scrub(gwResult.content),
             },
             null,
             2,
@@ -1325,15 +1948,15 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
         io.stdout(
           formatAskProvenanceFooter(
             {
-              provider: gwResult.provider,
-              modelId: gwResult.modelId,
-              accountId: gwResult.accountId,
+              provider: safeProvider,
+              modelId: safeModelId,
+              accountId: safeAccountId,
               tokens: gwResult.usage,
-              profile: profileId,
-              preset: gwResult.responsePreset,
-              taskClass: gwResult.responseTaskClass,
-              score: gwResult.score,
-              spilloverUrgency: gwResult.spilloverUrgency,
+              profile: safeProfile,
+              preset: safePreset,
+              taskClass: safeTaskClass,
+              score: safeScore,
+              spilloverUrgency: safeSpillover,
               viaGateway: true,
             },
             userHomeDir,
@@ -1345,6 +1968,47 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
       io.stderr(scrub(err instanceof Error ? err.message : String(err)));
       return 1;
     }
+  }
+
+  // =========================================================================
+  // OFFLINE MODE — PROFILE RESOLUTION + HIVE CONTEXT COMPILATION
+  // =========================================================================
+  let resolvedProfile: RoutingProfile | null = null;
+  if (profileId) {
+    try {
+      resolvedProfile = resolveProfile ? resolveProfile(profileId) : null;
+    } catch (err) {
+      io.stderr(offlineScrub(err instanceof Error ? err.message : String(err)));
+      return 1;
+    }
+    if (!resolvedProfile) {
+      io.stderr(`Unknown routing profile '${offlineScrub(profileId)}'.`);
+      return 1;
+    }
+  }
+
+  let offlineEffective: ReturnType<typeof computeEffectiveRouting>;
+  try {
+    offlineEffective = computeEffectiveRouting(resolvedProfile);
+  } catch (err) {
+    io.stderr(offlineScrub(err instanceof Error ? err.message : String(err)));
+    return 1;
+  }
+
+  const effectiveTaskClass = offlineEffective.taskClass;
+  const effectivePreset = offlineEffective.preset;
+  const effectiveWeight = offlineEffective.weight;
+  const effectiveTrustTier = offlineEffective.trustTier;
+  const requireZeroDataRetention = offlineEffective.requireZeroDataRetention;
+
+  const { compiledPrompt, hiveContextRecordIds } = compileAskPromptWithHive(offlineEffective);
+
+  let messages: ReturnType<typeof buildAskMessages>;
+  try {
+    messages = buildAskMessages(compiledPrompt, systemPrompt);
+  } catch (err) {
+    io.stderr(offlineScrub(err instanceof Error ? err.message : "Invalid prompt."));
+    return 1;
   }
 
   // =========================================================================
@@ -1447,15 +2111,24 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
       }
 
       if (dryRun) {
+        const rawPlan = isPlainObject(result.dryRunPlan)
+          ? (result.dryRunPlan as unknown as Record<string, unknown>)
+          : ({} as Record<string, unknown>);
         if (asJson) {
+          const safePlan = projectScrubbedConsensusDryRunPlan(rawPlan, offlineScrub);
+          const safeRecord = projectScrubbedSwarmRecord(result.record, offlineScrub);
           io.stdout(
             JSON.stringify(
               {
-                ...result,
                 consensus: true,
                 dryRun: true,
-                ...(profileId ? { profile: profileId } : {}),
-                hiveContextRecordIds,
+                ...(profileId ? { profile: offlineScrub(profileId) } : {}),
+                swarmId: safeRecord.swarmId,
+                status: safeRecord.status,
+                hiveContextRecordIds: hiveContextRecordIds.map((id) => offlineScrub(id)),
+                plan: safePlan,
+                dryRunPlan: safePlan,
+                record: safeRecord,
               },
               null,
               2,
@@ -1463,24 +2136,25 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
           );
         } else {
           const plan = (result.dryRunPlan ?? result) as unknown as Record<string, unknown>;
-          io.stdout(formatConsensusDryRunText(plan, profileId, userHomeDir));
+          io.stdout(formatConsensusDryRunText(plan, profileId, userHomeDir, offlineScrub));
         }
         return 0;
       }
 
-      const summary = extractConsensusSummary(result.record, userHomeDir);
+      const safeRecord = projectScrubbedSwarmRecord(result.record, offlineScrub);
+      const summary = extractConsensusSummary(safeRecord, userHomeDir);
       if (asJson) {
         io.stdout(
           JSON.stringify(
             {
               consensus: true,
               dryRun: false,
-              ...(profileId ? { profile: profileId } : {}),
+              ...(profileId ? { profile: offlineScrub(profileId) } : {}),
               swarmId: summary.swarmId,
               status: summary.status,
-              hiveContextRecordIds,
+              hiveContextRecordIds: hiveContextRecordIds.map((id) => offlineScrub(id)),
               summary,
-              record: result.record,
+              record: safeRecord,
             },
             null,
             2,
@@ -1543,21 +2217,27 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
     });
 
     if (asJson) {
+      const safeDecision = projectScrubbedRoutingDecision(
+        decision as unknown as Record<string, unknown>,
+        offlineScrub,
+      );
       io.stdout(
         JSON.stringify(
           {
             dryRun: true,
-            ...(profileId ? { profile: profileId } : {}),
+            ...(profileId ? { profile: offlineScrub(profileId) } : {}),
             preset: effectivePreset,
             taskClass: effectiveTaskClass,
             weight: effectiveWeight,
             trustTier: effectiveTrustTier,
             requireZeroDataRetention,
-            ...(preferredAccountId ? { accountId: preferredAccountId } : {}),
-            hiveContextRecordIds,
-            selected: decision.selected ?? null,
-            explanation: decision.explanation,
-            decision,
+            ...(preferredAccountId ? { accountId: offlineScrub(preferredAccountId) } : {}),
+            hiveContextRecordIds: hiveContextRecordIds.map((id) => offlineScrub(id)),
+            selected: safeDecision.selected,
+            explanation: safeDecision.explanation,
+            rankedCandidates: safeDecision.rankedCandidates,
+            disqualified: safeDecision.disqualified,
+            decision: safeDecision,
           },
           null,
           2,
@@ -1568,6 +2248,7 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
         formatDryRunDecision(decision, {
           profile: profileId,
           homeDir: userHomeDir,
+          scrubFn: offlineScrub,
         }),
       );
     }
@@ -1630,9 +2311,12 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
               {
                 onDelta: (chunk) => {
                   if (!asJson && writeStreamChunk && chunk) {
-                    emittedStdoutDelta = true;
-                    lastStdoutEndedWithNewline = chunk.endsWith("\n");
-                    writeStreamChunk(chunk);
+                    const safeChunk = sanitizeStreamDelta(chunk, []);
+                    if (safeChunk) {
+                      emittedStdoutDelta = true;
+                      lastStdoutEndedWithNewline = safeChunk.endsWith("\n");
+                      writeStreamChunk(safeChunk);
+                    }
                   }
                 },
               },
@@ -1749,11 +2433,11 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
       io.stdout(
         JSON.stringify(
           {
-            accountId: outcome.account.id,
-            accountLabel: outcome.account.label,
+            accountId: offlineScrub(outcome.account.id),
+            accountLabel: offlineScrub(outcome.account.label),
             provider: outcome.account.provider,
-            modelId: outcome.selected.modelId,
-            ...(profileId ? { profile: profileId } : {}),
+            modelId: offlineScrub(outcome.selected.modelId),
+            ...(profileId ? { profile: offlineScrub(profileId) } : {}),
             preset: effectivePreset,
             taskClass: effectiveTaskClass,
             attempts: outcome.attempts,
@@ -1762,8 +2446,8 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
             usage: outcome.response.usage,
             rescuedSpillover: outcome.ledgerEntry.rescuedSpillover,
             estimatedAvoidedPaygUsd: outcome.ledgerEntry.estimatedAvoidedPaygUsd,
-            hiveContextRecordIds,
-            content: outcome.response.content,
+            hiveContextRecordIds: hiveContextRecordIds.map((id) => offlineScrub(id)),
+            content: offlineScrub(outcome.response.content),
           },
           null,
           2,
@@ -1771,7 +2455,7 @@ export async function runAskCommand(opts: AskCommandOptions): Promise<number> {
       );
     } else {
       if (!outcome.streamedToStdout) {
-        io.stdout(outcome.response.content);
+        io.stdout(offlineScrub(outcome.response.content));
       }
       io.stdout(
         formatAskProvenanceFooter(

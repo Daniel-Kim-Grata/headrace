@@ -130,8 +130,14 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-function formatSafeKeyLabel(rawKey: string): string {
-  return SAFE_KEY_DISPLAY_REGEX.test(rawKey) ? `'${rawKey}'` : "supplied";
+function formatSafeKeyLabel(rawKey: string, homeDir?: string): string {
+  if (!SAFE_KEY_DISPLAY_REGEX.test(rawKey)) {
+    return "supplied";
+  }
+  if (scrubSchedulerText(rawKey, homeDir) !== rawKey) {
+    return "supplied";
+  }
+  return `'${rawKey}'`;
 }
 
 /**
@@ -166,6 +172,7 @@ export function resolveSchedulerTickMs(
 function validateEmptyQueryParams(
   url: URL,
   rawReqUrl?: string,
+  homeDir?: string,
 ): { ok: true } | { ok: false; error: string } {
   if (!url.search) {
     if (typeof rawReqUrl === "string" && rawReqUrl.includes("?")) {
@@ -209,19 +216,19 @@ function validateEmptyQueryParams(
     if (FORBIDDEN_PROTO_KEYS.has(decodedKey) || FORBIDDEN_PROTO_KEYS.has(lower)) {
       return {
         ok: false,
-        error: `Forbidden prototype query parameter ${formatSafeKeyLabel(decodedKey)}.`,
+        error: `Forbidden prototype query parameter ${formatSafeKeyLabel(decodedKey, homeDir)}.`,
       };
     }
     if (FORBIDDEN_EXEC_AND_PATH_KEYS.has(lower)) {
       return {
         ok: false,
-        error: `Forbidden query parameter ${formatSafeKeyLabel(decodedKey)} is not allowed.`,
+        error: `Forbidden query parameter ${formatSafeKeyLabel(decodedKey, homeDir)} is not allowed.`,
       };
     }
     if (seenLowerKeys.has(lower)) {
       return {
         ok: false,
-        error: `Duplicate query parameter ${formatSafeKeyLabel(decodedKey)} is not allowed.`,
+        error: `Duplicate query parameter ${formatSafeKeyLabel(decodedKey, homeDir)} is not allowed.`,
       };
     }
     seenLowerKeys.add(lower);
@@ -234,19 +241,19 @@ function validateEmptyQueryParams(
     ok: false,
     error:
       firstUnknownKey !== null
-        ? `Unknown query parameter ${formatSafeKeyLabel(firstUnknownKey)} is not allowed on this endpoint.`
+        ? `Unknown query parameter ${formatSafeKeyLabel(firstUnknownKey, homeDir)} is not allowed on this endpoint.`
         : "Query parameters are not allowed on this endpoint.",
   };
 }
 
-function decodeScheduleIdSegment(rawSegment: string): string {
+function decodeScheduleIdSegment(rawSegment: string, homeDir?: string): string {
   let decoded: string;
   try {
     decoded = decodeURIComponent(rawSegment);
   } catch {
     throw new ScheduleValidationError("Malformed URL-encoded schedule ID.");
   }
-  return assertSafeScheduleId(decoded);
+  return assertSafeScheduleId(decoded, homeDir);
 }
 
 function copyWithInjectedId(
@@ -255,8 +262,12 @@ function copyWithInjectedId(
 ): Record<string, unknown> {
   const merged: Record<string, unknown> = Object.create(null);
   for (const key of Object.getOwnPropertyNames(rawBody)) {
+    const val = rawBody[key];
+    if ((key === "description" || key === "goal") && val === null) {
+      continue;
+    }
     Object.defineProperty(merged, key, {
-      value: rawBody[key],
+      value: val,
       enumerable: true,
       writable: true,
       configurable: true,
@@ -271,7 +282,7 @@ function copyWithInjectedId(
   return merged;
 }
 
-function parseRunBody(raw: unknown): { dryRun: boolean } {
+function parseRunBody(raw: unknown, homeDir?: string): { dryRun: boolean } {
   if (!isPlainObject(raw)) {
     throw new ScheduleValidationError("Request body must be a plain JSON object.");
   }
@@ -279,17 +290,17 @@ function parseRunBody(raw: unknown): { dryRun: boolean } {
     const lower = key.trim().toLowerCase();
     if (FORBIDDEN_PROTO_KEYS.has(key) || FORBIDDEN_PROTO_KEYS.has(lower)) {
       throw new ScheduleValidationError(
-        `Forbidden prototype key ${formatSafeKeyLabel(key)} in POST /api/schedules/:id/run body.`,
+        `Forbidden prototype key ${formatSafeKeyLabel(key, homeDir)} in POST /api/schedules/:id/run body.`,
       );
     }
     if (FORBIDDEN_EXEC_AND_PATH_KEYS.has(lower)) {
       throw new ScheduleValidationError(
-        `Forbidden key ${formatSafeKeyLabel(key)} in POST /api/schedules/:id/run body.`,
+        `Forbidden key ${formatSafeKeyLabel(key, homeDir)} in POST /api/schedules/:id/run body.`,
       );
     }
     if (!ALLOWED_RUN_BODY_KEYS.has(key)) {
       throw new ScheduleValidationError(
-        `Unknown field ${formatSafeKeyLabel(key)} in POST /api/schedules/:id/run body. Allowed fields: dryRun.`,
+        `Unknown field ${formatSafeKeyLabel(key, homeDir)} in POST /api/schedules/:id/run body. Allowed fields: dryRun.`,
       );
     }
   }
@@ -388,6 +399,19 @@ export function createSchedulerService(deps: SchedulerServiceDeps): SchedulerSer
   let closePromise: Promise<void> | null = null;
   let tickInFlight: Promise<ScheduleRunOutcome[]> | null = null;
   const inFlightBySchedule = new Map<string, Promise<ScheduleRunOutcome>>();
+  const inFlightMutations = new Set<Promise<unknown>>();
+  const deletingScheduleIds = new Set<string>();
+
+  const safeHttpError = (err: unknown, fallback = "Invalid request."): string =>
+    scrubSchedulerText(err instanceof Error ? err.message : String(err), homeDir) || fallback;
+
+  const trackMutation = <T>(fn: () => Promise<T>): Promise<T> => {
+    const tracked: Promise<T> = (async () => fn())().finally(() => {
+      inFlightMutations.delete(tracked);
+    });
+    inFlightMutations.add(tracked);
+    return tracked;
+  };
 
   const appendAudit = async (entry: AuditEntry): Promise<void> => {
     try {
@@ -491,30 +515,112 @@ export function createSchedulerService(deps: SchedulerServiceDeps): SchedulerSer
 
       // Dry-run: evaluate admission and simulate WITHOUT invoking live handlers or mutating disk.
       if (opts.dryRun) {
-        const endMs = nowFn();
-        const durationMs = Math.max(0, Math.floor(endMs - startMs));
-        const run: ScheduleRunEntry = admission.admitted
-          ? {
+        if (!admission.admitted) {
+          const endMs = nowFn();
+          const durationMs = Math.max(0, Math.floor(endMs - startMs));
+          const run: ScheduleRunEntry = {
+            runAt: new Date(startMs).toISOString(),
+            status: admission.status ?? "skipped_headroom",
+            durationMs,
+            summary: scrubSchedulerText(
+              `Dry-run skipped (${admission.status ?? "skipped_headroom"}): ${admission.reason ?? "admission denied"}`,
+              homeDir,
+            ),
+            ...(admission.reason
+              ? { skipReason: scrubSchedulerText(admission.reason, homeDir) }
+              : {}),
+          };
+          return {
+            schedule: projectSafeScheduleRecord(schedule, homeDir),
+            run,
+            admission,
+            dryRun: true,
+          };
+        }
+
+        const isRecipeKind = schedule.kind === "recipe_dry_run" || schedule.kind === "recipe_live";
+        if (isRecipeKind && deps.runRecipe) {
+          try {
+            if (!schedule.recipeId) {
+              throw new ScheduleValidationError("Schedule is missing required 'recipeId'.");
+            }
+            const dryResult = await deps.runRecipe({
+              recipeId: schedule.recipeId,
+              ...(schedule.goal !== undefined ? { goal: schedule.goal } : {}),
+              dryRun: true,
+              nowMs: startMs,
+            });
+            if (
+              dryResult &&
+              typeof dryResult === "object" &&
+              !Array.isArray(dryResult) &&
+              typeof (dryResult as { statusCode?: unknown }).statusCode === "number" &&
+              (dryResult as { statusCode: number }).statusCode >= 400
+            ) {
+              const errBody = (dryResult as { body?: unknown }).body;
+              const bodyErr =
+                errBody &&
+                typeof errBody === "object" &&
+                typeof (errBody as { error?: unknown }).error === "string"
+                  ? (errBody as { error: string }).error
+                  : `Recipe dry-run returned status ${(dryResult as { statusCode: number }).statusCode}.`;
+              throw new Error(bodyErr);
+            }
+            const endMs = nowFn();
+            const durationMs = Math.max(0, Math.floor(endMs - startMs));
+            const run: ScheduleRunEntry = {
               runAt: new Date(startMs).toISOString(),
               status: "ok",
               durationMs,
-              summary: scrubSchedulerText(
-                `Dry-run admitted: would execute '${schedule.kind}'${schedule.recipeId ? ` (recipe '${schedule.recipeId}')` : ""}.`,
+              summary: summarizeHandlerOutcome(
+                { ...schedule, kind: "recipe_dry_run" },
+                dryResult,
                 homeDir,
               ),
-            }
-          : {
+            };
+            return {
+              schedule: projectSafeScheduleRecord(schedule, homeDir),
+              run,
+              admission,
+              dryRun: true,
+            };
+          } catch (err) {
+            const endMs = nowFn();
+            const durationMs = Math.max(0, Math.floor(endMs - startMs));
+            const errMsg = scrubSchedulerText(
+              err instanceof Error ? err.message : String(err),
+              homeDir,
+            );
+            const run: ScheduleRunEntry = {
               runAt: new Date(startMs).toISOString(),
-              status: admission.status ?? "skipped_headroom",
+              status: "error",
               durationMs,
               summary: scrubSchedulerText(
-                `Dry-run skipped (${admission.status ?? "skipped_headroom"}): ${admission.reason ?? "admission denied"}`,
+                `Dry-run failed for '${schedule.kind}': ${errMsg || "unknown error"}`,
                 homeDir,
               ),
-              ...(admission.reason
-                ? { skipReason: scrubSchedulerText(admission.reason, homeDir) }
-                : {}),
+              error: errMsg || "unknown error",
             };
+            return {
+              schedule: projectSafeScheduleRecord(schedule, homeDir),
+              run,
+              admission,
+              dryRun: true,
+            };
+          }
+        }
+
+        const endMs = nowFn();
+        const durationMs = Math.max(0, Math.floor(endMs - startMs));
+        const run: ScheduleRunEntry = {
+          runAt: new Date(startMs).toISOString(),
+          status: "ok",
+          durationMs,
+          summary: scrubSchedulerText(
+            `Dry-run admitted: would execute '${schedule.kind}'${schedule.recipeId ? ` (recipe '${schedule.recipeId}')` : ""}.`,
+            homeDir,
+          ),
+        };
         return {
           schedule: projectSafeScheduleRecord(schedule, homeDir),
           run,
@@ -661,7 +767,9 @@ export function createSchedulerService(deps: SchedulerServiceDeps): SchedulerSer
         for (const schedule of schedules) {
           if (closed) break;
           if (!isScheduleDue(schedule, tickAtMs)) continue;
-          if (inFlightBySchedule.has(schedule.id)) continue;
+          if (inFlightBySchedule.has(schedule.id) || deletingScheduleIds.has(schedule.id)) {
+            continue;
+          }
           try {
             const outcome = await launchScheduleExecution(schedule, {
               dryRun: false,
@@ -690,7 +798,10 @@ export function createSchedulerService(deps: SchedulerServiceDeps): SchedulerSer
       if (closed) {
         throw new SchedulerClosedError();
       }
-      const safeId = assertSafeScheduleId(id);
+      const safeId = assertSafeScheduleId(id, homeDir);
+      if (deletingScheduleIds.has(safeId)) {
+        throw new ScheduleConflictError(`Schedule '${safeId}' is currently being deleted.`);
+      }
       if (inFlightBySchedule.has(safeId)) {
         throw new ScheduleConflictError(`Schedule '${safeId}' is already running.`);
       }
@@ -714,10 +825,13 @@ export function createSchedulerService(deps: SchedulerServiceDeps): SchedulerSer
         timer = null;
       }
       closePromise = (async () => {
-        while (tickInFlight !== null || inFlightBySchedule.size > 0) {
+        while (tickInFlight !== null || inFlightBySchedule.size > 0 || inFlightMutations.size > 0) {
           const pending: Promise<unknown>[] = [];
           if (tickInFlight !== null) pending.push(tickInFlight);
           for (const p of inFlightBySchedule.values()) {
+            pending.push(p);
+          }
+          for (const p of inFlightMutations) {
             pending.push(p);
           }
           if (pending.length === 0) break;
@@ -748,9 +862,14 @@ export function createSchedulerService(deps: SchedulerServiceDeps): SchedulerSer
         }
 
         if (method === "GET") {
-          const qp = validateEmptyQueryParams(url, req.url);
+          const qp = validateEmptyQueryParams(url, req.url, homeDir);
           if (!qp.ok) {
-            helpers.sendJson(res, 400, { error: qp.error }, SAFE_RESPONSE_HEADERS);
+            helpers.sendJson(
+              res,
+              400,
+              { error: scrubSchedulerText(qp.error, homeDir) },
+              SAFE_RESPONSE_HEADERS,
+            );
             return true;
           }
           const schedules = listSchedules(deps.store, homeDir);
@@ -772,9 +891,14 @@ export function createSchedulerService(deps: SchedulerServiceDeps): SchedulerSer
         // POST /api/schedules: fail-closed admin check BEFORE query/body parsing.
         helpers.assertAdminAuthorized(req);
 
-        const qp = validateEmptyQueryParams(url, req.url);
+        const qp = validateEmptyQueryParams(url, req.url, homeDir);
         if (!qp.ok) {
-          helpers.sendJson(res, 400, { error: qp.error }, SAFE_RESPONSE_HEADERS);
+          helpers.sendJson(
+            res,
+            400,
+            { error: scrubSchedulerText(qp.error, homeDir) },
+            SAFE_RESPONSE_HEADERS,
+          );
           return true;
         }
         if (closed) {
@@ -788,19 +912,30 @@ export function createSchedulerService(deps: SchedulerServiceDeps): SchedulerSer
         }
 
         const rawBody = await helpers.readJsonBody(req);
+        if (closed) {
+          helpers.sendJson(
+            res,
+            503,
+            { error: "Scheduler service is closed." },
+            SAFE_RESPONSE_HEADERS,
+          );
+          return true;
+        }
         try {
-          const schedule = await createSchedule(deps.store, rawBody, {
-            nowMs: nowFn(),
-            homeDir,
-          });
+          const schedule = await trackMutation(() =>
+            createSchedule(deps.store, rawBody, {
+              nowMs: nowFn(),
+              homeDir,
+            }),
+          );
           helpers.sendJson(res, 201, { schedule }, SAFE_RESPONSE_HEADERS);
         } catch (err) {
           if (err instanceof ScheduleConflictError) {
-            helpers.sendJson(res, 409, { error: err.message }, SAFE_RESPONSE_HEADERS);
+            helpers.sendJson(res, 409, { error: safeHttpError(err) }, SAFE_RESPONSE_HEADERS);
             return true;
           }
           if (err instanceof ScheduleValidationError) {
-            helpers.sendJson(res, 400, { error: err.message }, SAFE_RESPONSE_HEADERS);
+            helpers.sendJson(res, 400, { error: safeHttpError(err) }, SAFE_RESPONSE_HEADERS);
             return true;
           }
           throw err;
@@ -819,19 +954,24 @@ export function createSchedulerService(deps: SchedulerServiceDeps): SchedulerSer
         }
 
         if (method === "GET") {
-          const qp = validateEmptyQueryParams(url, req.url);
+          const qp = validateEmptyQueryParams(url, req.url, homeDir);
           if (!qp.ok) {
-            helpers.sendJson(res, 400, { error: qp.error }, SAFE_RESPONSE_HEADERS);
+            helpers.sendJson(
+              res,
+              400,
+              { error: scrubSchedulerText(qp.error, homeDir) },
+              SAFE_RESPONSE_HEADERS,
+            );
             return true;
           }
           let safeId: string;
           try {
-            safeId = decodeScheduleIdSegment(segments[0]);
+            safeId = decodeScheduleIdSegment(segments[0], homeDir);
           } catch (err) {
             helpers.sendJson(
               res,
               400,
-              { error: err instanceof Error ? err.message : "Invalid schedule ID." },
+              { error: safeHttpError(err, "Invalid schedule ID.") },
               SAFE_RESPONSE_HEADERS,
             );
             return true;
@@ -858,19 +998,24 @@ export function createSchedulerService(deps: SchedulerServiceDeps): SchedulerSer
         // PUT / DELETE: fail-closed admin check BEFORE query/path/body parsing.
         helpers.assertAdminAuthorized(req);
 
-        const qp = validateEmptyQueryParams(url, req.url);
+        const qp = validateEmptyQueryParams(url, req.url, homeDir);
         if (!qp.ok) {
-          helpers.sendJson(res, 400, { error: qp.error }, SAFE_RESPONSE_HEADERS);
+          helpers.sendJson(
+            res,
+            400,
+            { error: scrubSchedulerText(qp.error, homeDir) },
+            SAFE_RESPONSE_HEADERS,
+          );
           return true;
         }
         let safeId: string;
         try {
-          safeId = decodeScheduleIdSegment(segments[0]);
+          safeId = decodeScheduleIdSegment(segments[0], homeDir);
         } catch (err) {
           helpers.sendJson(
             res,
             400,
-            { error: err instanceof Error ? err.message : "Invalid schedule ID." },
+            { error: safeHttpError(err, "Invalid schedule ID.") },
             SAFE_RESPONSE_HEADERS,
           );
           return true;
@@ -895,7 +1040,23 @@ export function createSchedulerService(deps: SchedulerServiceDeps): SchedulerSer
             );
             return true;
           }
-          const result = await deleteSchedule(deps.store, safeId, { nowMs: nowFn(), homeDir });
+          if (deletingScheduleIds.has(safeId)) {
+            helpers.sendJson(
+              res,
+              409,
+              { error: `Schedule '${safeId}' is already being deleted.` },
+              SAFE_RESPONSE_HEADERS,
+            );
+            return true;
+          }
+          deletingScheduleIds.add(safeId);
+          const result = await trackMutation(async () => {
+            try {
+              return await deleteSchedule(deps.store, safeId, { nowMs: nowFn(), homeDir });
+            } finally {
+              deletingScheduleIds.delete(safeId);
+            }
+          });
           if (!result.deleted) {
             helpers.sendJson(
               res,
@@ -911,6 +1072,15 @@ export function createSchedulerService(deps: SchedulerServiceDeps): SchedulerSer
 
         // PUT /api/schedules/:id
         const rawBody = await helpers.readJsonBody(req);
+        if (closed) {
+          helpers.sendJson(
+            res,
+            503,
+            { error: "Scheduler service is closed." },
+            SAFE_RESPONSE_HEADERS,
+          );
+          return true;
+        }
         if (!isPlainObject(rawBody)) {
           helpers.sendJson(
             res,
@@ -925,40 +1095,51 @@ export function createSchedulerService(deps: SchedulerServiceDeps): SchedulerSer
             res,
             400,
             {
-              error: `Body 'id' ('${String(rawBody.id)}') must match URL schedule ID '${safeId}'.`,
+              error: "Body 'id' must match URL schedule ID.",
             },
+            SAFE_RESPONSE_HEADERS,
+          );
+          return true;
+        }
+        if (deletingScheduleIds.has(safeId)) {
+          helpers.sendJson(
+            res,
+            409,
+            { error: `Schedule '${safeId}' is currently being deleted.` },
             SAFE_RESPONSE_HEADERS,
           );
           return true;
         }
 
         try {
-          const shouldUpsert =
-            rawBody.kind !== undefined &&
-            (rawBody.intervalMinutes !== undefined ||
-              rawBody.utcHour !== undefined ||
-              getSchedule(deps.store, safeId, homeDir) === null);
-          const schedule = shouldUpsert
-            ? await upsertSchedule(deps.store, copyWithInjectedId(rawBody, safeId), {
-                nowMs: nowFn(),
-                homeDir,
-              })
-            : await updateSchedule(deps.store, safeId, rawBody, {
-                nowMs: nowFn(),
-                homeDir,
-              });
+          const schedule = await trackMutation(async () => {
+            const shouldUpsert =
+              rawBody.kind !== undefined &&
+              (rawBody.intervalMinutes !== undefined ||
+                rawBody.utcHour !== undefined ||
+                getSchedule(deps.store, safeId, homeDir) === null);
+            return shouldUpsert
+              ? upsertSchedule(deps.store, copyWithInjectedId(rawBody, safeId), {
+                  nowMs: nowFn(),
+                  homeDir,
+                })
+              : updateSchedule(deps.store, safeId, rawBody, {
+                  nowMs: nowFn(),
+                  homeDir,
+                });
+          });
           helpers.sendJson(res, 200, { schedule }, SAFE_RESPONSE_HEADERS);
         } catch (err) {
           if (err instanceof ScheduleNotFoundError) {
-            helpers.sendJson(res, 404, { error: err.message }, SAFE_RESPONSE_HEADERS);
+            helpers.sendJson(res, 404, { error: safeHttpError(err) }, SAFE_RESPONSE_HEADERS);
             return true;
           }
           if (err instanceof ScheduleConflictError) {
-            helpers.sendJson(res, 409, { error: err.message }, SAFE_RESPONSE_HEADERS);
+            helpers.sendJson(res, 409, { error: safeHttpError(err) }, SAFE_RESPONSE_HEADERS);
             return true;
           }
           if (err instanceof ScheduleValidationError) {
-            helpers.sendJson(res, 400, { error: err.message }, SAFE_RESPONSE_HEADERS);
+            helpers.sendJson(res, 400, { error: safeHttpError(err) }, SAFE_RESPONSE_HEADERS);
             return true;
           }
           throw err;
@@ -976,19 +1157,24 @@ export function createSchedulerService(deps: SchedulerServiceDeps): SchedulerSer
         // Fail-closed admin check BEFORE query/path/body parsing.
         helpers.assertAdminAuthorized(req);
 
-        const qp = validateEmptyQueryParams(url, req.url);
+        const qp = validateEmptyQueryParams(url, req.url, homeDir);
         if (!qp.ok) {
-          helpers.sendJson(res, 400, { error: qp.error }, SAFE_RESPONSE_HEADERS);
+          helpers.sendJson(
+            res,
+            400,
+            { error: scrubSchedulerText(qp.error, homeDir) },
+            SAFE_RESPONSE_HEADERS,
+          );
           return true;
         }
         let safeId: string;
         try {
-          safeId = decodeScheduleIdSegment(segments[0]);
+          safeId = decodeScheduleIdSegment(segments[0], homeDir);
         } catch (err) {
           helpers.sendJson(
             res,
             400,
-            { error: err instanceof Error ? err.message : "Invalid schedule ID." },
+            { error: safeHttpError(err, "Invalid schedule ID.") },
             SAFE_RESPONSE_HEADERS,
           );
           return true;
@@ -1004,12 +1190,21 @@ export function createSchedulerService(deps: SchedulerServiceDeps): SchedulerSer
         }
 
         const rawBody = await helpers.readJsonBody(req);
+        if (closed) {
+          helpers.sendJson(
+            res,
+            503,
+            { error: "Scheduler service is closed." },
+            SAFE_RESPONSE_HEADERS,
+          );
+          return true;
+        }
         let parsedRun: { dryRun: boolean };
         try {
-          parsedRun = parseRunBody(rawBody);
+          parsedRun = parseRunBody(rawBody, homeDir);
         } catch (err) {
           if (err instanceof ScheduleValidationError) {
-            helpers.sendJson(res, 400, { error: err.message }, SAFE_RESPONSE_HEADERS);
+            helpers.sendJson(res, 400, { error: safeHttpError(err) }, SAFE_RESPONSE_HEADERS);
             return true;
           }
           throw err;
@@ -1023,19 +1218,19 @@ export function createSchedulerService(deps: SchedulerServiceDeps): SchedulerSer
           helpers.sendJson(res, 200, outcome, SAFE_RESPONSE_HEADERS);
         } catch (err) {
           if (err instanceof SchedulerClosedError) {
-            helpers.sendJson(res, 503, { error: err.message }, SAFE_RESPONSE_HEADERS);
+            helpers.sendJson(res, 503, { error: safeHttpError(err) }, SAFE_RESPONSE_HEADERS);
             return true;
           }
           if (err instanceof ScheduleConflictError) {
-            helpers.sendJson(res, 409, { error: err.message }, SAFE_RESPONSE_HEADERS);
+            helpers.sendJson(res, 409, { error: safeHttpError(err) }, SAFE_RESPONSE_HEADERS);
             return true;
           }
           if (err instanceof ScheduleNotFoundError) {
-            helpers.sendJson(res, 404, { error: err.message }, SAFE_RESPONSE_HEADERS);
+            helpers.sendJson(res, 404, { error: safeHttpError(err) }, SAFE_RESPONSE_HEADERS);
             return true;
           }
           if (err instanceof ScheduleValidationError) {
-            helpers.sendJson(res, 400, { error: err.message }, SAFE_RESPONSE_HEADERS);
+            helpers.sendJson(res, 400, { error: safeHttpError(err) }, SAFE_RESPONSE_HEADERS);
             return true;
           }
           throw err;
@@ -1046,7 +1241,7 @@ export function createSchedulerService(deps: SchedulerServiceDeps): SchedulerSer
       helpers.sendJson(
         res,
         404,
-        { error: `Not found: ${method} ${pathname}` },
+        { error: scrubSchedulerText(`Not found: ${method} ${pathname}`, homeDir) },
         SAFE_RESPONSE_HEADERS,
       );
       return true;

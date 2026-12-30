@@ -3,6 +3,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   AskValidationError,
+  assertSafeAskProfileId,
   buildAskGatewayRequest,
   buildAskMessages,
   buildConsensusSwarmRequest,
@@ -415,5 +416,118 @@ describe("v1.8.0 Pillar 3 Core: ask.ts", () => {
     expect(clean).toContain("[redacted-id]");
     expect(clean).toContain("[redacted-user]");
     expect(clean).toContain("/tmp2/keep-me");
+  });
+
+  it("enforces strict profile ID validation (rejecting secret prefixes, dots, uppercase, 1-char, untrimmed, UUID, 32-hex, and OS username)", () => {
+    const fakeUser = "zaphodbeeblebrox";
+    const fakeHome = `/Users/${fakeUser}`;
+    const synHrgw = ["hrgw", "secret123456"].join("_");
+    const synHr = ["hr", "token123456"].join("_");
+    const synSk = ["sk", "ant", "synthetic9988"].join("-");
+    const synGlpat = ["glpat", "synthetic9988"].join("-");
+    const synGhp = ["ghp", "synthetic9988"].join("_");
+    const synAcct = ["acct", "987654321"].join("_");
+    const synOrg = ["org", "987654321"].join("_");
+    const synHex = "deadbeef".repeat(4);
+
+    // Valid slugs pass cleanly
+    for (const okId of ["ab", "surplus-drain", "regulated-zdr", "my_profile-01"]) {
+      expect(assertSafeAskProfileId(okId, fakeHome)).toBe(okId);
+    }
+
+    const rejected = [
+      synHrgw,
+      `prefix-${synHrgw}`,
+      synHr,
+      `my_${synSk}`,
+      synGlpat,
+      synGhp,
+      synAcct,
+      `team-${synOrg}`,
+      "a..b",
+      "my.profile",
+      "UpperCase",
+      "a",
+      " surplus-drain",
+      "surplus-drain ",
+      "__proto__",
+      "constructor",
+      "prototype",
+      "550e8400-e29b-41d4-a716-446655440000",
+      "p-550e8400-e29b-41d4-a716-446655440000",
+      synHex,
+      `p-${synHex}`,
+      fakeUser,
+      `team-${fakeUser}`,
+    ];
+
+    // Also verify real host OS username is rejected when non-reserved and >= 3 chars
+    try {
+      const hostUser = os.userInfo().username.trim().toLowerCase();
+      if (
+        hostUser.length >= 3 &&
+        /^[a-z0-9][a-z0-9_-]{1,63}$/.test(hostUser) &&
+        !["root", "user", "admin", "home"].includes(hostUser)
+      ) {
+        rejected.push(hostUser, `prof-${hostUser}`);
+      }
+    } catch {
+      // Ignore environments without passwd entries.
+    }
+
+    for (const bad of rejected) {
+      let caught: unknown;
+      try {
+        assertSafeAskProfileId(bad, fakeHome);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught, `expected assertSafeAskProfileId to reject '${bad}'`).toBeInstanceOf(
+        AskValidationError,
+      );
+      expect((caught as Error).message).not.toContain(synHrgw);
+      expect((caught as Error).message).not.toContain(fakeUser);
+
+      expect(
+        () => buildAskGatewayRequest({ prompt: "hello", profile: bad, homeDir: fakeHome }),
+        `expected buildAskGatewayRequest to reject profile '${bad}'`,
+      ).toThrow(AskValidationError);
+    }
+  });
+
+  it("scrubAskText scrubs bare homeDir and tmpdir before sentence and bracket punctuation while preserving sibling paths", () => {
+    const customHome = "/opt/zaphodhome";
+    const bareTmp = os.tmpdir().replace(/[\\/]+$/, "");
+    const sample = [
+      `See ${customHome}.`,
+      `Alert ${customHome}!`,
+      `Query ${customHome}?`,
+      `Bracket [${customHome}]`,
+      `Brace {${customHome}}`,
+      `Paren (${customHome}).`,
+      `Tmp sentence ${bareTmp}.`,
+      `Tmp bracket [${bareTmp}]!`,
+      "Literal /tmp. and [/tmp] and {/tmp}?",
+      `Siblings: /tmp2/keep-me ${customHome}2/keep-me ${customHome}.bak/keep-me`,
+    ].join("\n");
+
+    const clean = scrubAskText(sample, customHome);
+    expect(clean).toContain("See <redacted-path>.");
+    expect(clean).toContain("Alert <redacted-path>!");
+    expect(clean).toContain("Query <redacted-path>?");
+    expect(clean).toContain("Bracket [<redacted-path>]");
+    expect(clean).toContain("Brace {<redacted-path>}");
+    expect(clean).toContain("Paren (<redacted-path>).");
+    expect(clean).toContain("Tmp sentence <redacted-path>.");
+    expect(clean).toContain("Tmp bracket [<redacted-path>]!");
+    expect(clean).toContain(
+      "Literal <redacted-path>. and [<redacted-path>] and {<redacted-path>}?",
+    );
+    const nonSiblingLines = clean.split("\n").slice(0, -1).join("\n");
+    expect(nonSiblingLines).not.toContain(customHome);
+    expect(nonSiblingLines).not.toContain(bareTmp);
+    expect(clean).toContain("/tmp2/keep-me");
+    expect(clean).toContain(`${customHome}2/keep-me`);
+    expect(clean).toContain(`${customHome}.bak/keep-me`);
   });
 });

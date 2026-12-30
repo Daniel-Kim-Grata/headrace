@@ -6,9 +6,14 @@ import {
   type AuditEntry,
   type GuardrailEvaluationResult,
   HeadraceStore,
+  SCHEDULER_LOCK_KEY,
+  ScheduleConflictError,
   type ScheduledTaskRecord,
+  compileSwarmRecipe,
   createSchedule,
   getSchedule,
+  getSwarmRecipe,
+  withVaultLock,
 } from "@headrace/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { httpError } from "../src/httpError.js";
@@ -578,5 +583,406 @@ describe("v1.8.0 Pillar 2 — Gateway SchedulerService", () => {
     expect(postAfterClose.status).toBe(503);
     expect(postAfterClose.headers.get("cache-control")).toBe("no-store");
     expect(postAfterClose.headers.get("x-content-type-options")).toBe("nosniff");
+  });
+
+  it("never reflects raw ANSI, secrets, or paths in HTTP 400 errors or PUT body.id mismatch, and allows null-clearing description/goal on full-shape PUT", async () => {
+    const store = makeTempStore();
+    await createSchedule(
+      store,
+      {
+        id: "clean-job",
+        kind: "recipe_dry_run",
+        intervalMinutes: 30,
+        recipeId: "pr-adversarial-review",
+        description: "Initial desc",
+        goal: "Initial goal",
+      },
+      { nowMs: BASE_NOW },
+    );
+
+    const svc = createSchedulerService({
+      store,
+      homeDir: "/Users/alicedev",
+      nowMs: () => BASE_NOW,
+      getHostHeadroom: () => ({ admitted: true, reasons: [] }),
+    });
+    services.push(svc);
+    const { url } = await startTestSchedulerHttp(svc);
+
+    const esc = String.fromCharCode(0x1b);
+    const secretTok = ["hrgw", "HttpReflectSecret99"].join("_");
+    const secretPath = "/Users/alicedev/private-client/billing.ts";
+
+    // 1. POST with ANSI/secret/path unknown keys must mask keys in 400 response
+    const badKeyRes = await fetch(`${url}/api/schedules`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "job-x",
+        kind: "alerts_evaluate",
+        intervalMinutes: 30,
+        [`${esc}[31m${secretTok}`]: 1,
+      }),
+    });
+    expect(badKeyRes.status).toBe(400);
+    const badKeyBody = (await badKeyRes.json()) as { error: string };
+    expect(badKeyBody.error).not.toContain(esc);
+    expect(badKeyBody.error).not.toContain(secretTok);
+
+    const pathKeyRes = await fetch(`${url}/api/schedules`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "job-y",
+        kind: "alerts_evaluate",
+        intervalMinutes: 30,
+        [secretPath]: 1,
+      }),
+    });
+    expect(pathKeyRes.status).toBe(400);
+    const pathKeyBody = (await pathKeyRes.json()) as { error: string };
+    expect(pathKeyBody.error).not.toContain("alicedev");
+    expect(pathKeyBody.error).not.toContain("private-client");
+
+    // 2. PUT mismatch body.id must NOT echo rawBody.id
+    const mismatchRes = await fetch(`${url}/api/schedules/clean-job`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        id: `${esc}[31m${secretTok}-${secretPath}`,
+        enabled: true,
+      }),
+    });
+    expect(mismatchRes.status).toBe(400);
+    const mismatchBody = (await mismatchRes.json()) as { error: string };
+    expect(mismatchBody.error).toBe("Body 'id' must match URL schedule ID.");
+    expect(mismatchBody.error).not.toContain(esc);
+    expect(mismatchBody.error).not.toContain(secretTok);
+    expect(mismatchBody.error).not.toContain("private-client");
+
+    // 3. Full-shape PUT cleanly clears description: null and goal: null
+    const clearPut = await fetch(`${url}/api/schedules/clean-job`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        kind: "recipe_dry_run",
+        intervalMinutes: 60,
+        recipeId: "pr-adversarial-review",
+        description: null,
+        goal: null,
+      }),
+    });
+    expect(clearPut.status).toBe(200);
+    const cleared = (await clearPut.json()) as { schedule: ScheduledTaskRecord };
+    expect(cleared.schedule.intervalMinutes).toBe(60);
+    expect(cleared.schedule.description).toBeUndefined();
+    expect(cleared.schedule.goal).toBeUndefined();
+  });
+
+  it("awaits in-flight HTTP POST/PUT/DELETE mutations during close(), rejects post-close readJsonBody with 503, and closes delete TOCTOU", async () => {
+    // Part A: Reject post-close writes after readJsonBody finishes with 503 and zero disk mutation
+    const storeA = makeTempStore();
+    await createSchedule(
+      storeA,
+      { id: "existing-job", kind: "alerts_evaluate", intervalMinutes: 30 },
+      { nowMs: BASE_NOW },
+    );
+    const svcA = createSchedulerService({
+      store: storeA,
+      nowMs: () => BASE_NOW,
+    });
+    services.push(svcA);
+
+    let releaseBody!: (body: Record<string, unknown>) => void;
+    let bodyReadingStarted!: () => void;
+    const bodyStartedPromise = new Promise<void>((resolve) => {
+      bodyReadingStarted = resolve;
+    });
+    const deferredBody = new Promise<Record<string, unknown>>((resolve) => {
+      releaseBody = resolve;
+    });
+
+    const responses: Array<{ status: number; body: unknown }> = [];
+    const fakeHelpers = {
+      sendJson: (_res: http.ServerResponse, status: number, body: unknown) => {
+        responses.push({ status, body });
+      },
+      readJsonBody: async () => {
+        bodyReadingStarted();
+        return deferredBody;
+      },
+      assertAdminAuthorized: () => {},
+    };
+
+    const postReq = { method: "POST", url: "/api/schedules" } as http.IncomingMessage;
+    const postPromise = svcA.handleHttpRequest(
+      postReq,
+      {} as http.ServerResponse,
+      new URL("http://127.0.0.1/api/schedules"),
+      fakeHelpers,
+    );
+    await bodyStartedPromise;
+
+    let releasePutBody!: (body: Record<string, unknown>) => void;
+    let putBodyStarted!: () => void;
+    const putBodyStartedP = new Promise<void>((resolve) => {
+      putBodyStarted = resolve;
+    });
+    const deferredPutBody = new Promise<Record<string, unknown>>((resolve) => {
+      releasePutBody = resolve;
+    });
+    const putResponses: Array<{ status: number; body: unknown }> = [];
+    const putPromise = svcA.handleHttpRequest(
+      { method: "PUT", url: "/api/schedules/existing-job" } as http.IncomingMessage,
+      {} as http.ServerResponse,
+      new URL("http://127.0.0.1/api/schedules/existing-job"),
+      {
+        sendJson: (_res: http.ServerResponse, status: number, body: unknown) => {
+          putResponses.push({ status, body });
+        },
+        readJsonBody: async () => {
+          putBodyStarted();
+          return deferredPutBody;
+        },
+        assertAdminAuthorized: () => {},
+      },
+    );
+    await putBodyStartedP;
+
+    await svcA.close();
+    releaseBody({ id: "should-not-write", kind: "alerts_evaluate", intervalMinutes: 30 });
+    releasePutBody({ enabled: true });
+    await Promise.all([postPromise, putPromise]);
+    expect(responses[0]?.status).toBe(503);
+    expect(putResponses[0]?.status).toBe(503);
+    expect(getSchedule(storeA, "should-not-write")).toBeNull();
+    expect(getSchedule(storeA, "existing-job")?.enabled).toBe(false);
+
+    // Part B: close() awaits in-flight HTTP POST and PUT mutations before resolving
+    for (const op of ["POST", "PUT"] as const) {
+      const storeOp = makeTempStore();
+      if (op === "PUT") {
+        await createSchedule(
+          storeOp,
+          { id: "mut-job", kind: "alerts_evaluate", intervalMinutes: 30 },
+          { nowMs: BASE_NOW },
+        );
+      }
+      const svcOp = createSchedulerService({ store: storeOp, nowMs: () => BASE_NOW });
+      services.push(svcOp);
+      const { url: urlOp } = await startTestSchedulerHttp(svcOp);
+
+      let releaseOpLock!: () => void;
+      let opLockAcquired!: () => void;
+      const opLockAcquiredP = new Promise<void>((resolve) => {
+        opLockAcquired = resolve;
+      });
+      const holdOpLockP = withVaultLock(storeOp.locksDir, SCHEDULER_LOCK_KEY, async () => {
+        opLockAcquired();
+        await new Promise<void>((resolve) => {
+          releaseOpLock = resolve;
+        });
+      });
+      await opLockAcquiredP;
+
+      const reqP =
+        op === "POST"
+          ? fetch(`${urlOp}/api/schedules`, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                id: "mut-job",
+                kind: "alerts_evaluate",
+                intervalMinutes: 30,
+              }),
+            })
+          : fetch(`${urlOp}/api/schedules/mut-job`, {
+              method: "PUT",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ enabled: true }),
+            });
+      await new Promise((r) => setTimeout(r, 40));
+
+      let opCloseResolved = false;
+      const opCloseP = svcOp.close().then(() => {
+        opCloseResolved = true;
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      expect(opCloseResolved, `close() must await in-flight ${op}`).toBe(false);
+
+      releaseOpLock();
+      await holdOpLockP;
+      const opRes = await reqP;
+      expect(opRes.status).toBe(op === "POST" ? 201 : 200);
+      await opCloseP;
+      expect(opCloseResolved).toBe(true);
+      expect(getSchedule(storeOp, "mut-job")?.enabled).toBe(op === "PUT");
+    }
+
+    // Part C: close() awaits an in-flight DELETE mutation AND blocks concurrent runScheduleNow/tickNow (delete TOCTOU)
+    const storeB = makeTempStore();
+    await createSchedule(
+      storeB,
+      {
+        id: "delete-race-job",
+        kind: "alerts_evaluate",
+        enabled: true,
+        intervalMinutes: 15,
+      },
+      { nowMs: BASE_NOW - 30 * MINUTE_MS },
+    );
+    const alertsSpy = vi.fn(async () => ({ summary: "Should not run during delete" }));
+    const svcB = createSchedulerService({
+      store: storeB,
+      nowMs: () => BASE_NOW,
+      getHostHeadroom: () => ({ admitted: true, reasons: [] }),
+      evaluateAlerts: alertsSpy,
+    });
+    services.push(svcB);
+    const { url: urlB } = await startTestSchedulerHttp(svcB);
+
+    let releaseLock!: () => void;
+    let lockAcquired!: () => void;
+    const lockAcquiredP = new Promise<void>((resolve) => {
+      lockAcquired = resolve;
+    });
+    const holdLockP = withVaultLock(storeB.locksDir, SCHEDULER_LOCK_KEY, async () => {
+      lockAcquired();
+      await new Promise<void>((resolve) => {
+        releaseLock = resolve;
+      });
+    });
+    await lockAcquiredP;
+
+    // Start HTTP DELETE while vault lock is held -> mutation enters inFlightMutations & deletingScheduleIds
+    const deleteFetchP = fetch(`${urlB}/api/schedules/delete-race-job`, { method: "DELETE" });
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Concurrent manual run -> 409 ScheduleConflictError; tickNow skips the deleting schedule
+    await expect(svcB.runScheduleNow("delete-race-job")).rejects.toThrow(ScheduleConflictError);
+    expect(await svcB.tickNow()).toEqual([]);
+    expect(alertsSpy).not.toHaveBeenCalled();
+
+    // Call close() while DELETE is still awaiting lock -> close() MUST wait until DELETE settles
+    let closeResolved = false;
+    const closeP = svcB.close().then(() => {
+      closeResolved = true;
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(closeResolved).toBe(false);
+
+    // Release vault lock -> DELETE finishes and close() resolves
+    releaseLock();
+    await holdLockP;
+    const deleteRes = await deleteFetchP;
+    expect(deleteRes.status).toBe(200);
+    await closeP;
+    expect(closeResolved).toBe(true);
+    expect(getSchedule(storeB, "delete-race-job")).toBeNull();
+  });
+
+  it("invokes deps.runRecipe({ dryRun: true }) during dryRun and surfaces missing recipe or variable errors without persisting runs", async () => {
+    const store = makeTempStore();
+    await createSchedule(
+      store,
+      {
+        id: "recipe-missing-goal",
+        kind: "recipe_dry_run",
+        intervalMinutes: 60,
+        recipeId: "pr-adversarial-review",
+      },
+      { nowMs: BASE_NOW },
+    );
+    await createSchedule(
+      store,
+      {
+        id: "recipe-live-valid",
+        kind: "recipe_live",
+        intervalMinutes: 60,
+        recipeId: "pr-adversarial-review",
+        goal: "Audit auth middleware",
+        allowLiveExecution: true,
+      },
+      { nowMs: BASE_NOW },
+    );
+    await createSchedule(
+      store,
+      {
+        id: "recipe-nonexistent",
+        kind: "recipe_dry_run",
+        intervalMinutes: 60,
+        recipeId: "does-not-exist-recipe",
+      },
+      { nowMs: BASE_NOW },
+    );
+
+    const runRecipeSpy = vi.fn(
+      async ({ recipeId, goal, dryRun }: { recipeId: string; goal?: string; dryRun: boolean }) => {
+        const recipe = getSwarmRecipe(store, recipeId);
+        if (!recipe) {
+          throw new Error(`Swarm recipe '${recipeId}' not found.`);
+        }
+        const compiled = compileSwarmRecipe(recipe, goal ? { goal } : {});
+        return {
+          statusCode: 200,
+          body: {
+            swarmId: "dry-swarm-01",
+            summary: `Simulated ${compiled.recipeId} (dryRun=${dryRun})`,
+          },
+        };
+      },
+    );
+
+    const svc = createSchedulerService({
+      store,
+      nowMs: () => BASE_NOW,
+      getHostHeadroom: () => ({ admitted: true, reasons: [] }),
+      evaluateGuardrails: () => makeGuardrails(),
+      runRecipe: runRecipeSpy,
+    });
+    services.push(svc);
+    const { url } = await startTestSchedulerHttp(svc);
+
+    // 1. Missing required 'goal' variable on built-in recipe surfaces status: "error" (NOT "ok")
+    const missingVarOutcome = await svc.runScheduleNow("recipe-missing-goal", { dryRun: true });
+    expect(missingVarOutcome.dryRun).toBe(true);
+    expect(missingVarOutcome.admission.admitted).toBe(true);
+    expect(missingVarOutcome.run.status).toBe("error");
+    expect(missingVarOutcome.run.error).toMatch(/goal|variable|required/i);
+    expect(runRecipeSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ recipeId: "pr-adversarial-review", dryRun: true }),
+    );
+    expect(getSchedule(store, "recipe-missing-goal")?.runCount).toBe(0);
+    expect(getSchedule(store, "recipe-missing-goal")?.recentRuns).toHaveLength(0);
+
+    // 2. Non-existent recipe over HTTP POST /api/schedules/:id/run { dryRun: true } surfaces error cleanly
+    const missingRecipeRes = await fetch(`${url}/api/schedules/recipe-nonexistent/run`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ dryRun: true }),
+    });
+    expect(missingRecipeRes.status).toBe(200);
+    const missingRecipeJson = (await missingRecipeRes.json()) as {
+      dryRun: boolean;
+      run: { status: string; error?: string };
+    };
+    expect(missingRecipeJson.dryRun).toBe(true);
+    expect(missingRecipeJson.run.status).toBe("error");
+    expect(missingRecipeJson.run.error).toContain("not found");
+    expect(getSchedule(store, "recipe-nonexistent")?.runCount).toBe(0);
+
+    // 3. Valid recipe_live schedule in dryRun mode passes dryRun: true (NEVER dryRun: false) and persists nothing
+    const validLiveDry = await svc.runScheduleNow("recipe-live-valid", { dryRun: true });
+    expect(validLiveDry.dryRun).toBe(true);
+    expect(validLiveDry.run.status).toBe("ok");
+    expect(runRecipeSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        recipeId: "pr-adversarial-review",
+        goal: "Audit auth middleware",
+        dryRun: true,
+      }),
+    );
+    expect(getSchedule(store, "recipe-live-valid")?.runCount).toBe(0);
+    expect(getSchedule(store, "recipe-live-valid")?.recentRuns).toHaveLength(0);
   });
 });

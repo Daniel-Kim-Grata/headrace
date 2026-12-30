@@ -140,6 +140,7 @@ async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, u
 
 async function startProfilesTestServer(opts: {
   homeDir: string;
+  osHomeDir?: string;
   accounts: AccountRecord[];
   adminToken?: string;
 }): Promise<{
@@ -152,7 +153,7 @@ async function startProfilesTestServer(opts: {
   const service = createProfilesService({
     store,
     getAccounts: () => opts.accounts,
-    homeDir: opts.homeDir,
+    homeDir: opts.osHomeDir ?? opts.homeDir,
     nowMs: () => BASE_NOW,
   });
 
@@ -467,5 +468,51 @@ describe("v1.8.0 Pillar 1 Gateway — /api/models/catalog & /api/profiles*", () 
     // Unrelated route falls through cleanly (returns false -> outer 404)
     const other = await fetch(`${url}/api/unrelated`);
     expect(other.status).toBe(404);
+  });
+
+  it("forwards homeDir into assertSafeProfileId to reject host OS usernames, embedded secrets, and embedded 32-hex IDs across GET/PUT/DELETE", async () => {
+    const adminToken = ["hr", "v18", "profiles", "sec", "77777"].join("_");
+    const storeDir = makeTempHome();
+    const { url } = await startProfilesTestServer({
+      homeDir: storeDir,
+      osHomeDir: "/Users/alicedev",
+      accounts: makePool(),
+      adminToken,
+    });
+
+    const adminHeaders = {
+      "x-headrace-admin-token": adminToken,
+      "content-type": "application/json",
+    };
+
+    const rejectedIds = [
+      "alicedev",
+      "team-alicedev",
+      ["p-hr", "secret123456"].join("_"),
+      ["p-glpat", "secret123456"].join("-"),
+      ["p-acct", "12345"].join("_"),
+      `p-${"0123456789abcdef".repeat(2)}`,
+    ];
+
+    for (const badId of rejectedIds) {
+      const getRes = await fetch(`${url}/api/profiles/${encodeURIComponent(badId)}`);
+      expect(getRes.status, `GET ${badId}`).toBe(400);
+      expectSafeHeaders(getRes);
+
+      const putRes = await fetch(`${url}/api/profiles/${encodeURIComponent(badId)}`, {
+        method: "PUT",
+        headers: adminHeaders,
+        body: JSON.stringify({ preset: "balanced" }),
+      });
+      expect(putRes.status, `PUT ${badId}`).toBe(400);
+      expectSafeHeaders(putRes);
+
+      const delRes = await fetch(`${url}/api/profiles/${encodeURIComponent(badId)}`, {
+        method: "DELETE",
+        headers: { "x-headrace-admin-token": adminToken },
+      });
+      expect(delRes.status, `DELETE ${badId}`).toBe(400);
+      expectSafeHeaders(delRes);
+    }
   });
 });

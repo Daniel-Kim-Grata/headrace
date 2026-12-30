@@ -224,7 +224,7 @@ const ALLOWED_PROFILE_KEYS = new Set([
 const FILE_URI_REGEX = /file:\/\/(?:[^\s"'`<>|;:,)]|:(?![\s"'`<>|;,)]|$))+/gi;
 const POSIX_HOME_PATH_REGEX = /(?:\/private)?(?:\/Users|\/home)\/[^\s"'`<>|;:,)]+/gi;
 const WINDOWS_HOME_PATH_REGEX = /[A-Za-z]:[\\/]Users[\\/][^\s"'`<>|;:,)]+/gi;
-const TEMP_OR_PRIVATE_PATH_REGEX = /(?:\/private)?\/(?:var\/folders|tmp)\/[^\s"'`:,;<>|()[\]{}]+/gi;
+const TEMP_OR_PRIVATE_PATH_REGEX = /(?:\/private)?\/(?:var\/folders|tmp)\/[^\s"'`:,;<>|(){}]+/gi;
 
 const EMAIL_REGEX = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const BEARER_INLINE_REGEX = /\bBearer\s+\S{4,}/gi;
@@ -244,12 +244,9 @@ const OPAQUE_ID_REGEX =
 const UUID_REGEX =
   /(?<![A-Za-z0-9])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![A-Za-z0-9])/gi;
 
-const PROFILE_ID_FORBIDDEN_PREFIX_REGEX =
-  /^(?:hr_|hrgw_|sk-|sk_|rk_|pk_|gh[pousr]_|github_pat_|glpat-|xox[baprs]-|xai-|gsk_|hf_|aiza|akia|asia|eyj|acct_|account_|org_|usr_|user_|sub_|cus_|proj_|sess_|workspace_)/i;
-const PURE_HEX_32_REGEX = /^[0-9a-f]{32,}$/i;
 const SECRET_CHECK_REGEX =
-  /(?<![A-Za-z0-9])(?:hr_|hrgw_|sk-|sk_live_|sk_test_|rk_live_|rk_test_|pk_live_|pk_test_|gh[pousr]_|github_pat_|AIza|AKIA|ASIA|xox[baprs]-|glpat-|ya29\.|xai-|gsk_|hf_|eyJ[A-Za-z0-9_-]{6,}\.|acct_|account_|org_|usr_|user_|sub_|cus_|proj_|sess_|workspace_)/i;
-const HEX_CHECK_REGEX = /(?<![A-Za-z0-9])[0-9a-f]{32,}(?![A-Za-z0-9])/i;
+  /(?<![A-Za-z0-9])(?:hr_|hrgw_|sk-|sk_live_|sk_test_|sk_|rk_|pk_|gh[pousr]_|github_pat_|glpat-|AIza|AKIA|ASIA|xox[baprs]-|ya29\.|xai-|gsk_|hf_|eyJ|acct_|account_|org_|usr_|user_|sub_|cus_|proj_|sess_|workspace_)/i;
+const HEX_CHECK_REGEX = /[0-9a-f]{32,}/i;
 const UUID_CHECK_REGEX =
   /(?<![A-Za-z0-9])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![A-Za-z0-9])/i;
 
@@ -579,7 +576,7 @@ export function scrubProfileText(raw: string, homeDir = os.homedir()): string {
     const prefix = h.startsWith("/") && !/^\/private\//i.test(h) ? "(?:/private)?" : "";
     out = out.replace(
       new RegExp(
-        `${prefix}${escapeRegex(h)}(?:(?=[\\\\/])[^\\s"'\`<>|;:,)]*)?(?![A-Za-z0-9._-])`,
+        `${prefix}${escapeRegex(h)}(?:(?=[\\\\/])[^\\s"'\`<>|;:,)]*)?(?![A-Za-z0-9_-]|\\.(?![\\s)\\]}!?,'";:]|$))`,
         "gi",
       ),
       "<redacted-path>",
@@ -598,7 +595,7 @@ export function scrubProfileText(raw: string, homeDir = os.homedir()): string {
     const prefix = t.startsWith("/") && !/^\/private\//i.test(t) ? "(?:/private)?" : "";
     out = out.replace(
       new RegExp(
-        `${prefix}${escapeRegex(t)}(?:(?=[\\\\/])[^\\s"'\`<>|;:,)]*)?(?![A-Za-z0-9._-])`,
+        `${prefix}${escapeRegex(t)}(?:(?=[\\\\/])[^\\s"'\`<>|;:,)]*)?(?![A-Za-z0-9_-]|\\.(?![\\s)\\]}!?,'";:]|$))`,
         "gi",
       ),
       "<redacted-path>",
@@ -698,27 +695,33 @@ function sanitizeSafeAccountId(raw: unknown, homeDir: string): string {
   return cleaned;
 }
 
+function isSafeProfileIdValue(id: string, homeDir: string): boolean {
+  return (
+    SAFE_PROFILE_ID_RE.test(id) &&
+    !FORBIDDEN_PROTO_KEYS.has(id) &&
+    !SECRET_CHECK_REGEX.test(id) &&
+    !HEX_CHECK_REGEX.test(id) &&
+    !UUID_CHECK_REGEX.test(id) &&
+    redactPotentialSecrets(id) === id &&
+    !containsHostOsUsername(id, homeDir)
+  );
+}
+
 /**
  * Validates a routing profile identifier slug.
  * Enforces `SAFE_PROFILE_ID_RE` (`^[a-z0-9][a-z0-9_-]{1,63}$`) and rejects
- * prototype keys, secret/opaque token prefixes, UUIDs, and 32+-hex tokens.
+ * untrimmed input, prototype keys, embedded secret/opaque tokens, UUIDs,
+ * 32+-hex tokens, and host OS usernames.
  */
-export function assertSafeProfileId(raw: string): string {
+export function assertSafeProfileId(raw: string, homeDir = os.homedir()): string {
   if (typeof raw !== "string" || raw !== raw.trim()) {
     throw new ProfileValidationError(
       "Invalid profile ID: expected 2..64 lowercase letters, digits, '-' or '_'.",
     );
   }
-  if (
-    !SAFE_PROFILE_ID_RE.test(raw) ||
-    FORBIDDEN_PROTO_KEYS.has(raw) ||
-    PROFILE_ID_FORBIDDEN_PREFIX_REGEX.test(raw) ||
-    UUID_CHECK_REGEX.test(raw) ||
-    PURE_HEX_32_REGEX.test(raw) ||
-    redactPotentialSecrets(raw) !== raw
-  ) {
+  if (!isSafeProfileIdValue(raw, homeDir)) {
     throw new ProfileValidationError(
-      "Invalid profile ID: must be 2..64 lowercase alphanumeric/'-'/'_' characters and not a secret or opaque token.",
+      "Invalid profile ID: must be 2..64 lowercase alphanumeric/'-'/'_' characters and not contain secrets, opaque tokens, or host usernames.",
     );
   }
   return raw;
@@ -859,7 +862,7 @@ export function validateRoutingProfileInput(raw: unknown, homeDir = os.homedir()
     throw new ProfileValidationError("Field 'source' must be 'user' for saved routing profiles.");
   }
 
-  const id = assertSafeProfileId(raw.id as string);
+  const id = assertSafeProfileId(raw.id as string, homeDir);
 
   if (typeof raw.preset !== "string" || !VALID_PRESETS.has(raw.preset as RoutingPreset)) {
     throw new ProfileValidationError(
@@ -1040,7 +1043,7 @@ export function resolveRoutingProfile(
   id: string,
   homeDir = os.homedir(),
 ): RoutingProfile | null {
-  const safeId = assertSafeProfileId(id);
+  const safeId = assertSafeProfileId(id, homeDir);
   const builtin = BUILTIN_ROUTING_PROFILES.find((p) => p.id === safeId);
   if (builtin) return cloneProfile(builtin);
   const userProfiles = loadUserRoutingProfiles(store, homeDir);
@@ -1118,8 +1121,9 @@ export async function deleteUserRoutingProfile(
   store: HeadraceStore,
   id: string,
   nowMs = Date.now(),
+  homeDir = os.homedir(),
 ): Promise<{ deleted: boolean; id: string }> {
-  const safeId = assertSafeProfileId(id);
+  const safeId = assertSafeProfileId(id, homeDir);
   if (BUILTIN_PROFILE_IDS.has(safeId)) {
     throw new ProfileConflictError(`Cannot delete immutable built-in profile '${safeId}'.`);
   }
@@ -1143,7 +1147,7 @@ export async function deleteUserRoutingProfile(
       }
     }
 
-    const existing = loadUserRoutingProfiles(store);
+    const existing = loadUserRoutingProfiles(store, homeDir);
     const remaining = existing.filter((p) => p.id !== safeId);
     if (remaining.length === existing.length) {
       return { deleted: false, id: safeId };
@@ -1795,15 +1799,7 @@ export function projectSafeRoutingProfile(
   homeDir = os.homedir(),
 ): RoutingProfile {
   const rawId = typeof profile.id === "string" ? profile.id.trim() : "";
-  const safeId =
-    SAFE_PROFILE_ID_RE.test(rawId) &&
-    !FORBIDDEN_PROTO_KEYS.has(rawId) &&
-    !PROFILE_ID_FORBIDDEN_PREFIX_REGEX.test(rawId) &&
-    !UUID_CHECK_REGEX.test(rawId) &&
-    !PURE_HEX_32_REGEX.test(rawId) &&
-    !containsHostOsUsername(rawId, homeDir)
-      ? rawId
-      : "redacted-profile";
+  const safeId = isSafeProfileIdValue(rawId, homeDir) ? rawId : "redacted-profile";
   const safeDescription =
     typeof profile.description === "string" && profile.description.trim()
       ? scrubProfileText(profile.description, homeDir) || undefined

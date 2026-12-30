@@ -1,5 +1,7 @@
 import os from "node:os";
+import { validateUpstreamBaseUrl } from "@headrace/adapters";
 import {
+  AuthBroker,
   type HeadraceStore,
   MAX_INTERVAL_MINUTES,
   MIN_INTERVAL_MINUTES,
@@ -33,7 +35,7 @@ import {
   setScheduleEnabled,
 } from "@headrace/core";
 import { evaluateHostHeadroom, probeHostHeadroom } from "@headrace/sandboxes";
-import { resolveLocalGatewayBridgeTarget } from "./mcpStdio.js";
+import { isLoopbackUrl, resolveLocalGatewayBridgeTarget } from "./mcpStdio.js";
 import type { CliCommandHelpers, CliCommandIo, CliRuntimeDeps } from "./v09Commands.js";
 
 export interface ScheduleCommandOptions {
@@ -310,6 +312,8 @@ export async function runScheduleCommand(opts: ScheduleCommandOptions): Promise<
   const effectiveHome = opts.homeOverride ?? store.homeDir;
   const nowMs = deps?.nowMs ? deps.nowMs() : (opts.nowMs ?? Date.now());
   const asJson = flags.json === true;
+  const scrubLocal = (text: string): string =>
+    scrubSchedulerText(redactPotentialSecrets(text), effectiveHome);
 
   if (flags.help === true) {
     io.stdout(SCHEDULE_USAGE);
@@ -318,14 +322,17 @@ export async function runScheduleCommand(opts: ScheduleCommandOptions): Promise<
 
   for (const key of Object.keys(flags)) {
     if (!ALLOWED_FLAGS.has(key)) {
-      io.stderr(`Unknown flag '--${key}' for 'headrace schedule'.\n${SCHEDULE_USAGE}`);
+      const safeFlag = scrubLocal(key) || "unknown";
+      io.stderr(`Unknown flag '--${safeFlag}' for 'headrace schedule'.\n${SCHEDULE_USAGE}`);
       return 1;
     }
   }
 
   const subcommand = positionals[0] ? positionals[0].trim().toLowerCase() : "list";
   if (!VALID_SUBCOMMANDS.has(subcommand)) {
-    io.stderr(`Unknown schedule subcommand '${positionals[0]}'.\n${SCHEDULE_USAGE}`);
+    io.stderr(
+      `Unknown schedule subcommand '${scrubLocal(positionals[0] ?? "")}'.\n${SCHEDULE_USAGE}`,
+    );
     return 1;
   }
 
@@ -364,9 +371,9 @@ export async function runScheduleCommand(opts: ScheduleCommandOptions): Promise<
   let scheduleId: string | undefined;
   if (subcommand !== "list") {
     try {
-      scheduleId = assertSafeScheduleId(positionals[1] ?? "");
+      scheduleId = assertSafeScheduleId(positionals[1] ?? "", effectiveHome);
     } catch (err) {
-      io.stderr(err instanceof Error ? err.message : "Invalid schedule ID.");
+      io.stderr(scrubLocal(err instanceof Error ? err.message : "Invalid schedule ID."));
       return 1;
     }
   }
@@ -404,7 +411,7 @@ export async function runScheduleCommand(opts: ScheduleCommandOptions): Promise<
     if (hasEvery) {
       const everyRes = parseStrictEveryFlag(flags.every);
       if (!everyRes.ok) {
-        io.stderr(everyRes.error);
+        io.stderr(scrubLocal(everyRes.error));
         return 1;
       }
       intervalMinutes = everyRes.value;
@@ -418,14 +425,14 @@ export async function runScheduleCommand(opts: ScheduleCommandOptions): Promise<
         utcHour = parsedUtc.utcHour;
         utcMinute = parsedUtc.utcMinute;
       } catch (err) {
-        io.stderr(err instanceof Error ? err.message : "Invalid '--daily-utc' value.");
+        io.stderr(scrubLocal(err instanceof Error ? err.message : "Invalid '--daily-utc' value."));
         return 1;
       }
     }
 
     const allowLiveRes = parseBoolFlag(flags["allow-live"], "allow-live");
     if (!allowLiveRes.ok) {
-      io.stderr(allowLiveRes.error);
+      io.stderr(scrubLocal(allowLiveRes.error));
       return 1;
     }
 
@@ -446,9 +453,11 @@ export async function runScheduleCommand(opts: ScheduleCommandOptions): Promise<
         recipeId = assertSafeRecipeId(flags.recipe);
       } catch (err) {
         io.stderr(
-          err instanceof RecipeValidationError || err instanceof Error
-            ? err.message
-            : "Invalid '--recipe' value.",
+          scrubLocal(
+            err instanceof RecipeValidationError || err instanceof Error
+              ? err.message
+              : "Invalid '--recipe' value.",
+          ),
         );
         return 1;
       }
@@ -504,7 +513,7 @@ export async function runScheduleCommand(opts: ScheduleCommandOptions): Promise<
   if (subcommand === "run") {
     const dryRunRes = parseBoolFlag(flags["dry-run"], "dry-run");
     if (!dryRunRes.ok) {
-      io.stderr(dryRunRes.error);
+      io.stderr(scrubLocal(dryRunRes.error));
       return 1;
     }
     dryRun = dryRunRes.value;
@@ -514,6 +523,15 @@ export async function runScheduleCommand(opts: ScheduleCommandOptions): Promise<
   if (flags.gateway !== undefined) {
     if (typeof flags.gateway !== "string" || !flags.gateway.trim()) {
       io.stderr("Flag '--gateway' requires a valid URL.");
+      return 1;
+    }
+
+    const rawGatewayUrl = flags.gateway.trim();
+    let parsedGatewayUrl: URL;
+    try {
+      parsedGatewayUrl = validateUpstreamBaseUrl(rawGatewayUrl);
+    } catch (err) {
+      io.stderr(scrubLocal(err instanceof Error ? err.message : "Invalid '--gateway' URL."));
       return 1;
     }
 
@@ -535,6 +553,12 @@ export async function runScheduleCommand(opts: ScheduleCommandOptions): Promise<
       adminTokenFile = flags["admin-token-file"].trim();
     }
 
+    // Fail closed BEFORE resolving target so token files are never read from disk for non-loopback URLs.
+    if (!isLoopbackUrl(parsedGatewayUrl) && (authTokenFile || adminTokenFile)) {
+      io.stderr("Refusing to attach gateway auth/admin tokens for a non-loopback '--gateway' URL.");
+      return 1;
+    }
+
     const plistDir =
       typeof flags["plist-dir"] === "string" && flags["plist-dir"].trim()
         ? flags["plist-dir"].trim()
@@ -545,26 +569,21 @@ export async function runScheduleCommand(opts: ScheduleCommandOptions): Promise<
     let target: ReturnType<typeof resolveLocalGatewayBridgeTarget>;
     try {
       target = resolveLocalGatewayBridgeTarget({
-        gatewayUrl: flags.gateway.trim(),
+        gatewayUrl: rawGatewayUrl,
         authTokenFile,
         adminTokenFile,
         allowAdmin: needsAdmin,
         headraceHome: store.homeDir,
         plistDir,
-        env: deps?.watchEnv,
+        env: deps?.watchEnv ?? deps?.mcpEnv ?? deps?.wrapEnv,
         readTokenFile: helpers?.readGatewayTokenFile,
       });
     } catch (err) {
-      io.stderr(
-        scrubSchedulerText(
-          redactPotentialSecrets(err instanceof Error ? err.message : String(err)),
-          effectiveHome,
-        ),
-      );
+      io.stderr(scrubLocal(err instanceof Error ? err.message : String(err)));
       return 1;
     }
 
-    // Fail closed: never transmit auth or admin tokens to non-loopback gateway URLs.
+    // Defense in depth: never transmit auth or admin tokens to non-loopback gateway URLs.
     if (!target.isLoopback && (authTokenFile || adminTokenFile)) {
       io.stderr("Refusing to attach gateway auth/admin tokens for a non-loopback '--gateway' URL.");
       return 1;
@@ -646,13 +665,13 @@ export async function runScheduleCommand(opts: ScheduleCommandOptions): Promise<
       }
 
       if (!res.ok) {
-        const msg =
-          parsed && typeof parsed.error === "string"
-            ? parsed.error
-            : parseFailed && text.trim()
-              ? text.slice(0, 200)
-              : `Gateway returned HTTP ${res.status}.`;
-        io.stderr(scrub(msg));
+        if (parsed && typeof parsed.error === "string") {
+          io.stderr(scrub(parsed.error));
+        } else if (parseFailed && text.trim()) {
+          io.stderr(scrub(text).slice(0, 200));
+        } else {
+          io.stderr(`Gateway returned HTTP ${res.status}.`);
+        }
         return 1;
       }
 
@@ -854,6 +873,19 @@ export async function runScheduleCommand(opts: ScheduleCommandOptions): Promise<
 
       const guardrailsConfig = loadGuardrailsConfig(store);
       const accounts = store.loadPool();
+      if (accounts.length > 0) {
+        const authBroker = new AuthBroker({ lockDir: store.locksDir });
+        try {
+          authBroker.loadFromStore(store, accounts, undefined, nowMs);
+        } catch {
+          // Ignore missing or corrupt auth-state.json in offline CLI dry-run path.
+        }
+        try {
+          authBroker.reconcileClock(accounts, nowMs);
+        } catch {
+          // Preserve loaded accounts snapshot if clock reconciliation fails.
+        }
+      }
       const currentSpend = computeCurrentSpendFromStore(store, nowMs);
       const guardrails = evaluateGuardrails({
         accounts,

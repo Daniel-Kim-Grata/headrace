@@ -368,6 +368,8 @@ export interface GatewayOptions {
   collectHostInfraHealthFn?: (
     options?: CollectHostInfraOptions,
   ) => Promise<HostInfraHealthSnapshot>;
+  /** Optional host headroom probe override for deterministic testing. */
+  probeHostHeadroomFn?: typeof probeHostHeadroom;
   /** Optional proactive quota alert threshold overrides. */
   alertThresholds?: QuotaAlertThresholdOverrides;
   /** Opt-in macOS desktop notifications for quota alert transitions (defaults to HEADRACE_NOTIFY_MACOS=1, off in tests). */
@@ -3062,7 +3064,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     if (cachedHeadroom && cachedHeadroom.expiresAt > nowMs) {
       return cachedHeadroom.value;
     }
-    const snap = probeHostHeadroom(os.tmpdir(), nowMs);
+    const snap = (options.probeHostHeadroomFn ?? probeHostHeadroom)(os.tmpdir(), nowMs);
     const { diskPath: _omittedHostPath, ...safeSnapshot } = snap;
     const evaluation = evaluateHostHeadroom(safeSnapshot);
     const report: SanitizedHostHeadroomReport = {
@@ -3188,7 +3190,6 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       const compiled = compileSwarmRecipe(recipe, goal ? { goal } : {});
       return launchOrSimulateSwarm({
         ...compiled.swarmInput,
-        ...(goal ? { goal } : {}),
         dryRun,
         assertAuthorizedLive: () => {},
       });
@@ -3576,12 +3577,14 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
                 score: selected.breakdown.totalScore,
                 spilloverUrgency: selected.breakdown.spilloverUrgency,
                 reason: decision.explanation,
-                ...(activeProfile
-                  ? { extraHeaders: { "x-headrace-profile": activeProfile.id } }
-                  : {}),
+                extraHeaders: {
+                  "x-headrace-provider": account.provider,
+                  ...(activeProfile ? { "x-headrace-profile": activeProfile.id } : {}),
+                },
               })
             : {
                 "x-headrace-account": sanitizeHeaderValue(account.id),
+                "x-headrace-provider": sanitizeHeaderValue(account.provider),
                 "x-headrace-model": sanitizeHeaderValue(selected.modelId),
                 "x-headrace-preset": preset,
                 "x-headrace-task-class": taskClass,

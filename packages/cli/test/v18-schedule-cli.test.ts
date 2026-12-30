@@ -3,13 +3,16 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import {
+  type AccountRecord,
   HeadraceStore,
+  type PersistedAuthState,
   type ScheduledTaskRecord,
   getSchedule,
   saveGuardrailsConfig,
 } from "@headrace/core";
 import { type SchedulerService, createSchedulerService } from "@headrace/gateway";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { runCli } from "../src/index.js";
 import { runScheduleCommand } from "../src/scheduleCommand.js";
 
 const MINUTE_MS = 60_000;
@@ -530,5 +533,273 @@ describe("v1.8.0 Pillar 2 — CLI `headrace schedule` Command", () => {
       }),
     ).toBe(1);
     expect(nullJsonIo.err.join("\n")).toContain("invalid or empty schedule response");
+
+    // Non-JSON HTTP error body is scrubbed BEFORE truncation so boundary-straddling secrets cannot leak
+    const boundarySecret = ["hrgw", "BoundarySecret123456"].join("_");
+    const longErrText = `${"x".repeat(190)} ${boundarySecret} tail`;
+    const errScrubIo = makeIo();
+    expect(
+      await runScheduleCommand({
+        positionals: ["list"],
+        flags: { gateway: gwUrl, "auth-token-file": authTokenFile },
+        store: cliStore,
+        io: errScrubIo.io,
+        deps: {
+          fetch: (async () =>
+            new Response(longErrText, {
+              status: 502,
+              headers: { "content-type": "text/plain" },
+            })) as unknown as typeof fetch,
+        },
+      }),
+    ).toBe(1);
+    const errOut = errScrubIo.err.join("\n");
+    expect(errOut).not.toContain(boundarySecret);
+    expect(errOut).not.toContain("hrgw_Bound");
+    expect(errOut.length).toBeLessThanOrEqual(200);
+  });
+
+  it("supports end-to-end runCli(['schedule', ...]) & runCli(['schedules', ...]) parsing, refuses non-loopback token reads pre-disk, and hydrates auth-state in offline dry-run", async () => {
+    const store = makeTempStore();
+    const homeDir = store.homeDir;
+
+    // 1. Create interval schedule via runCli("schedule", ...)
+    const createIntIo = makeIo();
+    expect(
+      await runCli(
+        [
+          "schedule",
+          "create",
+          "cli-int-job",
+          "--kind",
+          "alerts_evaluate",
+          "--every",
+          "30",
+          "--description",
+          "Interval check via runCli",
+          "--json",
+          "--home",
+          homeDir,
+        ],
+        createIntIo.io,
+        { nowMs: () => BASE_NOW },
+      ),
+    ).toBe(0);
+    const createdInt = JSON.parse(createIntIo.out.join("\n")) as { schedule: ScheduledTaskRecord };
+    expect(createdInt.schedule.id).toBe("cli-int-job");
+    expect(createdInt.schedule.intervalMinutes).toBe(30);
+    expect(createdInt.schedule.description).toBe("Interval check via runCli");
+
+    // 2. Create daily UTC recipe_live schedule with --recipe, --goal, --allow-live via runCli("schedules", ...)
+    const createLiveIo = makeIo();
+    expect(
+      await runCli(
+        [
+          "schedules",
+          "create",
+          "cli-live-job",
+          "--kind",
+          "recipe_live",
+          "--daily-utc",
+          "04:15",
+          "--recipe",
+          "pr-adversarial-review",
+          "--goal",
+          "Nightly PR audit",
+          "--allow-live",
+          "--description",
+          "Daily live recipe",
+          "--json",
+          "--home",
+          homeDir,
+        ],
+        createLiveIo.io,
+        { nowMs: () => BASE_NOW },
+      ),
+    ).toBe(0);
+    const createdLive = JSON.parse(createLiveIo.out.join("\n")) as {
+      schedule: ScheduledTaskRecord;
+    };
+    expect(createdLive.schedule.id).toBe("cli-live-job");
+    expect(createdLive.schedule.utcHour).toBe(4);
+    expect(createdLive.schedule.utcMinute).toBe(15);
+    expect(createdLive.schedule.recipeId).toBe("pr-adversarial-review");
+    expect(createdLive.schedule.goal).toBe("Nightly PR audit");
+    expect(createdLive.schedule.allowLiveExecution).toBe(true);
+
+    // 3. List via "schedules" alias with --json
+    const listIo = makeIo();
+    expect(
+      await runCli(["schedules", "list", "--json", "--home", homeDir], listIo.io, {
+        nowMs: () => BASE_NOW,
+      }),
+    ).toBe(0);
+    const listParsed = JSON.parse(listIo.out.join("\n")) as {
+      schedules: ScheduledTaskRecord[];
+      totalCount: number;
+    };
+    expect(listParsed.totalCount).toBe(2);
+
+    // 4. Dry-run via runCli("schedule", "run", ..., "--dry-run", "--json")
+    const dryIo = makeIo();
+    expect(
+      await runCli(
+        ["schedule", "run", "cli-int-job", "--dry-run", "--json", "--home", homeDir],
+        dryIo.io,
+        { nowMs: () => BASE_NOW },
+      ),
+    ).toBe(0);
+    const dryParsed = JSON.parse(dryIo.out.join("\n")) as {
+      dryRun: boolean;
+      schedule: ScheduledTaskRecord;
+      admission: { admitted: boolean };
+    };
+    expect(dryParsed.dryRun).toBe(true);
+    expect(dryParsed.schedule.id).toBe("cli-int-job");
+    expect(typeof dryParsed.admission.admitted).toBe("boolean");
+    expect(getSchedule(store, "cli-int-job")?.runCount).toBe(0);
+
+    // 5. Non-loopback --auth-token-file & --admin-token-file refusal BEFORE reading file from disk
+    const readTokenSpy = vi.fn(() => {
+      throw new Error("readGatewayTokenFile must NEVER be called for non-loopback URLs");
+    });
+    const fetchSpy = vi.fn();
+    const nonExistentTokenPath = path.join(homeDir, "never-read-token.txt");
+    const nonLoopbackSpyIo = makeIo();
+    expect(
+      await runScheduleCommand({
+        positionals: ["list"],
+        flags: {
+          gateway: "https://remote.example.com",
+          "auth-token-file": nonExistentTokenPath,
+        },
+        store,
+        io: nonLoopbackSpyIo.io,
+        helpers: { readGatewayTokenFile: readTokenSpy },
+        deps: { fetch: fetchSpy as unknown as typeof fetch },
+      }),
+    ).toBe(1);
+    expect(readTokenSpy).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(nonLoopbackSpyIo.err.join("\n")).toMatch(/non-loopback/i);
+
+    const nonLoopbackAdminSpyIo = makeIo();
+    expect(
+      await runScheduleCommand({
+        positionals: ["enable", "cli-int-job"],
+        flags: {
+          gateway: "https://remote.example.com",
+          "admin-token-file": nonExistentTokenPath,
+        },
+        store,
+        io: nonLoopbackAdminSpyIo.io,
+        helpers: { readGatewayTokenFile: readTokenSpy },
+        deps: { fetch: fetchSpy as unknown as typeof fetch },
+      }),
+    ).toBe(1);
+    expect(readTokenSpy).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(nonLoopbackAdminSpyIo.err.join("\n")).toMatch(/non-loopback/i);
+
+    const nonLoopbackCliIo = makeIo();
+    expect(
+      await runCli(
+        [
+          "schedule",
+          "list",
+          "--gateway",
+          "https://remote.example.com",
+          "--auth-token-file",
+          nonExistentTokenPath,
+          "--home",
+          homeDir,
+        ],
+        nonLoopbackCliIo.io,
+        { fetch: fetchSpy as unknown as typeof fetch },
+      ),
+    ).toBe(1);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(nonLoopbackCliIo.err.join("\n")).toMatch(/non-loopback/i);
+    expect(nonLoopbackCliIo.err.join("\n")).not.toMatch(/ENOENT/i);
+
+    // 6. Offline schedule run --dry-run hydrates store.loadPool() via AuthBroker.loadFromStore + reconcileClock
+    const account: AccountRecord = {
+      id: "claude-1",
+      label: "Claude Max",
+      provider: "anthropic",
+      planName: "claude-max-20x",
+      billingKind: "subscription",
+      models: ["claude-opus-4-6"],
+      maxConcurrency: 4,
+      activeTasks: 0,
+      zeroDataRetention: true,
+      allowedTrustTiers: ["public", "private", "regulated"],
+      health: "healthy",
+      reliabilityScore: 0.99,
+      quota: {
+        capturedAt: new Date(BASE_NOW - 10 * MINUTE_MS).toISOString(),
+        source: "local_telemetry",
+        windows: [
+          {
+            kind: "weekly",
+            remainingFraction: 0.9,
+            windowDurationMs: 7 * 24 * 60 * MINUTE_MS,
+            resetsAt: new Date(BASE_NOW + 48 * 60 * MINUTE_MS).toISOString(),
+          },
+        ],
+      },
+    };
+    store.savePool([account]);
+    const persistedAuth: PersistedAuthState = {
+      schemaVersion: 1,
+      updatedAt: new Date(BASE_NOW - MINUTE_MS).toISOString(),
+      providerOutages: {},
+      accounts: {
+        "claude-1": {
+          health: "healthy",
+          consecutiveFailures: 0,
+          consecutiveSuccesses: 1,
+          circuitHalfOpen: false,
+          stateUpdatedAtMs: BASE_NOW - MINUTE_MS,
+          quota: {
+            capturedAt: new Date(BASE_NOW - MINUTE_MS).toISOString(),
+            source: "local_telemetry",
+            windows: [
+              {
+                kind: "weekly",
+                remainingFraction: 0.05,
+                windowDurationMs: 7 * 24 * 60 * MINUTE_MS,
+                resetsAt: new Date(BASE_NOW + 48 * 60 * MINUTE_MS).toISOString(),
+              },
+            ],
+          },
+        },
+      },
+    };
+    store.saveAuthState(persistedAuth);
+    await saveGuardrailsConfig(store, {
+      enabled: true,
+      defaultReserveFloorPct: 25,
+      onBudgetExceeded: "warn",
+      nowMs: BASE_NOW,
+    });
+
+    const hydratedDryIo = makeIo();
+    expect(
+      await runScheduleCommand({
+        positionals: ["run", "cli-live-job"],
+        flags: { "dry-run": true, json: true },
+        store,
+        nowMs: BASE_NOW,
+        io: hydratedDryIo.io,
+        deps: { probeHostHeadroom: () => ({ admitted: true, reasons: [] }) },
+      }),
+    ).toBe(0);
+    const hydratedDryJson = JSON.parse(hydratedDryIo.out.join("\n")) as {
+      dryRun: boolean;
+      admission: { admitted: boolean };
+    };
+    expect(hydratedDryJson.dryRun).toBe(true);
+    expect(hydratedDryJson.admission.admitted).toBe(true);
   });
 });

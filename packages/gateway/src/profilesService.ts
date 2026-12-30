@@ -287,14 +287,14 @@ function parseCatalogQuery(
   };
 }
 
-function decodeProfileIdSegment(rawSegment: string): string {
+function decodeProfileIdSegment(rawSegment: string, homeDir: string): string {
   let decoded: string;
   try {
     decoded = decodeURIComponent(rawSegment);
   } catch {
     throw new ProfileValidationError("Malformed URL-encoded profile ID.");
   }
-  return assertSafeProfileId(decoded);
+  return assertSafeProfileId(decoded, homeDir);
 }
 
 function assertCleanPutProfileBody(rawBody: unknown, safeId: string): Record<string, unknown> {
@@ -536,7 +536,7 @@ export function createProfilesService(deps: ProfilesServiceDeps): ProfilesServic
         }
         let safeId: string;
         try {
-          safeId = decodeProfileIdSegment(rawIdSegment);
+          safeId = decodeProfileIdSegment(rawIdSegment, homeDir);
         } catch (err) {
           helpers.sendJson(
             res,
@@ -583,7 +583,7 @@ export function createProfilesService(deps: ProfilesServiceDeps): ProfilesServic
 
         let safeId: string;
         try {
-          safeId = decodeProfileIdSegment(rawIdSegment);
+          safeId = decodeProfileIdSegment(rawIdSegment, homeDir);
         } catch (err) {
           helpers.sendJson(
             res,
@@ -661,7 +661,7 @@ export function createProfilesService(deps: ProfilesServiceDeps): ProfilesServic
 
       let safeId: string;
       try {
-        safeId = decodeProfileIdSegment(rawIdSegment);
+        safeId = decodeProfileIdSegment(rawIdSegment, homeDir);
       } catch (err) {
         helpers.sendJson(
           res,
@@ -678,7 +678,7 @@ export function createProfilesService(deps: ProfilesServiceDeps): ProfilesServic
       }
 
       try {
-        const result = await deleteUserRoutingProfile(deps.store, safeId, nowFn());
+        const result = await deleteUserRoutingProfile(deps.store, safeId, nowFn(), homeDir);
         if (!result.deleted) {
           helpers.sendJson(
             res,

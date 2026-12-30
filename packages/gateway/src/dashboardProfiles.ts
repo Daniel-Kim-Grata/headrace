@@ -181,6 +181,24 @@ export function renderProfilesScriptJs(): string {
         );
       }
 
+      function setSelectValueIfSupported(selectEl, nextValue) {
+        if (!selectEl || typeof nextValue !== "string" || !nextValue) return false;
+        const opts = selectEl.options;
+        if (opts && typeof opts.length === "number" && opts.length > 0) {
+          let found = false;
+          for (let i = 0; i < opts.length; i += 1) {
+            const opt = opts[i];
+            if (opt && opt.value === nextValue) {
+              found = true;
+              break;
+            }
+          }
+          if (!found) return false;
+        }
+        selectEl.value = nextValue;
+        return true;
+      }
+
       function applyRouteProfile() {
         const sel = document.getElementById("route-profile-select");
         const chosenId = sel && typeof sel.value === "string" ? sel.value : "";
@@ -190,18 +208,9 @@ export function renderProfilesScriptJs(): string {
           return;
         }
 
-        const presetEl = document.getElementById("route-preset");
-        if (presetEl && typeof profile.preset === "string" && profile.preset) {
-          presetEl.value = profile.preset;
-        }
-        const classEl = document.getElementById("route-class");
-        if (classEl && typeof profile.taskClass === "string" && profile.taskClass) {
-          classEl.value = profile.taskClass;
-        }
-        const weightEl = document.getElementById("route-weight");
-        if (weightEl && typeof profile.weight === "string" && profile.weight) {
-          weightEl.value = profile.weight;
-        }
+        setSelectValueIfSupported(document.getElementById("route-preset"), profile.preset);
+        setSelectValueIfSupported(document.getElementById("route-class"), profile.taskClass);
+        setSelectValueIfSupported(document.getElementById("route-weight"), profile.weight);
 
         activeRouteProfileId = profile.id;
         updateRouteProfileBadge(profile);
@@ -215,6 +224,9 @@ export function renderProfilesScriptJs(): string {
         const sel = document.getElementById("route-profile-select");
         if (sel) sel.value = "";
         updateRouteProfileBadge(null);
+        if (typeof runRoute === "function") {
+          void runRoute();
+        }
       }
 
       function handleQaProfileChange() {
@@ -226,18 +238,9 @@ export function renderProfilesScriptJs(): string {
           return;
         }
         activeQaRouteProfileId = profile.id;
-        const qaPreset = document.getElementById("qa-route-preset");
-        if (qaPreset && typeof profile.preset === "string" && profile.preset) {
-          qaPreset.value = profile.preset;
-        }
-        const qaClass = document.getElementById("qa-route-class");
-        if (qaClass && typeof profile.taskClass === "string" && profile.taskClass) {
-          qaClass.value = profile.taskClass;
-        }
-        const qaWeight = document.getElementById("qa-route-weight");
-        if (qaWeight && typeof profile.weight === "string" && profile.weight) {
-          qaWeight.value = profile.weight;
-        }
+        setSelectValueIfSupported(document.getElementById("qa-route-preset"), profile.preset);
+        setSelectValueIfSupported(document.getElementById("qa-route-class"), profile.taskClass);
+        setSelectValueIfSupported(document.getElementById("qa-route-weight"), profile.weight);
       }
 
       function clearProfilesView() {

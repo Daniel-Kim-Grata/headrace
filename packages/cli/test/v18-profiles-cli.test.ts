@@ -12,6 +12,7 @@ import {
 } from "@headrace/core";
 import { type ProfilesHttpHelpers, createProfilesService } from "@headrace/gateway";
 import { afterEach, describe, expect, it } from "vitest";
+import { runCli } from "../src/index.js";
 import { runModelsCommand, runProfilesCommand } from "../src/profilesCommand.js";
 
 const HOUR_MS = 3_600_000;
@@ -635,5 +636,371 @@ describe("v1.8.0 Pillar 1 CLI — `headrace models` & `headrace profiles`", () =
     expect(errOut).not.toContain(syntheticSk);
     expect(errOut).not.toContain("/Users/bobsmith");
     expect(errOut).not.toContain("\u001b");
+
+    // 6. Non-JSON HTTP error body scrubs synthetic secret straddling the 200-char boundary BEFORE truncating
+    const boundarySk = ["sk", "ant", "SyntheticBoundary12345678"].join("-");
+    const nonJsonBody = `${"E".repeat(188)} ${boundarySk} trailing-context`;
+    const nonJsonErrFetch: typeof fetch = async () =>
+      new Response(nonJsonBody, {
+        status: 502,
+        headers: { "content-type": "text/plain" },
+      });
+
+    const nonJsonModelsIo = makeIo();
+    expect(
+      await runModelsCommand({
+        positionals: ["list"],
+        flags: { gateway: "http://127.0.0.1:9999" },
+        store,
+        io: nonJsonModelsIo.io,
+        deps: { fetch: nonJsonErrFetch },
+      }),
+    ).toBe(1);
+    const nonJsonModelsErr = nonJsonModelsIo.err.join("\n");
+    expect(nonJsonModelsErr.length).toBeLessThanOrEqual(200);
+    expect(nonJsonModelsErr).toContain("[REDACTED]");
+    expect(nonJsonModelsErr).not.toContain("sk-ant-");
+    expect(nonJsonModelsErr).not.toContain("Synthetic");
+
+    const nonJsonProfilesIo = makeIo();
+    expect(
+      await runProfilesCommand({
+        positionals: ["list"],
+        flags: { gateway: "http://127.0.0.1:9999" },
+        store,
+        io: nonJsonProfilesIo.io,
+        deps: { fetch: nonJsonErrFetch },
+      }),
+    ).toBe(1);
+    const nonJsonProfilesErr = nonJsonProfilesIo.err.join("\n");
+    expect(nonJsonProfilesErr.length).toBeLessThanOrEqual(200);
+    expect(nonJsonProfilesErr).toContain("[REDACTED]");
+    expect(nonJsonProfilesErr).not.toContain("sk-ant-");
+    expect(nonJsonProfilesErr).not.toContain("Synthetic");
+
+    // 7. Symlink error mentioning custom --home store.homeDir is scrubbed cleanly (both real symlink and non-tmpdir --home)
+    const symHome = makeTempDir("headrace-v18-custom-symhome-");
+    const symStore = new HeadraceStore(symHome);
+    symStore.initDirs();
+    const decoyTarget = path.join(makeTempDir("headrace-v18-decoy-"), "decoy.json");
+    fs.writeFileSync(decoyTarget, "{}", { mode: 0o600 });
+    fs.symlinkSync(decoyTarget, symStore.profilesPath);
+    const symErrIo = makeIo();
+    expect(
+      await runProfilesCommand({
+        positionals: ["list"],
+        flags: {},
+        store: symStore,
+        homeOverride: symHome,
+        io: symErrIo.io,
+      }),
+    ).toBe(1);
+    const symErrText = symErrIo.err.join("\n");
+    expect(symErrText).not.toContain(symHome);
+    expect(symErrText).not.toContain("headrace-v18-custom-symhome-");
+    expect(symErrText).toContain("<redacted-path>");
+
+    const customOptHome = "/opt/custom-headrace-home";
+    const fakeCustomStore = {
+      homeDir: customOptHome,
+      profilesPath: `${customOptHome}/profiles.json`,
+      locksDir: `${customOptHome}/locks`,
+      loadPool: () => {
+        throw new Error(`Refusing to follow symlink at ${customOptHome}/pool.json.`);
+      },
+    } as unknown as HeadraceStore;
+    const customHomeErrIo = makeIo();
+    expect(
+      await runModelsCommand({
+        positionals: ["list"],
+        flags: {},
+        store: fakeCustomStore,
+        homeOverride: customOptHome,
+        io: customHomeErrIo.io,
+      }),
+    ).toBe(1);
+    const customHomeErrText = customHomeErrIo.err.join("\n");
+    expect(customHomeErrText).not.toContain(customOptHome);
+    expect(customHomeErrText).toContain("<redacted-path>");
+  });
+
+  it("executes `runCli` end-to-end for `models` and `profiles` across all flags, JSON output, built-in 409/conflict, and OS-username profile ID rejection", async () => {
+    const home = makeTempDir("headrace-v18-runcli-e2e-");
+    const store = new HeadraceStore(home);
+    store.initDirs();
+    store.savePool(makePool());
+    const deps = {
+      nowMs: () => BASE_NOW,
+      watchEnv: { HOME: "/Users/alicedev" },
+    };
+
+    // 1. runCli models list with --available, --class, --provider, --json
+    const modelsJsonIo = makeIo();
+    expect(
+      await runCli(
+        [
+          "models",
+          "list",
+          "--home",
+          home,
+          "--available",
+          "--class",
+          "backend_implementation",
+          "--provider",
+          "anthropic",
+          "--json",
+        ],
+        modelsJsonIo.io,
+        deps,
+      ),
+    ).toBe(0);
+    const parsedCatalog = JSON.parse(modelsJsonIo.out.join("\n")) as ModelCatalogMatrix;
+    expect(parsedCatalog.filter).toEqual({
+      taskClass: "backend_implementation",
+      provider: "anthropic",
+      availableOnly: true,
+    });
+    expect(parsedCatalog.entries.map((e) => e.modelId)).toEqual([
+      "claude-opus-4-6",
+      "claude-sonnet-4-6",
+    ]);
+
+    // 2. runCli models show with --class, --provider, --json
+    const modelShowIo = makeIo();
+    expect(
+      await runCli(
+        [
+          "models",
+          "show",
+          "gpt-5.3-codex",
+          "--home",
+          home,
+          "--class",
+          "backend_implementation",
+          "--provider",
+          "openai",
+          "--json",
+        ],
+        modelShowIo.io,
+        deps,
+      ),
+    ).toBe(0);
+    const shownModel = JSON.parse(modelShowIo.out.join("\n")) as ModelCatalogEntry;
+    expect(shownModel.modelId).toBe("gpt-5.3-codex");
+    expect(shownModel.available).toBe(true);
+
+    // 3. runCli models default table output + invalid provider error
+    const modelsTableIo = makeIo();
+    expect(
+      await runCli(["models", "--home", home, "--provider", "openai"], modelsTableIo.io, deps),
+    ).toBe(0);
+    expect(modelsTableIo.out.join("\n")).toContain("HEADRACE MODEL CATALOG");
+    expect(modelsTableIo.out.join("\n")).toContain("gpt-5.3-codex");
+
+    const badProviderIo = makeIo();
+    expect(
+      await runCli(
+        ["models", "list", "--home", home, "--provider", "invalid_prov"],
+        badProviderIo.io,
+        deps,
+      ),
+    ).toBe(1);
+    expect(badProviderIo.err.join("\n")).toContain("--provider");
+
+    // 4. runCli profiles save with EVERY profile flag + --json
+    const saveIo = makeIo();
+    expect(
+      await runCli(
+        [
+          "profiles",
+          "save",
+          "e2e-strict",
+          "--home",
+          home,
+          "--preset",
+          "quality_first",
+          "--class",
+          "adversarial_code_review",
+          "--weight",
+          "heavy",
+          "--trust",
+          "regulated",
+          "--zero-retention",
+          "--providers",
+          "anthropic,openai",
+          "--exclude-providers",
+          "custom",
+          "--exclude-families",
+          "open_weights",
+          "--traffic-class",
+          "interactive",
+          "--description",
+          "Strict E2E review profile",
+          "--json",
+        ],
+        saveIo.io,
+        deps,
+      ),
+    ).toBe(0);
+    const savedProfile = (JSON.parse(saveIo.out.join("\n")) as { profile: RoutingProfile }).profile;
+    expect(savedProfile.id).toBe("e2e-strict");
+    expect(savedProfile.source).toBe("user");
+    expect(savedProfile.preset).toBe("quality_first");
+    expect(savedProfile.taskClass).toBe("adversarial_code_review");
+    expect(savedProfile.weight).toBe("heavy");
+    expect(savedProfile.trustTier).toBe("regulated");
+    expect(savedProfile.requireZeroDataRetention).toBe(true);
+    expect(savedProfile.preferredProviders).toEqual(["anthropic", "openai"]);
+    expect(savedProfile.excludedProviders).toEqual(["custom"]);
+    expect(savedProfile.excludedFamilies).toEqual(["open_weights"]);
+    expect(savedProfile.trafficClass).toBe("interactive");
+    expect(savedProfile.description).toBe("Strict E2E review profile");
+
+    // 5. runCli profiles list & show (JSON + text) & delete
+    const listProfilesIo = makeIo();
+    expect(
+      await runCli(["profiles", "list", "--home", home, "--json"], listProfilesIo.io, deps),
+    ).toBe(0);
+    const listed = JSON.parse(listProfilesIo.out.join("\n")) as {
+      profiles: RoutingProfile[];
+      builtinCount: number;
+      userCount: number;
+    };
+    expect(listed.builtinCount).toBe(4);
+    expect(listed.userCount).toBe(1);
+    expect(listed.profiles.some((p) => p.id === "e2e-strict")).toBe(true);
+
+    const showProfileIo = makeIo();
+    expect(
+      await runCli(["profiles", "show", "e2e-strict", "--home", home], showProfileIo.io, deps),
+    ).toBe(0);
+    expect(showProfileIo.out.join("\n")).toContain("ROUTING PROFILE: e2e-strict");
+    expect(showProfileIo.out.join("\n")).toContain("Zero Data Retention:  required");
+
+    const delProfileIo = makeIo();
+    expect(
+      await runCli(
+        ["profiles", "delete", "e2e-strict", "--home", home, "--json"],
+        delProfileIo.io,
+        deps,
+      ),
+    ).toBe(0);
+    expect(JSON.parse(delProfileIo.out.join("\n"))).toEqual({
+      deleted: true,
+      id: "e2e-strict",
+    });
+
+    // 6. Error paths: offline built-in conflict & live --gateway 409 conflict
+    const offlineConflictSaveIo = makeIo();
+    expect(
+      await runCli(
+        ["profiles", "save", "default-balanced", "--home", home, "--preset", "drain_first"],
+        offlineConflictSaveIo.io,
+        deps,
+      ),
+    ).toBe(1);
+    expect(offlineConflictSaveIo.err.join("\n")).toMatch(/built-in/i);
+
+    const offlineConflictDelIo = makeIo();
+    expect(
+      await runCli(
+        ["profiles", "delete", "regulated-zdr", "--home", home],
+        offlineConflictDelIo.io,
+        deps,
+      ),
+    ).toBe(1);
+    expect(offlineConflictDelIo.err.join("\n")).toMatch(/built-in/i);
+
+    const authToken = ["hr", "v18", "e2e", "auth", "333333"].join("_");
+    const adminToken = ["hr", "v18", "e2e", "admin", "444444"].join("_");
+    const authFile = path.join(store.homeDir, "vault", "gateway-auth.token");
+    const adminFile = path.join(store.homeDir, "vault", "gateway-admin.token");
+    fs.writeFileSync(authFile, `${authToken}\n`, { mode: 0o600 });
+    fs.writeFileSync(adminFile, `${adminToken}\n`, { mode: 0o600 });
+    const gw = await startMockGatewayServer({
+      store,
+      accounts: makePool(),
+      authToken,
+      adminToken,
+    });
+
+    const gwConflictSaveIo = makeIo();
+    expect(
+      await runCli(
+        [
+          "profiles",
+          "save",
+          "default-balanced",
+          "--home",
+          home,
+          "--gateway",
+          gw.url,
+          "--auth-token-file",
+          authFile,
+          "--admin-token-file",
+          adminFile,
+          "--preset",
+          "drain_first",
+        ],
+        gwConflictSaveIo.io,
+        deps,
+      ),
+    ).toBe(1);
+    expect(gwConflictSaveIo.err.join("\n")).toMatch(/built-in/i);
+
+    const gwConflictDelIo = makeIo();
+    expect(
+      await runCli(
+        [
+          "profiles",
+          "delete",
+          "regulated-zdr",
+          "--home",
+          home,
+          "--gateway",
+          gw.url,
+          "--auth-token-file",
+          authFile,
+          "--admin-token-file",
+          adminFile,
+        ],
+        gwConflictDelIo.io,
+        deps,
+      ),
+    ).toBe(1);
+    expect(gwConflictDelIo.err.join("\n")).toMatch(/built-in/i);
+
+    // 7. Error paths: OS-username and embedded-secret profile IDs rejected via runCli
+    for (const badId of [
+      "alicedev",
+      "team-alicedev",
+      ["p-hr", "secret123456"].join("_"),
+      `p-${"0123456789abcdef".repeat(2)}`,
+    ]) {
+      const rejectSaveIo = makeIo();
+      expect(
+        await runCli(
+          ["profiles", "save", badId, "--home", home, "--preset", "balanced"],
+          rejectSaveIo.io,
+          deps,
+        ),
+        `expected runCli save reject for '${badId}'`,
+      ).toBe(1);
+      expect(rejectSaveIo.err.join("\n")).toContain("Invalid profile ID");
+
+      const rejectShowIo = makeIo();
+      expect(
+        await runCli(["profiles", "show", badId, "--home", home], rejectShowIo.io, deps),
+        `expected runCli show reject for '${badId}'`,
+      ).toBe(1);
+      expect(rejectShowIo.err.join("\n")).toContain("Invalid profile ID");
+
+      const rejectDelIo = makeIo();
+      expect(
+        await runCli(["profiles", "delete", badId, "--home", home], rejectDelIo.io, deps),
+        `expected runCli delete reject for '${badId}'`,
+      ).toBe(1);
+      expect(rejectDelIo.err.join("\n")).toContain("Invalid profile ID");
+    }
   });
 });

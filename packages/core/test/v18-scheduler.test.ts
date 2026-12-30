@@ -701,4 +701,186 @@ describe("v1.8.0 Pillar 2 — Core Scheduler", () => {
     expect(detail).toContain("Run Count:   14");
     expect(scrubSchedulerText(`ok ${syntheticGlpat}`)).not.toContain(syntheticGlpat);
   });
+
+  it("screens assertSafeScheduleId & projectSafeScheduleRecord against secrets, UUIDs, 32-hex, opaque IDs, OS usernames, and untrimmed input", () => {
+    const aliceHome = "/Users/alicedev";
+    const dynHr = ["hr", "token123456"].join("_");
+    const dynHrgw = ["hrgw", "secret123456"].join("_");
+    const dynSk = ["sk", "proj", "1234567890"].join("-");
+    const dynSkLive = ["sk", "live", "abc1234567"].join("_");
+    const dynSkTest = ["sk", "test", "abc1234567"].join("_");
+    const dynRk = ["rk", "live", "abc1234567"].join("_");
+    const dynPk = ["pk", "live", "abc1234567"].join("_");
+    const dynGhp = ["ghp", "synthetictoken12345678"].join("_");
+    const dynGithubPat = ["github", "pat", "synthetic12345678"].join("_");
+    const dynGlpat = ["glpat", "synthetictest123456"].join("-");
+    const dynAiza = ["aiza", "synthetic12345678"].join("");
+    const dynAkia = ["akia", "1234567890abcdef"].join("");
+    const dynAsia = ["asia", "1234567890abcdef"].join("");
+    const dynXoxb = ["xoxb", "1234567890"].join("-");
+    const dynXai = ["xai", "synthetic123456"].join("-");
+    const dynGsk = ["gsk", "synthetic123456"].join("_");
+    const dynHf = ["hf", "synthetic123456"].join("_");
+    const dynEyj = ["eyj", "hbgcioijiuzi1nij9"].join("");
+    const hex32 = "0123456789abcdef".repeat(2);
+    const uuid = "123e4567-e89b-12d3-a456-426614174000";
+
+    const unsafeIds = [
+      // Untrimmed
+      " daily-alerts",
+      "daily-alerts ",
+      " daily-alerts ",
+      // Anchored and unanchored secrets
+      dynHr,
+      `job-${dynHr}`,
+      dynHrgw,
+      `prefix_${dynHrgw}`,
+      dynSk,
+      `job-${dynSk}`,
+      dynSkLive,
+      dynSkTest,
+      dynRk,
+      dynPk,
+      dynGhp,
+      `job-${dynGhp}`,
+      dynGithubPat,
+      dynGlpat,
+      `job-${dynGlpat}`,
+      dynAiza,
+      dynAkia,
+      dynAsia,
+      dynXoxb,
+      dynXai,
+      dynGsk,
+      dynHf,
+      dynEyj,
+      // UUID & unanchored 32+-hex
+      uuid,
+      `job-${uuid}`,
+      hex32,
+      `job-${hex32}`,
+      // Opaque IDs
+      "acct_123456",
+      "job-acct_123456",
+      "account_123456",
+      "org_123456",
+      "usr_123456",
+      "user_123456",
+      "sub_123456",
+      "cus_123456",
+      "proj_123456",
+      "sess_123456",
+      "workspace_prod123",
+      "job-workspace_prod123",
+      // Host OS username from homeDir
+      "alicedev",
+      "job-alicedev",
+      "alicedev_nightly",
+    ];
+
+    const baseRecord: ScheduledTaskRecord = {
+      schemaVersion: 1,
+      id: "safe-job",
+      kind: "alerts_evaluate",
+      enabled: false,
+      intervalMinutes: 30,
+      createdAt: new Date(BASE_NOW).toISOString(),
+      updatedAt: new Date(BASE_NOW).toISOString(),
+      lastRunAt: null,
+      lastStatus: null,
+      lastSkipReason: null,
+      nextRunAt: null,
+      runCount: 0,
+      recentRuns: [],
+    };
+
+    for (const badId of unsafeIds) {
+      expect(() => assertSafeScheduleId(badId, aliceHome), `assert badId=${badId}`).toThrow(
+        ScheduleValidationError,
+      );
+      const projected = projectSafeScheduleRecord({ ...baseRecord, id: badId }, aliceHome);
+      expect(projected.id, `project badId=${badId}`).toBe("redacted-schedule");
+    }
+
+    // Valid safe IDs still pass
+    expect(assertSafeScheduleId("task-alerts", aliceHome)).toBe("task-alerts");
+    expect(assertSafeScheduleId("work_01", aliceHome)).toBe("work_01");
+    expect(projectSafeScheduleRecord({ ...baseRecord, id: "task-alerts" }, aliceHome).id).toBe(
+      "task-alerts",
+    );
+  });
+
+  it("fully redacts POSIX/home/private/case-insensitive paths, bare dir punctuation, and aligned secret tokens in scrubSchedulerText", () => {
+    const aliceHome = "/Users/alicedev";
+    const dynHrgw = ["hrgw", "secret123456"].join("_");
+    const dynXai = ["xai", "alpha_beta-123456"].join("-");
+    const dynGsk = ["gsk", "alpha-beta_123456"].join("_");
+    const dynHf = ["hf", "alpha-beta_123456"].join("_");
+    const dynYa29 = ["ya29", "abc.def_123-456"].join(".");
+
+    const cases: Array<[string, string[]]> = [
+      [
+        "Failed reading /Users/alice/private-client/billing.ts",
+        ["alice", "private-client", "billing.ts"],
+      ],
+      ["Loaded /home/alice/secret/keys.json", ["alice", "secret", "keys.json"]],
+      ["Read /private/Users/alice/secret/a.ts", ["alice", "secret", "a.ts"]],
+      ["Read /users/alice/secret/a.ts", ["alice", "secret", "a.ts"]],
+      ["Bare home /Users/alicedev.", ["alicedev"]],
+      ["Bracket [/Users/alicedev]!", ["alicedev"]],
+      ["Brace {/Users/alicedev}?", ["alicedev"]],
+      [`Leak prefix_${dynHrgw}`, [dynHrgw]],
+      [`Tokens ${dynXai} ${dynGsk} ${dynHf} ${dynYa29}`, [dynXai, dynGsk, dynHf, dynYa29]],
+    ];
+
+    for (const [input, forbidden] of cases) {
+      const scrubbed = scrubSchedulerText(input, aliceHome);
+      for (const piece of forbidden) {
+        expect(scrubbed, `input=${input}`).not.toContain(piece);
+      }
+    }
+
+    expect(scrubSchedulerText("Failed reading /Users/alice/private-client/billing.ts")).toBe(
+      "Failed reading <redacted-path>",
+    );
+    expect(scrubSchedulerText("Loaded /home/alice/secret/keys.json")).toBe(
+      "Loaded <redacted-path>",
+    );
+    expect(scrubSchedulerText("Read /private/Users/alice/secret/a.ts")).toBe(
+      "Read <redacted-path>",
+    );
+    expect(scrubSchedulerText("Read /users/alice/secret/a.ts")).toBe("Read <redacted-path>");
+    expect(scrubSchedulerText("Bare /Users/alicedev.", aliceHome)).toBe("Bare <redacted-path>.");
+    expect(scrubSchedulerText("In [/Users/alicedev]!", aliceHome)).toBe("In [<redacted-path>]!");
+    expect(scrubSchedulerText("In {/Users/alicedev}?", aliceHome)).toBe("In {<redacted-path>}?");
+    expect(scrubSchedulerText(`prefix_${dynHrgw}`)).toBe("prefix_[REDACTED]");
+  });
+
+  it("masks ANSI, secret, and path object keys in assertCleanObjectKeys validation errors", () => {
+    const esc = String.fromCharCode(0x1b);
+    const ansiKey = `${esc}[31mredKey${esc}[0m`;
+    const pathKey = "/Users/alice/private-client/billing.ts";
+    const secretKey = ["hrgw", "KeySecret123456"].join("_");
+
+    for (const badKey of [ansiKey, pathKey, secretKey]) {
+      const payload = {
+        id: "safe-job",
+        kind: "alerts_evaluate",
+        intervalMinutes: 30,
+        [badKey]: "bad",
+      };
+      let thrown: Error | undefined;
+      try {
+        validateScheduleInput(payload);
+      } catch (err) {
+        thrown = err as Error;
+      }
+      expect(thrown).toBeInstanceOf(ScheduleValidationError);
+      expect(thrown?.message).not.toContain(badKey);
+      expect(thrown?.message).not.toContain(esc);
+      expect(thrown?.message).not.toContain("private-client");
+      expect(thrown?.message).not.toContain(secretKey);
+      expect(thrown?.message).toContain("supplied");
+    }
+  });
 });

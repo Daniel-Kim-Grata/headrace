@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { redactPotentialSecrets } from "./hiveMemory.js";
-import { redactLocalPathsInTelemetryText, scrubSensitiveTelemetryText } from "./liveTelemetry.js";
+import { scrubSensitiveTelemetryText } from "./liveTelemetry.js";
 import { RecipeValidationError, assertSafeRecipeId } from "./recipes.js";
 import {
   type HeadraceStore,
@@ -180,20 +180,27 @@ const ALLOWED_PERSISTED_RECORD_KEYS = new Set([
 ]);
 
 const FILE_URI_REGEX = /file:\/\/(?:[^\s"'`<>|;:,)]|:(?![\s"'`<>|;,)]|$))+/gi;
-const POSIX_USER_PATH_REGEX = /(?:\/private)?(?:\/Users|\/home)\/[^\s"'`<>|;:,)]+/g;
-const WINDOWS_USER_PATH_REGEX = /[A-Za-z]:[\\/]Users[\\/][^\s"'`<>|;:,)]+/gi;
-const TEMP_PATH_REGEX = /(?:\/private)?\/(?:var\/folders|tmp)\/[^\s"'`<>|;:,)]+/g;
+const POSIX_USER_PATH_REGEX = /(?:\/private)?(?:\/Users|\/home)\/[^\s"'`<>|;:,)\]}!?]+/gi;
+const WINDOWS_USER_PATH_REGEX = /[A-Za-z]:[\\/]Users[\\/][^\s"'`<>|;:,)\]}!?]+/gi;
+const TEMP_PATH_REGEX = /(?:\/private)?\/(?:var\/folders|tmp)\/[^\s"'`<>|;:,)\]}!?]+/gi;
 const EMAIL_REGEX = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const UUID_REGEX =
   /(?<![A-Za-z0-9])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![A-Za-z0-9])/gi;
 const OPAQUE_ID_REGEX =
   /(?<![A-Za-z0-9])(?:acct|account|org|usr|user|sub|cus|proj|sess|workspace)_[A-Za-z0-9_-]{4,}(?![A-Za-z0-9])/gi;
 const BEARER_INLINE_REGEX = /\bBearer\s+\S{4,}/gi;
-const HEADRACE_TOKEN_REGEX = /(?<![A-Za-z0-9_])hr(?:gw)?_[A-Za-z0-9._-]{6,}(?![A-Za-z0-9])/gi;
+const HEADRACE_TOKEN_REGEX = /(?<![A-Za-z0-9])hr(?:gw)?_[A-Za-z0-9._-]{6,}(?![A-Za-z0-9])/gi;
 const SECRET_TOKEN_REGEX =
-  /(?<![A-Za-z0-9])(?:eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}|sk-(?:ant|proj|live|test)?-?[A-Za-z0-9_-]{8,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|glpat-[A-Za-z0-9._-]{6,}|AIza[0-9A-Za-z_-]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|xai-[A-Za-z0-9]{10,}|(?:gsk|hf)_[A-Za-z0-9]{10,}|ya29\.[A-Za-z0-9_-]{8,}|(?:AKIA|ASIA)[0-9A-Z]{12,})(?![A-Za-z0-9])/gi;
+  /(?<![A-Za-z0-9])(?:eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}|sk-(?:ant|proj|live|test)?-?[A-Za-z0-9_-]{8,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|glpat-[A-Za-z0-9._-]{6,}|AIza[0-9A-Za-z_-]{8,}|xox[baprs]-[A-Za-z0-9_-]{8,}|xai-[A-Za-z0-9_-]{10,}|(?:gsk|hf)_[A-Za-z0-9_-]{10,}|ya29\.[A-Za-z0-9_.-]{8,}|(?:AKIA|ASIA)[0-9A-Z]{12,})(?![A-Za-z0-9])/gi;
 const STANDALONE_HEX_TOKEN_REGEX = /(?<![A-Za-z0-9])[a-f0-9]{32,}(?![A-Za-z0-9])/gi;
-const REDACTION_PLACEHOLDER_REGEX = /\[(?:REDACTED|redacted(?:-[a-z0-9_-]+)?)\]/g;
+const SCHEDULE_ID_FORBIDDEN_TOKEN_REGEX =
+  /(?<![A-Za-z0-9])(?:hr_|hrgw_|sk-|sk_live_|sk_test_|rk_|pk_|gh[pousr]_|github_pat_|glpat-|AIza|AKIA|ASIA|xox[baprs]-|ya29\.|xai-|gsk_|hf_|eyJ|acct_|account_|org_|usr_|user_|sub_|cus_|proj_|sess_|workspace_)/i;
+const SCHEDULE_ID_UUID_CHECK_REGEX =
+  /(?<![A-Za-z0-9])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![A-Za-z0-9])/i;
+const SCHEDULE_ID_HEX_CHECK_REGEX = /(?<![A-Za-z0-9])[0-9a-f]{32,}(?![A-Za-z0-9])/i;
+const SAFE_KEY_DISPLAY_REGEX = /^[a-zA-Z0-9_.-]{1,40}$/;
+const REDACTION_PLACEHOLDER_REGEX =
+  /(?:\[(?:REDACTED|redacted(?:-[a-z0-9_-]+)?)\]|<redacted(?:-[a-z0-9_-]+)?>)/g;
 
 const RESERVED_SCHEDULER_WORDS = new Set([
   "headrace",
@@ -430,13 +437,21 @@ function buildScrubContext(homeDir?: string): ScrubContext {
   const addPathVariants = (target: Set<string>, candidate: string | undefined): void => {
     if (!candidate) return;
     const trimmed = candidate.trim().replace(/[\\/]+$/, "");
-    if (!trimmed || trimmed === "/") return;
+    if (!trimmed || trimmed === "/" || /^[A-Za-z]:$/.test(trimmed)) return;
+    const addOne = (value: string): void => {
+      if (!value || value === "/" || /^[A-Za-z]:$/.test(value)) return;
+      target.add(value);
+      if (/^\/private\//i.test(value)) {
+        const stripped = value.slice("/private".length);
+        if (stripped.length > 1) target.add(stripped);
+      }
+    };
     const resolved = path.resolve(trimmed).replace(/[\\/]+$/, "");
-    if (resolved && resolved !== "/") target.add(resolved);
-    if (trimmed !== resolved && trimmed !== "/") target.add(trimmed);
+    addOne(resolved);
+    if (trimmed !== resolved) addOne(trimmed);
     try {
       const real = fs.realpathSync(resolved).replace(/[\\/]+$/, "");
-      if (real && real !== "/") target.add(real);
+      addOne(real);
     } catch {
       // Path may not exist yet.
     }
@@ -462,6 +477,14 @@ function buildScrubContext(homeDir?: string): ScrubContext {
   }
   const homeUser = extractUsernameFromPath(homeDir);
   if (homeUser && homeUser.length >= 3) userSet.add(homeUser);
+  if (homeDir) {
+    try {
+      const realHomeUser = extractUsernameFromPath(fs.realpathSync(homeDir));
+      if (realHomeUser && realHomeUser.length >= 3) userSet.add(realHomeUser);
+    } catch {
+      // Path may not exist yet.
+    }
+  }
   try {
     const osHomeUser = extractUsernameFromPath(os.homedir());
     if (osHomeUser && osHomeUser.length >= 3) userSet.add(osHomeUser);
@@ -500,44 +523,76 @@ function replaceOutsideRedactionPlaceholders(
   return out;
 }
 
+function containsHostOsUsername(value: string, ctx: ScrubContext): boolean {
+  if (!value) return false;
+  for (const username of ctx.osUsernames) {
+    const boundaryRe = new RegExp(
+      `(?<![A-Za-z0-9])${escapeRegexLiteral(username)}(?![A-Za-z0-9])`,
+      "i",
+    );
+    if (boundaryRe.test(value)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function formatSafeKeyLabel(rawKey: string, ctx?: ScrubContext): string {
+  if (
+    !SAFE_KEY_DISPLAY_REGEX.test(rawKey) ||
+    SCHEDULE_ID_FORBIDDEN_TOKEN_REGEX.test(rawKey) ||
+    SCHEDULE_ID_UUID_CHECK_REGEX.test(rawKey) ||
+    SCHEDULE_ID_HEX_CHECK_REGEX.test(rawKey) ||
+    redactPotentialSecrets(rawKey) !== rawKey ||
+    (ctx !== undefined && containsHostOsUsername(rawKey, ctx))
+  ) {
+    return "supplied";
+  }
+  return `'${rawKey}'`;
+}
+
 function scrubWithContext(raw: string, ctx: ScrubContext): string {
   if (typeof raw !== "string" || !raw) return "";
   let out = stripAllAnsiAndControlChars(raw);
 
-  // Redact explicit URIs and Windows/POSIX home & tmp paths (consuming trailing suffix with boundary check).
+  // Redact explicit URIs and Windows/POSIX home & tmp paths (case-insensitive,
+  // optional /private prefix, consuming full trailing path suffixes and bare-dir punctuation).
   out = out
-    .replace(FILE_URI_REGEX, "[redacted-path]")
-    .replace(WINDOWS_USER_PATH_REGEX, "[redacted-path]");
+    .replace(FILE_URI_REGEX, "<redacted-path>")
+    .replace(WINDOWS_USER_PATH_REGEX, "<redacted-path>");
 
   for (const dir of ctx.homeDirs) {
     if (dir && dir !== "/" && dir.length > 1) {
+      const privatePrefix =
+        dir.startsWith("/") && !/^\/private\//i.test(dir) ? "(?:/private)?" : "";
       out = out.replace(
         new RegExp(
-          `${escapeRegexLiteral(dir)}(?:(?=[\\\\/])[^\\s"'\`<>|;:,)]*|(?=$|[\\s"'\`<>|;:,)]))`,
-          "g",
+          `${privatePrefix}${escapeRegexLiteral(dir)}(?:(?=[\\\\/])[^\\s"'\`<>|;:,)\\]}!?]*|(?=$|[\\s"'\`<>|;:,).\\]}!?]))`,
+          "gi",
         ),
-        "[redacted-path]",
+        "<redacted-path>",
       );
     }
   }
   for (const tmpDir of ctx.tmpDirs) {
     if (tmpDir && tmpDir !== "/" && tmpDir.length > 1) {
+      const privatePrefix =
+        tmpDir.startsWith("/") && !/^\/private\//i.test(tmpDir) ? "(?:/private)?" : "";
       out = out.replace(
         new RegExp(
-          `${escapeRegexLiteral(tmpDir)}(?:(?=[\\\\/])[^\\s"'\`<>|;:,)]*|(?=$|[\\s"'\`<>|;:,)]))`,
-          "g",
+          `${privatePrefix}${escapeRegexLiteral(tmpDir)}(?:(?=[\\\\/])[^\\s"'\`<>|;:,)\\]}!?]*|(?=$|[\\s"'\`<>|;:,).\\]}!?]))`,
+          "gi",
         ),
-        "[redacted-path]",
+        "<redacted-path>",
       );
     }
   }
 
-  out = redactLocalPathsInTelemetryText(out);
   out = out
-    .replace(POSIX_USER_PATH_REGEX, "[redacted-path]")
-    .replace(WINDOWS_USER_PATH_REGEX, "[redacted-path]")
-    .replace(TEMP_PATH_REGEX, "[redacted-path]")
-    .replace(FILE_URI_REGEX, "[redacted-path]");
+    .replace(POSIX_USER_PATH_REGEX, "<redacted-path>")
+    .replace(WINDOWS_USER_PATH_REGEX, "<redacted-path>")
+    .replace(TEMP_PATH_REGEX, "<redacted-path>")
+    .replace(FILE_URI_REGEX, "<redacted-path>");
 
   out = redactPotentialSecrets(out);
   out = scrubSensitiveTelemetryText(out);
@@ -567,19 +622,35 @@ export function scrubSchedulerText(text: string, homeDir?: string): string {
   return scrubWithContext(text, buildScrubContext(homeDir));
 }
 
-export function assertSafeScheduleId(raw: string): string {
-  if (typeof raw !== "string") {
+function isSafeScheduleIdWithContext(raw: unknown, ctx: ScrubContext): raw is string {
+  if (typeof raw !== "string" || raw !== raw.trim()) {
+    return false;
+  }
+  if (
+    !SAFE_SCHEDULE_ID_RE.test(raw) ||
+    FORBIDDEN_PROTO_KEYS.has(raw) ||
+    SCHEDULE_ID_FORBIDDEN_TOKEN_REGEX.test(raw) ||
+    SCHEDULE_ID_UUID_CHECK_REGEX.test(raw) ||
+    SCHEDULE_ID_HEX_CHECK_REGEX.test(raw) ||
+    redactPotentialSecrets(raw) !== raw ||
+    containsHostOsUsername(raw, ctx)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function assertSafeScheduleIdWithContext(raw: string, ctx: ScrubContext): string {
+  if (!isSafeScheduleIdWithContext(raw, ctx)) {
     throw new ScheduleValidationError(
-      "Invalid schedule ID: expected 2..64 lowercase letters, digits, '-' or '_'.",
+      "Invalid schedule ID: expected 2..64 trimmed lowercase letters, digits, '-' or '_' without secrets, opaque IDs, or host usernames.",
     );
   }
-  const trimmed = raw.trim();
-  if (!SAFE_SCHEDULE_ID_RE.test(trimmed) || FORBIDDEN_PROTO_KEYS.has(trimmed)) {
-    throw new ScheduleValidationError(
-      "Invalid schedule ID: expected 2..64 lowercase letters, digits, '-' or '_'.",
-    );
-  }
-  return trimmed;
+  return raw;
+}
+
+export function assertSafeScheduleId(raw: string, homeDir?: string): string {
+  return assertSafeScheduleIdWithContext(raw, buildScrubContext(homeDir));
 }
 
 export function parseDailyUtcSpec(raw: string): { utcHour: number; utcMinute: number } {
@@ -592,7 +663,7 @@ export function parseDailyUtcSpec(raw: string): { utcHour: number; utcMinute: nu
   const match = DAILY_UTC_RE.exec(trimmed);
   if (!match) {
     throw new ScheduleValidationError(
-      `Invalid daily UTC time '${trimmed.slice(0, 32)}': expected strict HH:MM format (00:00..23:59).`,
+      "Invalid daily UTC time: expected strict HH:MM format (00:00..23:59).",
     );
   }
   const utcHour = Number(match[1]);
@@ -616,18 +687,20 @@ function assertCleanObjectKeys(
   obj: Record<string, unknown>,
   allowedKeys: ReadonlySet<string>,
   contextLabel: string,
+  ctx?: ScrubContext,
 ): void {
   for (const key of Object.getOwnPropertyNames(obj)) {
     const lower = key.trim().toLowerCase();
+    const keyLabel = formatSafeKeyLabel(key, ctx);
     if (FORBIDDEN_PROTO_KEYS.has(key) || FORBIDDEN_PROTO_KEYS.has(lower)) {
-      throw new ScheduleValidationError(`Forbidden prototype key '${key}' in ${contextLabel}.`);
+      throw new ScheduleValidationError(`Forbidden prototype key ${keyLabel} in ${contextLabel}.`);
     }
     if (FORBIDDEN_EXEC_AND_PATH_KEYS.has(lower)) {
-      throw new ScheduleValidationError(`Forbidden key '${key}' in ${contextLabel}.`);
+      throw new ScheduleValidationError(`Forbidden key ${keyLabel} in ${contextLabel}.`);
     }
     if (!allowedKeys.has(key)) {
       throw new ScheduleValidationError(
-        `Unknown field '${key}' in ${contextLabel}. Allowed fields: ${[...allowedKeys].join(", ")}.`,
+        `Unknown field ${keyLabel} in ${contextLabel}. Allowed fields: ${[...allowedKeys].join(", ")}.`,
       );
     }
   }
@@ -638,7 +711,7 @@ function validateScheduleCore(
   defaultEnabled: boolean,
   ctx: ScrubContext,
 ): ValidatedScheduleCore {
-  const id = assertSafeScheduleId(raw.id as string);
+  const id = assertSafeScheduleIdWithContext(raw.id as string, ctx);
 
   if (typeof raw.kind !== "string" || !VALID_SCHEDULE_KINDS.has(raw.kind as ScheduledTaskKind)) {
     throw new ScheduleValidationError(
@@ -811,8 +884,8 @@ export function validateScheduleInput(
   if (!isPlainObject(raw)) {
     throw new ScheduleValidationError("Schedule payload must be a plain JSON object.");
   }
-  assertCleanObjectKeys(raw, ALLOWED_INPUT_KEYS, "schedule");
   const ctx = buildScrubContext(opts?.homeDir);
+  assertCleanObjectKeys(raw, ALLOWED_INPUT_KEYS, "schedule", ctx);
   return validateScheduleCore(raw, opts?.defaultEnabled ?? false, ctx);
 }
 
@@ -1012,7 +1085,8 @@ export function projectSafeScheduleRecord(
   homeDir?: string,
 ): ScheduledTaskRecord {
   const ctx = buildScrubContext(homeDir);
-  const safeId = assertSafeScheduleId(record.id);
+  const rawId = typeof record.id === "string" ? record.id : "";
+  const safeId = isSafeScheduleIdWithContext(rawId, ctx) ? rawId : "redacted-schedule";
   const safeKind: ScheduledTaskKind = VALID_SCHEDULE_KINDS.has(record.kind)
     ? record.kind
     : "alerts_evaluate";
@@ -1135,7 +1209,7 @@ function loadRawSchedulesUnchecked(store: HeadraceStore, ctx: ScrubContext): Sch
     if (out.length >= MAX_SCHEDULES) break;
     if (!isPlainObject(item)) continue;
     try {
-      assertCleanObjectKeys(item, ALLOWED_PERSISTED_RECORD_KEYS, "persisted schedule");
+      assertCleanObjectKeys(item, ALLOWED_PERSISTED_RECORD_KEYS, "persisted schedule", ctx);
       const core = validateScheduleCore(item, false, ctx);
       if (seen.has(core.id)) continue;
       seen.add(core.id);
@@ -1227,8 +1301,9 @@ export function getSchedule(
   id: string,
   homeDir?: string,
 ): ScheduledTaskRecord | null {
-  const safeId = assertSafeScheduleId(id);
-  const schedules = listSchedules(store, homeDir);
+  const effectiveHome = homeDir ?? store.homeDir;
+  const safeId = assertSafeScheduleId(id, effectiveHome);
+  const schedules = listSchedules(store, effectiveHome);
   return schedules.find((s) => s.id === safeId) ?? null;
 }
 
@@ -1285,7 +1360,7 @@ export async function upsertSchedule(
   if (!isPlainObject(rawInput)) {
     throw new ScheduleValidationError("Schedule payload must be a plain JSON object.");
   }
-  assertCleanObjectKeys(rawInput, ALLOWED_INPUT_KEYS, "schedule");
+  assertCleanObjectKeys(rawInput, ALLOWED_INPUT_KEYS, "schedule", ctx);
   const hasExplicitEnabled = rawInput.enabled !== undefined;
   const validatedNew = validateScheduleCore(rawInput, false, ctx);
 
@@ -1345,19 +1420,17 @@ export async function updateSchedule(
   rawPatch: unknown,
   opts?: ScheduleMutationOptions | number,
 ): Promise<ScheduledTaskRecord> {
-  const safeId = assertSafeScheduleId(id);
   const { nowMs, homeDir } = resolveMutationOptions(opts);
   const effectiveHome = homeDir ?? store.homeDir;
   const ctx = buildScrubContext(effectiveHome);
+  const safeId = assertSafeScheduleIdWithContext(id, ctx);
 
   if (!isPlainObject(rawPatch)) {
     throw new ScheduleValidationError("Schedule update payload must be a plain JSON object.");
   }
-  assertCleanObjectKeys(rawPatch, ALLOWED_INPUT_KEYS, "schedule update");
+  assertCleanObjectKeys(rawPatch, ALLOWED_INPUT_KEYS, "schedule update", ctx);
   if (rawPatch.id !== undefined && rawPatch.id !== safeId) {
-    throw new ScheduleValidationError(
-      `Body 'id' ('${String(rawPatch.id)}') must match schedule ID '${safeId}'.`,
-    );
+    throw new ScheduleValidationError(`Body 'id' must match schedule ID '${safeId}'.`);
   }
   const updateKeys = Object.getOwnPropertyNames(rawPatch).filter((k) => k !== "id");
   if (updateKeys.length === 0) {
@@ -1464,13 +1537,13 @@ export async function setScheduleEnabled(
   enabled: boolean,
   opts?: ScheduleMutationOptions | number,
 ): Promise<ScheduledTaskRecord> {
-  const safeId = assertSafeScheduleId(id);
-  if (typeof enabled !== "boolean") {
-    throw new ScheduleValidationError("Field 'enabled' must be a boolean.");
-  }
   const { nowMs, homeDir } = resolveMutationOptions(opts);
   const effectiveHome = homeDir ?? store.homeDir;
   const ctx = buildScrubContext(effectiveHome);
+  const safeId = assertSafeScheduleIdWithContext(id, ctx);
+  if (typeof enabled !== "boolean") {
+    throw new ScheduleValidationError("Field 'enabled' must be a boolean.");
+  }
 
   return withSchedulesLock(store, async () => {
     const existing = loadRawSchedulesUnchecked(store, ctx);
@@ -1497,10 +1570,10 @@ export async function deleteSchedule(
   id: string,
   opts?: ScheduleMutationOptions | number,
 ): Promise<{ deleted: boolean; id: string }> {
-  const safeId = assertSafeScheduleId(id);
   const { nowMs, homeDir } = resolveMutationOptions(opts);
   const effectiveHome = homeDir ?? store.homeDir;
   const ctx = buildScrubContext(effectiveHome);
+  const safeId = assertSafeScheduleIdWithContext(id, ctx);
 
   return withSchedulesLock(store, async () => {
     const existing = loadRawSchedulesUnchecked(store, ctx);
@@ -1520,10 +1593,10 @@ export async function recordScheduleRun(
   entry: ScheduleRunEntry,
   opts?: ScheduleMutationOptions | number,
 ): Promise<ScheduledTaskRecord> {
-  const safeId = assertSafeScheduleId(id);
   const { nowMs, homeDir } = resolveMutationOptions(opts);
   const effectiveHome = homeDir ?? store.homeDir;
   const ctx = buildScrubContext(effectiveHome);
+  const safeId = assertSafeScheduleIdWithContext(id, ctx);
 
   const safeEntry = sanitizeRunEntry(entry, ctx);
   if (!safeEntry) {

@@ -174,16 +174,44 @@ function resolveUserHomeDir(deps?: CliRuntimeDeps): string {
 
 function makeScrubber(
   tokens: Array<string | undefined>,
-  homeDir: string,
+  homeDirs: Array<string | undefined>,
 ): (text: string) => string {
   const active = tokens.filter((t): t is string => typeof t === "string" && t.length > 0);
+  const activeHomes = [
+    ...new Set(homeDirs.filter((h): h is string => typeof h === "string" && h.trim().length > 0)),
+  ];
   return (text: string): string => {
     let out = text;
     for (const tok of active) {
       out = out.split(tok).join("[REDACTED]");
     }
-    return scrubProfileText(redactPotentialSecrets(out), homeDir);
+    out = redactPotentialSecrets(out);
+    if (activeHomes.length === 0) {
+      return scrubProfileText(out);
+    }
+    for (const dir of activeHomes) {
+      out = scrubProfileText(out, dir);
+    }
+    return out;
   };
+}
+
+function formatGatewayErrorMessage(
+  status: number,
+  text: string,
+  parsed: Record<string, unknown> | null,
+  parseFailed: boolean,
+  scrub: (text: string) => string,
+): string {
+  if (parsed && typeof parsed.error === "string") {
+    return scrub(parsed.error) || `Gateway returned HTTP ${status}.`;
+  }
+  if (parseFailed && text.trim()) {
+    const scrubbed = scrub(text);
+    const truncated = scrubbed.length > 200 ? scrubbed.slice(0, 200) : scrubbed;
+    return truncated || `Gateway returned HTTP ${status}.`;
+  }
+  return `Gateway returned HTTP ${status}.`;
 }
 
 function buildRequestSignal(callerSignal?: AbortSignal): AbortSignal {
@@ -307,8 +335,9 @@ function hydrateOfflinePool(store: HeadraceStore, nowMs: number) {
 export async function runModelsCommand(opts: ModelsCommandOptions): Promise<number> {
   const { positionals, flags, store, homeOverride, io, helpers, deps } = opts;
   const userHomeDir = resolveUserHomeDir(deps);
+  const scrubHomeDirs = [store.homeDir, homeOverride, userHomeDir];
   const nowMs = deps?.nowMs ? deps.nowMs() : (opts.nowMs ?? Date.now());
-  const scrubLocal = makeScrubber([], userHomeDir);
+  const scrubLocal = makeScrubber([], scrubHomeDirs);
 
   if (flags.help === true) {
     io.stdout(MODELS_USAGE);
@@ -449,7 +478,7 @@ export async function runModelsCommand(opts: ModelsCommandOptions): Promise<numb
       return 1;
     }
 
-    const scrub = makeScrubber([target.authToken, target.adminToken], userHomeDir);
+    const scrub = makeScrubber([target.authToken, target.adminToken], scrubHomeDirs);
     const headers: Record<string, string> = {};
     if (target.isLoopback && target.authToken) {
       headers.authorization = `Bearer ${target.authToken}`;
@@ -475,13 +504,7 @@ export async function runModelsCommand(opts: ModelsCommandOptions): Promise<numb
       const text = await readBoundedResponseText(res, MAX_GATEWAY_JSON_BYTES);
       const { parsed, parseFailed } = parseStrictJsonObject(text);
       if (!res.ok) {
-        const msg =
-          parsed && typeof parsed.error === "string"
-            ? parsed.error
-            : parseFailed && text.trim()
-              ? text.slice(0, 200)
-              : `Gateway returned HTTP ${res.status}.`;
-        io.stderr(scrub(msg));
+        io.stderr(formatGatewayErrorMessage(res.status, text, parsed, parseFailed, scrub));
         return 1;
       }
 
@@ -579,8 +602,9 @@ export async function runModelsCommand(opts: ModelsCommandOptions): Promise<numb
 export async function runProfilesCommand(opts: ProfilesCommandOptions): Promise<number> {
   const { positionals, flags, store, homeOverride, io, helpers, deps } = opts;
   const userHomeDir = resolveUserHomeDir(deps);
+  const scrubHomeDirs = [store.homeDir, homeOverride, userHomeDir];
   const nowMs = deps?.nowMs ? deps.nowMs() : (opts.nowMs ?? Date.now());
-  const scrubLocal = makeScrubber([], userHomeDir);
+  const scrubLocal = makeScrubber([], scrubHomeDirs);
 
   if (flags.help === true) {
     io.stdout(PROFILES_USAGE);
@@ -637,7 +661,7 @@ export async function runProfilesCommand(opts: ProfilesCommandOptions): Promise<
   let safeId: string | undefined;
   if (sub === "show" || sub === "save" || sub === "delete") {
     try {
-      safeId = assertSafeProfileId(positionals[1] ?? "");
+      safeId = assertSafeProfileId(positionals[1] ?? "", userHomeDir);
     } catch (err) {
       io.stderr(scrubLocal(err instanceof Error ? err.message : "Invalid profile ID."));
       return 1;
@@ -834,7 +858,7 @@ export async function runProfilesCommand(opts: ProfilesCommandOptions): Promise<
       return 1;
     }
 
-    const scrub = makeScrubber([target.authToken, target.adminToken], userHomeDir);
+    const scrub = makeScrubber([target.authToken, target.adminToken], scrubHomeDirs);
     const headers: Record<string, string> = {};
     if (target.isLoopback && target.authToken) {
       headers.authorization = `Bearer ${target.authToken}`;
@@ -872,13 +896,7 @@ export async function runProfilesCommand(opts: ProfilesCommandOptions): Promise<
       const text = await readBoundedResponseText(res, MAX_GATEWAY_JSON_BYTES);
       const { parsed, parseFailed } = parseStrictJsonObject(text);
       if (!res.ok) {
-        const msg =
-          parsed && typeof parsed.error === "string"
-            ? parsed.error
-            : parseFailed && text.trim()
-              ? text.slice(0, 200)
-              : `Gateway returned HTTP ${res.status}.`;
-        io.stderr(scrub(msg));
+        io.stderr(formatGatewayErrorMessage(res.status, text, parsed, parseFailed, scrub));
         return 1;
       }
 
@@ -931,7 +949,7 @@ export async function runProfilesCommand(opts: ProfilesCommandOptions): Promise<
         io.stderr("Gateway profile delete response is invalid.");
         return 1;
       }
-      const deletedId = assertSafeProfileId(parsed.id);
+      const deletedId = assertSafeProfileId(parsed.id, userHomeDir);
       if (asJson) {
         io.stdout(JSON.stringify({ deleted: true, id: deletedId }, null, 2));
       } else {
@@ -992,7 +1010,7 @@ export async function runProfilesCommand(opts: ProfilesCommandOptions): Promise<
     }
 
     if (sub === "delete" && safeId) {
-      const res = await deleteUserRoutingProfile(store, safeId, nowMs);
+      const res = await deleteUserRoutingProfile(store, safeId, nowMs, userHomeDir);
       if (!res.deleted) {
         io.stderr(`Routing profile '${safeId}' not found.`);
         return 1;

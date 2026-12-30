@@ -685,6 +685,7 @@ export function renderDashboardHtml(): string {
             <option value="architecture_planning">architecture_planning</option>
             <option value="frontend_ui_design">frontend_ui_design</option>
             <option value="adversarial_code_review">adversarial_code_review</option>
+            <option value="bug_triage_debugging">bug_triage_debugging</option>
             <option value="browser_e2e_qa">browser_e2e_qa</option>
             <option value="mobile_qa">mobile_qa</option>
             <option value="multimodal_creative_review">multimodal_creative_review</option>
@@ -948,6 +949,7 @@ export function renderDashboardHtml(): string {
             <option value="architecture_planning">architecture_planning</option>
             <option value="frontend_ui_design">frontend_ui_design</option>
             <option value="adversarial_code_review">adversarial_code_review</option>
+            <option value="bug_triage_debugging">bug_triage_debugging</option>
             <option value="browser_e2e_qa">browser_e2e_qa</option>
             <option value="mobile_qa">mobile_qa</option>
             <option value="multimodal_creative_review">multimodal_creative_review</option>

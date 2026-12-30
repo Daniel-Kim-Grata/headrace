@@ -106,6 +106,20 @@ describe("v1.8.0 Gateway End-to-End Integration", () => {
       adminToken,
       autoSyncIntervalMs: 0,
       nowMs: () => nowMs,
+      probeHostHeadroomFn: (_diskPath, atMs = nowMs) => ({
+        capturedAt: new Date(atMs).toISOString(),
+        cpuCount: 16,
+        loadAvg1m: 1.0,
+        loadPerCpu: 0.0625,
+        totalMemoryMiB: 32768,
+        freeMemoryMiB: 16384,
+        freeMemoryFraction: 0.5,
+        swapTotalMiB: 4096,
+        swapUsedMiB: 512,
+        swapUsedFraction: 0.125,
+        diskPath: _diskPath,
+        freeDiskGiB: 100,
+      }),
     });
 
     const authHeaders = { authorization: `Bearer ${authToken}` };
@@ -203,6 +217,7 @@ describe("v1.8.0 Gateway End-to-End Integration", () => {
       });
       expect(oaiRes.status).toBe(200);
       expect(oaiRes.headers.get("x-headrace-profile")).toBe("regulated-zdr");
+      expect(oaiRes.headers.get("x-headrace-provider")).toBe("anthropic");
       const oaiBody = (await oaiRes.json()) as {
         headrace: { accountId: string; profileId: string };
       };
@@ -225,6 +240,7 @@ describe("v1.8.0 Gateway End-to-End Integration", () => {
       });
       expect(anthRes.status).toBe(200);
       expect(anthRes.headers.get("x-headrace-profile")).toBe("anthropic-only");
+      expect(anthRes.headers.get("x-headrace-provider")).toBe("anthropic");
       const anthBody = (await anthRes.json()) as {
         headrace: { accountId: string; profileId: string };
       };
@@ -299,6 +315,314 @@ describe("v1.8.0 Gateway End-to-End Integration", () => {
       ]) {
         expect(html).not.toContain(forbidden);
       }
+    } finally {
+      await gw.close();
+    }
+  });
+
+  it("enforces pre-parse 401 (unauthenticated & bad-Bearer) and 403 (missing & wrong admin token) across /api/models/catalog, /api/profiles*, and /api/schedules* through startGateway()", async () => {
+    const home = makeTempHome();
+    const nowMs = Date.UTC(2026, 11, 30, 6, 30, 0);
+    const authToken = ["hr", "v18_preparse_auth_1111"].join("_");
+    const badBearer = ["hr", "v18_preparse_bad_2222"].join("_");
+    const adminToken = ["hr", "v18_preparse_admin_3333"].join("_");
+    const wrongAdmin = ["hr", "v18_preparse_wrong_4444"].join("_");
+
+    const gw = await startGateway({
+      host: "127.0.0.1",
+      port: 0,
+      headraceHome: home,
+      accounts: makePool(nowMs),
+      adapters: createFakeAdapterRegistry(),
+      authToken,
+      adminToken,
+      autoSyncIntervalMs: 0,
+      nowMs: () => nowMs,
+      probeHostHeadroomFn: (_diskPath, atMs = nowMs) => ({
+        capturedAt: new Date(atMs).toISOString(),
+        cpuCount: 16,
+        loadAvg1m: 1.0,
+        loadPerCpu: 0.0625,
+        totalMemoryMiB: 32768,
+        freeMemoryMiB: 16384,
+        freeMemoryFraction: 0.5,
+        swapTotalMiB: 4096,
+        swapUsedMiB: 512,
+        swapUsedFraction: 0.125,
+        diskPath: _diskPath,
+        freeDiskGiB: 100,
+      }),
+    });
+
+    try {
+      const authModes: Array<{ label: string; headers: Record<string, string> }> = [
+        { label: "unauthenticated", headers: {} },
+        { label: "bad-bearer", headers: { authorization: `Bearer ${badBearer}` } },
+      ];
+
+      const routesFor401: Array<{
+        method: "GET" | "POST" | "PUT" | "DELETE";
+        path: string;
+        withBadBody?: boolean;
+      }> = [
+        { method: "GET", path: "/api/models/catalog?__proto__=1&cwd=/etc/passwd&bad=%ZZ" },
+        { method: "GET", path: "/api/profiles?__proto__=1&bad=%ZZ" },
+        { method: "GET", path: "/api/profiles/INVALID_UPPER_ID?__proto__=1" },
+        {
+          method: "PUT",
+          path: "/api/profiles/INVALID_UPPER_ID?__proto__=1",
+          withBadBody: true,
+        },
+        { method: "DELETE", path: "/api/profiles/INVALID_UPPER_ID?__proto__=1" },
+        { method: "GET", path: "/api/schedules?__proto__=1&bad=%ZZ" },
+        {
+          method: "POST",
+          path: "/api/schedules?__proto__=1&cwd=/etc/passwd",
+          withBadBody: true,
+        },
+        { method: "GET", path: "/api/schedules/INVALID_UPPER_ID?__proto__=1" },
+        {
+          method: "PUT",
+          path: "/api/schedules/INVALID_UPPER_ID?__proto__=1",
+          withBadBody: true,
+        },
+        { method: "DELETE", path: "/api/schedules/INVALID_UPPER_ID?__proto__=1" },
+        {
+          method: "POST",
+          path: "/api/schedules/INVALID_UPPER_ID/run?__proto__=1",
+          withBadBody: true,
+        },
+      ];
+
+      // 1. Pre-parse 401 (both unauthenticated AND bad-Bearer) with hostile queries, invalid IDs & non-JSON bodies
+      for (const mode of authModes) {
+        for (const route of routesFor401) {
+          const res = await fetch(`${gw.url}${route.path}`, {
+            method: route.method,
+            headers: {
+              ...mode.headers,
+              ...(route.withBadBody ? { "content-type": "text/plain" } : {}),
+            },
+            ...(route.withBadBody ? { body: "NOT_VALID_JSON{{{" } : {}),
+          });
+          expect(res.status, `${mode.label} ${route.method} ${route.path}`).toBe(401);
+          expect(res.headers.get("cache-control")).toBe("no-store");
+          expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+        }
+      }
+
+      // 2. Pre-parse 403 admin auth (missing AND wrong x-headrace-admin-token) on all mutating /api/schedules* routes
+      const adminAuthModes: Array<{ label: string; headers: Record<string, string> }> = [
+        {
+          label: "missing-admin-token",
+          headers: { authorization: `Bearer ${authToken}` },
+        },
+        {
+          label: "wrong-admin-token",
+          headers: {
+            authorization: `Bearer ${authToken}`,
+            "x-headrace-admin-token": wrongAdmin,
+          },
+        },
+      ];
+
+      const mutatingScheduleRoutes: Array<{
+        method: "POST" | "PUT" | "DELETE";
+        path: string;
+        withBadBody?: boolean;
+      }> = [
+        {
+          method: "POST",
+          path: "/api/schedules?__proto__=1&bad=%ZZ",
+          withBadBody: true,
+        },
+        {
+          method: "PUT",
+          path: "/api/schedules/INVALID_UPPER_ID?__proto__=1",
+          withBadBody: true,
+        },
+        { method: "DELETE", path: "/api/schedules/INVALID_UPPER_ID?__proto__=1" },
+        {
+          method: "POST",
+          path: "/api/schedules/INVALID_UPPER_ID/run?__proto__=1",
+          withBadBody: true,
+        },
+      ];
+
+      for (const mode of adminAuthModes) {
+        for (const route of mutatingScheduleRoutes) {
+          const res = await fetch(`${gw.url}${route.path}`, {
+            method: route.method,
+            headers: {
+              ...mode.headers,
+              ...(route.withBadBody ? { "content-type": "text/plain" } : {}),
+            },
+            ...(route.withBadBody ? { body: "NOT_VALID_JSON{{{" } : {}),
+          });
+          expect(res.status, `${mode.label} ${route.method} ${route.path}`).toBe(403);
+          expect(res.headers.get("cache-control")).toBe("no-store");
+          expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+        }
+      }
+    } finally {
+      await gw.close();
+    }
+  });
+
+  it("validates scheduled architecture-debate dry-runs (with goal preserving goalTemplate framing vs missing required goal failing cleanly)", async () => {
+    const home = makeTempHome();
+    const nowMs = Date.UTC(2026, 11, 30, 7, 0, 0);
+    const authToken = ["hr", "v18_recipe_sched_auth_555"].join("_");
+    const adminToken = ["hr", "v18_recipe_sched_admin_666"].join("_");
+
+    const gw = await startGateway({
+      host: "127.0.0.1",
+      port: 0,
+      headraceHome: home,
+      accounts: makePool(nowMs),
+      adapters: createFakeAdapterRegistry(),
+      authToken,
+      adminToken,
+      autoSyncIntervalMs: 0,
+      nowMs: () => nowMs,
+      probeHostHeadroomFn: (_diskPath, atMs = nowMs) => ({
+        capturedAt: new Date(atMs).toISOString(),
+        cpuCount: 16,
+        loadAvg1m: 1.0,
+        loadPerCpu: 0.0625,
+        totalMemoryMiB: 32768,
+        freeMemoryMiB: 16384,
+        freeMemoryFraction: 0.5,
+        swapTotalMiB: 4096,
+        swapUsedMiB: 512,
+        swapUsedFraction: 0.125,
+        diskPath: _diskPath,
+        freeDiskGiB: 100,
+      }),
+    });
+
+    const authHeaders = { authorization: `Bearer ${authToken}` };
+    const adminHeaders = {
+      ...authHeaders,
+      "x-headrace-admin-token": adminToken,
+      "content-type": "application/json",
+    };
+
+    try {
+      // (a) Built-in architecture-debate WITH goal: "Redis vs Postgres"
+      const createWithGoal = await fetch(`${gw.url}/api/schedules`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({
+          id: "arch-debate-with-goal",
+          kind: "recipe_live",
+          intervalMinutes: 60,
+          enabled: true,
+          recipeId: "architecture-debate",
+          goal: "Redis vs Postgres",
+          allowLiveExecution: true,
+        }),
+      });
+      expect(createWithGoal.status).toBe(201);
+
+      const dryWithGoalRes = await fetch(`${gw.url}/api/schedules/arch-debate-with-goal/run`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({ dryRun: true }),
+      });
+      expect(dryWithGoalRes.status).toBe(200);
+      expect(dryWithGoalRes.headers.get("cache-control")).toBe("no-store");
+      expect(dryWithGoalRes.headers.get("x-content-type-options")).toBe("nosniff");
+      const dryWithGoalBody = (await dryWithGoalRes.json()) as {
+        dryRun: boolean;
+        admission: { admitted: boolean };
+        run: { status: string; summary: string; error?: string };
+        schedule: { runCount: number };
+      };
+      expect(dryWithGoalBody.dryRun).toBe(true);
+      expect(dryWithGoalBody.admission.admitted).toBe(true);
+      expect(dryWithGoalBody.run.status).toBe("ok");
+      expect(dryWithGoalBody.run.summary).toMatch(
+        /Recipe 'architecture-debate' dry-run completed \(swarm-[^)]+\)\./,
+      );
+      expect(dryWithGoalBody.schedule.runCount).toBe(0);
+
+      // Verify goalTemplate framing is preserved (not raw-clobbered to "Redis vs Postgres") via live launch against fake adapter
+      const liveWithGoalRes = await fetch(`${gw.url}/api/schedules/arch-debate-with-goal/run`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({ dryRun: false }),
+      });
+      expect(liveWithGoalRes.status).toBe(200);
+      const liveWithGoalBody = (await liveWithGoalRes.json()) as {
+        dryRun: boolean;
+        admission: { admitted: boolean };
+        run: { status: string; summary: string };
+      };
+      expect(liveWithGoalBody.dryRun).toBe(false);
+      expect(liveWithGoalBody.admission.admitted).toBe(true);
+      expect(liveWithGoalBody.run.status).toBe("ok");
+      const liveSwarmId = liveWithGoalBody.run.summary.match(/\((swarm-[^)]+)\)/)?.[1];
+      expect(liveSwarmId).toBeTruthy();
+
+      const swarmViewRes = await fetch(`${gw.url}/api/swarms/${liveSwarmId}`, {
+        headers: authHeaders,
+      });
+      expect(swarmViewRes.status).toBe(200);
+      const swarmView = (await swarmViewRes.json()) as { goal: string; topology: string };
+      expect(swarmView.topology).toBe("debate");
+      expect(swarmView.goal).toBe(
+        "Multi-round cross-family architecture debate for default-workspace: Redis vs Postgres",
+      );
+      expect(swarmView.goal).not.toBe("Redis vs Postgres");
+
+      const delWithGoal = await fetch(`${gw.url}/api/schedules/arch-debate-with-goal`, {
+        method: "DELETE",
+        headers: adminHeaders,
+      });
+      expect(delWithGoal.status).toBe(200);
+
+      // (b) Built-in architecture-debate WITHOUT goal -> fails dry-run cleanly with missing required variable error
+      const createNoGoal = await fetch(`${gw.url}/api/schedules`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({
+          id: "arch-debate-no-goal",
+          kind: "recipe_dry_run",
+          intervalMinutes: 60,
+          enabled: true,
+          recipeId: "architecture-debate",
+        }),
+      });
+      expect(createNoGoal.status).toBe(201);
+
+      const dryNoGoalRes = await fetch(`${gw.url}/api/schedules/arch-debate-no-goal/run`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({ dryRun: true }),
+      });
+      expect(dryNoGoalRes.status).toBe(200);
+      expect(dryNoGoalRes.headers.get("cache-control")).toBe("no-store");
+      expect(dryNoGoalRes.headers.get("x-content-type-options")).toBe("nosniff");
+      const dryNoGoalBody = (await dryNoGoalRes.json()) as {
+        dryRun: boolean;
+        admission: { admitted: boolean };
+        run: { status: string; summary: string; error?: string };
+        schedule: { runCount: number };
+      };
+      expect(dryNoGoalBody.dryRun).toBe(true);
+      expect(dryNoGoalBody.admission.admitted).toBe(true);
+      expect(dryNoGoalBody.run.status).toBe("error");
+      expect(dryNoGoalBody.run.status).not.toBe("ok");
+      expect(dryNoGoalBody.run.error).toMatch(/Missing required recipe variable 'goal'/i);
+      expect(dryNoGoalBody.run.summary).toMatch(/Missing required recipe variable 'goal'/i);
+      expect(dryNoGoalBody.schedule.runCount).toBe(0);
+
+      const delNoGoal = await fetch(`${gw.url}/api/schedules/arch-debate-no-goal`, {
+        method: "DELETE",
+        headers: adminHeaders,
+      });
+      expect(delNoGoal.status).toBe(200);
     } finally {
       await gw.close();
     }

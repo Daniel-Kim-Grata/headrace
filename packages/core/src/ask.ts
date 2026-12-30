@@ -57,15 +57,20 @@ const TRUST_TIER_RANK: Record<TrustTier, number> = {
   regulated: 2,
 };
 
-const SAFE_PROFILE_ID_REGEX = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+const SAFE_PROFILE_ID_RE = /^[a-z0-9][a-z0-9_-]{1,63}$/;
 const HEADER_SAFE_TOKEN_REGEX = /^[\x21-\x7e]+$/;
 const UNSAFE_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const PROFILE_ID_SECRET_CHECK_REGEX =
+  /(?<![a-z0-9])(?:hr_|hrgw_|sk-|sk_|rk_|pk_|gh[pousr]_|github_pat_|glpat-|xox[baprs]-|xai-|gsk_|hf_|aiza|akia|asia|eyj|acct_|account_|org_|usr_|user_|sub_|cus_|proj_|sess_|workspace_)/i;
+const PROFILE_ID_HEX_CHECK_REGEX = /(?<![a-z0-9])[0-9a-f]{32,}(?![a-z0-9])/i;
+const PROFILE_ID_UUID_CHECK_REGEX =
+  /(?<![a-z0-9])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![a-z0-9])/i;
 
-const FILE_URI_REGEX = /file:\/\/(?:[^\s"'`<>|;:,)]|:(?![\s"'`<>|;,)]|$))+/gi;
-const POSIX_HOME_PATH_REGEX = /(?:\/private)?(?:\/Users|\/home)\/[^\s"'`<>|;:,)]+/gi;
-const WINDOWS_HOME_PATH_REGEX = /[A-Za-z]:[\\/]Users[\\/][^\s"'`<>|;:,)]+/gi;
+const FILE_URI_REGEX = /file:\/\/(?:[^\s"'`<>|;:,()[\]{}]|:(?![\s"'`<>|;,()[\]{}]|$))+/gi;
+const POSIX_HOME_PATH_REGEX = /(?:\/private)?(?:\/Users|\/home)\/[^\s"'`<>|;:,()[\]{}]+/gi;
+const WINDOWS_HOME_PATH_REGEX = /[A-Za-z]:[\\/]Users[\\/][^\s"'`<>|;:,()[\]{}]+/gi;
 const TEMP_OR_PRIVATE_PATH_REGEX =
-  /(?:\/private)?\/(?:var\/folders|tmp)(?:\/[^\s"'`:,;<>|()[\]{}]*|(?=$|[\s"'`:,;<>|()[\]{}]))/gi;
+  /(?<![A-Za-z0-9._~-])(?:\/private)?\/(?:var\/folders|tmp)(?:\/[^\s"'`:,;<>|()[\]{}]*|(?=$|[\s"'`:,;<>|()[\]{}!?]|\.(?=$|[\s"'`:,;<>|()[\]{}!?])))/gi;
 
 const EMAIL_REGEX = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const BEARER_INLINE_REGEX = /\bBearer\s+\S{4,}/gi;
@@ -172,6 +177,7 @@ export interface BuildAskGatewayRequestOptions {
   maxTokens?: number;
   dryRun?: boolean;
   bearerToken?: string;
+  homeDir?: string;
 }
 
 export interface AskGatewayRequest {
@@ -418,13 +424,13 @@ export function scrubAskText(text: string, homeDir = os.homedir()): string {
     ),
   ].sort((a, b) => b.length - a.length);
 
+  const pathBoundarySuffix =
+    "(?:[\\\\/][^\\s\"'`<>|;:,()\\[\\]{}]*|(?=$|[\\s\"'`<>|;:,()\\[\\]{}!?]|\\.(?=$|[\\s\"'`<>|;:,()\\[\\]{}!?])))";
+
   for (const h of homeVariants) {
     const prefix = h.startsWith("/") && !/^\/private\//i.test(h) ? "(?:/private)?" : "";
     out = out.replace(
-      new RegExp(
-        `(?<![A-Za-z0-9._~-])${prefix}${escapeRegex(h)}(?:[\\\\/][^\\s"'\`<>|;:,)]*|(?=$|[\\s"'\`<>|;:,)]))`,
-        "gi",
-      ),
+      new RegExp(`(?<![A-Za-z0-9._~-])${prefix}${escapeRegex(h)}${pathBoundarySuffix}`, "gi"),
       "<redacted-path>",
     );
   }
@@ -440,10 +446,7 @@ export function scrubAskText(text: string, homeDir = os.homedir()): string {
   for (const t of tmpVariants) {
     const prefix = t.startsWith("/") && !/^\/private\//i.test(t) ? "(?:/private)?" : "";
     out = out.replace(
-      new RegExp(
-        `(?<![A-Za-z0-9._~-])${prefix}${escapeRegex(t)}(?:[\\\\/][^\\s"'\`<>|;:,)]*|(?=$|[\\s"'\`<>|;:,)]))`,
-        "gi",
-      ),
+      new RegExp(`(?<![A-Za-z0-9._~-])${prefix}${escapeRegex(t)}${pathBoundarySuffix}`, "gi"),
       "<redacted-path>",
     );
   }
@@ -485,18 +488,46 @@ function scrubSingleLine(text: string, homeDir?: string): string {
   return scrubSensitiveTelemetryText(scrubAskText(text, homeDir)).replace(/\s+/g, " ").trim();
 }
 
-function assertSafeProfileId(raw: string): string {
-  const trimmed = raw.trim();
-  if (
-    !trimmed ||
-    !SAFE_PROFILE_ID_REGEX.test(trimmed) ||
-    UNSAFE_OBJECT_KEYS.has(trimmed.toLowerCase())
-  ) {
+function containsHostOsUsername(value: string, homeDir: string): boolean {
+  if (!value) return false;
+  for (const username of resolveHostOsUsernames(homeDir)) {
+    const boundaryUserRegex = new RegExp(
+      `(?<![A-Za-z0-9])${escapeRegex(username)}(?![A-Za-z0-9])`,
+      "i",
+    );
+    if (boundaryUserRegex.test(value)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Strictly validates a routing profile ID for `headrace ask` requests.
+ * Matches `^[a-z0-9][a-z0-9_-]{1,63}$` (untrimmed values rejected) and blocks
+ * prototype keys, unanchored secret/opaque prefixes, UUIDs, unanchored 32+-hex
+ * strings, and the host OS username.
+ */
+export function assertSafeAskProfileId(raw: string, homeDir = os.homedir()): string {
+  if (typeof raw !== "string" || raw !== raw.trim()) {
     throw new AskValidationError(
-      "Invalid profile ID. Use 1..64 characters matching [a-zA-Z0-9._-].",
+      "Invalid profile ID: expected 2..64 lowercase letters, digits, '-' or '_'.",
     );
   }
-  return trimmed;
+  if (
+    !SAFE_PROFILE_ID_RE.test(raw) ||
+    UNSAFE_OBJECT_KEYS.has(raw.toLowerCase()) ||
+    PROFILE_ID_SECRET_CHECK_REGEX.test(raw) ||
+    PROFILE_ID_UUID_CHECK_REGEX.test(raw) ||
+    PROFILE_ID_HEX_CHECK_REGEX.test(raw) ||
+    redactPotentialSecrets(raw) !== raw ||
+    containsHostOsUsername(raw, homeDir)
+  ) {
+    throw new AskValidationError(
+      "Invalid profile ID: must be 2..64 lowercase alphanumeric/'-'/'_' characters and not a secret, opaque token, or host username.",
+    );
+  }
+  return raw;
 }
 
 function assertMaxTokens(maxTokens: number): number {
@@ -584,7 +615,7 @@ export function buildAskGatewayRequest(opts: BuildAskGatewayRequestOptions): Ask
     if (typeof opts.profile !== "string") {
       throw new AskValidationError("Profile must be a non-empty string.");
     }
-    profile = assertSafeProfileId(opts.profile);
+    profile = assertSafeAskProfileId(opts.profile, opts.homeDir);
   }
 
   if (opts.preset !== undefined && !VALID_PRESETS.has(opts.preset)) {

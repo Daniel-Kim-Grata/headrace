@@ -6,6 +6,7 @@ import {
   renderQaRouteProfileSelectHtml,
   renderRouteProfilePickerHtml,
 } from "../src/dashboardProfiles.js";
+import { HEADRACE_MCP_TOOLS, renderDashboardHtml } from "../src/index.js";
 
 interface MockEl {
   id: string;
@@ -251,12 +252,13 @@ describe("v1.8.0 Pillar 3 Gateway: dashboardProfiles.ts pure-DOM & race defenses
     expect(harness.getEl("route-profile-badge").textContent).toContain("ZDR");
     expect(runRouteCalls).toBe(1);
 
-    // Clear button resets activeRouteProfileId, select, and badge
+    // Clear button resets activeRouteProfileId, select, and badge, and re-runs runRoute()
     harness.getEl("route-profile-clear-btn").listeners.click?.[0]?.({});
     expect(harness.ui.getActiveRouteProfileId()).toBe("");
     expect(sel.value).toBe("");
     expect(harness.getEl("route-profile-badge").textContent).toBe("");
     expect(harness.getEl("route-profile-badge").style.display).toBe("none");
+    expect(runRouteCalls).toBe(2);
 
     // Quick Action profile select change syncs QA route controls and updates getActiveQaRouteProfileId()
     qaSel.value = "regulated-zdr";
@@ -406,6 +408,481 @@ describe("v1.8.0 Pillar 3 Gateway: dashboardProfiles.ts pure-DOM & race defenses
 
       expect(harness.collectText(sel)).not.toContain("PRELOCK-LEAK");
       expect(authExpiredCount).toBe(0);
+    }
+  });
+
+  it("wires full renderDashboardHtml() in node:vm with realistic <select> validation across boot, unlock, refresh, lock races, bug_triage_debugging, QA route, and clear", async () => {
+    const html = renderDashboardHtml();
+    const inlineScript = html.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? "";
+    expect(inlineScript).toBeTruthy();
+
+    // Static invariants on full rendered Cockpit HTML
+    const forbiddenTokens = [
+      "innerHTML",
+      "outerHTML",
+      "insertAdjacentHTML",
+      "document.write",
+      "eval(",
+      "new Function",
+      "localStorage",
+      "sessionStorage",
+      "document.cookie",
+      "querySelector",
+      "classList",
+    ];
+    for (const tok of forbiddenTokens) {
+      expect(html, `rendered dashboard must not contain forbidden API '${tok}'`).not.toContain(tok);
+    }
+    expect(HEADRACE_MCP_TOOLS).toHaveLength(26);
+    expect(html).toContain("26-Tool MCP");
+    expect(() => new vm.Script(inlineScript)).not.toThrow();
+
+    // Parse all static <select id="..."> elements and their <option value="..."> children
+    // from rendered HTML so the VM enforces browser-faithful <select>.value semantics.
+    const parsedSelects = new Map<string, { values: string[]; selectedValue: string }>();
+    const selectRe = /<select\b[^>]*\bid="([^"]+)"[^>]*>([\s\S]*?)<\/select>/g;
+    for (const m of html.matchAll(selectRe)) {
+      const selId = m[1] ?? "";
+      const body = m[2] ?? "";
+      const values: string[] = [];
+      let selectedValue = "";
+      const optRe = /<option\b([^>]*)>/g;
+      for (const om of body.matchAll(optRe)) {
+        const attrs = om[1] ?? "";
+        const valMatch = attrs.match(/\bvalue="([^"]*)"/);
+        const val = valMatch ? (valMatch[1] ?? "") : "";
+        values.push(val);
+        if (/\bselected\b/.test(attrs)) {
+          selectedValue = val;
+        }
+      }
+      if (!selectedValue && values.length > 0) {
+        selectedValue = values[0] ?? "";
+      }
+      parsedSelects.set(selId, { values, selectedValue });
+    }
+
+    // Both #route-class and #qa-route-class must offer all 11 canonical TaskClass values,
+    // including bug_triage_debugging so profiles targeting it never coerce <select>.value to "".
+    const canonicalTaskClasses = [
+      "architecture_planning",
+      "backend_implementation",
+      "frontend_ui_design",
+      "bug_triage_debugging",
+      "adversarial_code_review",
+      "browser_e2e_qa",
+      "mobile_qa",
+      "multimodal_creative_review",
+      "copy_and_scriptwriting",
+      "quant_math_modeling",
+      "fast_indexing_grep",
+    ];
+    for (const tc of canonicalTaskClasses) {
+      expect(parsedSelects.get("route-class")?.values).toContain(tc);
+      expect(parsedSelects.get("qa-route-class")?.values).toContain(tc);
+    }
+
+    interface CockpitMockEl extends MockEl {
+      type: string;
+      title: string;
+      checked: boolean;
+      scrollIntoView: () => void;
+      focus: () => void;
+    }
+
+    function createCockpitVm(
+      mockFetch: (input: string | URL, init?: RequestInit) => Promise<unknown>,
+    ) {
+      const elements = new Map<string, CockpitMockEl>();
+      const docListeners: Record<string, Array<(ev?: unknown) => void>> = {};
+      const makeEl = (tag = "div", id = ""): CockpitMockEl => {
+        const node: CockpitMockEl = {
+          id,
+          tag,
+          tagName: tag.toUpperCase(),
+          type: "",
+          className: "",
+          title: "",
+          value: "",
+          checked: false,
+          disabled: false,
+          textContent: "",
+          style: {},
+          attrs: {},
+          options: [],
+          children: [],
+          listeners: {},
+          setAttribute(k: string, v: string) {
+            this.attrs[k] = v;
+            if (k === "class") this.className = v;
+          },
+          append(...nodes: MockEl[]) {
+            for (const n of nodes) {
+              this.children.push(n);
+              if (n.tag.toLowerCase() === "option") {
+                this.options.push(n);
+              }
+              if (n.id) elements.set(n.id, n as CockpitMockEl);
+            }
+          },
+          replaceChildren(...nodes: MockEl[]) {
+            this.children.length = 0;
+            this.options.length = 0;
+            this.append(...nodes);
+          },
+          addEventListener(ev: string, fn: (e?: unknown) => void) {
+            this.listeners[ev] ??= [];
+            this.listeners[ev].push(fn);
+          },
+          scrollIntoView() {},
+          focus() {},
+        };
+        if (tag.toLowerCase() === "select") {
+          let currentVal = "";
+          Object.defineProperty(node, "value", {
+            enumerable: true,
+            configurable: true,
+            get() {
+              return currentVal;
+            },
+            set(next: unknown) {
+              const str = String(next ?? "");
+              if (node.options.length === 0) {
+                currentVal = str;
+                return;
+              }
+              // Realistic HTMLSelectElement behavior: reject any value absent from <option> children.
+              currentVal = node.options.some((opt) => opt.value === str) ? str : "";
+            },
+          });
+        }
+        if (id) elements.set(id, node);
+        return node;
+      };
+
+      // Pre-seed every static <select> parsed from renderDashboardHtml() with its <option> children.
+      for (const [selId, info] of parsedSelects.entries()) {
+        const sel = makeEl("select", selId);
+        for (const val of info.values) {
+          const opt = makeEl("option");
+          opt.value = val;
+          opt.textContent = val;
+          sel.append(opt);
+        }
+        sel.value = info.selectedValue;
+      }
+
+      const getEl = (id: string): CockpitMockEl => elements.get(id) ?? makeEl("div", id);
+      const collectText = (node: MockEl): string =>
+        [node.textContent, ...node.children.map(collectText)].filter(Boolean).join(" ");
+
+      const sandbox: Record<string, unknown> = {
+        document: {
+          getElementById: getEl,
+          createElement: (tag: string) => makeEl(tag),
+          createElementNS: (_ns: string, tag: string) => makeEl(tag),
+          body: makeEl("body", "body"),
+          addEventListener(ev: string, fn: (e?: unknown) => void) {
+            docListeners[ev] ??= [];
+            docListeners[ev].push(fn);
+          },
+        },
+        window: { location: { origin: "http://127.0.0.1:7842" } },
+        navigator: {},
+        fetch: mockFetch,
+        AbortController,
+        TextDecoder,
+        URL,
+        URLSearchParams,
+        Headers,
+        Map,
+        Set,
+        setTimeout,
+        clearTimeout,
+        console,
+      };
+
+      const ctx = vm.createContext(sandbox);
+      vm.runInContext(inlineScript, ctx);
+      const profilesUi = (ctx as unknown as { __headraceProfilesUi: ProfilesUiHandle })
+        .__headraceProfilesUi;
+      return { ctx, getEl, docListeners, collectText, profilesUi };
+    }
+
+    const okJson = (payload: unknown, status = 200) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      headers: new Headers(),
+      json: async () => payload,
+    });
+
+    const basePoolPayload = {
+      summary: {
+        totalAccounts: 2,
+        healthyAccounts: 2,
+        throttledAccounts: 0,
+        authExpiredAccounts: 0,
+        urgentDrainAccounts: [],
+      },
+      authDiagnostics: [],
+      accounts: [],
+      hive: { activeBlackboardCount: 0, activeMemoryCount: 0, workspaces: [] },
+      poolAdminMode: "open_loopback",
+    };
+
+    const defaultFallbackResponse = () =>
+      okJson({
+        windowHours: 24,
+        totals: {
+          totalLocalTokens: 100_000,
+          localEstimatedCostUsd: 1.2,
+          estimatedRescuedSpilloverUsd: 0.4,
+          estimatedAvoidedPaygUsd: 0.8,
+        },
+        byModel: [],
+        byRepo: [],
+        activeSessions: [],
+        stalledSessions: [],
+        runway: { entries: [], summary: {} },
+        checks: [],
+        providers: [],
+        runs: [],
+        records: [],
+        entries: [],
+        usageByModel: [],
+        explanation: "ok",
+        rankedCandidates: [],
+        disqualified: [],
+        packName: "Backend",
+        packId: "backend-cicd",
+        inventory: { hasCrossFamilyDiversity: true },
+        nodes: [],
+      });
+
+    const WIRING_PROFILES = [
+      ...SAMPLE_PROFILES,
+      {
+        schemaVersion: 1,
+        id: "debug-triage",
+        source: "user",
+        description: "Bug triage and debugging route",
+        preset: "quality_first",
+        taskClass: "bug_triage_debugging",
+        weight: "heavy",
+      },
+      {
+        schemaVersion: 1,
+        id: "unknown-option-profile",
+        source: "user",
+        description: "Carries an unrecognized future taskClass",
+        preset: "drain_first",
+        taskClass: "future_unlisted_task_class",
+        weight: "light",
+      },
+    ];
+
+    // --- 1. Boot loadPool().then() -> loadProfiles(), apply bug_triage_debugging, missing-option guard,
+    //        clear re-runs runRoute() without profile, QA route profile + runQuickActionRoute(), and refreshAllCockpit() ---
+    {
+      let profilesFetches = 0;
+      const routeExplainBodies: Array<Record<string, unknown>> = [];
+
+      const harness = createCockpitVm((input, init) => {
+        const url = String(input);
+        if (url.startsWith("/api/alerts/events")) return Promise.resolve(okJson({}, 503));
+        if (url === "/api/pool/status") return Promise.resolve(okJson(basePoolPayload));
+        if (url === "/api/profiles") {
+          profilesFetches += 1;
+          return Promise.resolve(okJson({ profiles: WIRING_PROFILES }));
+        }
+        if (url === "/api/route/explain") {
+          const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          routeExplainBodies.push(parsed);
+          return Promise.resolve(defaultFallbackResponse());
+        }
+        return Promise.resolve(defaultFallbackResponse());
+      });
+
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Boot loaded GET /api/profiles and populated both profile <select>s
+      expect(profilesFetches).toBe(1);
+      const routeProfSel = harness.getEl("route-profile-select");
+      const qaProfSel = harness.getEl("qa-route-profile-select");
+      expect(routeProfSel.options).toHaveLength(WIRING_PROFILES.length + 1);
+      expect(qaProfSel.options).toHaveLength(WIRING_PROFILES.length + 1);
+      expect(harness.collectText(routeProfSel)).toContain("debug-triage");
+      expect(harness.collectText(qaProfSel)).toContain("debug-triage");
+
+      // Apply profile targeting bug_triage_debugging on #route-profile-select
+      routeExplainBodies.length = 0;
+      routeProfSel.value = "debug-triage";
+      expect(routeProfSel.value).toBe("debug-triage");
+      harness.getEl("route-profile-apply-btn").listeners.click?.[0]?.({});
+      await new Promise((r) => setTimeout(r, 20));
+
+      expect(harness.getEl("route-class").value).toBe("bug_triage_debugging");
+      expect(harness.getEl("route-preset").value).toBe("quality_first");
+      expect(harness.getEl("route-weight").value).toBe("heavy");
+      expect(harness.profilesUi.getActiveRouteProfileId()).toBe("debug-triage");
+      expect(routeExplainBodies).toHaveLength(1);
+      expect(routeExplainBodies[0]).toMatchObject({
+        profile: "debug-triage",
+        taskClass: "bug_triage_debugging",
+        preset: "quality_first",
+        weight: "heavy",
+      });
+
+      // Missing-option guard: profile with unrecognized taskClass keeps existing #route-class value (never coerces to "")
+      routeProfSel.value = "unknown-option-profile";
+      harness.getEl("route-profile-apply-btn").listeners.click?.[0]?.({});
+      await new Promise((r) => setTimeout(r, 20));
+      expect(harness.getEl("route-class").value).toBe("bug_triage_debugging");
+      expect(harness.getEl("route-preset").value).toBe("drain_first");
+      expect(harness.getEl("route-weight").value).toBe("light");
+
+      // Clicking #route-profile-clear-btn clears activeRouteProfileId and re-runs runRoute() WITHOUT profile
+      routeExplainBodies.length = 0;
+      harness.getEl("route-profile-clear-btn").listeners.click?.[0]?.({});
+      await new Promise((r) => setTimeout(r, 20));
+
+      expect(harness.profilesUi.getActiveRouteProfileId()).toBe("");
+      expect(routeProfSel.value).toBe("");
+      expect(harness.getEl("route-profile-badge").style.display).toBe("none");
+      expect(routeExplainBodies).toHaveLength(1);
+      expect(Object.hasOwn(routeExplainBodies[0] ?? {}, "profile")).toBe(false);
+
+      // Selecting debug-triage on #qa-route-profile-select updates #qa-route-class and runQuickActionRoute() posts it
+      routeExplainBodies.length = 0;
+      qaProfSel.value = "debug-triage";
+      expect(qaProfSel.value).toBe("debug-triage");
+      qaProfSel.listeners.change?.[0]?.({});
+      expect(harness.getEl("qa-route-class").value).toBe("bug_triage_debugging");
+      expect(harness.getEl("qa-route-preset").value).toBe("quality_first");
+      expect(harness.getEl("qa-route-weight").value).toBe("heavy");
+      expect(harness.profilesUi.getActiveQaRouteProfileId()).toBe("debug-triage");
+
+      harness.getEl("qa-route-run-btn").listeners.click?.[0]?.({});
+      await new Promise((r) => setTimeout(r, 20));
+      expect(routeExplainBodies).toHaveLength(1);
+      expect(routeExplainBodies[0]).toMatchObject({
+        profile: "debug-triage",
+        taskClass: "bug_triage_debugging",
+        preset: "quality_first",
+        weight: "heavy",
+      });
+
+      // refreshAllCockpit() (via global 'r' shortcut) triggers loadProfiles()
+      const fetchesBeforeRefresh = profilesFetches;
+      for (const fn of harness.docListeners.keydown ?? []) {
+        fn({ key: "r", preventDefault() {} });
+      }
+      await new Promise((r) => setTimeout(r, 30));
+      expect(profilesFetches).toBe(fetchesBeforeRefresh + 1);
+    }
+
+    // --- 2. unlockWithToken() triggers loadProfiles() after 401-locked boot ---
+    {
+      const validToken = ["hr", "vm_unlock_profiles_tok"].join("_");
+      let authedProfileLoads = 0;
+
+      const harness = createCockpitVm((input, init) => {
+        const url = String(input);
+        if (url.startsWith("/api/alerts/events")) return Promise.resolve(okJson({}, 503));
+        const authHdr = new Headers(init?.headers).get("authorization");
+        if (authHdr !== `Bearer ${validToken}`) {
+          return Promise.resolve(okJson({ error: "Unauthorized" }, 401));
+        }
+        if (url === "/api/pool/status") return Promise.resolve(okJson(basePoolPayload));
+        if (url === "/api/profiles") {
+          authedProfileLoads += 1;
+          return Promise.resolve(okJson({ profiles: WIRING_PROFILES }));
+        }
+        return Promise.resolve(defaultFallbackResponse());
+      });
+
+      await new Promise((r) => setTimeout(r, 35));
+      expect(authedProfileLoads).toBe(0);
+      expect(harness.getEl("route-profile-select").options).toHaveLength(1);
+
+      harness.getEl("auth-token-input").value = validToken;
+      harness.getEl("auth-unlock-btn").listeners.click?.[0]?.({});
+      await new Promise((r) => setTimeout(r, 40));
+
+      expect(authedProfileLoads).toBe(1);
+      expect(harness.getEl("route-profile-select").options).toHaveLength(
+        WIRING_PROFILES.length + 1,
+      );
+      expect(harness.getEl("qa-route-profile-select").options).toHaveLength(
+        WIRING_PROFILES.length + 1,
+      );
+      expect(harness.collectText(harness.getEl("route-profile-select"))).toContain("debug-triage");
+    }
+
+    // --- 3. End-to-end #lock-gateway-btn -> lockDashboard() -> clearDashboardDataViews() -> clearProfilesView()
+    //        aborts in-flight /api/profiles and defeats late 200 & 401 responses ---
+    for (const preLockStatus of [200, 401] as const) {
+      const heldPreLock: Array<{ signal?: AbortSignal; resolve: (resp: unknown) => void }> = [];
+      let holdProfiles = false;
+
+      const harness = createCockpitVm((input, init) => {
+        const url = String(input);
+        if (url.startsWith("/api/alerts/events")) return Promise.resolve(okJson({}, 503));
+        if (url === "/api/pool/status") return Promise.resolve(okJson(basePoolPayload));
+        if (url === "/api/profiles") {
+          if (holdProfiles) {
+            return new Promise((resolve) => {
+              heldPreLock.push({ signal: init?.signal ?? undefined, resolve });
+            });
+          }
+          return Promise.resolve(okJson({ profiles: WIRING_PROFILES }));
+        }
+        return Promise.resolve(defaultFallbackResponse());
+      });
+
+      await new Promise((r) => setTimeout(r, 40));
+      const routeProfSel = harness.getEl("route-profile-select");
+      routeProfSel.value = "debug-triage";
+      harness.getEl("route-profile-apply-btn").listeners.click?.[0]?.({});
+      expect(harness.profilesUi.getActiveRouteProfileId()).toBe("debug-triage");
+
+      // Launch slow /api/profiles fetch BEFORE clicking Lock Session
+      holdProfiles = true;
+      const pPreLock = harness.profilesUi.loadProfiles();
+      expect(heldPreLock).toHaveLength(1);
+      expect(heldPreLock[0]?.signal?.aborted).toBe(false);
+
+      // End-to-end click on #lock-gateway-btn -> lockDashboard() -> clearDashboardDataViews() -> clearProfilesView()
+      harness.getEl("lock-gateway-btn").listeners.click?.[0]?.({});
+      await new Promise((r) => setTimeout(r, 15));
+
+      expect(heldPreLock[0]?.signal?.aborted).toBe(true);
+      expect(harness.profilesUi.getActiveRouteProfileId()).toBe("");
+      expect(harness.profilesUi.getActiveQaRouteProfileId()).toBe("");
+      expect(routeProfSel.options).toHaveLength(1);
+      expect(harness.getEl("qa-route-profile-select").options).toHaveLength(1);
+      expect(harness.getEl("route-profile-badge").textContent).toBe("");
+      expect(harness.getEl("auth-banner-msg").textContent).toContain("Dashboard locked.");
+
+      // Resolve pre-lock fetch with 200 or 401 -> MUST be completely ignored!
+      if (preLockStatus === 200) {
+        heldPreLock[0]?.resolve(
+          okJson({
+            profiles: [
+              { schemaVersion: 1, id: "PRELOCK-200-LEAK", source: "user", preset: "balanced" },
+            ],
+          }),
+        );
+      } else {
+        heldPreLock[0]?.resolve(okJson({ error: "Unauthorized" }, 401));
+      }
+      await pPreLock;
+      await new Promise((r) => setTimeout(r, 20));
+
+      expect(routeProfSel.options).toHaveLength(1);
+      expect(harness.collectText(routeProfSel)).not.toContain("PRELOCK-200-LEAK");
+      expect(harness.getEl("auth-banner-msg").textContent).toContain("Dashboard locked.");
+      expect(harness.getEl("auth-banner-msg").textContent).not.toContain("HTTP 401");
     }
   });
 });

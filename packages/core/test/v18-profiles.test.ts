@@ -614,6 +614,177 @@ describe("v1.8.0 Pillar 1 Core — Model Catalog Matrix & Named Routing Profiles
     }
   });
 
+  it("rejects host OS usernames, embedded secrets/opaque tokens, embedded 32-hex/UUIDs, and untrimmed IDs in assertSafeProfileId, projectSafeRoutingProfile, and CRUD paths while preserving built-ins and normal slugs", async () => {
+    const fakeHome = "/Users/alicedev";
+
+    // Built-in IDs and normal user slugs MUST pass both assertSafeProfileId and projectSafeRoutingProfile
+    const validIds = [
+      "default-balanced",
+      "surplus-drain",
+      "regulated-zdr",
+      "local-conserve",
+      "my-profile",
+      "custom-fast",
+      "anthropic-only",
+      "debug-triage",
+      "task-class",
+    ];
+    for (const okId of validIds) {
+      expect(assertSafeProfileId(okId, fakeHome), `expected pass for '${okId}'`).toBe(okId);
+      const projected = projectSafeRoutingProfile(
+        {
+          schemaVersion: 1,
+          id: okId,
+          source: "user",
+          preset: "balanced",
+        },
+        fakeHome,
+      );
+      expect(projected.id, `expected projected pass for '${okId}'`).toBe(okId);
+    }
+
+    // Untrimmed IDs must be rejected by assertSafeProfileId
+    for (const untrimmed of [" my-profile", "my-profile ", " my-profile ", "\tmy-profile"]) {
+      expect(
+        () => assertSafeProfileId(untrimmed, fakeHome),
+        `expected untrimmed reject for '${untrimmed}'`,
+      ).toThrow(ProfileValidationError);
+    }
+
+    // Host OS usernames, embedded secrets/opaque tokens, embedded 32-hex & UUIDs (all synthetic tokens built dynamically)
+    const embeddedHex32 = `p-${"0123456789abcdef".repeat(2)}`;
+    const embeddedUuid = "p-550e8400-e29b-41d4-a716-446655440000";
+    const blockedIds = [
+      "alicedev",
+      "team-alicedev",
+      "alicedev_work",
+      ["p-hr", "secret123456"].join("_"),
+      ["p-hrgw", "token123456"].join("_"),
+      ["p-glpat", "secret123456"].join("-"),
+      ["p-sk", "secret1234"].join("-"),
+      ["p-sk", "live", "secret1234"].join("_"),
+      ["p-sk", "test", "secret1234"].join("_"),
+      ["p-rk", "secret1234"].join("_"),
+      ["p-pk", "secret1234"].join("_"),
+      ["p-ghp", "synthetic12345678"].join("_"),
+      ["p-github", "pat", "synthetic12345678"].join("_"),
+      ["p-xoxb", "synthetic1234"].join("-"),
+      ["p-xai", "synthetic1234"].join("-"),
+      ["p-gsk", "synthetic1234"].join("_"),
+      ["p-hf", "synthetic1234"].join("_"),
+      ["p", "aiza12345678"].join("-"),
+      ["p", "akia12345678"].join("-"),
+      ["p", "asia12345678"].join("-"),
+      ["p", "eyjhbgci1234"].join("-"),
+      ["p-acct", "12345"].join("_"),
+      ["p-account", "12345"].join("_"),
+      ["p-org", "12345"].join("_"),
+      ["p-usr", "12345"].join("_"),
+      ["p-user", "12345"].join("_"),
+      ["p-sub", "12345"].join("_"),
+      ["p-cus", "12345"].join("_"),
+      ["p-proj", "12345"].join("_"),
+      ["p-sess", "12345"].join("_"),
+      ["p-workspace", "12345"].join("_"),
+      embeddedHex32,
+      embeddedUuid,
+    ];
+
+    for (const badId of blockedIds) {
+      expect(
+        () => assertSafeProfileId(badId, fakeHome),
+        `expected assertSafeProfileId reject for '${badId}'`,
+      ).toThrow(ProfileValidationError);
+
+      const projected = projectSafeRoutingProfile(
+        {
+          schemaVersion: 1,
+          id: badId,
+          source: "user",
+          preset: "balanced",
+        },
+        fakeHome,
+      );
+      expect(projected.id, `expected projectSafeRoutingProfile redact for '${badId}'`).toBe(
+        "redacted-profile",
+      );
+    }
+
+    // Verify homeDir forwarding through save/resolve/delete/list
+    const { store } = makeStore();
+    await expect(
+      saveUserRoutingProfile(
+        store,
+        { id: "team-alicedev", preset: "balanced" },
+        BASE_NOW,
+        fakeHome,
+      ),
+    ).rejects.toBeInstanceOf(ProfileValidationError);
+    expect(() => resolveRoutingProfile(store, "team-alicedev", fakeHome)).toThrow(
+      ProfileValidationError,
+    );
+    await expect(
+      deleteUserRoutingProfile(store, "team-alicedev", BASE_NOW, fakeHome),
+    ).rejects.toBeInstanceOf(ProfileValidationError);
+
+    // Malicious persisted entries containing host OS username or embedded secret are dropped by load/list
+    store.initDirs();
+    fs.writeFileSync(
+      store.profilesPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        updatedAt: new Date(BASE_NOW).toISOString(),
+        profiles: [
+          { schemaVersion: 1, id: "team-alicedev", source: "user", preset: "balanced" },
+          {
+            schemaVersion: 1,
+            id: ["p-hr", "secret123456"].join("_"),
+            source: "user",
+            preset: "balanced",
+          },
+          { schemaVersion: 1, id: "custom-fast", source: "user", preset: "balanced" },
+        ],
+      }),
+      { mode: 0o600 },
+    );
+    const loadedUserIds = listRoutingProfiles(store, fakeHome)
+      .filter((p) => p.source === "user")
+      .map((p) => p.id);
+    expect(loadedUserIds).toEqual(["custom-fast"]);
+  });
+
+  it("scrubs bare homeDir/tmpdir followed by trailing sentence or bracket punctuation and paths containing brackets", () => {
+    const customHome = "/opt/custom-home";
+    expect(scrubProfileText("Failed at /opt/custom-home.", customHome)).toBe(
+      "Failed at <redacted-path>.",
+    );
+    expect(scrubProfileText("Failed at /opt/custom-home. Retry now.", customHome)).toBe(
+      "Failed at <redacted-path>. Retry now.",
+    );
+    expect(
+      scrubProfileText(
+        "Paths: [/opt/custom-home] {/opt/custom-home} /opt/custom-home! /opt/custom-home?",
+        customHome,
+      ),
+    ).toBe("Paths: [<redacted-path>] {<redacted-path>} <redacted-path>! <redacted-path>?");
+    // Sibling path names with dot/hyphen suffix are NOT falsely truncated
+    expect(
+      scrubProfileText("Keep /opt/custom-home.bak and /opt/custom-home-other", customHome),
+    ).toBe("Keep /opt/custom-home.bak and /opt/custom-home-other");
+
+    // Bracketed temp filenames must be scrubbed completely rather than stopping at '['
+    expect(scrubProfileText("/tmp/secret-dir/file[1].txt", customHome)).toBe("<redacted-path>");
+    expect(scrubProfileText("Failed reading /tmp/secret-dir/file[1].txt today", customHome)).toBe(
+      "Failed reading <redacted-path> today",
+    );
+
+    // Bare os.tmpdir() with trailing sentence period
+    const bareTmp = os.tmpdir().replace(/[\\/]+$/, "");
+    expect(scrubProfileText(`Failed at ${bareTmp}.`, customHome)).toBe(
+      "Failed at <redacted-path>.",
+    );
+  });
+
   it("scrubs 7-bit CSI/OSC/DCS/APC, 8-bit C1 escapes, PII, synthetic secrets, host paths, tmp paths, and bare host OS usernames", () => {
     const fakeHome = "/Users/carolynx";
     const tmpSample = path.join(os.tmpdir(), "headrace-leak-dir", "secret.json");
