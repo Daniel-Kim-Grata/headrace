@@ -1015,4 +1015,348 @@ describe("Headrace v1.5.0 Pillar 3 Core — Cross-Harness MCP Audit & Auto-Setup
       expect(serialized.toLowerCase()).not.toContain(osUser.toLowerCase());
     }
   });
+
+  it("does not desync sanitizeArgsForOutput on boolean flags matching SECRET_KEY_REGEX and always redacts standalone header args", () => {
+    const home = makeTempHome("headrace-v15-boolflag-");
+    const PASS = "my-super-secret-pass";
+    const BASIC_CRED = "dXNlcjpwYXNz";
+    const BASIC_PAD_CRED = "YWRtaW46c2VjcmV0==";
+    const API_KEY_VAL = "standalone-api-key-val";
+
+    // Cursor: exact Wave 31C repro 1 (--require-auth --token my-super-secret-pass)
+    writeFileMkdir(
+      path.join(home, ".cursor", "mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          headrace: {
+            command: "headrace",
+            args: [
+              "--require-auth",
+              "--token",
+              PASS,
+              "--enable-auth",
+              "--no-auth",
+              "--allow-live-swarms",
+            ],
+          },
+        },
+      }),
+    );
+
+    // Antigravity: exact Wave 31C repro 2 (--require-auth -H "Authorization: Basic dXNlcjpwYXNz")
+    writeFileMkdir(
+      path.join(home, ".gemini", "config", "mcp_config.json"),
+      JSON.stringify({
+        mcpServers: {
+          headrace: {
+            command: "headrace",
+            args: ["--require-auth", "-H", `Authorization: Basic ${BASIC_CRED}`],
+          },
+        },
+      }),
+    );
+
+    // Gemini CLI: standalone header args without -H (including base64 '==' padding & Cookie 'k=v')
+    writeFileMkdir(
+      path.join(home, ".gemini", "settings.json"),
+      JSON.stringify({
+        mcpServers: {
+          headrace: {
+            command: "headrace",
+            args: [
+              "mcp",
+              `Authorization: Basic ${BASIC_CRED}`,
+              `Authorization: Basic ${BASIC_PAD_CRED}`,
+              `X-Api-Key: ${API_KEY_VAL}`,
+              "Cookie: session=cookie_secret_999",
+            ],
+          },
+        },
+      }),
+    );
+
+    const raw = auditHarnesses({
+      homeDir: home,
+      harnesses: ["cursor", "antigravity", "gemini"],
+      nowMs: NOW,
+    });
+    const safe = projectSafeHarnessAudit(raw);
+
+    const cursorRaw = raw.entries.find((e) => e.harness === "cursor");
+    expect(cursorRaw?.status).toBe("configured_with_secret_leak");
+    expect(cursorRaw?.secretReasons).toContain("inline_token_arg");
+    expect(cursorRaw?.args).toEqual([
+      "--require-auth",
+      "--token",
+      "[REDACTED]",
+      "--enable-auth",
+      "--no-auth",
+      "--allow-live-swarms",
+    ]);
+
+    const agyRaw = raw.entries.find((e) => e.harness === "antigravity");
+    expect(agyRaw?.status).toBe("configured_with_secret_leak");
+    expect(agyRaw?.secretReasons).toContain("inline_header_arg");
+    expect(agyRaw?.args).toEqual(["--require-auth", "-H", "[REDACTED]"]);
+
+    const geminiRaw = raw.entries.find((e) => e.harness === "gemini");
+    expect(geminiRaw?.status).toBe("configured_with_secret_leak");
+    expect(geminiRaw?.secretReasons).toContain("inline_header_arg");
+    expect(geminiRaw?.args).toEqual([
+      "mcp",
+      "[REDACTED]",
+      "[REDACTED]",
+      "[REDACTED]",
+      "[REDACTED]",
+    ]);
+
+    // Verify safe projection preserves exact sanitized args and leaks ZERO secrets
+    const cursorSafe = safe.entries.find((e) => e.harness === "cursor");
+    expect(cursorSafe?.args).toEqual(cursorRaw?.args);
+    const agySafe = safe.entries.find((e) => e.harness === "antigravity");
+    expect(agySafe?.args).toEqual(["--require-auth", "-H", "[REDACTED]"]);
+
+    const serializedRaw = JSON.stringify(raw);
+    const serializedSafe = JSON.stringify(safe);
+    for (const secret of [PASS, BASIC_CRED, BASIC_PAD_CRED, API_KEY_VAL, "cookie_secret_999"]) {
+      expect(serializedRaw).not.toContain(secret);
+      expect(serializedSafe).not.toContain(secret);
+    }
+  });
+
+  it("safely inspects nested null-prototype TOML inline tables and JSON nested env/headers without throwing TypeError", () => {
+    const SECRET = "hr_1234567890";
+
+    // 1. Benign Codex subtable with inline table -> configured_clean, NO exception!
+    const benignHome = makeTempHome("headrace-v15-toml-benign-inline-");
+    writeFileMkdir(
+      path.join(benignHome, ".codex", "config.toml"),
+      [
+        "[mcp_servers.headrace]",
+        'command = "headrace"',
+        'args = ["mcp"]',
+        "",
+        "[mcp_servers.headrace.options]",
+        "timeouts = { connect = 5 }",
+        "",
+      ].join("\n"),
+    );
+    const benignAudit = auditHarnesses({ homeDir: benignHome, harnesses: ["codex"], nowMs: NOW });
+    expect(benignAudit.entries[0]?.status).toBe("configured_clean");
+    expect(benignAudit.entries[0]?.secretReasons).toEqual([]);
+    expect(benignAudit.entries[0]?.error).toBeUndefined();
+
+    // 2. Leaking [mcp_servers.headrace.auth] inline table -> detected & stripped on --apply
+    const authSubHome = makeTempHome("headrace-v15-toml-auth-inline-");
+    const authSubPath = path.join(authSubHome, ".codex", "config.toml");
+    writeFileMkdir(
+      authSubPath,
+      [
+        "[mcp_servers.headrace]",
+        'command = "headrace"',
+        'args = ["mcp"]',
+        "",
+        "[mcp_servers.headrace.auth]",
+        `oauth = { token = "${SECRET}" }`,
+        "",
+        "[mcp_servers.headrace.options]",
+        "timeouts = { connect = 5 }",
+        "",
+      ].join("\n"),
+    );
+    const authSubBefore = auditHarnesses({
+      homeDir: authSubHome,
+      harnesses: ["codex"],
+      nowMs: NOW,
+    });
+    expect(authSubBefore.entries[0]?.status).toBe("configured_with_secret_leak");
+    expect(authSubBefore.entries[0]?.secretReasons).toContain("env_secret_key");
+    expect(JSON.stringify(authSubBefore)).not.toContain(SECRET);
+
+    const authSubApplied = applyHarnessSetup({
+      homeDir: authSubHome,
+      harnesses: ["codex"],
+      binPath: "headrace",
+      dryRun: false,
+      nowMs: NOW,
+    });
+    expect(authSubApplied.results[0]?.action).toBe("updated");
+    expect(authSubApplied.results[0]?.statusBefore).toBe("configured_with_secret_leak");
+    expect(authSubApplied.results[0]?.statusAfter).toBe("configured_clean");
+    const authSubDisk = fs.readFileSync(authSubPath, "utf8");
+    expect(authSubDisk).not.toContain("[mcp_servers.headrace.auth]");
+    expect(authSubDisk).not.toContain(SECRET);
+    expect(authSubDisk).toContain("[mcp_servers.headrace.options]");
+    expect(authSubDisk).toContain("timeouts = { connect = 5 }");
+
+    // 3. Leaking nested inline table in [mcp_servers.headrace] env = { nested = { token = ... } }
+    const envInlineHome = makeTempHome("headrace-v15-toml-env-inline-");
+    const envInlinePath = path.join(envInlineHome, ".codex", "config.toml");
+    writeFileMkdir(
+      envInlinePath,
+      [
+        "[mcp_servers.headrace]",
+        'command = "headrace"',
+        'args = ["mcp"]',
+        `env = { nested = { token = "${SECRET}" } }`,
+        "",
+      ].join("\n"),
+    );
+    const envInlineBefore = auditHarnesses({
+      homeDir: envInlineHome,
+      harnesses: ["codex"],
+      nowMs: NOW,
+    });
+    expect(envInlineBefore.entries[0]?.status).toBe("configured_with_secret_leak");
+    expect(envInlineBefore.entries[0]?.secretReasons).toContain("env_secret_key");
+    expect(JSON.stringify(envInlineBefore)).not.toContain(SECRET);
+
+    const envInlineApplied = applyHarnessSetup({
+      homeDir: envInlineHome,
+      harnesses: ["codex"],
+      binPath: "headrace",
+      dryRun: false,
+      nowMs: NOW,
+    });
+    expect(envInlineApplied.results[0]?.action).toBe("updated");
+    expect(envInlineApplied.results[0]?.statusAfter).toBe("configured_clean");
+    expect(fs.readFileSync(envInlinePath, "utf8")).not.toContain(SECRET);
+
+    // 4. Codex [mcp_servers.headrace.http_headers] with inline table does NOT throw TypeError
+    const hdrInlineHome = makeTempHome("headrace-v15-toml-hdr-inline-");
+    writeFileMkdir(
+      path.join(hdrInlineHome, ".codex", "config.toml"),
+      [
+        "[mcp_servers.headrace]",
+        'command = "headrace"',
+        'args = ["mcp"]',
+        "",
+        "[mcp_servers.headrace.http_headers]",
+        `nested = { Authorization = "Bearer ${SECRET}" }`,
+        "",
+      ].join("\n"),
+    );
+    const hdrInlineBefore = auditHarnesses({
+      homeDir: hdrInlineHome,
+      harnesses: ["codex"],
+      nowMs: NOW,
+    });
+    expect(hdrInlineBefore.entries[0]?.status).toBe("configured_with_secret_leak");
+    expect(hdrInlineBefore.entries[0]?.secretReasons).toEqual(
+      expect.arrayContaining(["headers_secret", "toml_http_headers_subtable"]),
+    );
+
+    // 5. JSON nested objects/arrays inside env & headers are recursively inspected (not "[object Object]")
+    const jsonNestedHome = makeTempHome("headrace-v15-json-nested-");
+    writeFileMkdir(
+      path.join(jsonNestedHome, ".cursor", "mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          headrace: {
+            command: "headrace",
+            args: ["mcp"],
+            env: { nested: { items: [{ token: SECRET }] } },
+          },
+        },
+      }),
+    );
+    writeFileMkdir(
+      path.join(jsonNestedHome, ".gemini", "settings.json"),
+      JSON.stringify({
+        mcpServers: {
+          headrace: {
+            command: "headrace",
+            args: ["mcp"],
+            headers: { nested: { "X-Api-Key": ["nested-short-header-secret"] } },
+          },
+        },
+      }),
+    );
+    writeFileMkdir(
+      path.join(jsonNestedHome, ".gemini", "config", "mcp_config.json"),
+      JSON.stringify({
+        mcpServers: {
+          headrace: {
+            command: "headrace",
+            args: ["mcp"],
+            env: { nested: { timeouts: { connect: 5 }, flags: [true, 2] } },
+          },
+        },
+      }),
+    );
+
+    const jsonAudit = auditHarnesses({
+      homeDir: jsonNestedHome,
+      harnesses: ["cursor", "gemini", "antigravity"],
+      nowMs: NOW,
+    });
+    expect(jsonAudit.entries.find((e) => e.harness === "cursor")?.status).toBe(
+      "configured_with_secret_leak",
+    );
+    expect(jsonAudit.entries.find((e) => e.harness === "cursor")?.secretReasons).toContain(
+      "env_secret_key",
+    );
+    expect(jsonAudit.entries.find((e) => e.harness === "gemini")?.status).toBe(
+      "configured_with_secret_leak",
+    );
+    expect(jsonAudit.entries.find((e) => e.harness === "gemini")?.secretReasons).toContain(
+      "headers_secret",
+    );
+    expect(jsonAudit.entries.find((e) => e.harness === "antigravity")?.status).toBe(
+      "configured_clean",
+    );
+  });
+
+  it("scrubs underscore-delimited .claude-account_* suffixes (acct_*, UUID, hr_*, sk-*, OS username) in both profileLabel and displayPath", () => {
+    const home = makeTempHome("headrace-v15-underscore-profile-");
+    const osUser = os.userInfo().username;
+    const UUID = "550e8400-e29b-41d4-a716-446655440000";
+    const HR_TOK = "hr_secret12345678";
+    const SK_TOK = "sk-proj-secret1234567890abcdef";
+    const ACCT_ID = "acct_12345678";
+
+    const sensitiveDirs = [
+      `.claude-account_${ACCT_ID}`,
+      `.claude-account_${UUID}`,
+      `.claude-account_${HR_TOK}`,
+      `.claude-account_${SK_TOK}`,
+      `.claude-account-work_${ACCT_ID}`,
+      ...(osUser && osUser.length >= 3 ? [`.claude-account_${osUser}`] : []),
+    ];
+
+    for (const dirName of sensitiveDirs) {
+      writeFileMkdir(
+        path.join(home, dirName, ".claude.json"),
+        JSON.stringify({
+          mcpServers: {
+            headrace: { type: "stdio", command: "headrace", args: ["mcp"], env: {} },
+          },
+        }),
+      );
+    }
+
+    const raw = auditHarnesses({ homeDir: home, harnesses: ["claude"], nowMs: NOW });
+    const safe = projectSafeHarnessAudit(raw);
+    const safeProfiles = safe.entries.filter((e) => e.profileLabel !== undefined);
+    expect(safeProfiles).toHaveLength(sensitiveDirs.length);
+
+    for (const entry of safeProfiles) {
+      for (const forbidden of [ACCT_ID, UUID, HR_TOK, SK_TOK]) {
+        expect(entry.profileLabel).not.toContain(forbidden);
+        expect(entry.displayPath).not.toContain(forbidden);
+      }
+      if (osUser && osUser.length >= 3) {
+        expect(entry.profileLabel?.toLowerCase()).not.toContain(osUser.toLowerCase());
+        expect(entry.displayPath.toLowerCase()).not.toContain(osUser.toLowerCase());
+      }
+    }
+
+    const serialized = JSON.stringify(safe);
+    for (const forbidden of [ACCT_ID, UUID, HR_TOK, SK_TOK]) {
+      expect(serialized).not.toContain(forbidden);
+    }
+    if (osUser && osUser.length >= 3) {
+      expect(serialized.toLowerCase()).not.toContain(osUser.toLowerCase());
+    }
+  });
 });

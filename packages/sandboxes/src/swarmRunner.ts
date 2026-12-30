@@ -523,6 +523,7 @@ function isAccountPoolAllowedByGuardrails(
   allAccounts: readonly AccountRecord[],
   routerOpts: RouterOptions,
   atMs: number,
+  belowQualityFloor?: boolean,
 ): boolean {
   const cfg = routerOpts.guardrails;
   if (!cfg || !cfg.enabled) return true;
@@ -535,20 +536,25 @@ function isAccountPoolAllowedByGuardrails(
     nowMs: atMs,
     quotaReservations: routerOpts.quotaReservations,
   });
-  if (
-    evaluation.hardBudgetExceeded &&
-    (evaluation.policy === "downgrade_local" || evaluation.policy === "block_non_free") &&
-    account.billingKind !== "local_free"
-  ) {
-    return false;
+  if (evaluation.hardBudgetExceeded) {
+    if (evaluation.policy === "downgrade_local" && account.billingKind !== "local_free") {
+      return false;
+    }
+    if (
+      evaluation.policy === "block_non_free" &&
+      (account.billingKind !== "local_free" || belowQualityFloor === true)
+    ) {
+      return false;
+    }
   }
   if (trafficClass !== "interactive" && account.billingKind !== "local_free") {
-    const resolvedFloor = resolveAccountReserveFloor(cfg, account, poolId);
+    const effectivePoolId = hasPoolScopedQuota(account) ? poolId : undefined;
+    const resolvedFloor = resolveAccountReserveFloor(cfg, account, effectivePoolId);
     if (resolvedFloor && resolvedFloor.floorPct > 0) {
-      const strictUnscoped = hasPoolScopedQuota(account) && poolId === undefined;
+      const strictUnscoped = hasPoolScopedQuota(account) && effectivePoolId === undefined;
       const tightest = computePoolTightestRemainingFraction(
         account,
-        poolId,
+        effectivePoolId,
         atMs,
         routerOpts.quotaReservations,
         strictUnscoped,
@@ -2774,7 +2780,14 @@ export async function executeSwarm(
             poolId: initPoolId,
             respectPlanLimits: options.respectPlanLimits,
           }) &&
-          isAccountPoolAllowedByGuardrails(initAcc, initPoolId, liveAccounts, routerOpts, tickNow);
+          isAccountPoolAllowedByGuardrails(
+            initAcc,
+            initPoolId,
+            liveAccounts,
+            routerOpts,
+            tickNow,
+            initialCandidate.belowQualityFloor === true,
+          );
         const initHasSlot = Boolean(initAcc && initAcc.activeTasks < initAcc.maxConcurrency);
         if (initEligible && initHasSlot) {
           selected = initialCandidate;
@@ -3531,70 +3544,6 @@ export async function executeSwarm(
         }
       };
 
-      const getDagGuardrailAccounts = (): AccountRecord[] => {
-        const live = getLiveAccounts();
-        const tick = nowFn();
-        const rOpts = buildRouterOptions(tick);
-        const cfg = rOpts.guardrails;
-        if (!cfg || !cfg.enabled) return live;
-        const trafficClass: TrafficClass = rOpts.trafficClass ?? "swarm";
-        const evaluation = evaluateGuardrails({
-          accounts: live,
-          config: cfg,
-          trafficClass,
-          currentSpend: rOpts.currentSpend,
-          nowMs: tick,
-          quotaReservations,
-        });
-        const hardBlockingPolicy =
-          evaluation.hardBudgetExceeded &&
-          (evaluation.policy === "downgrade_local" || evaluation.policy === "block_non_free")
-            ? evaluation.policy
-            : null;
-        return live.filter((acc) => {
-          if (hardBlockingPolicy && acc.billingKind !== "local_free") {
-            return false;
-          }
-          if (hardBlockingPolicy === "block_non_free") {
-            return spec.workers.some((w) => {
-              const d = routeTask(
-                [acc],
-                {
-                  promptSummary: `${w.title}: ${spec.goal}`,
-                  taskClass: taskClassForWorker(w),
-                  weight: weightForWorker(w),
-                  preset,
-                  trustTier: effectiveTrustTier,
-                  requireZeroDataRetention: effectiveRequireZdr,
-                  trafficClass,
-                },
-                rOpts,
-              );
-              return d.selected !== null;
-            });
-          }
-          if (trafficClass !== "interactive" && acc.billingKind !== "local_free") {
-            if (!hasPoolScopedQuota(acc)) {
-              return isAccountPoolAllowedByGuardrails(acc, undefined, live, rOpts, tick);
-            }
-            const unsup = new Set(acc.unsupportedModels ?? []);
-            const liveModels = acc.models.filter((m) => !unsup.has(m));
-            if (liveModels.length > 0) {
-              return liveModels.some((m) =>
-                isAccountPoolAllowedByGuardrails(
-                  acc,
-                  resolveModelQuotaPool(acc, m),
-                  live,
-                  rOpts,
-                  tick,
-                ),
-              );
-            }
-          }
-          return true;
-        });
-      };
-
       const dagReport = await executeComposedPlan(planToRun, {
         runId: `dag-${swarmId}`,
         workspaceId: resolvedWorkspaceId,
@@ -3605,8 +3554,8 @@ export async function executeSwarm(
         quotaReservations,
         maxParallelStages: maxParallel,
         store: options.store,
-        accounts: getDagGuardrailAccounts(),
-        getAccounts: getDagGuardrailAccounts,
+        accounts: getLiveAccounts(),
+        getAccounts: getLiveAccounts,
         isAccountActive,
         adapters,
         authBroker,
@@ -3616,6 +3565,13 @@ export async function executeSwarm(
         consolidateOnComplete: options.consolidateOnComplete,
         respectPlanLimits: options.respectPlanLimits,
         ...(options.allowedModels ? { allowedModels: options.allowedModels } : {}),
+        ...(options.guardrails ? { guardrails: options.guardrails } : {}),
+        ...(options.getGuardrailsConfig
+          ? { getGuardrailsConfig: options.getGuardrailsConfig }
+          : {}),
+        ...(options.currentSpend ? { currentSpend: options.currentSpend } : {}),
+        ...(options.getCurrentSpend ? { getCurrentSpend: options.getCurrentSpend } : {}),
+        trafficClass: options.trafficClass ?? "swarm",
         nowMs: nowFn,
         signal: swarmAbort.signal,
         verifyStage: options.verifyWorker

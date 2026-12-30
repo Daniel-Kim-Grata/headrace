@@ -349,22 +349,48 @@ function sanitizeUrlForOutput(rawUrl: string): string {
   }
 }
 
+function isStandaloneSecretHeaderLine(arg: string): boolean {
+  const colonIdx = arg.indexOf(":");
+  if (colonIdx <= 0) return false;
+  const eqIdx = arg.indexOf("=");
+  if (eqIdx > 0 && eqIdx < colonIdx) return false;
+  return hasSecretHeaderText(arg);
+}
+
 function sanitizeArgsForOutput(args: readonly string[] | undefined): string[] | undefined {
   if (!args) return undefined;
   const out: string[] = [];
   let redactNext = false;
   for (const arg of args) {
-    if (redactNext) {
-      out.push("[REDACTED]");
-      redactNext = false;
-      continue;
-    }
     const trimmed = arg.trim();
     const lower = trimmed.toLowerCase();
+
+    if (redactNext) {
+      if (
+        trimmed.startsWith("-") &&
+        !looksLikeSecretValue(arg) &&
+        !hasSecretHeaderText(arg) &&
+        collectUrlSecretReasons(arg).length === 0
+      ) {
+        // Previous flag was a boolean flag (e.g. --require-auth, --enable-auth, --no-auth).
+        // Clear redactNext and fall through so the following flag is inspected normally.
+        redactNext = false;
+      } else {
+        out.push("[REDACTED]");
+        redactNext = false;
+        continue;
+      }
+    }
 
     // 1. Standalone URL-shaped args (must precede '=' splitting because URLs contain '?k=v')
     if (isUrlLike(trimmed)) {
       out.push(sanitizeUrlForOutput(arg));
+      continue;
+    }
+
+    // 1b. Standalone secret header lines (must precede '=' splitting for base64 '==' or Cookie 'k=v')
+    if (isStandaloneSecretHeaderLine(trimmed)) {
+      out.push("[REDACTED]");
       continue;
     }
 
@@ -403,8 +429,8 @@ function sanitizeArgsForOutput(args: readonly string[] | undefined): string[] | 
       continue;
     }
 
-    // 4. Bare secret-shaped args
-    if (looksLikeSecretValue(arg)) {
+    // 4. Bare secret-shaped or secret-header-shaped args
+    if (looksLikeSecretValue(arg) || hasSecretHeaderText(arg)) {
       out.push("[REDACTED]");
       continue;
     }
@@ -486,21 +512,106 @@ function inspectUrlForSecrets(rawUrl: string, reasons: Set<string>): void {
   }
 }
 
+const MAX_INSPECT_DEPTH = 8;
+
+function scalarToTrimmedString(value: unknown): string {
+  if (typeof value === "string") return value.trim();
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  return "";
+}
+
+function inspectEnvArrayForSecrets(
+  arr: readonly unknown[],
+  reasons: Set<string>,
+  depth: number,
+  parentKeyIsSecret: boolean,
+): boolean {
+  if (depth > MAX_INSPECT_DEPTH) return false;
+  let flagged = false;
+  const stringItems: string[] = [];
+  for (const item of arr) {
+    if (isPlainObject(item)) {
+      if (inspectEnvMapForSecrets(item, reasons, false, depth + 1, parentKeyIsSecret)) {
+        flagged = true;
+      }
+      continue;
+    }
+    if (Array.isArray(item)) {
+      if (inspectEnvArrayForSecrets(item, reasons, depth + 1, parentKeyIsSecret)) {
+        flagged = true;
+      }
+      continue;
+    }
+    if (typeof item === "string") {
+      stringItems.push(item);
+    }
+    const strVal = scalarToTrimmedString(item);
+    if (!strVal) continue;
+    if (parentKeyIsSecret && typeof item === "string") {
+      reasons.add("env_secret_key");
+      flagged = true;
+    } else if (isUrlLike(strVal)) {
+      const urlReasons = collectUrlSecretReasons(strVal);
+      if (urlReasons.length > 0) {
+        for (const r of urlReasons) reasons.add(r);
+        flagged = true;
+      }
+    } else if (looksLikeSecretValue(strVal) || hasSecretHeaderText(strVal)) {
+      reasons.add("env_secret_value");
+      flagged = true;
+    }
+  }
+  if (stringItems.length > 0) {
+    const argReasons = new Set<string>();
+    inspectArgsForSecrets(stringItems, argReasons);
+    if (argReasons.size > 0) {
+      for (const r of argReasons) reasons.add(r);
+      flagged = true;
+    }
+  }
+  return flagged;
+}
+
 function inspectEnvMapForSecrets(
   envMap: Record<string, unknown>,
   reasons: Set<string>,
   fromTomlSubtable: boolean,
-): void {
+  depth = 0,
+  parentKeyIsSecret = false,
+): boolean {
+  if (depth > MAX_INSPECT_DEPTH) return false;
   let flaggedInMap = false;
-  for (const [k, v] of Object.entries(envMap)) {
+  for (const k of Object.keys(envMap)) {
     if (FORBIDDEN_OBJECT_KEYS.has(k)) continue;
-    const strVal =
-      typeof v === "string" ? v.trim() : v === undefined || v === null ? "" : String(v);
+    const v = envMap[k];
+    const keyIsSecret = parentKeyIsSecret || SECRET_KEY_REGEX.test(k);
+    if (isPlainObject(v)) {
+      if (inspectEnvMapForSecrets(v, reasons, false, depth + 1, keyIsSecret)) {
+        flaggedInMap = true;
+      }
+      continue;
+    }
+    if (Array.isArray(v)) {
+      if (inspectEnvArrayForSecrets(v, reasons, depth + 1, keyIsSecret)) {
+        flaggedInMap = true;
+      }
+      continue;
+    }
+    const strVal = scalarToTrimmedString(v);
     if (!strVal) continue;
     if (SECRET_KEY_REGEX.test(k)) {
       reasons.add("env_secret_key");
       flaggedInMap = true;
-    } else if (looksLikeSecretValue(strVal)) {
+    } else if (parentKeyIsSecret && typeof v === "string") {
+      reasons.add("env_secret_key");
+      flaggedInMap = true;
+    } else if (isUrlLike(strVal)) {
+      const urlReasons = collectUrlSecretReasons(strVal);
+      if (urlReasons.length > 0) {
+        for (const r of urlReasons) reasons.add(r);
+        flaggedInMap = true;
+      }
+    } else if (looksLikeSecretValue(strVal) || hasSecretHeaderText(strVal)) {
       reasons.add("env_secret_value");
       flaggedInMap = true;
     }
@@ -508,20 +619,89 @@ function inspectEnvMapForSecrets(
   if (fromTomlSubtable && flaggedInMap) {
     reasons.add("toml_env_subtable");
   }
+  return flaggedInMap;
+}
+
+function inspectHeadersArrayForSecrets(
+  arr: readonly unknown[],
+  reasons: Set<string>,
+  depth: number,
+  parentKeyIsSecret: boolean,
+): boolean {
+  if (depth > MAX_INSPECT_DEPTH) return false;
+  let flagged = false;
+  for (const item of arr) {
+    if (isPlainObject(item)) {
+      if (inspectHeadersMapForSecrets(item, reasons, false, depth + 1, parentKeyIsSecret)) {
+        flagged = true;
+      }
+      continue;
+    }
+    if (Array.isArray(item)) {
+      if (inspectHeadersArrayForSecrets(item, reasons, depth + 1, parentKeyIsSecret)) {
+        flagged = true;
+      }
+      continue;
+    }
+    const strVal = scalarToTrimmedString(item);
+    if (!strVal) continue;
+    if (parentKeyIsSecret && typeof item === "string") {
+      reasons.add("headers_secret");
+      flagged = true;
+    } else if (isUrlLike(strVal)) {
+      const urlReasons = collectUrlSecretReasons(strVal);
+      if (urlReasons.length > 0) {
+        for (const r of urlReasons) reasons.add(r);
+        flagged = true;
+      }
+    } else if (looksLikeSecretValue(strVal) || hasSecretHeaderText(strVal)) {
+      reasons.add("headers_secret");
+      flagged = true;
+    }
+  }
+  return flagged;
 }
 
 function inspectHeadersMapForSecrets(
   headersMap: Record<string, unknown>,
   reasons: Set<string>,
   fromTomlSubtable: boolean,
-): void {
+  depth = 0,
+  parentKeyIsSecret = false,
+): boolean {
+  if (depth > MAX_INSPECT_DEPTH) return false;
   let flaggedInMap = false;
-  for (const [k, v] of Object.entries(headersMap)) {
+  for (const k of Object.keys(headersMap)) {
     if (FORBIDDEN_OBJECT_KEYS.has(k)) continue;
-    const strVal =
-      typeof v === "string" ? v.trim() : v === undefined || v === null ? "" : String(v);
+    const v = headersMap[k];
+    const keyIsSecret = parentKeyIsSecret || SECRET_HEADER_KEY_REGEX.test(k);
+    if (isPlainObject(v)) {
+      if (inspectHeadersMapForSecrets(v, reasons, false, depth + 1, keyIsSecret)) {
+        flaggedInMap = true;
+      }
+      continue;
+    }
+    if (Array.isArray(v)) {
+      if (inspectHeadersArrayForSecrets(v, reasons, depth + 1, keyIsSecret)) {
+        flaggedInMap = true;
+      }
+      continue;
+    }
+    const strVal = scalarToTrimmedString(v);
     if (!strVal) continue;
-    if (SECRET_HEADER_KEY_REGEX.test(k) || looksLikeSecretValue(strVal)) {
+    if (SECRET_HEADER_KEY_REGEX.test(k)) {
+      reasons.add("headers_secret");
+      flaggedInMap = true;
+    } else if (parentKeyIsSecret && typeof v === "string") {
+      reasons.add("headers_secret");
+      flaggedInMap = true;
+    } else if (isUrlLike(strVal)) {
+      const urlReasons = collectUrlSecretReasons(strVal);
+      if (urlReasons.length > 0) {
+        for (const r of urlReasons) reasons.add(r);
+        flaggedInMap = true;
+      }
+    } else if (looksLikeSecretValue(strVal) || hasSecretHeaderText(strVal)) {
       reasons.add("headers_secret");
       flaggedInMap = true;
     }
@@ -529,6 +709,7 @@ function inspectHeadersMapForSecrets(
   if (fromTomlSubtable && flaggedInMap) {
     reasons.add("toml_http_headers_subtable");
   }
+  return flaggedInMap;
 }
 
 function inspectArgsForSecrets(args: readonly string[], reasons: Set<string>): void {
@@ -541,6 +722,12 @@ function inspectArgsForSecrets(args: readonly string[], reasons: Set<string>): v
     // 1. Standalone URL-shaped arg (must precede '=' splitting because URLs contain '?k=v')
     if (isUrlLike(trimmed)) {
       inspectUrlForSecrets(trimmed, reasons);
+      continue;
+    }
+
+    // 1b. Standalone secret header line (must precede '=' splitting for base64 '==' or Cookie 'k=v')
+    if (isStandaloneSecretHeaderLine(trimmed)) {
+      reasons.add("inline_header_arg");
       continue;
     }
 
@@ -608,13 +795,17 @@ function inspectArgsForSecrets(args: readonly string[], reasons: Set<string>): v
       }
     }
 
-    // 4. Bare bearer or secret-shaped arg
+    // 4. Bare bearer, secret-shaped, or secret-header-shaped arg
     if (/\bbearer\s+\S{4,}/i.test(trimmed)) {
       reasons.add("inline_bearer_arg");
       continue;
     }
     if (looksLikeSecretValue(trimmed)) {
       reasons.add("inline_token_arg");
+      continue;
+    }
+    if (hasSecretHeaderText(trimmed)) {
+      reasons.add("inline_header_arg");
     }
   }
 }
@@ -689,11 +880,13 @@ function inspectHeadraceJsonEntry(entry: Record<string, unknown>): {
     if (typeof v === "string" && v.trim()) {
       if (isUrlLike(v.trim())) {
         inspectUrlForSecrets(v.trim(), reasons);
-      } else if (SECRET_KEY_REGEX.test(k) || looksLikeSecretValue(v)) {
+      } else if (SECRET_KEY_REGEX.test(k) || looksLikeSecretValue(v) || hasSecretHeaderText(v)) {
         reasons.add("inline_secret_field");
       }
     } else if (isPlainObject(v)) {
-      inspectEnvMapForSecrets(v, reasons, false);
+      inspectEnvMapForSecrets(v, reasons, false, 0, SECRET_KEY_REGEX.test(k));
+    } else if (Array.isArray(v)) {
+      inspectEnvArrayForSecrets(v, reasons, 0, SECRET_KEY_REGEX.test(k));
     }
   }
 
@@ -1699,31 +1892,24 @@ interface CodexHeadraceAuditExtraction {
   error?: string;
 }
 
-function inspectNestedValueForSecrets(value: unknown, reasons: Set<string>): void {
+function inspectNestedValueForSecrets(value: unknown, reasons: Set<string>, depth = 0): void {
+  if (depth > MAX_INSPECT_DEPTH) return;
   if (typeof value === "string") {
     const trimmed = value.trim();
     if (!trimmed) return;
     if (isUrlLike(trimmed)) {
       inspectUrlForSecrets(trimmed, reasons);
-    } else if (looksLikeSecretValue(trimmed)) {
+    } else if (looksLikeSecretValue(trimmed) || hasSecretHeaderText(trimmed)) {
       reasons.add("env_secret_value");
     }
     return;
   }
   if (Array.isArray(value)) {
-    const stringItems = value.filter((item): item is string => typeof item === "string");
-    if (stringItems.length > 0) {
-      inspectArgsForSecrets(stringItems, reasons);
-    }
-    for (const item of value) {
-      if (isPlainObject(item)) {
-        inspectEnvMapForSecrets(item, reasons, false);
-      }
-    }
+    inspectEnvArrayForSecrets(value, reasons, depth, false);
     return;
   }
   if (isPlainObject(value)) {
-    inspectEnvMapForSecrets(value, reasons, false);
+    inspectEnvMapForSecrets(value, reasons, false, depth);
   }
 }
 
@@ -2889,6 +3075,35 @@ function getHostOsUsername(): string | undefined {
   return undefined;
 }
 
+const REDACTION_PLACEHOLDER_REGEX = /\[(?:REDACTED|redacted(?:-[a-z0-9_-]+)?)\]/g;
+const PROFILE_UUID_REGEX =
+  /(?<![A-Za-z0-9])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![A-Za-z0-9])/gi;
+const PROFILE_OPAQUE_ID_REGEX =
+  /(?<![A-Za-z0-9])(?:acct|account|org|user|sub|cus|proj|sess)_[A-Za-z0-9]{6,}(?![A-Za-z0-9])/gi;
+const PROFILE_HEADRACE_TOKEN_REGEX = /(?<![A-Za-z0-9])(?:hrgw|hr)_[A-Za-z0-9_-]{8,}/gi;
+const PROFILE_API_TOKEN_REGEX =
+  /(?<![A-Za-z0-9])(?:sk-(?:ant|proj|live|test)?-?[A-Za-z0-9_-]{8,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|AIza[0-9A-Za-z_-]{16,}|xox[baprs]-[A-Za-z0-9-]{8,}|xai-[A-Za-z0-9]{16,}|(?:gsk|hf)_[A-Za-z0-9]{16,}|ya29\.[A-Za-z0-9_-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9]))/gi;
+
+function replaceOutsideRedactionPlaceholders(
+  text: string,
+  replacer: (segment: string) => string,
+): string {
+  let out = "";
+  let lastIndex = 0;
+  for (const match of text.matchAll(REDACTION_PLACEHOLDER_REGEX)) {
+    const idx = match.index ?? 0;
+    if (idx > lastIndex) {
+      out += replacer(text.slice(lastIndex, idx));
+    }
+    out += match[0];
+    lastIndex = idx + match[0].length;
+  }
+  if (lastIndex < text.length) {
+    out += replacer(text.slice(lastIndex));
+  }
+  return out;
+}
+
 function redactOsUsernameInText(
   text: string,
   username: string | undefined,
@@ -2898,7 +3113,10 @@ function redactOsUsernameInText(
   if (!force && RESERVED_NON_USERNAME_TOKENS.has(username.toLowerCase())) {
     return text;
   }
-  return text.replace(new RegExp(escapeRegexLiteral(username), "gi"), "[redacted-user]");
+  const userRegex = new RegExp(escapeRegexLiteral(username), "gi");
+  return replaceOutsideRedactionPlaceholders(text, (segment) =>
+    segment.replace(userRegex, "[redacted-user]"),
+  );
 }
 
 function scrubTextForSafeProjection(
@@ -2920,6 +3138,34 @@ function scrubTextForSafeProjection(
   return out;
 }
 
+function scrubProfileSuffixForSafeProjection(
+  suffix: string,
+  homeDirs: readonly string[],
+  osUsername: string | undefined,
+): string {
+  let out = suffix
+    .replace(PROFILE_HEADRACE_TOKEN_REGEX, "[REDACTED]")
+    .replace(PROFILE_API_TOKEN_REGEX, "[REDACTED]")
+    .replace(STANDALONE_HEX_TOKEN_INLINE_REGEX, "[REDACTED]")
+    .replace(PROFILE_UUID_REGEX, "[redacted-id]")
+    .replace(PROFILE_OPAQUE_ID_REGEX, "[redacted-id]");
+
+  if (osUsername && osUsername.length >= 3) {
+    const boundaryUserRegex = new RegExp(
+      `(?<![A-Za-z0-9])${escapeRegexLiteral(osUsername)}(?![A-Za-z0-9])`,
+      "gi",
+    );
+    out = replaceOutsideRedactionPlaceholders(out, (segment) =>
+      segment.replace(boundaryUserRegex, "[redacted-user]"),
+    );
+  }
+
+  return scrubTextForSafeProjection(out, homeDirs, {
+    osUsername,
+    forceRedactUsername: true,
+  });
+}
+
 const CLAUDE_ACCOUNT_DISPLAY_PATH_REGEX = /^~\/\.claude-account([^/]+)\/\.claude\.json$/;
 
 function scrubDisplayPathForSafeProjection(
@@ -2929,10 +3175,7 @@ function scrubDisplayPathForSafeProjection(
 ): string {
   const profileMatch = CLAUDE_ACCOUNT_DISPLAY_PATH_REGEX.exec(displayPath);
   if (profileMatch && profileMatch[1] !== undefined) {
-    const safeSuffix = scrubTextForSafeProjection(profileMatch[1], homeDirs, {
-      osUsername,
-      forceRedactUsername: true,
-    });
+    const safeSuffix = scrubProfileSuffixForSafeProjection(profileMatch[1], homeDirs, osUsername);
     return `~/.claude-account${safeSuffix}/.claude.json`;
   }
   return scrubTextForSafeProjection(displayPath, homeDirs, { osUsername });
@@ -2949,16 +3192,10 @@ function scrubProfileLabelForSafeProjection(
   if (profileLabel.startsWith("claude-account")) {
     const suffix = profileLabel.slice("claude-account".length);
     if (!suffix) return "claude-account";
-    const safeSuffix = scrubTextForSafeProjection(suffix, homeDirs, {
-      osUsername,
-      forceRedactUsername: true,
-    });
+    const safeSuffix = scrubProfileSuffixForSafeProjection(suffix, homeDirs, osUsername);
     return `claude-account${safeSuffix}`;
   }
-  return scrubTextForSafeProjection(profileLabel, homeDirs, {
-    osUsername,
-    forceRedactUsername: true,
-  });
+  return scrubProfileSuffixForSafeProjection(profileLabel, homeDirs, osUsername);
 }
 
 export function projectSafeHarnessAudit(report: HarnessAuditReport): SafeHarnessAuditReport {

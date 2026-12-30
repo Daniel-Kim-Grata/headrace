@@ -313,4 +313,140 @@ describe("Headrace v1.5.0 Pillar 3 Gateway — GET /api/setup/status", () => {
       expect(rawBody.toLowerCase()).not.toContain(osUser.toLowerCase());
     }
   });
+
+  it("handles boolean-flag arg pairs, Codex nested inline tables, and underscore-delimited .claude-account_* profiles cleanly in GET /api/setup/status", async () => {
+    const headraceHome = makeTempDir("headrace-v15-setup-w31c-hr-");
+    const setupHomeDir = makeTempDir("headrace-v15-setup-w31c-home-");
+    const authToken = "c".repeat(48);
+    const osUser = os.userInfo().username;
+
+    const PASS = "my-super-secret-pass";
+    const BASIC_CRED = "dXNlcjpwYXNz";
+    const CODEX_OAUTH_TOK = "hr_1234567890";
+    const UUID = "550e8400-e29b-41d4-a716-446655440000";
+    const HR_PROFILE_TOK = "hr_secret12345678";
+    const SK_PROFILE_TOK = "sk-proj-secret1234567890abcdef";
+    const ACCT_ID = "acct_12345678";
+
+    // 1. Cursor: boolean --require-auth before --token & -H
+    writeFileMkdir(
+      path.join(setupHomeDir, ".cursor", "mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          headrace: {
+            command: "headrace",
+            args: [
+              "--require-auth",
+              "--token",
+              PASS,
+              "--require-auth",
+              "-H",
+              `Authorization: Basic ${BASIC_CRED}`,
+            ],
+          },
+        },
+      }),
+    );
+
+    // 2. Codex: nested null-prototype inline tables (both leaking auth & benign options) — must return 200, NOT 500!
+    writeFileMkdir(
+      path.join(setupHomeDir, ".codex", "config.toml"),
+      [
+        "[mcp_servers.headrace]",
+        'command = "headrace"',
+        'args = ["mcp"]',
+        "",
+        "[mcp_servers.headrace.options]",
+        "timeouts = { connect = 5 }",
+        "",
+        "[mcp_servers.headrace.auth]",
+        `oauth = { token = "${CODEX_OAUTH_TOK}" }`,
+        "",
+      ].join("\n"),
+    );
+
+    // 3. All 5 underscore-delimited .claude-account_* dirs (+ OS username dir)
+    const underscoreDirs = [
+      `.claude-account_${ACCT_ID}`,
+      `.claude-account_${UUID}`,
+      `.claude-account_${HR_PROFILE_TOK}`,
+      `.claude-account_${SK_PROFILE_TOK}`,
+      `.claude-account-work_${ACCT_ID}`,
+      ...(osUser && osUser.length >= 3 ? [`.claude-account_${osUser}`] : []),
+    ];
+    for (const dirName of underscoreDirs) {
+      writeFileMkdir(
+        path.join(setupHomeDir, dirName, ".claude.json"),
+        JSON.stringify({
+          mcpServers: {
+            headrace: { type: "stdio", command: "headrace", args: ["mcp"], env: {} },
+          },
+        }),
+      );
+    }
+
+    const gw = await startGateway({
+      host: "127.0.0.1",
+      port: 0,
+      headraceHome,
+      setupHomeDir,
+      authToken,
+      accounts: [],
+      nowMs: () => NOW,
+    });
+    openGateways.push(gw);
+
+    const res = await fetch(`${gw.url}/api/setup/status`, {
+      headers: { authorization: `Bearer ${authToken}` },
+    });
+    expect(res.status).toBe(200);
+
+    const rawBody = await res.text();
+    const body = JSON.parse(rawBody) as SafeHarnessAuditReport;
+
+    const cursor = body.entries.find((e) => e.harness === "cursor");
+    expect(cursor?.status).toBe("configured_with_secret_leak");
+    expect(cursor?.args).toEqual([
+      "--require-auth",
+      "--token",
+      "[REDACTED]",
+      "--require-auth",
+      "-H",
+      "[REDACTED]",
+    ]);
+
+    const codex = body.entries.find((e) => e.harness === "codex");
+    expect(codex?.status).toBe("configured_with_secret_leak");
+    expect(codex?.secretReasons).toContain("env_secret_key");
+
+    const claudeProfiles = body.entries.filter(
+      (e) => e.harness === "claude" && e.profileLabel !== undefined,
+    );
+    expect(claudeProfiles).toHaveLength(underscoreDirs.length);
+    for (const p of claudeProfiles) {
+      for (const forbidden of [ACCT_ID, UUID, HR_PROFILE_TOK, SK_PROFILE_TOK]) {
+        expect(p.profileLabel).not.toContain(forbidden);
+        expect(p.displayPath).not.toContain(forbidden);
+      }
+      if (osUser && osUser.length >= 3) {
+        expect(p.profileLabel?.toLowerCase()).not.toContain(osUser.toLowerCase());
+        expect(p.displayPath.toLowerCase()).not.toContain(osUser.toLowerCase());
+      }
+    }
+
+    for (const forbidden of [
+      PASS,
+      BASIC_CRED,
+      CODEX_OAUTH_TOK,
+      ACCT_ID,
+      UUID,
+      HR_PROFILE_TOK,
+      SK_PROFILE_TOK,
+    ]) {
+      expect(rawBody).not.toContain(forbidden);
+    }
+    if (osUser && osUser.length >= 3) {
+      expect(rawBody.toLowerCase()).not.toContain(osUser.toLowerCase());
+    }
+  });
 });
