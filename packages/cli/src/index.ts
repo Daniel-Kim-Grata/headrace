@@ -103,6 +103,7 @@ import {
 } from "@headrace/sandboxes";
 import { runAlertsCommand } from "./alertsCommand.js";
 import { runArenaCommand } from "./arenaCommand.js";
+import { runCostsCommand } from "./costsCommand.js";
 import { DEFAULT_DAEMON_AUTOSYNC_INTERVAL_MS, readGatewayTokenFile } from "./daemon.js";
 import { runHandoffCommand } from "./handoffCommand.js";
 import { runHistoryCommand } from "./historyCommand.js";
@@ -173,6 +174,7 @@ export {
 export { type CliRuntimeDeps, findExecutableOnPath, runOpenCommand } from "./v09Commands.js";
 export { runAlertsCommand } from "./alertsCommand.js";
 export { type RunArenaCommandParams, runArenaCommand } from "./arenaCommand.js";
+export { runCostsCommand } from "./costsCommand.js";
 export { type RunHandoffCommandParams, runHandoffCommand } from "./handoffCommand.js";
 export { runHistoryCommand } from "./historyCommand.js";
 export {
@@ -254,6 +256,7 @@ const BOOLEAN_FLAGS = new Set([
   "unset",
   "no-health-check",
   "list",
+  "by-repo",
 ]);
 
 async function readBoundedResponseText(res: Response, maxBytes: number): Promise<string> {
@@ -408,6 +411,8 @@ const VALUE_FLAGS = new Set([
   "model",
   "gateway",
   "url",
+  "rounds",
+  "repo",
   "billing",
   "ollama-url",
   "watch",
@@ -680,8 +685,12 @@ Usage:
   headrace sync-local [--apply] [--dry-run] [--watch <sec>] [--ollama-url <url>] [--home <dir>] [--json]
       Discover local subscriptions (Antigravity dual-pool, Claude Max, Codex, Gemini CLI, Ollama) and optionally sync into pool.json.
 
-  headrace usage [--provider <p>] [--hours <n>] [--ollama-url <url>] [--home <dir>] [--json]
-      Show live ASCII quota bars, quota runway forecasts & pace badges, reset countdowns, token & USD burn, spillover savings ledger, and active sessions radar.
+  headrace usage [--by-repo] [--repo <name>] [--provider <p>] [--hours <n>] [--ollama-url <url>] [--home <dir>] [--json]
+      Show live ASCII quota bars, quota runway forecasts & pace badges, reset countdowns, token & USD burn, per-repo spend attribution, spillover savings ledger, and active sessions radar.
+
+  headrace costs [show | set <accountId|planGroup|provider> <usd> [--scope account|plan-group|provider] | reset [<target>] [--scope ...]]
+                 [--gateway <url>] [--auth-token-file <path>] [--admin-token-file <path>] [--home <dir>] [--json]
+      View and configure monthly subscription cost overrides ($0-$10,000) used across ROI analytics and the Cockpit History panel.
 
   headrace watch [--interval <sec>] [--once] [--no-color] [--gateway <url>] [--auth-token-file <path>]
                  [--preset <p>] [--hours <n>] [--home <dir>] [--json]
@@ -707,13 +716,13 @@ Usage:
   headrace open [--gateway <url>] [--print-only] [--home <dir>]
       Open the local Headrace Cockpit in your browser (or print the resolved URL and auth requirement with --print-only).
 
-  headrace swarm run "<goal>" [--mode dag|fanout|pipeline] [--pack <id>] [--preset <p>] [--parallel <1..8>]
+  headrace swarm run "<goal>" [--mode dag|fanout|pipeline|debate] [--rounds <1..4>] [--pack <id>] [--preset <p>] [--parallel <1..8>]
                               [--models <csv>] [--cross-family] [--dry-run] [--gateway <url>]
                               [--auth-token-file <path>] [--admin-token-file <path>] [--home <dir>] [--json]
   headrace swarm list [--gateway <url>] [--auth-token-file <path>] [--home <dir>] [--json]
   headrace swarm show <id> [--gateway <url>] [--auth-token-file <path>] [--home <dir>] [--json]
   headrace swarm cancel <id> [--gateway <url>] [--auth-token-file <path>] [--admin-token-file <path>] [--home <dir>] [--json]
-      Launch, stream, inspect, and cancel multi-model DAG, cross-family fanout, or pipeline swarms.
+      Launch, stream, inspect, and cancel multi-model DAG, cross-family fanout, pipeline, or multi-round adversarial debate swarms.
 
   headrace infra [--home <dir>] [--json]
       Display host infrastructure matrix across AI CLIs, agswitch, work-radar, agent-sync, LaunchAgent, and RAM/disk/swap headroom.
@@ -4881,6 +4890,17 @@ export async function runCli(
 
   if (cmd === "history") {
     return runHistoryCommand({
+      flags,
+      store,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "costs") {
+    return runCostsCommand({
+      positionals: positionals.slice(1),
       flags,
       store,
       io,

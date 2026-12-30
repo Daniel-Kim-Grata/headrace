@@ -101,6 +101,7 @@ import {
   mergeQuotaSnapshot,
   normalizePlanGroup,
   normalizePoolId,
+  parseSafeRepoFilter,
   parseVirtualModelAlias,
   probeHostCapabilities,
   projectSafeInfraHealth,
@@ -146,6 +147,7 @@ import {
   parseAnthropicMessagesBody,
   parseOpenAiChatBody,
 } from "./completionProtocols.js";
+import { type CostsService, createCostsService } from "./costsService.js";
 import { renderDashboardHtml } from "./dashboard.js";
 import { type HandoffService, createHandoffService } from "./handoffService.js";
 import { type HistoryService, createHistoryService } from "./historyService.js";
@@ -267,7 +269,7 @@ const VALID_ADAPTERS = new Set<AdapterKind>([
   "mock",
 ]);
 const VALID_EFFORT_LEVELS = new Set<EffortLevel>(["none", "low", "medium", "high", "xhigh", "max"]);
-const VALID_SWARM_TOPOLOGIES = new Set<SwarmTopology>(["dag", "fanout", "pipeline"]);
+const VALID_SWARM_TOPOLOGIES = new Set<SwarmTopology>(["dag", "fanout", "pipeline", "debate"]);
 const VALID_SWARM_ROLES = new Set<SwarmAgentRole>([
   "architect",
   "implementer",
@@ -377,6 +379,7 @@ export interface RunningGateway {
   alertService: AlertService;
   handoffService: HandoffService;
   historyService: HistoryService;
+  costsService: CostsService;
   persistAuthStateNow(): Promise<void>;
   probePoolNow(): Promise<{ probed: number; refreshed: number; transitions: string[] }>;
   autoSyncNow(): Promise<AutoSyncStatus>;
@@ -2008,6 +2011,13 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     nowMs: nowFn,
   });
 
+  const costsService = createCostsService({
+    store,
+    getAccounts: activeAccountsView,
+    homeDir: options.headraceHome ?? store.homeDir,
+    nowMs: nowFn,
+  });
+
   const handoffService = createHandoffService({
     getAccounts: activeAccountsView,
     store,
@@ -2282,7 +2292,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
 
   const getUsageReport = async (
     atMs: number,
-    usageOpts?: { refresh?: boolean; windowHours?: number; provider?: ProviderKind },
+    usageOpts?: { refresh?: boolean; windowHours?: number; provider?: ProviderKind; repo?: string },
   ) => {
     const effectiveWindowHours = usageOpts?.windowHours ?? 24;
     const visibleAccounts = activeAccountsView();
@@ -2307,6 +2317,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       runway,
       windowHours: effectiveWindowHours,
       ...(usageOpts?.provider ? { providerFilter: usageOpts.provider } : {}),
+      ...(usageOpts?.repo ? { repoFilter: usageOpts.repo } : {}),
     });
   };
 
@@ -2551,6 +2562,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     packId?: WorkflowPackId;
     maxParallel?: number;
     fanoutCount?: number;
+    debateRounds?: number;
     tasks?: string[];
     workers?: SwarmWorkerSpec[];
     stages?: SwarmPipelineStageInput[];
@@ -2577,11 +2589,14 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     const requestedModels = params.models && params.models.length > 0 ? params.models : undefined;
     const effectiveWorkers: SwarmWorkerSpec[] | undefined =
       params.workers ??
-      (params.topology === "fanout" && requestedModels
+      ((params.topology === "fanout" || params.topology === "debate") && requestedModels
         ? requestedModels.map((modelId, idx) => ({
-            id: `model-${idx + 1}`,
+            id: params.topology === "debate" ? `debater-${idx + 1}` : `model-${idx + 1}`,
             role: "researcher" as const,
-            title: `Independent Analysis (${modelId})`,
+            title:
+              params.topology === "debate"
+                ? `Debater ${idx + 1} (${modelId})`
+                : `Independent Analysis (${modelId})`,
             prompt: `Independently analyze and solve the following goal. Be concrete, identify trade-offs, edge cases, and recommendations:\n\n${params.goal}`,
             taskClass: "architecture_planning" as const,
             weight: "medium" as const,
@@ -2642,6 +2657,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       requireZeroDataRetention: params.requireZeroDataRetention,
       ...(params.maxParallel !== undefined ? { maxConcurrency: params.maxParallel } : {}),
       ...(params.timeoutSec !== undefined ? { timeoutSec: params.timeoutSec } : {}),
+      ...(params.debateRounds !== undefined ? { debateRounds: params.debateRounds } : {}),
       ...(effectiveWorkers ? { workers: effectiveWorkers } : {}),
     };
 
@@ -2663,6 +2679,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           dryRun: true,
           maxParallel: params.maxParallel,
           fanoutCount: params.fanoutCount,
+          ...(params.debateRounds !== undefined ? { debateRounds: params.debateRounds } : {}),
           tasks: params.tasks,
           crossFamily: params.crossFamily,
           runSynthesizer: params.runSynthesizer,
@@ -2721,6 +2738,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         {
           accounts: visibleAccounts,
           fanoutCount: params.fanoutCount,
+          ...(params.debateRounds !== undefined ? { debateRounds: params.debateRounds } : {}),
           tasks: params.tasks,
           stages: effectiveStages,
           packId: params.packId,
@@ -2795,6 +2813,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         dryRun: false,
         maxParallel: params.maxParallel,
         fanoutCount: params.fanoutCount,
+        ...(params.debateRounds !== undefined ? { debateRounds: params.debateRounds } : {}),
         tasks: params.tasks,
         stages: effectiveStages,
         crossFamily: params.crossFamily,
@@ -4541,10 +4560,23 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           }
           providerFilter = rawProvider as ProviderKind;
         }
+        const rawRepo = url.searchParams.get("repo");
+        let repoFilter: string | undefined;
+        if (rawRepo !== null && rawRepo !== "") {
+          try {
+            repoFilter = parseSafeRepoFilter(rawRepo);
+          } catch (err) {
+            throw httpError(
+              400,
+              err instanceof Error ? err.message : "Invalid query parameter 'repo'.",
+            );
+          }
+        }
         const usagePayload = await getUsageReport(nowMs, {
           refresh: forceRefresh,
           windowHours,
           provider: providerFilter,
+          ...(repoFilter ? { repo: repoFilter } : {}),
         });
         sendJson(res, 200, usagePayload);
         return;
@@ -4656,6 +4688,23 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           fanoutCount = body.fanoutCount;
         }
 
+        const rawRounds = body.rounds ?? body.debateRounds;
+        let debateRounds: number | undefined;
+        if (rawRounds !== undefined) {
+          if (topology !== "debate") {
+            throw httpError(400, "Field 'rounds' is only supported when topology is 'debate'.");
+          }
+          if (
+            typeof rawRounds !== "number" ||
+            !Number.isInteger(rawRounds) ||
+            rawRounds < 1 ||
+            rawRounds > 4
+          ) {
+            throw httpError(400, "Field 'rounds' must be an integer between 1 and 4.");
+          }
+          debateRounds = rawRounds;
+        }
+
         const rawTasks = parseStrictStringArrayField(body.tasks, "tasks", 16);
         const tasks = rawTasks?.map((t) => t.trim().slice(0, 8_000)).filter((t) => t.length > 0);
         if (rawTasks !== undefined && (!tasks || tasks.length === 0)) {
@@ -4750,6 +4799,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           packId,
           maxParallel,
           fanoutCount,
+          ...(debateRounds !== undefined ? { debateRounds } : {}),
           tasks,
           workers,
           stages,
@@ -5062,6 +5112,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
               packId: input.packId,
               maxParallel: input.maxParallel,
               fanoutCount: input.fanoutCount,
+              ...(input.rounds !== undefined ? { debateRounds: input.rounds } : {}),
               tasks: input.tasks,
               crossFamily: input.crossFamily,
               runSynthesizer: input.runSynthesizer,
@@ -6352,6 +6403,16 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         return;
       }
 
+      if (
+        await costsService.handleHttpRequest(req, res, url, {
+          sendJson,
+          readJsonBody,
+          assertAdminAuthorized: assertPoolAdminAuthorized,
+        })
+      ) {
+        return;
+      }
+
       if (method === "POST" && url.pathname === "/v1/chat/completions") {
         const { includeUsageInStream, ...body } = parseOpenAiChatBody(
           await readJsonBody(req, MAX_COMPLETION_BODY_BYTES),
@@ -6464,6 +6525,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     alertService,
     handoffService,
     historyService,
+    costsService,
     persistAuthStateNow,
     probePoolNow,
     autoSyncNow,

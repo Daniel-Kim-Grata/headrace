@@ -2,6 +2,15 @@
 
 All notable changes to Headrace are documented in this file.
 
+## [1.3.0] - 2026-12-29
+
+Subscription Budget Control, Multi-Round Adversarial Debate Swarms & Per-Repo Spend Attribution release.
+
+### Added
+- **Subscription Cost & Plan Configurator (`@headrace/core`, `@headrace/gateway`, `@headrace/cli`)**: Added `packages/core/src/subscriptionCosts.ts`, `packages/gateway/src/costsService.ts`, `packages/gateway/src/dashboardCosts.ts`, and `packages/cli/src/costsCommand.ts` (`headrace costs [show|set|reset]`, `GET/PUT /api/costs`, and Cockpit inline Cost Editor embedded inside section `8` History & ROI). Persists validated monthly subscription overrides (`$0–$10,000`, `byAccountId > byPlanGroup > byProvider`) atomically into `$HEADRACE_HOME/subscription-costs.json` (`0600`, `O_NOFOLLOW`, `withVaultLock("subscription-costs")`), enforces fail-closed `X-Headrace-Admin-Token` gating on `PUT /api/costs`, deduplicates shared `planGroup` accounts identically to `computeSubscriptionRoiAnalytics`, and live-recalculates History & ROI multiples immediately on save.
+- **Multi-Round Adversarial Debate Swarm Mode (`@headrace/core`, `@headrace/sandboxes`, `@headrace/gateway`, `@headrace/cli`)**: Added `packages/sandboxes/src/debateSwarm.ts`, `packages/gateway/src/dashboardDebate.ts`, and `packages/cli/src/debateSwarmCli.ts`, extending `SwarmTopology` with `"debate"` across `executeSwarm`, `POST /api/swarms`, MCP `headrace_swarm_start` (`topology: "debate"`, `rounds: 1..4`), CLI `headrace swarm run --mode debate [--rounds 1..4]`, and Cockpit Swarm Mission Control. Runs Round 1 independent drafts across distinct model families, followed by Round `2..R` strictly blind-anonymized cross-family critiques and rebuttals (`Debater A/B/C`, zero model/provider/account identity leaks to peers, cross-family peers prioritized first, sticky debater seats with mid-debate failover, degraded `<2` survivor short-circuiting), culminating in a final Judge emitting Battle-Tested Consensus, Blind Spots Caught, Dissent Log, and Provenance Matrix.
+- **Per-Workspace / Per-Repo Burn & Session Attribution (`@headrace/core`, `@headrace/gateway`, `@headrace/cli`)**: Added `packages/core/src/repoAttribution.ts` and `packages/gateway/src/dashboardUsageRepos.ts`, upgrading `liveTelemetry.ts`, `runway.ts`, `GET /api/usage [--repo]`, MCP `headrace_usage` (`repo` filter + scrubbed `usageByRepo`), CLI `headrace usage [--by-repo] [--repo <name>]`, and Cockpit section `2` Usage & Runway bar meters. Attributes token burn, USD-equivalent spend, turns, and active/stalled sessions by safe redacted repository basename across Claude Code (JSONL `cwd` + encoded project dir fallback), Codex CLI, Antigravity Brains, and Gemini CLI while strictly redacting OS usernames, home directories (`~home`), temp/system roots, UUIDs, and raw host paths.
+
 ## [1.2.1] - 2026-12-29
 
 ### Fixed

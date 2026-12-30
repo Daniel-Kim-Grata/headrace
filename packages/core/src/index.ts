@@ -31,3 +31,5 @@ export * from "./anthropicAliases.js";
 export * from "./sessionHandoff.js";
 export * from "./telemetryHistory.js";
 export * from "./proxyLaunch.js";
+export * from "./subscriptionCosts.js";
+export * from "./repoAttribution.js";

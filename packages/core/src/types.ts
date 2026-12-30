@@ -722,7 +722,7 @@ export interface PersistedDagRun {
   ownerSinceMs?: number;
 }
 
-export type SwarmTopology = "dag" | "fanout" | "pipeline";
+export type SwarmTopology = "dag" | "fanout" | "pipeline" | "debate";
 
 export type SwarmAgentRole =
   | "architect"
@@ -750,12 +750,18 @@ export interface SwarmWorkerSpec {
   crossFamilyReviewOf?: string;
   timeoutSec?: number;
   maxTurns?: number;
+  /** Optional 1-indexed debate round number when `topology === "debate"`. */
+  round?: number;
+  /** Optional 1-indexed debater seat identifier when `topology === "debate"`. */
+  debaterSlot?: number;
 }
 
 export interface SwarmSpec {
   swarmId?: string;
   goal: string;
   topology: SwarmTopology;
+  /** Optional number of debate rounds (1..4) when `topology === "debate"`. */
+  debateRounds?: number;
   workspacePath?: string;
   workspaceId?: string;
   preset?: RoutingPreset;
@@ -784,6 +790,10 @@ export interface SwarmWorkerResult {
   role: SwarmAgentRole;
   title: string;
   status: SwarmWorkerStatus;
+  /** Optional 1-indexed debate round number when `topology === "debate"`. */
+  round?: number;
+  /** Optional 1-indexed debater seat identifier when `topology === "debate"`. */
+  debaterSlot?: number;
   accountId?: string;
   accountLabel?: string;
   provider?: ProviderKind;
@@ -886,6 +896,33 @@ export interface LocalUsageBreakdown {
   windowHours?: number;
 }
 
+export interface RepoUsageProviderShare {
+  provider: ProviderKind;
+  turns: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+}
+
+export interface RepoUsageBreakdown {
+  /** Safe redacted repository/workspace basename (zero host paths or PII). */
+  repo: string;
+  inputTokens: number;
+  outputTokens: number;
+  thinkingTokens?: number;
+  cacheReadTokens?: number;
+  cacheCreationTokens?: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  turns: number;
+  sessions: number;
+  activeSessions: number;
+  stalledSessions: number;
+  providers: ProviderKind[];
+  topModels: string[];
+  byProvider: RepoUsageProviderShare[];
+  windowHours?: number;
+}
+
 export interface OllamaModelInfo {
   name: string;
   model?: string;
@@ -921,6 +958,7 @@ export interface LocalProviderTelemetry {
   windows: QuotaWindow[];
   activeSessions: ActiveSessionRecord[];
   usage: LocalUsageBreakdown[];
+  usageByRepo?: RepoUsageBreakdown[];
   configDir?: string;
   useHostHome?: boolean;
   advisories: string[];
@@ -932,6 +970,7 @@ export interface LocalTelemetrySnapshot {
   activeSessions: ActiveSessionRecord[];
   stalledSessions: StalledSessionRecord[];
   usageByModel: LocalUsageBreakdown[];
+  usageByRepo?: RepoUsageBreakdown[];
   totalEstimatedCostUsd: number;
   ollamaModels: OllamaModelInfo[];
   ollamaLoadedModels: OllamaLoadedModelInfo[];

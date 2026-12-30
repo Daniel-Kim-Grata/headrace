@@ -9,6 +9,12 @@ import { AuthBroker, mergeQuotaSnapshot } from "./authBroker.js";
 import { lookupModelSpec } from "./benchmarks.js";
 import { redactPotentialSecrets } from "./hiveMemory.js";
 import { assertSafeAccountId, assertSafeConfigDir, normalizePlanGroup } from "./poolOps.js";
+import {
+  extractSafeRepoName,
+  extractSafeRepoNameFromClaudeProjectDir,
+  mergeRepoUsageBreakdowns,
+  sanitizeSafeRepoName,
+} from "./repoAttribution.js";
 import { scanStalledSessionsAsync } from "./sessionRadar.js";
 import type { HeadraceStore } from "./store.js";
 import { QuotaTrajectoryTracker } from "./trajectory.js";
@@ -29,6 +35,7 @@ import type {
   QuotaSnapshot,
   QuotaWindow,
   QuotaWindowKind,
+  RepoUsageBreakdown,
 } from "./types.js";
 import { withVaultLock } from "./vaultLock.js";
 
@@ -48,6 +55,7 @@ const OLLAMA_TIMEOUT_MS = 1_500;
 const MAX_CODEX_TAIL_BYTES = 256 * 1024; // 256 KiB bounded tail for 500MB+ rollouts
 const MAX_CODEX_HEAD_BYTES = 16 * 1024;
 const MAX_TRANSCRIPT_TAIL_BYTES = 512 * 1024;
+const MAX_METADATA_JSON_BYTES = 16 * 1024;
 const MAX_MODELS_CACHE_BYTES = 2 * 1024 * 1024;
 const MAX_SESSION_JSON_BYTES = 64 * 1024;
 const MAX_GEMINI_CHAT_BYTES = 512 * 1024;
@@ -660,6 +668,219 @@ function finalizeUsageBuckets(
     );
 }
 
+interface RepoUsageAccumulator {
+  repo: string;
+  provider: ProviderKind;
+  inputTokens: number;
+  outputTokens: number;
+  thinkingTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  estimatedCostUsd: number;
+  turns: number;
+  sessionKeys: Set<string>;
+  modelWeights: Map<string, number>;
+}
+
+function firstNonEmptyString(values: readonly unknown[]): string | undefined {
+  for (const val of values) {
+    if (typeof val === "string") {
+      const trimmed = val.trim();
+      if (trimmed) return trimmed;
+    }
+  }
+  return undefined;
+}
+
+function extractCwdFromObject(obj: Record<string, unknown>): string | undefined {
+  const direct = firstNonEmptyString([
+    obj.cwd,
+    obj.workspacePath,
+    obj.workspace_path,
+    obj.workspaceRoot,
+    obj.workspace_root,
+    obj.workspace_uri,
+    obj.workspaceUri,
+    obj.projectRoot,
+    obj.project_root,
+  ]);
+  if (direct) return direct;
+
+  if (obj.metadata && typeof obj.metadata === "object" && !Array.isArray(obj.metadata)) {
+    const meta = obj.metadata as Record<string, unknown>;
+    const fromMeta = firstNonEmptyString([
+      meta.cwd,
+      meta.workspacePath,
+      meta.workspace_path,
+      meta.workspaceRoot,
+      meta.workspace_root,
+      meta.workspace_uri,
+      meta.workspaceUri,
+      meta.projectRoot,
+      meta.project_root,
+    ]);
+    if (fromMeta) return fromMeta;
+  }
+
+  if (obj.payload && typeof obj.payload === "object" && !Array.isArray(obj.payload)) {
+    const payload = obj.payload as Record<string, unknown>;
+    const fromPayload = firstNonEmptyString([
+      payload.cwd,
+      payload.workspacePath,
+      payload.workspace_path,
+      payload.workspaceRoot,
+      payload.workspace_root,
+      payload.workspace_uri,
+      payload.workspaceUri,
+      payload.projectRoot,
+      payload.project_root,
+    ]);
+    if (fromPayload) return fromPayload;
+  }
+
+  return undefined;
+}
+
+function extractCwdFromJsonlLines(text: string): string | undefined {
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    if (
+      !line.includes("cwd") &&
+      !line.includes("workspace") &&
+      !line.includes("projectRoot") &&
+      !line.includes("project_root")
+    ) {
+      continue;
+    }
+    try {
+      const parsed = JSON.parse(line);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+      const found = extractCwdFromObject(parsed as Record<string, unknown>);
+      if (found) return found;
+    } catch {
+      // Ignore partial boundary line.
+    }
+  }
+  return undefined;
+}
+
+function addRepoUsageBucket(
+  map: Map<string, RepoUsageAccumulator>,
+  provider: ProviderKind,
+  repo: string,
+  sessionKey: string,
+  model: string,
+  delta: {
+    inputTokens: number;
+    outputTokens: number;
+    thinkingTokens?: number;
+    cacheReadTokens?: number;
+    cacheCreationTokens?: number;
+    turns: number;
+    authoritativeCostUsd?: number;
+  },
+): void {
+  const safeRepo = sanitizeSafeRepoName(repo);
+  let acc = map.get(safeRepo);
+  if (!acc) {
+    acc = {
+      repo: safeRepo,
+      provider,
+      inputTokens: 0,
+      outputTokens: 0,
+      thinkingTokens: 0,
+      cacheReadTokens: 0,
+      cacheCreationTokens: 0,
+      estimatedCostUsd: 0,
+      turns: 0,
+      sessionKeys: new Set<string>(),
+      modelWeights: new Map<string, number>(),
+    };
+    map.set(safeRepo, acc);
+  }
+  const inTok = nonNegInt(delta.inputTokens);
+  const outTok = nonNegInt(delta.outputTokens);
+  const thkTok = nonNegInt(delta.thinkingTokens);
+  const cacheReadTok = nonNegInt(delta.cacheReadTokens);
+  const cacheCreateTok = nonNegInt(delta.cacheCreationTokens);
+  const turns = nonNegInt(delta.turns);
+  const deltaCost =
+    typeof delta.authoritativeCostUsd === "number" &&
+    Number.isFinite(delta.authoritativeCostUsd) &&
+    delta.authoritativeCostUsd >= 0
+      ? delta.authoritativeCostUsd
+      : estimateModelCostUsd(model, delta);
+
+  acc.inputTokens += inTok;
+  acc.outputTokens += outTok;
+  acc.thinkingTokens += thkTok;
+  acc.cacheReadTokens += cacheReadTok;
+  acc.cacheCreationTokens += cacheCreateTok;
+  acc.turns += turns;
+  acc.estimatedCostUsd += deltaCost;
+  if (sessionKey) {
+    acc.sessionKeys.add(sessionKey);
+  }
+  if (isValidModelName(model)) {
+    const weight =
+      deltaCost > 0 ? deltaCost : (inTok + outTok + thkTok) / 1_000_000 + turns * 0.001;
+    acc.modelWeights.set(model, (acc.modelWeights.get(model) ?? 0) + Math.max(weight, 0.0001));
+  }
+}
+
+function finalizeRepoUsageBuckets(
+  map: Map<string, RepoUsageAccumulator>,
+  windowHours: number,
+): RepoUsageBreakdown[] {
+  const out: RepoUsageBreakdown[] = [];
+  for (const acc of map.values()) {
+    const totalTokens =
+      acc.inputTokens +
+      acc.outputTokens +
+      acc.thinkingTokens +
+      acc.cacheReadTokens +
+      acc.cacheCreationTokens;
+    if (acc.turns <= 0 && totalTokens <= 0 && acc.estimatedCostUsd <= 0) continue;
+    const roundedCost = round4(acc.estimatedCostUsd);
+    const topModels = [...acc.modelWeights.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 4)
+      .map(([m]) => m);
+    out.push({
+      repo: acc.repo,
+      inputTokens: acc.inputTokens,
+      outputTokens: acc.outputTokens,
+      ...(acc.thinkingTokens > 0 ? { thinkingTokens: acc.thinkingTokens } : {}),
+      ...(acc.cacheReadTokens > 0 ? { cacheReadTokens: acc.cacheReadTokens } : {}),
+      ...(acc.cacheCreationTokens > 0 ? { cacheCreationTokens: acc.cacheCreationTokens } : {}),
+      totalTokens,
+      estimatedCostUsd: roundedCost,
+      turns: acc.turns,
+      sessions: acc.sessionKeys.size,
+      activeSessions: 0,
+      stalledSessions: 0,
+      providers: [acc.provider],
+      topModels,
+      byProvider: [
+        {
+          provider: acc.provider,
+          turns: acc.turns,
+          totalTokens,
+          estimatedCostUsd: roundedCost,
+        },
+      ],
+      windowHours,
+    });
+  }
+  return out.sort(
+    (a, b) =>
+      b.estimatedCostUsd - a.estimatedCostUsd ||
+      b.totalTokens - a.totalTokens ||
+      b.turns - a.turns ||
+      a.repo.localeCompare(b.repo),
+  );
+}
+
 function validateOllamaBaseUrl(
   rawUrl: string,
 ): { ok: true; baseUrl: string } | { ok: false; error: string } {
@@ -849,18 +1070,22 @@ async function scanAntigravityBrains(
   accountLabel: string,
   nowMs: number,
   windowHours: number,
-): Promise<{ usage: LocalUsageBreakdown[]; activeSessions: ActiveSessionRecord[] }> {
+): Promise<{
+  usage: LocalUsageBreakdown[];
+  usageByRepo: RepoUsageBreakdown[];
+  activeSessions: ActiveSessionRecord[];
+}> {
   const windowMs = windowHours * HOUR_MS;
   const realHome = await safeRealpathAsync(homeDir);
-  if (!realHome) return { usage: [], activeSessions: [] };
+  if (!realHome) return { usage: [], usageByRepo: [], activeSessions: [] };
 
   const geminiDir = path.join(homeDir, ".gemini");
   if (!(await isNonSymlinkDirAsync(geminiDir))) {
-    return { usage: [], activeSessions: [] };
+    return { usage: [], usageByRepo: [], activeSessions: [] };
   }
   const realGemini = await safeRealpathAsync(geminiDir);
   if (!realGemini || !isPathWithinRoot(realGemini, realHome)) {
-    return { usage: [], activeSessions: [] };
+    return { usage: [], usageByRepo: [], activeSessions: [] };
   }
 
   const brainRootSpecs = [
@@ -876,7 +1101,8 @@ async function scanAntigravityBrains(
 
   const seenConvIds = new Set<string>();
   const seenRealPaths = new Set<string>();
-  const candidates: Array<{ convId: string; filePath: string; mtimeMs: number }> = [];
+  const candidates: Array<{ convId: string; convDir: string; filePath: string; mtimeMs: number }> =
+    [];
 
   for (const { parent, brainRoot } of brainRootSpecs) {
     if (!(await isNonSymlinkDirAsync(parent))) continue;
@@ -918,7 +1144,7 @@ async function scanAntigravityBrains(
       if (!isFilePotentiallyRecent(fstat.mtimeMs, nowMs, windowMs)) return null;
       const realPath = await safeRealpathAsync(chosenPath);
       if (!realPath || !isPathWithinRoot(realPath, realHome)) return null;
-      return { convId, filePath: chosenPath, mtimeMs: fstat.mtimeMs, realPath };
+      return { convId, convDir, filePath: chosenPath, mtimeMs: fstat.mtimeMs, realPath };
     });
 
     for (const item of probed) {
@@ -929,6 +1155,7 @@ async function scanAntigravityBrains(
       seenConvIds.add(item.convId);
       candidates.push({
         convId: item.convId,
+        convDir: item.convDir,
         filePath: item.filePath,
         mtimeMs: item.mtimeMs,
       });
@@ -942,6 +1169,7 @@ async function scanAntigravityBrains(
   );
 
   const usageMap = new Map<string, UsageAccumulator>();
+  const repoUsageMap = new Map<string, RepoUsageAccumulator>();
   const activeSessions: ActiveSessionRecord[] = [];
 
   for (let i = 0; i < topCandidates.length; i += 1) {
@@ -954,9 +1182,25 @@ async function scanAntigravityBrains(
 
     let latestModel: string | undefined;
     let latestEventMs: number | undefined;
+    let foundCwd: string | undefined;
+    const convTurns: Array<{
+      model: string;
+      inputTokens: number;
+      outputTokens: number;
+      thinkingTokens: number;
+      cacheReadTokens: number;
+      cacheCreationTokens: number;
+    }> = [];
 
     for (const line of tail.text.split("\n")) {
-      if (!line.includes("PLANNER_RESPONSE")) continue;
+      const hasWorkspaceHint =
+        !foundCwd &&
+        (line.includes("cwd") ||
+          line.includes("workspace") ||
+          line.includes("projectRoot") ||
+          line.includes("project_root"));
+      const isPlanner = line.includes("PLANNER_RESPONSE");
+      if (!hasWorkspaceHint && !isPlanner) continue;
       let parsed: Record<string, unknown>;
       try {
         const obj = JSON.parse(line);
@@ -965,6 +1209,11 @@ async function scanAntigravityBrains(
       } catch {
         continue;
       }
+
+      if (!foundCwd) {
+        foundCwd = extractCwdFromObject(parsed);
+      }
+
       if (parsed.type !== "PLANNER_RESPONSE") continue;
 
       const tsMs = parseTimestampMs(parsed.created_at ?? parsed.createdAt ?? parsed.timestamp);
@@ -978,12 +1227,60 @@ async function scanAntigravityBrains(
       if (!isTimestampWithinWindow(tsMs, nowMs, windowMs)) continue;
       if (!isValidModelName(model)) continue;
 
-      addUsageBucket(usageMap, "antigravity", accountLabel, model, {
+      const turnData = {
+        model,
         inputTokens: nonNegInt(parsed.input_tokens ?? parsed.inputTokens),
         outputTokens: nonNegInt(parsed.output_tokens ?? parsed.outputTokens),
         thinkingTokens: nonNegInt(parsed.thinking_tokens ?? parsed.thinkingTokens),
         cacheReadTokens: nonNegInt(parsed.cache_read_tokens ?? parsed.cacheReadTokens),
         cacheCreationTokens: nonNegInt(parsed.cache_creation_tokens ?? parsed.cacheCreationTokens),
+      };
+      convTurns.push(turnData);
+      addUsageBucket(usageMap, "antigravity", accountLabel, model, {
+        inputTokens: turnData.inputTokens,
+        outputTokens: turnData.outputTokens,
+        thinkingTokens: turnData.thinkingTokens,
+        cacheReadTokens: turnData.cacheReadTokens,
+        cacheCreationTokens: turnData.cacheCreationTokens,
+        turns: 1,
+      });
+    }
+
+    if (!foundCwd && tail.size > MAX_TRANSCRIPT_TAIL_BYTES) {
+      const headText = await readBoundedHeadUtf8Async(cand.filePath, MAX_CODEX_HEAD_BYTES);
+      if (headText) {
+        foundCwd = extractCwdFromJsonlLines(headText);
+      }
+    }
+
+    if (!foundCwd) {
+      for (const metaName of ["metadata.json", "session.json"] as const) {
+        const metaPath = path.join(cand.convDir, metaName);
+        const realMeta = await safeRealpathAsync(metaPath);
+        if (!realMeta || !isPathWithinRoot(realMeta, realHome)) continue;
+        const loadedMeta = await readBoundedJsonFileAsync<Record<string, unknown>>(
+          metaPath,
+          MAX_METADATA_JSON_BYTES,
+        );
+        if (
+          loadedMeta?.data &&
+          typeof loadedMeta.data === "object" &&
+          !Array.isArray(loadedMeta.data)
+        ) {
+          foundCwd = extractCwdFromObject(loadedMeta.data);
+          if (foundCwd) break;
+        }
+      }
+    }
+
+    const safeRepo = extractSafeRepoName(foundCwd, homeDir);
+    for (const turn of convTurns) {
+      addRepoUsageBucket(repoUsageMap, "antigravity", safeRepo, cand.convId, turn.model, {
+        inputTokens: turn.inputTokens,
+        outputTokens: turn.outputTokens,
+        thinkingTokens: turn.thinkingTokens,
+        cacheReadTokens: turn.cacheReadTokens,
+        cacheCreationTokens: turn.cacheCreationTokens,
         turns: 1,
       });
     }
@@ -994,6 +1291,7 @@ async function scanAntigravityBrains(
         provider: "antigravity",
         accountLabel,
         sessionId: cand.convId,
+        ...(foundCwd ? { cwd: foundCwd } : {}),
         ...(latestModel ? { model: latestModel } : {}),
         status: "active",
         updatedAt: new Date(activityMs).toISOString(),
@@ -1004,6 +1302,7 @@ async function scanAntigravityBrains(
 
   return {
     usage: finalizeUsageBuckets(usageMap, windowHours),
+    usageByRepo: finalizeRepoUsageBuckets(repoUsageMap, windowHours),
     activeSessions,
   };
 }
@@ -1104,6 +1403,7 @@ async function collectAntigravityTelemetry(
     windows,
     activeSessions: brain.activeSessions,
     usage: brain.usage,
+    usageByRepo: brain.usageByRepo,
     useHostHome: true,
     advisories,
   };
@@ -1254,7 +1554,13 @@ async function scanClaudeProjects(
   accountLabel: string,
   nowMs: number,
   windowHours: number,
-): Promise<{ usage: LocalUsageBreakdown[]; windows: QuotaWindow[]; observedModels: string[] }> {
+  homeDir: string,
+): Promise<{
+  usage: LocalUsageBreakdown[];
+  usageByRepo: RepoUsageBreakdown[];
+  windows: QuotaWindow[];
+  observedModels: string[];
+}> {
   const windowMs = windowHours * HOUR_MS;
   // Scan files active within at least 7 days so active 7-day 429 quotaLimits aren't missed
   // when windowHours is shorter (e.g. 24h), while still filtering token usage strictly to windowMs.
@@ -1263,6 +1569,7 @@ async function scanClaudeProjects(
     readBoundedTailUtf8Async(file.filePath, MAX_TRANSCRIPT_TAIL_BYTES),
   );
   const usageMap = new Map<string, UsageAccumulator>();
+  const repoUsageMap = new Map<string, RepoUsageAccumulator>();
   const bestWindowByKind = new Map<QuotaWindowKind, { capturedMs: number; window: QuotaWindow }>();
   const observedModels = new Set<string>();
 
@@ -1273,6 +1580,11 @@ async function scanClaudeProjects(
     if (i > 0 && i % 12 === 0) {
       await new Promise<void>((r) => setImmediate(r));
     }
+
+    const relToProjects = path.relative(projectsDir, file.filePath);
+    const relSegments = relToProjects.split(path.sep);
+    const projectSubdirName = relSegments.length > 1 ? relSegments[0] : undefined;
+    let sessionCwd: string | undefined;
 
     // Deduplicate streaming blocks by `${message.id}:${requestId}` keeping LAST row per key.
     const dedupedTurns = new Map<
@@ -1311,6 +1623,10 @@ async function scanClaudeProjects(
         obj = parsed as Record<string, unknown>;
       } catch {
         continue;
+      }
+
+      if (!sessionCwd) {
+        sessionCwd = extractCwdFromObject(obj);
       }
 
       const rowTsMs = parseTimestampMs(obj.timestamp ?? obj.startTime) ?? file.mtimeMs;
@@ -1448,6 +1764,17 @@ async function scanClaudeProjects(
       }
     }
 
+    if (!sessionCwd && tail.size > MAX_TRANSCRIPT_TAIL_BYTES) {
+      const headText = await readBoundedHeadUtf8Async(file.filePath, MAX_CODEX_HEAD_BYTES);
+      if (headText) {
+        sessionCwd = extractCwdFromJsonlLines(headText);
+      }
+    }
+
+    const safeRepo = sessionCwd
+      ? extractSafeRepoName(sessionCwd, homeDir)
+      : extractSafeRepoNameFromClaudeProjectDir(projectSubdirName, homeDir);
+
     // Aggregate deduplicated assistant turns per model for this session file.
     const sessionByModel = new Map<
       string,
@@ -1511,6 +1838,10 @@ async function scanClaudeProjects(
         ...stats,
         authoritativeCostUsd,
       });
+      addRepoUsageBucket(repoUsageMap, "anthropic", safeRepo, file.filePath, model, {
+        ...stats,
+        authoritativeCostUsd,
+      });
     }
 
     // If cost-state recorded models whose assistant rows rolled off before the 512 KiB tail, include them once.
@@ -1527,12 +1858,22 @@ async function scanClaudeProjects(
           turns: 1,
           authoritativeCostUsd: mu.costUSD,
         });
+        addRepoUsageBucket(repoUsageMap, "anthropic", safeRepo, file.filePath, model, {
+          inputTokens: mu.inputTokens,
+          outputTokens: mu.outputTokens,
+          thinkingTokens: mu.thinkingTokens,
+          cacheReadTokens: mu.cacheReadTokens,
+          cacheCreationTokens: mu.cacheCreationTokens,
+          turns: 1,
+          authoritativeCostUsd: mu.costUSD,
+        });
       }
     }
   }
 
   return {
     usage: finalizeUsageBuckets(usageMap, windowHours),
+    usageByRepo: finalizeRepoUsageBuckets(repoUsageMap, windowHours),
     windows: [...bestWindowByKind.values()].map((v) => v.window),
     observedModels: [...observedModels],
   };
@@ -1785,6 +2126,7 @@ async function collectClaudeCodeTelemetry(
     }
 
     let usage: LocalUsageBreakdown[] = [];
+    let usageByRepo: RepoUsageBreakdown[] = [];
     let windows: QuotaWindow[] = [];
     let observedModels: string[] = [];
 
@@ -1799,8 +2141,15 @@ async function collectClaudeCodeTelemetry(
     const realProjects = await safeRealpathAsync(projectsDir);
     if (isAllowedSubdirRealpath(realProjects) && !seenProjectRealPaths.has(realProjects)) {
       seenProjectRealPaths.add(realProjects);
-      const scanned = await scanClaudeProjects(realProjects, safeProfileLabel, nowMs, windowHours);
+      const scanned = await scanClaudeProjects(
+        realProjects,
+        safeProfileLabel,
+        nowMs,
+        windowHours,
+        homeDir,
+      );
       usage = scanned.usage;
+      usageByRepo = scanned.usageByRepo;
       windows = scanned.windows;
       observedModels = scanned.observedModels;
     }
@@ -1831,6 +2180,7 @@ async function collectClaudeCodeTelemetry(
       windows,
       activeSessions,
       usage,
+      usageByRepo,
       configDir: cand.dir,
       useHostHome: cand.useHostHome === true,
       advisories,
@@ -2036,6 +2386,7 @@ async function collectCodexTelemetry(
     { tsMs: number; order: number; window: QuotaWindow; fromSecondary: boolean }
   >();
   const usageMap = new Map<string, UsageAccumulator>();
+  const repoUsageMap = new Map<string, RepoUsageAccumulator>();
   const activeSessions: ActiveSessionRecord[] = [];
   const defaultCodexModel = cachedModels[0] ?? "gpt-5.3-codex";
 
@@ -2075,8 +2426,11 @@ async function collectCodexTelemetry(
             if (typeof payload.cwd === "string" && payload.cwd.trim())
               sessionCwd = payload.cwd.trim();
             if (isValidModelName(payload.model)) sessionModel = payload.model;
-          } else if (obj.type === "turn_context" && payload && isValidModelName(payload.model)) {
-            sessionModel = payload.model;
+          } else if (obj.type === "turn_context" && payload) {
+            if (isValidModelName(payload.model)) sessionModel = payload.model;
+            if (!sessionCwd && typeof payload.cwd === "string" && payload.cwd.trim()) {
+              sessionCwd = payload.cwd.trim();
+            }
           }
         } catch {
           // Ignore truncated head boundary line.
@@ -2120,8 +2474,11 @@ async function collectCodexTelemetry(
         if (typeof payload.id === "string" && payload.id.trim()) sessionId = payload.id.trim();
         if (typeof payload.cwd === "string" && payload.cwd.trim()) sessionCwd = payload.cwd.trim();
         if (isValidModelName(payload.model)) sessionModel = payload.model;
-      } else if (obj.type === "turn_context" && payload && isValidModelName(payload.model)) {
-        sessionModel = payload.model;
+      } else if (obj.type === "turn_context" && payload) {
+        if (isValidModelName(payload.model)) sessionModel = payload.model;
+        if (!sessionCwd && typeof payload.cwd === "string" && payload.cwd.trim()) {
+          sessionCwd = payload.cwd.trim();
+        }
       }
 
       if (obj.type === "event_msg" && payload?.type === "token_count") {
@@ -2266,9 +2623,18 @@ async function collectCodexTelemetry(
       }
     }
 
+    const safeRepo = extractSafeRepoName(sessionCwd, homeDir);
     const turnsToCount = sawTokenUsageRecord ? tokenUsageRecordTurns : tokenCountTurns;
     for (const turn of turnsToCount) {
       addUsageBucket(usageMap, "openai", label, turn.model, {
+        inputTokens: turn.inputTokens,
+        outputTokens: turn.outputTokens,
+        thinkingTokens: turn.thinkingTokens,
+        cacheReadTokens: turn.cacheReadTokens,
+        cacheCreationTokens: turn.cacheCreationTokens,
+        turns: 1,
+      });
+      addRepoUsageBucket(repoUsageMap, "openai", safeRepo, sessionId || file.filePath, turn.model, {
         inputTokens: turn.inputTokens,
         outputTokens: turn.outputTokens,
         thinkingTokens: turn.thinkingTokens,
@@ -2327,6 +2693,7 @@ async function collectCodexTelemetry(
     windows,
     activeSessions,
     usage: finalizeUsageBuckets(usageMap, windowHours),
+    usageByRepo: finalizeRepoUsageBuckets(repoUsageMap, windowHours),
     configDir: codexDir,
     useHostHome: true,
     advisories,
@@ -2364,10 +2731,11 @@ async function collectGeminiCliTelemetry(
 
   const tmpRoot = path.join(geminiDir, "tmp");
   const usageMap = new Map<string, UsageAccumulator>();
+  const repoUsageMap = new Map<string, RepoUsageAccumulator>();
   const activeSessions: ActiveSessionRecord[] = [];
   const observedModels = new Set<string>();
 
-  const chatFiles: Array<{ filePath: string; mtimeMs: number }> = [];
+  const chatFiles: Array<{ filePath: string; mtimeMs: number; subdirName: string }> = [];
   if (geminiDirSafe && (await isNonSymlinkDirAsync(tmpRoot))) {
     try {
       const subdirs = (await fsp.readdir(tmpRoot, { withFileTypes: true })).slice(
@@ -2397,10 +2765,10 @@ async function collectGeminiCliTelemetry(
           filePath: fp,
           fstat: await statRegularFileNoFollowAsync(fp),
         }));
-        const out: Array<{ filePath: string; mtimeMs: number }> = [];
+        const out: Array<{ filePath: string; mtimeMs: number; subdirName: string }> = [];
         for (const { filePath, fstat } of statted) {
           if (fstat && isFilePotentiallyRecent(fstat.mtimeMs, nowMs, windowMs)) {
-            out.push({ filePath, mtimeMs: fstat.mtimeMs });
+            out.push({ filePath, mtimeMs: fstat.mtimeMs, subdirName: sd.name });
           }
         }
         return out;
@@ -2434,6 +2802,10 @@ async function collectGeminiCliTelemetry(
         : path.basename(cf.filePath, ".json");
     const sessionModel = isValidModelName(obj.model) ? obj.model : "gemini-2.5-pro";
     const lastUpdatedMs = parseTimestampMs(obj.lastUpdated) ?? loaded.mtimeMs;
+    const rawCwd = extractCwdFromObject(obj);
+    const safeRepo = rawCwd
+      ? extractSafeRepoName(rawCwd, homeDir)
+      : sanitizeSafeRepoName(cf.subdirName);
 
     let latestMsgModel: string | undefined;
     if (Array.isArray(obj.messages)) {
@@ -2450,13 +2822,15 @@ async function collectGeminiCliTelemetry(
         const model = isValidModelName(msg.model) ? msg.model : sessionModel;
         latestMsgModel = model;
         observedModels.add(model);
-        addUsageBucket(usageMap, "google", label, model, {
+        const turnDelta = {
           inputTokens: nonNegInt(tokens.input ?? tokens.prompt ?? tokens.inputTokens),
           outputTokens: nonNegInt(tokens.output ?? tokens.candidates ?? tokens.outputTokens),
           thinkingTokens: nonNegInt(tokens.thoughts ?? tokens.thinking ?? tokens.thinkingTokens),
           cacheReadTokens: nonNegInt(tokens.cached ?? tokens.cacheRead ?? tokens.cacheReadTokens),
           turns: 1,
-        });
+        };
+        addUsageBucket(usageMap, "google", label, model, turnDelta);
+        addRepoUsageBucket(repoUsageMap, "google", safeRepo, sessionId, model, turnDelta);
       }
     }
 
@@ -2465,6 +2839,7 @@ async function collectGeminiCliTelemetry(
         provider: "google",
         accountLabel: label,
         sessionId,
+        ...(rawCwd ? { cwd: rawCwd } : {}),
         ...(latestMsgModel ? { model: latestMsgModel } : {}),
         status: "active",
         startedAt: parseTimestampIso(obj.startTime),
@@ -2487,6 +2862,7 @@ async function collectGeminiCliTelemetry(
     windows: [],
     activeSessions,
     usage: finalizeUsageBuckets(usageMap, windowHours),
+    usageByRepo: finalizeRepoUsageBuckets(repoUsageMap, windowHours),
     configDir: geminiDir,
     useHostHome: true,
     advisories,
@@ -2558,6 +2934,7 @@ async function collectOllamaTelemetry(
         windows: [],
         activeSessions: [],
         usage: [],
+        usageByRepo: [],
         advisories,
       },
       ollamaModels: [],
@@ -2642,6 +3019,7 @@ async function collectOllamaTelemetry(
       windows: [],
       activeSessions: [],
       usage: [],
+      usageByRepo: [],
       advisories,
     },
     ollamaModels,
@@ -2740,11 +3118,15 @@ export async function collectLocalTelemetry(
 
   const activeSessions: ActiveSessionRecord[] = [];
   const usageByModel: LocalUsageBreakdown[] = [];
+  const rawRepoRows: RepoUsageBreakdown[] = [];
   const advisories: string[] = [];
 
   for (const p of providers) {
     activeSessions.push(...p.activeSessions);
     usageByModel.push(...p.usage);
+    if (Array.isArray(p.usageByRepo) && p.usageByRepo.length > 0) {
+      rawRepoRows.push(...p.usageByRepo);
+    }
     for (const adv of p.advisories) {
       advisories.push(`[${p.label}] ${scrubSensitiveTelemetryText(adv)}`);
     }
@@ -2756,6 +3138,12 @@ export async function collectLocalTelemetry(
       b.estimatedCostUsd - a.estimatedCostUsd ||
       b.inputTokens + b.outputTokens - (a.inputTokens + a.outputTokens),
   );
+  const usageByRepo = mergeRepoUsageBreakdowns(rawRepoRows, {
+    activeSessions,
+    stalledSessions: radar.stalledSessions,
+    windowHours,
+    homeDir,
+  });
   const totalEstimatedCostUsd = round4(
     usageByModel.reduce((sum, item) => sum + item.estimatedCostUsd, 0),
   );
@@ -2766,6 +3154,7 @@ export async function collectLocalTelemetry(
     activeSessions,
     stalledSessions: radar.stalledSessions,
     usageByModel,
+    usageByRepo,
     totalEstimatedCostUsd,
     ollamaModels: ollama.ollamaModels,
     ollamaLoadedModels: ollama.ollamaLoadedModels,

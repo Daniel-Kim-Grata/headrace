@@ -7,3 +7,4 @@ export * from "./alertService.js";
 export * from "./anthropicCompatRoute.js";
 export * from "./handoffService.js";
 export * from "./historyService.js";
+export * from "./costsService.js";

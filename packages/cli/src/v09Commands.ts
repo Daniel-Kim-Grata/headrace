@@ -37,6 +37,9 @@ import {
   collectHostInfraHealth,
   collectLocalTelemetry,
   computePoolRunwayReport,
+  formatRepoUsageSection,
+  mergeRepoUsageBreakdowns,
+  parseSafeRepoFilter,
   probeHostCapabilities,
   projectSafePoolRunwayReport,
   redactPotentialSecrets,
@@ -69,9 +72,15 @@ import {
   stopDaemon,
   uninstallDaemon,
 } from "./daemon.js";
+import {
+  buildDebateWorkersWithModels,
+  formatDebateSwarmFooter,
+  formatDebateWorkerLine,
+  parseDebateRoundsFlag,
+} from "./debateSwarmCli.js";
 import type { ProxySpawnFn } from "./proxyWrapCommand.js";
 
-const VALID_SWARM_MODES = new Set<SwarmTopology>(["dag", "fanout", "pipeline"]);
+const VALID_SWARM_MODES = new Set<SwarmTopology>(["dag", "fanout", "pipeline", "debate"]);
 const MAX_GATEWAY_JSON_BYTES = 8 * 1024 * 1024;
 const MAX_GATEWAY_SSE_BYTES = 16 * 1024 * 1024;
 
@@ -747,8 +756,23 @@ export async function runUsageCommand(params: {
 }): Promise<number> {
   const { flags, store, io, helpers, deps } = params;
   const asJson = flags.json === true;
+  const byRepoFlag = flags["by-repo"] === true;
   const nowMs = deps?.nowMs ? deps.nowMs() : Date.now();
   const collectFn = deps?.collectLocalTelemetry ?? collectLocalTelemetry;
+
+  let repoFilter: string | undefined;
+  if (flags.repo !== undefined) {
+    if (typeof flags.repo !== "string" || !flags.repo.trim()) {
+      io.stderr("Flag '--repo' requires a safe repository basename.");
+      return 1;
+    }
+    try {
+      repoFilter = parseSafeRepoFilter(flags.repo);
+    } catch (err) {
+      io.stderr(err instanceof Error ? err.message : "Invalid '--repo' filter.");
+      return 1;
+    }
+  }
 
   let providerFilter: ProviderKind | undefined;
   if (flags.provider !== undefined) {
@@ -1092,14 +1116,24 @@ export async function runUsageCommand(params: {
 
     const spilloverLedger = summarizeStoreLedger(store, nowMs);
 
+    const byRepo = mergeRepoUsageBreakdowns(snapshot.usageByRepo ?? [], {
+      activeSessions,
+      stalledSessions,
+      ...(providerFilter ? { providerFilter } : {}),
+      ...(repoFilter ? { repoFilter } : {}),
+      windowHours,
+    });
+
     const report = {
       capturedAt: snapshot.capturedAt,
       windowHours,
       ...(providerFilter ? { providerFilter } : {}),
+      ...(repoFilter ? { repoFilter } : {}),
       quotaPools,
       runway,
       usageByProvider,
       usageByModel,
+      byRepo,
       totalEstimatedCostUsd,
       spilloverLedger,
       activeSessions,
@@ -1209,6 +1243,17 @@ export async function runUsageCommand(params: {
     io.stdout(
       `  Headrace Spillover Ledger: ${spilloverLedger.entryCount} routed reqs · ${spilloverLedger.rescuedRequestCount} rescued (${formatCompactTokens(spilloverLedger.rescuedTokens)} tok) · rescued $${spilloverLedger.estimatedRescuedSpilloverUsd.toFixed(4)} · avoided PAYG $${spilloverLedger.estimatedAvoidedPaygUsd.toFixed(4)}`,
     );
+
+    const repoLines = formatRepoUsageSection(byRepo, {
+      detailed: byRepoFlag || Boolean(repoFilter),
+      windowHours,
+    });
+    if (repoLines.length > 0) {
+      io.stdout("");
+      for (const line of repoLines) {
+        io.stdout(line);
+      }
+    }
 
     // Section 3: Active Live Sessions Radar
     io.stdout("");
@@ -1383,6 +1428,13 @@ function printSwarmRecordSummary(record: SwarmRunRecord, io: CliCommandIo): void
   io.stdout(`Goal: ${record.goal}`);
   io.stdout("─".repeat(96));
   for (const r of record.results) {
+    if (record.topology === "debate") {
+      io.stdout(formatDebateWorkerLine(r));
+      if (r.error) {
+        io.stdout(`      Error: ${scrubSensitiveTelemetryText(r.error)}`);
+      }
+      continue;
+    }
     const target = r.accountId ? `${r.accountId}/${r.modelId ?? "?"}` : (r.modelId ?? "unassigned");
     const fam = r.family ? ` [${r.family}]` : "";
     const dur = r.durationMs !== undefined ? ` ${r.durationMs}ms` : "";
@@ -1398,6 +1450,11 @@ function printSwarmRecordSummary(record: SwarmRunRecord, io: CliCommandIo): void
     io.stdout(
       `  ◆ ${s.workerId.padEnd(16)} ${s.role.padEnd(12)} ${s.status.padEnd(10)} ${s.accountId ?? "?"}/${s.modelId ?? "?"}`,
     );
+  }
+  if (record.topology === "debate") {
+    for (const line of formatDebateSwarmFooter(record)) {
+      io.stdout(line);
+    }
   }
   if (record.summary) {
     io.stdout("");
@@ -1715,6 +1772,13 @@ export async function runSwarmCommand(params: {
     }
     const mode = modeRes.value;
 
+    const roundsRes = parseDebateRoundsFlag(flags.rounds, mode);
+    if (!roundsRes.ok) {
+      io.stderr(roundsRes.error);
+      return 1;
+    }
+    const debateRounds = roundsRes.rounds;
+
     let packId: WorkflowPackId | undefined;
     if (flags.pack !== undefined) {
       if (typeof flags.pack !== "string" || !Object.hasOwn(WORKFLOW_PACKS, flags.pack)) {
@@ -1826,6 +1890,7 @@ export async function runSwarmCommand(params: {
               trustTier,
               requireZeroDataRetention,
               ...(maxParallel !== undefined ? { maxParallel } : {}),
+              ...(debateRounds !== undefined ? { rounds: debateRounds } : {}),
               ...(requestedModels.length > 0 ? { models: requestedModels } : {}),
               crossFamily,
               dryRun,
@@ -2044,11 +2109,14 @@ export async function runSwarmCommand(params: {
       trustTier,
       requireZeroDataRetention,
       ...(maxParallel !== undefined ? { maxConcurrency: maxParallel } : {}),
+      ...(debateRounds !== undefined ? { debateRounds } : {}),
       ...(workspaceId ? { workspaceId } : {}),
       ...(cwd ? { workspacePath: cwd } : {}),
       ...(mode === "fanout" && requestedModels.length > 0
         ? { workers: buildFanoutWorkersWithModels(goal, requestedModels) }
-        : {}),
+        : mode === "debate" && requestedModels.length > 0
+          ? { workers: buildDebateWorkersWithModels(goal, requestedModels) }
+          : {}),
     };
 
     const adapters =
@@ -2068,7 +2136,10 @@ export async function runSwarmCommand(params: {
             workspaceId,
             dryRun,
             ...(maxParallel !== undefined ? { maxParallel } : {}),
-            ...(mode === "fanout" && requestedModels.length === 0 && maxParallel !== undefined
+            ...(debateRounds !== undefined ? { debateRounds } : {}),
+            ...((mode === "fanout" || mode === "debate") &&
+            requestedModels.length === 0 &&
+            maxParallel !== undefined
               ? { fanoutCount: maxParallel }
               : {}),
             ...(mode === "pipeline" && requestedModels.length > 0

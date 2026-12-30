@@ -11,6 +11,12 @@ import {
   renderArenaQuickTabHtml,
   renderArenaScriptJs,
 } from "./dashboardArena.js";
+import { renderCostsScriptJs, renderCostsStylesCss } from "./dashboardCosts.js";
+import {
+  renderDebateControlsHtml,
+  renderDebateScriptJs,
+  renderDebateStylesCss,
+} from "./dashboardDebate.js";
 import {
   renderHandoffModalHtml,
   renderHandoffScriptJs,
@@ -21,6 +27,11 @@ import {
   renderHistoryScriptJs,
   renderHistoryStylesCss,
 } from "./dashboardHistory.js";
+import {
+  renderUsageReposScriptJs,
+  renderUsageReposSectionHtml,
+  renderUsageReposStylesCss,
+} from "./dashboardUsageRepos.js";
 
 /**
  * Self-contained dark-mode Control Plane, Reservoir & Hive Memory Dashboard HTML.
@@ -545,6 +556,9 @@ export function renderDashboardHtml(): string {
     ${renderAlertsStylesCss()}
     ${renderHistoryStylesCss()}
     ${renderHandoffStylesCss()}
+    ${renderCostsStylesCss()}
+    ${renderDebateStylesCss()}
+    ${renderUsageReposStylesCss()}
   </style>
 </head>
 <body>
@@ -652,6 +666,7 @@ export function renderDashboardHtml(): string {
           <input id="qa-swarm-goal" type="text" placeholder="Quick Swarm goal (launches live SSE in Mission Control)..." aria-label="Quick Swarm Goal" />
           <select id="qa-swarm-topology" aria-label="Quick Swarm Topology">
             <option value="fanout">fanout</option>
+            <option value="debate">debate</option>
             <option value="dag">dag</option>
             <option value="pipeline">pipeline</option>
           </select>
@@ -722,6 +737,7 @@ export function renderDashboardHtml(): string {
           <div id="active-sessions-list"></div>
         </div>
       </div>
+      ${renderUsageReposSectionHtml()}
     </section>
 
     <section class="card" id="swarm-card">
@@ -733,6 +749,7 @@ export function renderDashboardHtml(): string {
         <input id="swarm-goal" placeholder="Swarm goal (e.g. Audit auth failover &amp; dual-pool quota routing across providers)" aria-label="Swarm Goal" />
         <select id="swarm-topology" aria-label="Swarm Topology">
           <option value="fanout">Fan-Out (Parallel + Judge)</option>
+          <option value="debate">Debate (Multi-Round Adversarial + Judge)</option>
           <option value="dag">DAG (Auto-Composer)</option>
           <option value="pipeline">Pipeline (Role Chain)</option>
         </select>
@@ -746,6 +763,7 @@ export function renderDashboardHtml(): string {
       <div class="controls">
         <label class="acc-sub" for="swarm-parallel">Parallelism (1-8):</label>
         <input id="swarm-parallel" type="number" min="1" max="8" value="3" aria-label="Swarm Parallelism" />
+        ${renderDebateControlsHtml()}
         <label class="check"><input type="checkbox" id="swarm-cross-family" checked /> Cross-Family</label>
         <label class="check"><input type="checkbox" id="swarm-dry-run" /> Dry Run</label>
         <button id="swarm-launch-btn">Launch Swarm</button>
@@ -1434,6 +1452,13 @@ export function renderDashboardHtml(): string {
           clearBtn.style.display = "none";
           addBox.style.display = "";
         }
+        if (
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceCostsUi &&
+          typeof globalThis.__headraceCostsUi.syncAdminState === "function"
+        ) {
+          globalThis.__headraceCostsUi.syncAdminState();
+        }
       }
 
       function showAuthBanner(msg, showUnlock) {
@@ -1595,6 +1620,20 @@ export function renderDashboardHtml(): string {
         }
         if (typeof globalThis !== "undefined" && globalThis.__headraceHandoffUi) {
           globalThis.__headraceHandoffUi.clearHandoffModal();
+        }
+        if (
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceCostsUi &&
+          typeof globalThis.__headraceCostsUi.clearCostsView === "function"
+        ) {
+          globalThis.__headraceCostsUi.clearCostsView();
+        }
+        if (
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceUsageReposUi &&
+          typeof globalThis.__headraceUsageReposUi.clearUsageReposView === "function"
+        ) {
+          globalThis.__headraceUsageReposUi.clearUsageReposView();
         }
         for (const lockedId of ["infra-locked-note", "telemetry-locked-note", "usage-locked-note"]) {
           const lockedEl = document.getElementById(lockedId);
@@ -3317,6 +3356,11 @@ export function renderDashboardHtml(): string {
             loadLocalTelemetry(false),
             loadUsageRadar(false),
             typeof loadHistoryAnalytics === "function" ? loadHistoryAnalytics() : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceCostsUi &&
+          typeof globalThis.__headraceCostsUi.loadCosts === "function"
+            ? globalThis.__headraceCostsUi.loadCosts()
+            : Promise.resolve(),
           ]);
         } finally {
           if (reqSession === sessionSeq && reqSyncSeq === syncActionSeq) {
@@ -3456,6 +3500,13 @@ export function renderDashboardHtml(): string {
 
           if (!res.ok) {
             renderUsageRunway(null, windowHours);
+            if (
+              typeof globalThis !== "undefined" &&
+              globalThis.__headraceUsageReposUi &&
+              typeof globalThis.__headraceUsageReposUi.clearUsageReposView === "function"
+            ) {
+              globalThis.__headraceUsageReposUi.clearUsageReposView();
+            }
             tableWrap.append(el("div", "out", "Usage unavailable: " + res.error));
             return;
           }
@@ -3578,6 +3629,16 @@ export function renderDashboardHtml(): string {
               sessionsEl.append(box);
             }
           }
+          if (
+            typeof globalThis !== "undefined" &&
+            globalThis.__headraceUsageReposUi &&
+            typeof globalThis.__headraceUsageReposUi.renderUsageByRepo === "function"
+          ) {
+            globalThis.__headraceUsageReposUi.renderUsageByRepo(
+              Array.isArray(data.byRepo) ? data.byRepo : [],
+              data.windowHours || windowHours
+            );
+          }
         } finally {
           if (forceRefresh && btn && reqSession === sessionSeq && reqSeq === usageLoadSeq) {
             btn.disabled = false;
@@ -3612,6 +3673,7 @@ export function renderDashboardHtml(): string {
           card.append(head);
 
           const badges = el("div", "hive-actions");
+          if (w.round) badges.append(el("span", "badge critical", "R" + String(w.round)));
           if (w.role) badges.append(el("span", "badge memory", w.role));
           if (w.accountId || w.accountLabel) {
             badges.append(el("span", "badge family", w.accountLabel || w.accountId));
@@ -3982,7 +4044,15 @@ export function renderDashboardHtml(): string {
             crossFamily,
             dryRun,
           };
-          if (topology === "fanout") payload.fanoutCount = maxParallel;
+          if (topology === "fanout" || topology === "debate") payload.fanoutCount = maxParallel;
+          if (
+            topology === "debate" &&
+            typeof globalThis !== "undefined" &&
+            globalThis.__headraceDebateUi &&
+            typeof globalThis.__headraceDebateUi.getDebateLaunchPatch === "function"
+          ) {
+            Object.assign(payload, globalThis.__headraceDebateUi.getDebateLaunchPatch(topology));
+          }
 
           const res = await fetchJsonSafe(
             "/api/swarms",
@@ -4317,7 +4387,8 @@ export function renderDashboardHtml(): string {
             crossFamily: true,
             dryRun,
           };
-          if (topology === "fanout") payload.fanoutCount = 3;
+          if (topology === "fanout" || topology === "debate") payload.fanoutCount = 3;
+          if (topology === "debate") payload.rounds = 2;
           const res = await fetchJsonSafe(
             "/api/swarms",
             {
@@ -4420,6 +4491,11 @@ export function renderDashboardHtml(): string {
           loadUsageRadar(true),
           typeof loadAlerts === "function" ? loadAlerts() : Promise.resolve(),
           typeof loadHistoryAnalytics === "function" ? loadHistoryAnalytics() : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceCostsUi &&
+          typeof globalThis.__headraceCostsUi.loadCosts === "function"
+            ? globalThis.__headraceCostsUi.loadCosts()
+            : Promise.resolve(),
           typeof globalThis !== "undefined" && globalThis.__headraceArenaUi
             ? globalThis.__headraceArenaUi.loadRecentArenas()
             : Promise.resolve(),
@@ -4507,6 +4583,11 @@ export function renderDashboardHtml(): string {
             loadRecentSwarms(),
             typeof loadAlerts === "function" ? loadAlerts() : Promise.resolve(),
             typeof loadHistoryAnalytics === "function" ? loadHistoryAnalytics() : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceCostsUi &&
+          typeof globalThis.__headraceCostsUi.loadCosts === "function"
+            ? globalThis.__headraceCostsUi.loadCosts()
+            : Promise.resolve(),
             typeof globalThis !== "undefined" && globalThis.__headraceArenaUi
               ? globalThis.__headraceArenaUi.loadRecentArenas()
               : Promise.resolve(),
@@ -4721,6 +4802,9 @@ export function renderDashboardHtml(): string {
       ${renderArenaScriptJs()}
       ${renderHistoryScriptJs()}
       ${renderHandoffScriptJs()}
+      ${renderCostsScriptJs()}
+      ${renderDebateScriptJs()}
+      ${renderUsageReposScriptJs()}
 
       renderConnectSnippet();
       loadPool()
@@ -4737,6 +4821,11 @@ export function renderDashboardHtml(): string {
               loadRecentSwarms(),
               typeof loadAlerts === "function" ? loadAlerts() : Promise.resolve(),
               typeof loadHistoryAnalytics === "function" ? loadHistoryAnalytics() : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceCostsUi &&
+          typeof globalThis.__headraceCostsUi.loadCosts === "function"
+            ? globalThis.__headraceCostsUi.loadCosts()
+            : Promise.resolve(),
               typeof globalThis !== "undefined" && globalThis.__headraceArenaUi
                 ? globalThis.__headraceArenaUi.loadRecentArenas()
                 : Promise.resolve(),

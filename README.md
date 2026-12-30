@@ -2,7 +2,7 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D22-339933.svg)](package.json)
-[![Release v1.2.0](https://img.shields.io/badge/Release-v1.2.0-38bdf8.svg)](https://github.com/Daniel-Kim-Grata/headrace/releases)
+[![Release v1.3.0](https://img.shields.io/badge/Release-v1.3.0-38bdf8.svg)](https://github.com/Daniel-Kim-Grata/headrace/releases)
 
 **Headrace picks an account and model for each coding task.** It weighs model performance, remaining quota and reset times. If your first choice is unavailable, it can reroute the work to another account.
 
@@ -31,9 +31,13 @@ The second pass excludes the first account and ranks the remaining options for t
 
 ---
 
-## v1.2.0 Highlights & Daily Driver Workflow
+## v1.3.0 Highlights & Daily Driver Workflow
 
-v1.2.0 completes Headrace's local-first daily driver with one-command failover proxy launching (`headrace wrap` / `headrace env`), `planGroup`-aware stalled session recovery (`headrace handoff`), persisted telemetry history & subscription ROI analytics (`headrace history`), and a 26-tool zero-secret MCP bridge (see the [**Daily Driver Operator Handbook**](docs/DAILY_DRIVER.md) for the full setup guide):
+v1.3.0 upgrades Headrace's local-first daily driver with configurable subscription budgets (`headrace costs` + Cockpit inline editor), multi-round cross-family adversarial debate swarms (`headrace swarm run --mode debate --rounds 2`), per-repo spend attribution (`headrace usage --by-repo`), alongside one-command failover proxy launching (`headrace wrap` / `headrace env`), `planGroup`-aware stalled session recovery (`headrace handoff`), persisted telemetry history & ROI analytics (`headrace history`), and a 26-tool zero-secret MCP bridge (see the [**Daily Driver Operator Handbook**](docs/DAILY_DRIVER.md) for the full setup guide):
+
+- **Subscription Cost & Plan Configurator (`headrace costs` & Cockpit inline editor)**: Configure exact monthly subscription prices (`$0–$10,000`) per account, `planGroup`, or provider via `headrace costs [show|set|reset]`, admin-gated `GET/PUT /api/costs`, or the collapsible Cost Editor inside Cockpit section `8` (History & ROI). Persists atomically to `$HEADRACE_HOME/subscription-costs.json` (`0600`, `withVaultLock`) and recalculates subscription ROI & net savings live.
+- **Multi-Round Adversarial Debate Swarms (`headrace swarm run --mode debate --rounds 2`)**: Pit 2–4 distinct model families against each other across 1–4 structured rounds: Round 1 independent drafts -> Round `2..R` blind-anonymized cross-family critiques and rebuttals (`Debater A/B/C` with zero model/provider identity leaks) -> Final Judge delivering a Battle-Tested Consensus, Blind Spots Caught, Dissent Log, and Provenance Matrix across CLI, `/api/swarms`, MCP `headrace_swarm_start`, and Cockpit Mission Control.
+- **Per-Workspace / Per-Repo Spend Attribution (`headrace usage --by-repo`)**: Break down token burn, USD-equivalent value, turns, and active/stalled sessions by repository across Claude Code, Codex CLI, Antigravity, and Gemini CLI—using strictly redacted safe repo basenames (zero OS usernames, home paths, or UUIDs) in CLI, `/api/usage?repo=`, MCP `headrace_usage`, and Cockpit proportional bar meters.
 
 - **One-Command Failover Proxy Launcher (`headrace wrap claude|codex` & `headrace env`)**: Launch interactive Claude Code or Codex CLI sessions routed through your local Headrace gateway with automatic **Claude Max #1 -> Claude Max #2 -> Antigravity `3p`** failover and zero copied tokens. `headrace wrap claude --resume abc -p "..."` forwards all trailing tool flags verbatim, loads your `0600` vault bearer token strictly into child process memory (never printed to stdout/stderr/logs), unsets ambient `ANTHROPIC_API_KEY` to prevent dual-header `401` mismatches, runs a fast `/health` preflight, and refuses to transmit local vault tokens to non-loopback URLs. Use `eval "$(headrace env)"` (`--target all|claude|codex`, `--shell sh|bash|zsh|fish|powershell`, `--unset`) for shell-wide setup.
 - **Stalled Session Recovery & Handoff Engine (`headrace handoff`)**: Automatically scans stalled Claude Code, Codex CLI, and Antigravity Brain sessions (`rate_limit_burst`, `rate_limit_weekly`, `auth_expired`, `needs_human`), isolates the stalled source account and any sibling profile sharing its `planGroup`, compiles a bounded secret/PII/host-path-redacted `HandoffCapsule` with copy-pasteable continuation prompts, or executes a live continuation directly onto the healthiest replacement subscription (`headrace handoff [sessionId] --run --stream`, `GET`/`POST /api/sessions/handoff`, MCP `headrace_session_handoff`, and Cockpit stalled-session Handoff modal).
@@ -59,9 +63,10 @@ v1.2.0 completes Headrace's local-first daily driver with one-command failover p
 | `headrace watch` / `headrace top` | Live 6-panel terminal monitor (`--interval`, `--once`, `--no-color`, `--gateway`, `--preset`, `--hours`, `--json`). |
 | `headrace mcp` | Zero-secret-leak NDJSON stdio MCP server/bridge for all 26 tools (`--mode auto\|gateway\|direct`, `--standalone`, `--allow-live-swarms`, `--allow-admin`). |
 | `headrace open` | Open the local Cockpit Dashboard in your browser (`--gateway`, `--print-only`, `--json`). |
-| `headrace usage` | Live ASCII quota bars, runway pace badges & shift recommendations, token/USD burn, spillover savings, and active sessions (`--provider`, `--hours`, `--json`). |
+| `headrace costs [show\|set\|reset]` | View and configure monthly subscription cost overrides (`$0–$10,000`) per account, `planGroup`, or provider (`--scope`, `--gateway`, `--json`). |
+| `headrace usage [--by-repo] [--repo <name>]` | Live ASCII quota bars, runway pace badges & shift recommendations, token/USD burn, per-repo spend attribution, spillover savings, and active sessions (`--provider`, `--hours`, `--json`). |
 | `headrace discover` / `headrace sync-local --apply` | Zero-PII discovery and sync of Antigravity dual-pool, multi-account Claude Max, Codex, Gemini CLI, and Ollama VRAM models. |
-| `headrace swarm run "<goal>"` | Launch, stream, inspect (`list`/`show`), or `cancel` multi-model `fanout`, `dag`, or `pipeline` swarms (`--cross-family`, `--parallel`, `--dry-run`, `--gateway`). |
+| `headrace swarm run "<goal>"` | Launch, stream, inspect (`list`/`show`), or `cancel` multi-model `fanout`, `debate` (`--rounds 1..4`), `dag`, or `pipeline` swarms (`--cross-family`, `--parallel`, `--dry-run`, `--gateway`). |
 | `headrace infra` | Cross-harness health matrix: AI CLIs, `agswitch`, `work-radar`, `agent-sync`, LaunchAgent, and host RAM/APFS disk/swap headroom. |
 | `headrace connect [target]` | Print secret-free setup snippets (`mcp-stdio`, `mcp`, `claude-code`, `codex`, `cursor`, `openai`, `anthropic`, `env`). |
 | `headrace ask` / `route` / `compose` / `hive` / `serve` | Direct routed prompt dispatch, route explanation, Auto-Composer DAGs, Hive Blackboard/memory/leases, and foreground gateway server. |

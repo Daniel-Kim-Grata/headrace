@@ -55,12 +55,15 @@ import {
   computeAccountSpilloverUrgency,
   computePoolRunwayReport,
   consolidateHiveMemory,
+  extractSafeRepoName,
   lookupModelSpec,
   normalizePlanGroup,
+  parseSafeRepoFilter,
   parseVirtualModelAlias,
   projectSafeInfraHealth,
   redactLocalPathsInTelemetryText,
   routeTask,
+  sanitizeSafeRepoName,
   scrubSensitiveTelemetryText,
   summarizePoolSpillover,
   summarizeStoreLedger,
@@ -134,6 +137,7 @@ export interface McpSwarmStartInput {
   packId?: WorkflowPackId;
   maxParallel?: number;
   fanoutCount?: number;
+  rounds?: number;
   tasks?: string[];
   crossFamily: boolean;
   runSynthesizer: boolean;
@@ -169,6 +173,7 @@ export interface McpContext {
     refresh?: boolean;
     windowHours?: number;
     provider?: ProviderKind;
+    repo?: string;
   }) => Promise<unknown>;
   getAutoSyncStatus?: () => AutoSyncStatus;
   getInfraHealth?: (options?: { refresh?: boolean }) => Promise<HostInfraHealthSnapshot>;
@@ -232,7 +237,7 @@ const VALID_CONSOLIDATE_MODES = new Set<"auto" | "local" | "spillover">([
   "local",
   "spillover",
 ]);
-const VALID_SWARM_TOPOLOGIES = new Set<SwarmTopology>(["dag", "fanout", "pipeline"]);
+const VALID_SWARM_TOPOLOGIES = new Set<SwarmTopology>(["dag", "fanout", "pipeline", "debate"]);
 const VALID_PROVIDERS = new Set<ProviderKind>([
   "openai",
   "anthropic",
@@ -603,12 +608,18 @@ export const HEADRACE_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "headrace_swarm_start",
     description:
-      "Launch or dry-run a multi-model swarm (fanout, dag, or pipeline topology) across pooled accounts with cross-family diversity, dual-pool failover, and synthesis; returns swarmId and summary/plan.",
+      "Launch or dry-run a multi-model swarm (fanout, debate, dag, or pipeline topology) across pooled accounts with cross-family diversity, dual-pool failover, and synthesis; returns swarmId and summary/plan.",
     inputSchema: {
       type: "object",
       properties: {
         goal: { type: "string", description: "Goal for the multi-model swarm." },
-        topology: { type: "string", enum: ["fanout", "dag", "pipeline"] },
+        topology: { type: "string", enum: ["fanout", "debate", "dag", "pipeline"] },
+        rounds: {
+          type: "integer",
+          minimum: 1,
+          maximum: 4,
+          description: "Number of debate rounds (1-4, default 2) when topology is 'debate'.",
+        },
         preset: { type: "string", enum: [...VALID_PRESETS] },
         workspaceId: { type: "string" },
         repoId: { type: "string" },
@@ -673,6 +684,11 @@ export const HEADRACE_MCP_TOOLS: McpToolDefinition[] = [
           type: "string",
           enum: [...VALID_PROVIDERS],
           description: "Optional provider filter to narrow usage, quotas, sessions, and runway.",
+        },
+        repo: {
+          type: "string",
+          description:
+            "Optional safe repository basename filter to narrow per-repo spend attribution.",
         },
       },
       additionalProperties: false,
@@ -824,11 +840,24 @@ export function projectSafeSwarmDryRunPlan(plan: SwarmDryRunPlan): SwarmDryRunPl
 export function projectSafeLocalTelemetry(
   snapshot: LocalTelemetrySnapshot,
 ): LocalTelemetrySnapshot {
+  const homeDir = os.homedir();
+  const scrubRepoRows = (rows: LocalTelemetrySnapshot["usageByRepo"]) =>
+    Array.isArray(rows)
+      ? rows.map((r) => ({
+          ...r,
+          repo: sanitizeSafeRepoName(r.repo),
+          topModels: Array.isArray(r.topModels)
+            ? r.topModels.map((m) => scrubSensitiveTelemetryText(m)).filter(Boolean)
+            : [],
+        }))
+      : undefined;
+
   return {
     capturedAt: snapshot.capturedAt,
     providers: snapshot.providers.map((p) => {
       const { configDir: _omittedConfigDir, planGroup: rawPlanGroup, ...rest } = p;
       const safePlanGroup = normalizePlanGroup(rawPlanGroup);
+      const safeProviderRepos = scrubRepoRows(p.usageByRepo);
       return {
         ...rest,
         ...(safePlanGroup ? { planGroup: safePlanGroup } : {}),
@@ -836,29 +865,31 @@ export function projectSafeLocalTelemetry(
         activeSessions: p.activeSessions.map((s) => ({
           ...s,
           accountLabel: scrubSensitiveTelemetryText(s.accountLabel) || p.accountId,
-          ...(s.cwd ? { cwd: path.basename(s.cwd) } : {}),
+          ...(s.cwd ? { cwd: extractSafeRepoName(s.cwd, homeDir) } : {}),
         })),
         usage: p.usage.map((u) => ({
           ...u,
           accountLabel: scrubSensitiveTelemetryText(u.accountLabel) || p.accountId,
         })),
+        ...(safeProviderRepos ? { usageByRepo: safeProviderRepos } : {}),
         advisories: p.advisories.map((a) => redactLocalPathsInTelemetryText(a)),
       };
     }),
     activeSessions: snapshot.activeSessions.map((s) => ({
       ...s,
       accountLabel: scrubSensitiveTelemetryText(s.accountLabel) || s.provider,
-      ...(s.cwd ? { cwd: path.basename(s.cwd) } : {}),
+      ...(s.cwd ? { cwd: extractSafeRepoName(s.cwd, homeDir) } : {}),
     })),
     stalledSessions: snapshot.stalledSessions.map((s) => ({
       ...s,
-      ...(s.cwd ? { cwd: path.basename(s.cwd) } : {}),
+      ...(s.cwd ? { cwd: extractSafeRepoName(s.cwd, homeDir) } : {}),
       detail: redactLocalPathsInTelemetryText(s.detail),
     })),
     usageByModel: snapshot.usageByModel.map((u) => ({
       ...u,
       accountLabel: scrubSensitiveTelemetryText(u.accountLabel) || u.provider,
     })),
+    ...(snapshot.usageByRepo ? { usageByRepo: scrubRepoRows(snapshot.usageByRepo) } : {}),
     totalEstimatedCostUsd: snapshot.totalEstimatedCostUsd,
     ollamaModels: snapshot.ollamaModels,
     ollamaLoadedModels: snapshot.ollamaLoadedModels,
@@ -1781,11 +1812,25 @@ export async function handleMcpJsonRpcRequest(
           args.provider !== undefined
             ? parseOptionalEnum(args.provider, VALID_PROVIDERS, "provider", "openai")
             : undefined;
+        let repoFilter: string | undefined;
+        if (args.repo !== undefined) {
+          if (typeof args.repo !== "string") {
+            throw new McpParamError("MCP parameter 'repo' must be a safe repository basename.");
+          }
+          try {
+            repoFilter = parseSafeRepoFilter(args.repo);
+          } catch (err) {
+            throw new McpParamError(
+              err instanceof Error ? err.message : "Invalid MCP parameter 'repo'.",
+            );
+          }
+        }
         if (ctx.getUsageReport) {
           payload = await ctx.getUsageReport({
             refresh,
             windowHours,
             ...(provider ? { provider } : {}),
+            ...(repoFilter ? { repo: repoFilter } : {}),
           });
         } else {
           const rawSnapshot = ctx.getLocalTelemetry
@@ -1810,6 +1855,7 @@ export async function handleMcpJsonRpcRequest(
             runway,
             windowHours,
             ...(provider ? { providerFilter: provider } : {}),
+            ...(repoFilter ? { repoFilter } : {}),
           });
         }
       } else if (toolName === "headrace_infra_health") {
@@ -1863,6 +1909,12 @@ export async function handleMcpJsonRpcRequest(
         }
         const maxParallel = parseMcpOptionalInt(args.maxParallel, "maxParallel", 1, 8);
         const fanoutCount = parseMcpOptionalInt(args.fanoutCount, "fanoutCount", 1, 8);
+        const rounds = parseMcpOptionalInt(args.rounds, "rounds", 1, 4);
+        if (rounds !== undefined && topology !== "debate") {
+          throw new McpParamError(
+            "MCP parameter 'rounds' is only supported when topology is 'debate'.",
+          );
+        }
         const rawTasks = parseMcpStringArray(args.tasks, "tasks", 16);
         const tasks = rawTasks?.map((t) => t.trim().slice(0, 8_000)).filter((t) => t.length > 0);
         if (rawTasks !== undefined && (!tasks || tasks.length === 0)) {
@@ -1901,6 +1953,7 @@ export async function handleMcpJsonRpcRequest(
           ...(packId ? { packId } : {}),
           ...(maxParallel !== undefined ? { maxParallel } : {}),
           ...(fanoutCount !== undefined ? { fanoutCount } : {}),
+          ...(rounds !== undefined ? { rounds } : {}),
           ...(tasks ? { tasks } : {}),
           crossFamily,
           runSynthesizer,
@@ -1919,6 +1972,7 @@ export async function handleMcpJsonRpcRequest(
               goal,
               topology,
               preset,
+              ...(rounds !== undefined ? { debateRounds: rounds } : {}),
               ...(workspaceId ? { workspaceId } : {}),
               trustTier,
               requireZeroDataRetention,
@@ -1935,6 +1989,7 @@ export async function handleMcpJsonRpcRequest(
               dryRun: true,
               maxParallel,
               fanoutCount,
+              ...(rounds !== undefined ? { debateRounds: rounds } : {}),
               tasks,
               crossFamily,
               runSynthesizer,
