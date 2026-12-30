@@ -302,6 +302,10 @@ export class OllamaAdapter implements ProviderAdapter {
     return true;
   }
 
+  supportsResponseFormat(): boolean {
+    return true;
+  }
+
   private resolveAccountUrl(account: AccountRecord): string {
     const explicit = account.baseUrl ?? this.defaultBaseUrl;
     return resolveOllamaBaseUrl(explicit);

@@ -3,7 +3,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { createDemoPool } from "@headrace/core";
+import { type AccountRecord, createDemoPool } from "@headrace/core";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { type RunningGateway, startGateway } from "../src/index.js";
 
@@ -1003,6 +1003,204 @@ describe("OpenAI Responses API", () => {
       anthUpstream.closeAllConnections();
       await new Promise<void>((resolve) => anthUpstream.close(() => resolve()));
       fs.rmSync(anthHome, { recursive: true, force: true });
+    }
+  });
+
+  it("never drops text.format on anthropic_compat: routes away in mixed pools and returns 400 when anthropic_compat is alone", async () => {
+    const anthRequests: Json[] = [];
+    const anthUpstream = http.createServer(async (req, res) => {
+      let raw = "";
+      for await (const part of req) raw += part;
+      anthRequests.push(JSON.parse(raw) as Json);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "msg_anth_plain",
+          type: "message",
+          role: "assistant",
+          model: "claude-opus-4-6",
+          content: [{ type: "text", text: "plain text ok" }],
+          stop_reason: "end_turn",
+          usage: { input_tokens: 10, output_tokens: 4 },
+        }),
+      );
+    });
+    await new Promise<void>((resolve) => anthUpstream.listen(0, "127.0.0.1", resolve));
+
+    const mixedHome = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-responses-fmt-mixed-"));
+    const soloHome = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-responses-fmt-solo-"));
+    const demo = createDemoPool();
+    const anthBase = demo.find((a) => a.provider === "anthropic");
+    const oaiBase = demo.find((a) => a.id === "enterprise-zdr-1");
+    if (!anthBase || !oaiBase) throw new Error("missing demo accounts");
+
+    const anthAccount: AccountRecord = {
+      ...anthBase,
+      id: "anth-compat-fmt",
+      label: "anth-compat-fmt",
+      provider: "anthropic",
+      adapterKind: "anthropic_compat",
+      billingKind: "local_free",
+      models: ["claude-opus-4-6"],
+      minPacingMs: 0,
+      baseUrl: `http://127.0.0.1:${(anthUpstream.address() as AddressInfo).port}`,
+    };
+    const oaiAccount: AccountRecord = {
+      ...oaiBase,
+      id: "oai-compat-fmt",
+      label: "oai-compat-fmt",
+      adapterKind: "openai_compat",
+      billingKind: "local_free",
+      models: ["gpt-5.4"],
+      minPacingMs: 0,
+      baseUrl: `http://127.0.0.1:${(upstream.address() as AddressInfo).port}/v1`,
+    };
+
+    const schemaFormat = {
+      type: "json_schema",
+      name: "plan",
+      strict: true,
+      schema: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] },
+    };
+
+    const mixedGw = await startGateway({
+      port: 0,
+      headraceHome: mixedHome,
+      accounts: [anthAccount, oaiAccount],
+    });
+    const soloGw = await startGateway({
+      port: 0,
+      headraceHome: soloHome,
+      accounts: [anthAccount],
+    });
+    try {
+      // Mixed pool: even when requesting claude-opus-4-6 or auto, structured output must route to openai_compat.
+      for (const [model, format] of [
+        ["claude-opus-4-6", schemaFormat],
+        ["headrace/quality_first", { type: "json_object" }],
+      ] as const) {
+        const res = await fetch(`${mixedGw.url}/v1/responses`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ model, input: "return json", text: { format } }),
+        });
+        expect(res.status).toBe(200);
+        expect(res.headers.get("x-headrace-account")).toBe("oai-compat-fmt");
+      }
+      expect(anthRequests).toHaveLength(0);
+      expect(requests).toHaveLength(2);
+      expect(requests[0]?.response_format).toEqual({
+        type: "json_schema",
+        json_schema: {
+          name: "plan",
+          strict: true,
+          schema: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] },
+        },
+      });
+      expect(requests[1]?.response_format).toEqual({ type: "json_object" });
+
+      // Solo anthropic_compat pool: json_schema and json_object fail fast with 400 (Responses and Chat Completions).
+      for (const [route, payload] of [
+        [
+          "/v1/responses",
+          { model: "claude-opus-4-6", input: "return json", text: { format: schemaFormat } },
+        ],
+        [
+          "/v1/responses",
+          {
+            model: "claude-opus-4-6",
+            input: "return json",
+            text: { format: { type: "json_object" } },
+          },
+        ],
+        [
+          "/v1/chat/completions",
+          {
+            model: "claude-opus-4-6",
+            messages: [{ role: "user", content: "return json" }],
+            response_format: { type: "json_object" },
+          },
+        ],
+      ] as const) {
+        const rejected = await fetch(`${soloGw.url}${route}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        expect(rejected.status).toBe(400);
+        const err = (await rejected.json()) as { error?: { message?: string } };
+        expect(err.error?.message).toContain("--adapter openai_compat");
+      }
+      expect(anthRequests).toHaveLength(0);
+
+      // Plain text format (`type: "text"`) does not require structured output and still routes to anthropic_compat.
+      const plain = await fetch(`${soloGw.url}/v1/responses`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "claude-opus-4-6",
+          input: "hello",
+          text: { format: { type: "text" } },
+        }),
+      });
+      expect(plain.status).toBe(200);
+      expect(plain.headers.get("x-headrace-account")).toBe("anth-compat-fmt");
+      expect(anthRequests).toHaveLength(1);
+
+      // Mixed pool with an older image + text.format where only anthropic_compat has vision and
+      // openai_compat is text-only: hasCapableModel() must not count anthropic_compat, so the
+      // older image is dropped and response_format routes cleanly to openai_compat.
+      const textOnlyOai: AccountRecord = {
+        ...oaiAccount,
+        id: "oai-text-only-fmt",
+        label: "oai-text-only-fmt",
+        models: ["qwen3-coder-local"],
+      };
+      const visionMixedHome = fs.mkdtempSync(
+        path.join(os.tmpdir(), "headrace-responses-fmt-vision-"),
+      );
+      const visionMixedGw = await startGateway({
+        port: 0,
+        headraceHome: visionMixedHome,
+        accounts: [anthAccount, textOnlyOai],
+      });
+      try {
+        const res = await fetch(`${visionMixedGw.url}/v1/responses`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            model: "auto",
+            input: [
+              {
+                type: "message",
+                role: "user",
+                content: [{ type: "input_image", image_url: PNG }],
+              },
+              {
+                type: "message",
+                role: "assistant",
+                content: [{ type: "output_text", text: "Noted." }],
+              },
+              user("Summarize as json"),
+            ],
+            text: { format: { type: "json_object" } },
+          }),
+        });
+        expect(res.status).toBe(200);
+        expect(res.headers.get("x-headrace-account")).toBe("oai-text-only-fmt");
+        expect(requests[2]?.response_format).toEqual({ type: "json_object" });
+        expect(anthRequests).toHaveLength(1);
+      } finally {
+        await visionMixedGw.close();
+        fs.rmSync(visionMixedHome, { recursive: true, force: true });
+      }
+    } finally {
+      await mixedGw.close();
+      await soloGw.close();
+      anthUpstream.closeAllConnections();
+      await new Promise<void>((resolve) => anthUpstream.close(() => resolve()));
+      fs.rmSync(mixedHome, { recursive: true, force: true });
+      fs.rmSync(soloHome, { recursive: true, force: true });
     }
   });
 });

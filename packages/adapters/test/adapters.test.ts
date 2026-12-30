@@ -282,4 +282,45 @@ describe("Provider adapters & zero-burn quota parsers", () => {
       expect(res.error.httpStatus).toBe(401);
     }
   });
+
+  it("reports supportsResponseFormat only for adapters that forward responseFormat upstream", () => {
+    const base = createDemoPool(NOW)[4];
+    if (!base) throw new Error("Missing demo account");
+    const registry = new AdapterRegistry();
+    const openAiAcc: AccountRecord = {
+      ...base,
+      id: "oai-fmt",
+      adapterKind: "openai_compat",
+      baseUrl: "https://api.openai.com/v1",
+    };
+    const ollamaAcc: AccountRecord = {
+      ...base,
+      id: "ollama-fmt",
+      adapterKind: "ollama",
+      baseUrl: "http://127.0.0.1:11434/v1",
+    };
+    const anthAcc: AccountRecord = {
+      ...base,
+      id: "anth-fmt",
+      provider: "anthropic",
+      adapterKind: "anthropic_compat",
+      baseUrl: "https://api.anthropic.com",
+    };
+    const cliAcc: AccountRecord = {
+      ...base,
+      id: "cli-fmt",
+      adapterKind: "codex_cli",
+      baseUrl: undefined,
+    };
+
+    for (const fmt of [
+      { type: "json_object" as const },
+      { type: "json_schema" as const, json_schema: { name: "plan", schema: { type: "object" } } },
+    ]) {
+      expect(registry.supportsResponseFormat(openAiAcc, fmt)).toBe(true);
+      expect(registry.supportsResponseFormat(ollamaAcc, fmt)).toBe(true);
+      expect(registry.supportsResponseFormat(anthAcc, fmt)).toBe(false);
+      expect(registry.supportsResponseFormat(cliAcc, fmt)).toBe(false);
+    }
+  });
 });

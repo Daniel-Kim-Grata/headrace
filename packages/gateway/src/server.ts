@@ -2958,6 +2958,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     const needZeroRetention = requireZeroDataRetention === true || trustTier === "regulated";
     /** Models that refused this request's image, by account. Nothing outlasts the request. */
     const blindModels = new Map<string, string[]>();
+    const accountCanCarryRequest = (a: AccountRecord): boolean =>
+      adapters.supportsClientTools(a) &&
+      (!body.responseFormat || adapters.supportsResponseFormat(a, body.responseFormat));
     /** Whether a connected eligible account has a model that can do all the request needs, busy or not. */
     const hasCapableModel = (): boolean => {
       const { models: catalog } = store.loadCustomModels();
@@ -2966,7 +2969,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           a.health !== "disabled" &&
           a.allowedTrustTiers.includes(trustTier) &&
           (!needZeroRetention || a.zeroDataRetention) &&
-          adapters.supportsClientTools(a) &&
+          accountCanCarryRequest(a) &&
           a.models.some((m) => {
             if (a.unsupportedModels?.includes(m) || blindModels.get(a.id)?.includes(m)) {
               return false;
@@ -3004,14 +3007,19 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     };
     if (needsVision && !asksAboutImage(messages) && !hasCapableModel()) dropImages();
 
-    if (needsClientTools && !initialAccounts.some((a) => adapters.supportsClientTools(a))) {
+    if (needsClientTools && !initialAccounts.some(accountCanCarryRequest)) {
       res.removeListener("close", onClientClose);
       // Answering in plain text would look like success to an agent that waits for a tool call.
+      const hasClientToolsAccount = initialAccounts.some((a) => adapters.supportsClientTools(a));
       throw httpError(
         400,
-        "This request uses tools, images or a response format, and no connected account can carry them. " +
-          "Codex, Claude and Gemini logins only exchange text here. " +
-          "Add an API key or a local server with 'headrace pool add --adapter openai_compat'.",
+        body.responseFormat && hasClientToolsAccount
+          ? "This request asks for a structured response format, and no connected account supports it. " +
+              "Anthropic-compatible accounts do not forward response_format / text.format here. " +
+              "Add an OpenAI-compatible API key or a local server with 'headrace pool add --adapter openai_compat'."
+          : "This request uses tools, images or a response format, and no connected account can carry them. " +
+              "Codex, Claude and Gemini logins only exchange text here. " +
+              "Add an API key or a local server with 'headrace pool add --adapter openai_compat'.",
       );
     }
 
@@ -3037,7 +3045,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         const customModels = store.loadCustomModels();
         const sharedRouterOptions = {
           nowMs: tickNow,
-          supportsClientTools: (a: AccountRecord) => adapters.supportsClientTools(a),
+          supportsClientTools: accountCanCarryRequest,
           observations: store.loadObservations(),
           customModelCatalog: customModels.models,
           customBenchmarkPriors: customModels.benchmarkPriors,
@@ -3661,7 +3669,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         (attemptedAccounts.includes(a.id) ||
           (a.allowedTrustTiers.includes(trustTier) &&
             (!needZeroRetention || a.zeroDataRetention) &&
-            (!needsClientTools || adapters.supportsClientTools(a)))),
+            (!needsClientTools || accountCanCarryRequest(a)))),
     );
     let exhaustedMessage =
       redactLocalPathsInTelemetryText(lastErrorMessage) || "No eligible account available in pool.";

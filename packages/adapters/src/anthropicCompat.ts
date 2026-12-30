@@ -554,6 +554,11 @@ export class AnthropicCompatAdapter implements ProviderAdapter {
     return true;
   }
 
+  /** `buildAnthropicRequestBody` does not forward `responseFormat`, so refuse structured-output routing here. */
+  supportsResponseFormat(): boolean {
+    return false;
+  }
+
   private resolveAccountApiKey(
     account: AccountRecord,
   ): { ok: true; apiKey?: string } | { ok: false; error: AdapterExecutionResult & { ok: false } } {

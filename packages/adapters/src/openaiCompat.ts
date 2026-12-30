@@ -459,6 +459,10 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
     return true;
   }
 
+  supportsResponseFormat(): boolean {
+    return true;
+  }
+
   async complete(
     account: AccountRecord,
     request: CompletionRequest,
