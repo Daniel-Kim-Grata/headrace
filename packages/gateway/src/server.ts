@@ -163,6 +163,7 @@ import {
 import { type CostsService, createCostsService } from "./costsService.js";
 import { renderDashboardHtml } from "./dashboard.js";
 import { type DiagnosticsService, createDiagnosticsService } from "./diagnosticsService.js";
+import { type DrillService, createDrillService } from "./drillService.js";
 import { type EfficiencyService, createEfficiencyService } from "./efficiencyService.js";
 import { type ForecastService, createForecastService } from "./forecastService.js";
 import { type GuardrailsService, createGuardrailsService } from "./guardrailsService.js";
@@ -187,6 +188,7 @@ import {
 import { type ProfilesService, createProfilesService } from "./profilesService.js";
 import { type RecipesService, createRecipesService } from "./recipesService.js";
 import { type ReplayService, createReplayService } from "./replayService.js";
+import { type ReportService, createReportService } from "./reportService.js";
 import { type SchedulerService, createSchedulerService } from "./schedulerService.js";
 import { type SessionsService, createSessionsService } from "./sessionsService.js";
 import { type SetupService, createSetupService } from "./setupService.js";
@@ -435,6 +437,8 @@ export interface RunningGateway {
   workspacesService: WorkspacesService;
   batchService: BatchService;
   notificationsService: NotificationsService;
+  drillService: DrillService;
+  reportService: ReportService;
   persistAuthStateNow(): Promise<void>;
   probePoolNow(): Promise<{
     probed: number;
@@ -613,12 +617,15 @@ async function readJsonBody(
   }
 }
 
-async function readOptionalJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readOptionalJsonBody(
+  req: IncomingMessage,
+  maxBytes = MAX_BODY_BYTES,
+): Promise<Record<string, unknown>> {
   const hasContentType =
     typeof req.headers["content-type"] === "string" &&
     req.headers["content-type"].trim().length > 0;
   if (hasContentType) {
-    return readJsonBody(req);
+    return readJsonBody(req, maxBytes);
   }
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
@@ -3286,6 +3293,49 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     platform: options.alertPlatform,
   });
   notificationsServiceRef = notificationsService;
+
+  const drillService = createDrillService({
+    getAccounts: activeAccountsView,
+    store,
+    getTrajectories: (accs, atMs) => trajectoryTracker.forecastPool(accs, atMs),
+    getObservations: () => store.loadObservations(),
+    getCustomModels: () => {
+      const cfg = store.loadCustomModels();
+      return {
+        models: cfg.models,
+        benchmarkPriors: cfg.benchmarkPriors,
+      };
+    },
+    getGuardrailsConfig: () => guardrailsService.getConfig(),
+    getCurrentSpend: (atMs) => guardrailsService.getCurrentSpend(atMs),
+    getHostHeadroom: (atMs) => {
+      const report = getCachedHostHeadroom(atMs);
+      return { ...report.evaluation, snapshot: report.snapshot };
+    },
+    getProfiles: () => profilesService.listProfiles().profiles,
+    respectPlanLimits: true,
+    homeDir: profilesHomeDir,
+    nowMs: nowFn,
+  });
+
+  const reportService = createReportService({
+    store,
+    getAccounts: activeAccountsView,
+    getLocalTelemetry: (atMs, opts) => getCachedLocalTelemetry(atMs, opts),
+    forecastService,
+    historyService,
+    efficiencyService,
+    calibrationService,
+    authHealthService,
+    guardrailsService,
+    alertService,
+    legacyEnvNotificationsActive: Boolean(
+      options.enableMacOsNotifications || options.alertWebhookUrl,
+    ),
+    getDrillSummary: (atMs) => drillService.getReadinessSummary(atMs),
+    homeDir: profilesHomeDir,
+    nowMs: nowFn,
+  });
 
   const getCachedProbe = async (nowMs: number): Promise<HostCapabilities> => {
     if (cachedProbe && cachedProbe.expiresAt > nowMs) {
@@ -7116,6 +7166,20 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         return;
       }
 
+      if (
+        await drillService.handleHttpRequest(req, res, url, {
+          sendJson,
+          readJsonBody: readOptionalJsonBody,
+          readOptionalJsonBody,
+        })
+      ) {
+        return;
+      }
+
+      if (await reportService.handleHttpRequest(req, res, url, { sendJson })) {
+        return;
+      }
+
       if (method === "POST" && url.pathname === "/v1/chat/completions") {
         const { includeUsageInStream, ...body } = parseOpenAiChatBody(
           await readJsonBody(req, MAX_COMPLETION_BODY_BYTES),
@@ -7246,6 +7310,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     workspacesService,
     batchService,
     notificationsService,
+    drillService,
+    reportService,
     persistAuthStateNow,
     probePoolNow,
     autoSyncNow,

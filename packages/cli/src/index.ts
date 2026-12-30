@@ -75,8 +75,11 @@ import {
   resolveRoutingProfile,
   resolveWorkspaceId,
   routeTask,
+  runResilienceDrill,
   saveVaultSecret,
   scanStalledSessions,
+  scrubDrillText,
+  summarizeDrillForReport,
   summarizePoolSpillover,
   summarizeStoreLedger,
   upsertAccountQuotaWindow,
@@ -113,6 +116,7 @@ import { runCalibrateCommand } from "./calibrateCommand.js";
 import { runCostsCommand } from "./costsCommand.js";
 import { DEFAULT_DAEMON_AUTOSYNC_INTERVAL_MS, readGatewayTokenFile } from "./daemon.js";
 import { runDoctorCommand } from "./doctorCommand.js";
+import { runDrillCommand } from "./drillCommand.js";
 import { runEfficiencyCommand } from "./efficiencyCommand.js";
 import { runForecastCommand } from "./forecastCommand.js";
 import { runGuardrailsCommand } from "./guardrailsCommand.js";
@@ -124,6 +128,7 @@ import { runModelsCommand, runProfilesCommand } from "./profilesCommand.js";
 import { runEnvCommand, runWrapCommand } from "./proxyWrapCommand.js";
 import { runRecipeCommand } from "./recipeCommand.js";
 import { runReplayCommand } from "./replayCommand.js";
+import { runReportCommand } from "./reportCommand.js";
 import { runScheduleCommand } from "./scheduleCommand.js";
 import { runSessionsCommand } from "./sessionsCommand.js";
 import { runSetupCommand } from "./setupCommand.js";
@@ -199,6 +204,7 @@ export { runBundleCommand } from "./bundleCommand.js";
 export { runCalibrateCommand } from "./calibrateCommand.js";
 export { runCostsCommand } from "./costsCommand.js";
 export { runDoctorCommand } from "./doctorCommand.js";
+export { runDrillCommand } from "./drillCommand.js";
 export { runForecastCommand } from "./forecastCommand.js";
 export { runGuardrailsCommand } from "./guardrailsCommand.js";
 export { type RunHandoffCommandParams, runHandoffCommand } from "./handoffCommand.js";
@@ -207,6 +213,7 @@ export { runNotifyCommand } from "./notifyCommand.js";
 export { runRecipeCommand } from "./recipeCommand.js";
 export { runWorkspaceCommand } from "./workspaceCommand.js";
 export { runReplayCommand } from "./replayCommand.js";
+export { runReportCommand } from "./reportCommand.js";
 export { runSessionsCommand } from "./sessionsCommand.js";
 export { runSetupCommand } from "./setupCommand.js";
 export {
@@ -534,6 +541,8 @@ const VALUE_FLAGS = new Set([
   "cooldown",
   "webhook-url",
   "allow-host",
+  "scenario",
+  "output",
 ]);
 
 const VALID_TASK_CLASSES = new Set<TaskClass>([
@@ -836,7 +845,11 @@ Usage:
   headrace notify [status | rules | add | remove | enable | disable | test | history] [--id <id>] [--channel macos|webhook]
                   [--events <csv>] [--min-severity info|warning|critical] [--webhook-url <url>] [--allow-host <host>] [--dry-run]
                   [--gateway <url>] [--auth-token-file <path>] [--admin-token-file <path>] [--home <dir>] [--json]
-      Run proactive auth supervisor checks, opt-in quota-reset autopilot / auto-calibration, token efficiency analytics, burn-rate & tier-sizing forecasts, cross-harness workspace handoff dossiers, parallel quota-aware batch jobs, and SSRF-safe notification dispatch rules.
+  headrace drill [run | scenarios] [--scenario all|provider_outage|account_exhausted|auth_expired|rate_limit_storm|host_memory_pressure|zdr_strict_fallback]
+                 [--provider <p>] [--account <id>] [--profile <id>] [--preset <p>] [--gateway <url>] [--auth-token-file <path>] [--home <dir>] [--json]
+  headrace report [--days <7..90>] [--format md|markdown|json] [--output <path> | --out <path>]
+                  [--gateway <url>] [--auth-token-file <path>] [--home <dir>] [--json]
+      Run proactive auth supervisor checks, opt-in quota-reset autopilot / auto-calibration, token efficiency analytics, burn-rate & tier-sizing forecasts, cross-harness workspace handoff dossiers, parallel quota-aware batch jobs, SSRF-safe notification dispatch rules, failover chaos drills, and zero-PII executive reports.
 
   headrace wrap [options] <claude|codex> [tool-args...]
       Launch Claude Code or Codex CLI through your local Headrace failover gateway (auto-loads 0600 vault token into child process memory only, unsets ambient ANTHROPIC_API_KEY, and forwards all trailing CLI flags verbatim).
@@ -4799,6 +4812,88 @@ export async function runCli(
       nowMs,
       io,
       helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "drill") {
+    return runDrillCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
+      nowMs,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "report") {
+    return runReportCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
+      nowMs,
+      io,
+      helpers: {
+        ...v09Helpers,
+        runOfflineDrillSummary: (ctx) => {
+          const drillReport = runResilienceDrill({
+            accounts: ctx.accounts,
+            request: { scenario: "all" },
+            trajectories: ctx.trajectories,
+            observations: ctx.observations,
+            customModelCatalog: ctx.customModelCatalog,
+            customBenchmarkPriors: ctx.customBenchmarkPriors,
+            guardrailsConfig: ctx.guardrailsConfig,
+            currentSpend: ctx.currentSpend,
+            notificationsConfig: ctx.notificationsConfig,
+            nowMs: ctx.nowMs,
+            homeDir: ctx.homeDir,
+          });
+          const proj = summarizeDrillForReport(drillReport, ctx.homeDir);
+          const totalTaskClasses = drillReport.scenarios[0]?.totalTaskClasses ?? 11;
+          const coveredTaskClasses =
+            drillReport.scenarios.length > 0
+              ? Math.min(
+                  totalTaskClasses,
+                  Math.max(
+                    0,
+                    Math.round(
+                      drillReport.scenarios.reduce((acc, sc) => acc + sc.survivedTaskClasses, 0) /
+                        drillReport.scenarios.length,
+                    ),
+                  ),
+                )
+              : 0;
+          return {
+            resilienceScore: proj.overallScore,
+            grade: proj.grade,
+            capturedAt: proj.executedAt,
+            scenarioCount: proj.scenariosRun,
+            passedScenarioCount: proj.scenariosPassed,
+            failedScenarioCount: Math.max(0, proj.scenariosRun - proj.scenariosPassed),
+            survivalRatePct: proj.averageSurvivalPct,
+            faultDomainCount: proj.faultDomainCount,
+            providerCount: proj.providerCount,
+            spofCount: proj.spofCount,
+            spofs: drillReport.spofs.slice(0, 12).map((s) => scrubDrillText(s.title, ctx.homeDir)),
+            coveredTaskClasses,
+            totalTaskClasses,
+            alertCoverageOk:
+              drillReport.notificationCoverage.enabled &&
+              drillReport.notificationCoverage.missingCriticalEvents.length === 0 &&
+              !drillReport.notificationCoverage.quietHoursSuppressCritical,
+            alertCoveragePct: drillReport.notificationCoverage.coveragePct,
+            scoreBreakdown: { ...proj.scoreBreakdown },
+            topFindings: drillReport.advisories
+              .slice(0, 8)
+              .map((a) => scrubDrillText(a, ctx.homeDir)),
+          };
+        },
+      },
       deps,
     });
   }

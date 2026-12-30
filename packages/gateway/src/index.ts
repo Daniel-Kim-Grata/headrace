@@ -29,3 +29,7 @@ export * from "./batchService.js";
 export * from "./notificationsService.js";
 export * from "./dashboardCatalog.js";
 export * from "./dashboardWorkspaces.js";
+export * from "./dashboardBatch.js";
+export * from "./dashboardNotifications.js";
+export * from "./drillService.js";
+export * from "./reportService.js";

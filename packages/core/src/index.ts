@@ -51,3 +51,5 @@ export * from "./watchSummary.js";
 export * from "./workspaces.js";
 export * from "./batch.js";
 export * from "./notifications.js";
+export * from "./drill.js";
+export * from "./report.js";

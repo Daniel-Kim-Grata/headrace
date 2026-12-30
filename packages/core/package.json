@@ -1,6 +1,6 @@
 {
   "name": "@headrace/core",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Zero-dependency trajectory-aware dual-pool quota router, live local telemetry & host infra collectors, persistent auth reliability FSM, Auto-Composer DAG planner, Hybrid RRF Hive Memory, cooperative cross-agent coordination, Context Compiler, and workflow packs for Headrace.",
   "license": "Apache-2.0",
   "author": "Daniel Kim",

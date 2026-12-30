@@ -12,6 +12,11 @@ import {
   renderArenaScriptJs,
 } from "./dashboardArena.js";
 import {
+  renderBatchScriptJs,
+  renderBatchSectionHtml,
+  renderBatchStylesCss,
+} from "./dashboardBatch.js";
+import {
   renderCalibrationCardHtml,
   renderCalibrationScriptJs,
   renderCalibrationStylesCss,
@@ -52,6 +57,11 @@ import {
   renderHistoryScriptJs,
   renderHistoryStylesCss,
 } from "./dashboardHistory.js";
+import {
+  renderNotificationsScriptJs,
+  renderNotificationsSectionHtml,
+  renderNotificationsStylesCss,
+} from "./dashboardNotifications.js";
 import {
   renderProfilesScriptJs,
   renderProfilesStylesCss,
@@ -627,6 +637,8 @@ export function renderDashboardHtml(): string {
     ${renderSchedulerStylesCss()}
     ${renderCatalogStylesCss()}
     ${renderWorkspacesStylesCss()}
+    ${renderBatchStylesCss()}
+    ${renderNotificationsStylesCss()}
   </style>
 </head>
 <body>
@@ -1087,6 +1099,10 @@ export function renderDashboardHtml(): string {
     ${renderCatalogSectionHtml()}
 
     ${renderWorkspacesSectionHtml()}
+
+    ${renderBatchSectionHtml()}
+
+    ${renderNotificationsSectionHtml()}
   </main>
   ${renderHandoffModalHtml()}
   ${renderReplayModalHtml()}
@@ -1587,6 +1603,20 @@ export function renderDashboardHtml(): string {
         ) {
           globalThis.__headraceSchedulerUi.syncAdminState();
         }
+        if (
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceBatchUi &&
+          typeof globalThis.__headraceBatchUi.syncAdminState === "function"
+        ) {
+          globalThis.__headraceBatchUi.syncAdminState();
+        }
+        if (
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceNotificationsUi &&
+          typeof globalThis.__headraceNotificationsUi.syncAdminState === "function"
+        ) {
+          globalThis.__headraceNotificationsUi.syncAdminState();
+        }
       }
 
       function showAuthBanner(msg, showUnlock) {
@@ -1839,6 +1869,20 @@ export function renderDashboardHtml(): string {
           typeof globalThis.__headraceWorkspacesUi.clearWorkspacesView === "function"
         ) {
           globalThis.__headraceWorkspacesUi.clearWorkspacesView();
+        }
+        if (
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceBatchUi &&
+          typeof globalThis.__headraceBatchUi.clearBatchView === "function"
+        ) {
+          globalThis.__headraceBatchUi.clearBatchView();
+        }
+        if (
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceNotificationsUi &&
+          typeof globalThis.__headraceNotificationsUi.clearNotificationsView === "function"
+        ) {
+          globalThis.__headraceNotificationsUi.clearNotificationsView();
         }
         for (const lockedId of ["infra-locked-note", "telemetry-locked-note", "usage-locked-note"]) {
           const lockedEl = document.getElementById(lockedId);
@@ -3613,6 +3657,11 @@ export function renderDashboardHtml(): string {
           typeof globalThis.__headraceWorkspacesUi.loadWorkspaces === "function"
             ? globalThis.__headraceWorkspacesUi.loadWorkspaces()
             : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceNotificationsUi &&
+          typeof globalThis.__headraceNotificationsUi.loadNotifications === "function"
+            ? globalThis.__headraceNotificationsUi.loadNotifications()
+            : Promise.resolve(),
           ]);
         } finally {
           if (reqSession === sessionSeq && reqSyncSeq === syncActionSeq) {
@@ -4894,6 +4943,11 @@ export function renderDashboardHtml(): string {
           typeof globalThis.__headraceWorkspacesUi.loadWorkspaces === "function"
             ? globalThis.__headraceWorkspacesUi.loadWorkspaces()
             : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceNotificationsUi &&
+          typeof globalThis.__headraceNotificationsUi.loadNotifications === "function"
+            ? globalThis.__headraceNotificationsUi.loadNotifications()
+            : Promise.resolve(),
           typeof globalThis !== "undefined" && globalThis.__headraceArenaUi
             ? globalThis.__headraceArenaUi.loadRecentArenas()
             : Promise.resolve(),
@@ -5026,6 +5080,11 @@ export function renderDashboardHtml(): string {
           globalThis.__headraceWorkspacesUi &&
           typeof globalThis.__headraceWorkspacesUi.loadWorkspaces === "function"
             ? globalThis.__headraceWorkspacesUi.loadWorkspaces()
+            : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceNotificationsUi &&
+          typeof globalThis.__headraceNotificationsUi.loadNotifications === "function"
+            ? globalThis.__headraceNotificationsUi.loadNotifications()
             : Promise.resolve(),
             typeof globalThis !== "undefined" && globalThis.__headraceArenaUi
               ? globalThis.__headraceArenaUi.loadRecentArenas()
@@ -5347,6 +5406,8 @@ export function renderDashboardHtml(): string {
       ${renderSchedulerScriptJs()}
       ${renderCatalogScriptJs()}
       ${renderWorkspacesScriptJs()}
+      ${renderBatchScriptJs()}
+      ${renderNotificationsScriptJs()}
 
       renderConnectSnippet();
       loadPool()
@@ -5402,6 +5463,11 @@ export function renderDashboardHtml(): string {
           globalThis.__headraceWorkspacesUi &&
           typeof globalThis.__headraceWorkspacesUi.loadWorkspaces === "function"
             ? globalThis.__headraceWorkspacesUi.loadWorkspaces()
+            : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceNotificationsUi &&
+          typeof globalThis.__headraceNotificationsUi.loadNotifications === "function"
+            ? globalThis.__headraceNotificationsUi.loadNotifications()
             : Promise.resolve(),
               typeof globalThis !== "undefined" && globalThis.__headraceArenaUi
                 ? globalThis.__headraceArenaUi.loadRecentArenas()

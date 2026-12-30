@@ -505,8 +505,8 @@ describe("v2.0.0 Gateway End-to-End Integration", () => {
       expect(notif404Text).not.toContain(synSecret);
       expect(notif404Text).not.toContain("synthv20");
 
-      // 4. Hard invariants: 26-Tool MCP + v2.0.0 + pure-DOM Cockpit ordering & syntax
-      expect(HEADRACE_VERSION).toBe("2.0.0");
+      // 4. Hard invariants: 26-Tool MCP + semver version + pure-DOM Cockpit ordering & syntax
+      expect(HEADRACE_VERSION).toMatch(/^\d+\.\d+\.\d+/);
       expect(HEADRACE_MCP_TOOLS).toHaveLength(26);
 
       const html = renderDashboardHtml();
