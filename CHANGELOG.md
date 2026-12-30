@@ -2,6 +2,15 @@
 
 All notable changes to Headrace are documented in this file.
 
+## [1.8.0] - 2026-12-29
+
+Unified Model Catalog Explorer & Named Routing Profiles, Headroom- & Guardrail-Aware Gateway Scheduler, and Upgraded `headrace ask` + Cross-Family `--consensus` release.
+
+### Added
+- **Unified Model Catalog Explorer & Named Routing Profiles (`@headrace/core`, `@headrace/gateway`, `@headrace/cli`)**: Added `HeadraceStore.profilesPath`, `packages/core/src/profiles.ts`, `packages/gateway/src/profilesService.ts`, `packages/gateway/src/dashboardProfiles.ts`, and `packages/cli/src/profilesCommand.ts` (`headrace models [list|show <modelId>]`, `headrace profiles [list|show|save|delete]`, `GET /api/models/catalog`, `GET/PUT/DELETE /api/profiles*`, Cockpit Quick-Profiles Picker in Routing Simulator & Quick Action Route, and `X-Headrace-Profile` header / `body.profile` support across `/v1/chat/completions`, `/v1/messages`, and `/api/route/explain`). Includes 4 immutable system profiles (`default-balanced`, `surplus-drain`, `regulated-zdr`, `local-conserve`), atomic `0600` symlink-refusing `$HEADRACE_HOME/profiles.json` under `withVaultLock("profiles")`, monotonic ZDR & trust-tier enforcement, and `preferredProviders` (`+0.08` boost) / `excludedProviders` router filters.
+- **Headroom- & Guardrail-Aware Gateway Scheduler (`@headrace/core`, `@headrace/gateway`, `@headrace/cli`)**: Added `HeadraceStore.schedulesPath`, `packages/core/src/scheduler.ts`, `packages/gateway/src/schedulerService.ts`, and `packages/cli/src/scheduleCommand.ts` (`headrace schedule [list|show|create|enable|disable|delete|run]`, `GET/POST/PUT/DELETE /api/schedules*`, `POST /api/schedules/:id/run`). Supports bounded interval (`15..10080` min) and daily UTC (`HH:MM`) schedules for `alerts_evaluate`, `autopilot_tick`, `diagnostic_snapshot`, `recipe_dry_run`, and opt-in `recipe_live` (`allowLiveExecution: true`), enforcing host headroom admission, guardrail budget gates, single-flight execution (`409 Conflict`), test-safe timers, and atomic `0600` symlink-refusing `$HEADRACE_HOME/schedules.json`.
+- **Upgraded `headrace ask` & Cross-Family `--consensus` CLI (`@headrace/core`, `@headrace/cli`)**: Added `packages/core/src/ask.ts` and `packages/cli/src/askCommand.ts` preserving full backward compatibility while adding `--profile`, `--system`, `--max-tokens`, `--dry-run`, `--consensus` (`--parallel 2..4`, `--cross-family` default `true`, streaming gateway fanout synthesis + offline `executeSwarm`), and zero-PII/zero-ANSI provenance footers.
+
 ## [1.7.0] - 2026-12-29
 
 Multi-Account Auth Health Supervisor & Guided Recovery, Quota-Reset Autopilot & Scheduled Auto-Calibration, and Prompt-Cache Stickiness & Token Efficiency Telemetry release.

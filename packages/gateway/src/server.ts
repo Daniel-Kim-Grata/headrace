@@ -49,6 +49,7 @@ import {
   type LocalTelemetrySnapshot,
   type ModelCapability,
   type ModelFamily,
+  ProfileValidationError,
   type ProviderKind,
   type QuotaAlertThresholdOverrides,
   QuotaReservationBook,
@@ -59,6 +60,7 @@ import {
   type RefreshResult,
   RequestPacer,
   type RoutingPreset,
+  type RoutingProfile,
   type RoutingRequest,
   SPILLOVER_LEDGER_CSV_HEADER,
   type SpilloverSeriesBucketKind,
@@ -72,13 +74,16 @@ import {
   type TaskClass,
   type TaskWeight,
   type TelemetryHistorySource,
+  type TrafficClass,
   type TrustTier,
   VALID_QUOTA_WINDOW_KINDS,
   VaultLockTimeoutError,
   WORKFLOW_PACKS,
   type WorkflowPackId,
+  applyProfileToRoutingRequest,
   assertSafeAccountId,
   assertSafePoolId,
+  assertSafeProfileId,
   assertSafeRecordId,
   assertSafeWorkspaceId,
   auditStoreLedger,
@@ -89,12 +94,14 @@ import {
   classifyProviderError,
   collectHostInfraHealth,
   collectLocalTelemetry,
+  compileSwarmRecipe,
   composeGoal,
   computeAccountSpilloverUrgency,
   computePoolRunwayReport,
   consolidateHiveMemory,
   createDemoPool,
   formatSpilloverLedgerCsvRow,
+  getSwarmRecipe,
   isAccountUnavailable,
   isTrustTierAllowed,
   listWorkflowPacks,
@@ -169,8 +176,10 @@ import {
   projectSafeSwarmDryRunPlan,
   projectSafeSwarmRecord,
 } from "./mcp.js";
+import { type ProfilesService, createProfilesService } from "./profilesService.js";
 import { type RecipesService, createRecipesService } from "./recipesService.js";
 import { type ReplayService, createReplayService } from "./replayService.js";
+import { type SchedulerService, createSchedulerService } from "./schedulerService.js";
 import { type SessionsService, createSessionsService } from "./sessionsService.js";
 import { type SetupService, createSetupService } from "./setupService.js";
 
@@ -345,6 +354,8 @@ export interface GatewayOptions {
   probeIntervalMs?: number;
   /** Optional periodic local subscription auto-sync interval in ms (0 disables; positive clamped to >= 100ms). */
   autoSyncIntervalMs?: number;
+  /** Optional background scheduler tick interval in ms (0 disables; defaults to disabled under VITEST unless explicitly set). */
+  schedulerTickMs?: number;
   /** Optional proactive OAuth refresh callback invoked when an account crosses 70% token TTL. */
   refreshAccountFn?: (account: AccountRecord) => Promise<RefreshResult>;
   /** Optional Ollama base URL override passed to local telemetry collection. */
@@ -405,6 +416,8 @@ export interface RunningGateway {
   authHealthService: AuthHealthService;
   autopilotService: AutopilotService;
   efficiencyService: EfficiencyService;
+  profilesService: ProfilesService;
+  schedulerService: SchedulerService;
   persistAuthStateNow(): Promise<void>;
   probePoolNow(): Promise<{
     probed: number;
@@ -3142,6 +3155,49 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     nowMs: nowFn,
   });
 
+  const profilesService = createProfilesService({
+    store,
+    getAccounts: activeAccountsView,
+    getTrajectories: () => trajectoryTracker.forecastPool(activeAccountsView(), nowFn()),
+    quotaReservations,
+    homeDir: options.setupHomeDir ?? os.homedir(),
+    nowMs: nowFn,
+  });
+
+  const schedulerService = createSchedulerService({
+    store,
+    homeDir: options.setupHomeDir ?? os.homedir(),
+    nowMs: nowFn,
+    schedulerTickMs: options.schedulerTickMs,
+    autoSyncIntervalMs: resolvedAutoSyncIntervalMs,
+    getHostHeadroom: (atMs) => getCachedHostHeadroom(atMs).evaluation,
+    evaluateGuardrails: ({ trafficClass, nowMs: atMs }) =>
+      guardrailsService.evaluate({ trafficClass, nowMs: atMs }),
+    evaluateAlerts: (atMs) => {
+      const evalAccounts = activeAccountsView();
+      const runway = computeAlertRunway(atMs);
+      return alertService.evaluateNow(runway, evalAccounts, { nowMs: atMs });
+    },
+    runAutopilotTick: (atMs) => autopilotService.onAutoSyncTick(activeAccountsView(), atMs),
+    collectDiagnosticSnapshot: (atMs) => diagnosticsService.getBundle(atMs),
+    runRecipe: async ({ recipeId, goal, dryRun }) => {
+      const recipe = getSwarmRecipe(store, recipeId);
+      if (!recipe) {
+        throw new Error(`Swarm recipe '${recipeId}' not found.`);
+      }
+      const compiled = compileSwarmRecipe(recipe, goal ? { goal } : {});
+      return launchOrSimulateSwarm({
+        ...compiled.swarmInput,
+        ...(goal ? { goal } : {}),
+        dryRun,
+        assertAuthorizedLive: () => {},
+      });
+    },
+    appendSchedulerAudit: (entry) => {
+      store.appendAudit(entry);
+    },
+  });
+
   const getCachedProbe = async (nowMs: number): Promise<HostCapabilities> => {
     if (cachedProbe && cachedProbe.expiresAt > nowMs) {
       return cachedProbe.value;
@@ -3196,34 +3252,100 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       ...(needsVision ? (["vision"] as const) : []),
     ];
 
-    const taskClass = parseStrictHeaderEnum(
+    const rawProfileHeader = req.headers["x-headrace-profile"];
+    let activeProfile: RoutingProfile | null = null;
+    if (rawProfileHeader !== undefined) {
+      if (typeof rawProfileHeader !== "string" || !rawProfileHeader.trim()) {
+        throw httpError(400, "Header 'x-headrace-profile' must be a single non-empty profile ID.");
+      }
+      let safeProfileId: string;
+      try {
+        safeProfileId = assertSafeProfileId(rawProfileHeader);
+      } catch (err) {
+        throw httpError(400, err instanceof Error ? err.message : "Invalid routing profile ID.");
+      }
+      activeProfile = profilesService.getProfile(safeProfileId);
+      if (!activeProfile) {
+        throw httpError(400, `Unknown routing profile '${safeProfileId}'.`);
+      }
+    }
+
+    const rawTaskClass = parseStrictHeaderEnum(
       req.headers["x-headrace-task-class"],
       VALID_TASK_CLASSES,
       "x-headrace-task-class",
       virtualTaskClass ?? inferTaskClassFromMessages(messages),
     );
-    const preset = parseStrictHeaderEnum(
+    const rawPreset = parseStrictHeaderEnum(
       req.headers["x-headrace-preset"],
       VALID_PRESETS,
       "x-headrace-preset",
       virtualPreset ?? "balanced",
     );
-    const weight = parseStrictHeaderEnum(
+    const rawWeight = parseStrictHeaderEnum(
       req.headers["x-headrace-weight"],
       VALID_WEIGHTS,
       "x-headrace-weight",
       "medium",
     );
-    const trustTier = parseStrictHeaderEnum(
+    const rawTrustTier = parseStrictHeaderEnum(
       req.headers["x-headrace-trust-tier"],
       VALID_TRUST_TIERS,
       "x-headrace-trust-tier",
       "private",
     );
-    const requireZeroDataRetention = parseStrictOptionalBoolHeader(
+    const rawRequireZeroDataRetention = parseStrictOptionalBoolHeader(
       req.headers["x-headrace-zero-retention"],
       "x-headrace-zero-retention",
     );
+    let taskClass = rawTaskClass;
+    let preset = rawPreset;
+    let weight = rawWeight;
+    let trustTier = rawTrustTier;
+    let requireZeroDataRetention = rawRequireZeroDataRetention;
+    let effectiveTrafficClass: TrafficClass = "interactive";
+    let profileExcludedFamilies: ModelFamily[] | undefined;
+    let profilePreferredProviders: ProviderKind[] | undefined;
+    let profileExcludedProviders: ProviderKind[] | undefined;
+    if (activeProfile) {
+      try {
+        const applied = applyProfileToRoutingRequest(
+          {
+            promptSummary: messages[messages.length - 1]?.content.slice(0, 120) ?? "",
+            taskClass: rawTaskClass,
+            preset: rawPreset,
+            weight: rawWeight,
+            trustTier: rawTrustTier,
+            requireZeroDataRetention: rawRequireZeroDataRetention,
+            trafficClass: "interactive",
+          },
+          activeProfile,
+          {
+            taskClass:
+              req.headers["x-headrace-task-class"] !== undefined || virtualTaskClass !== undefined,
+            preset: req.headers["x-headrace-preset"] !== undefined || virtualPreset !== undefined,
+            weight: req.headers["x-headrace-weight"] !== undefined,
+            trustTier: req.headers["x-headrace-trust-tier"] !== undefined,
+            requireZeroDataRetention: req.headers["x-headrace-zero-retention"] !== undefined,
+            trafficClass: false,
+          },
+        );
+        taskClass = applied.taskClass;
+        preset = applied.preset ?? rawPreset;
+        weight = applied.weight ?? rawWeight;
+        trustTier = applied.trustTier ?? rawTrustTier;
+        requireZeroDataRetention = applied.requireZeroDataRetention === true;
+        effectiveTrafficClass = applied.trafficClass ?? "interactive";
+        profileExcludedFamilies = applied.excludeFamilies;
+        profilePreferredProviders = applied.preferredProviders;
+        profileExcludedProviders = applied.excludedProviders;
+      } catch (err) {
+        if (err instanceof ProfileValidationError) {
+          throw httpError(400, err.message);
+        }
+        throw err;
+      }
+    }
     const requireModel = parseStrictOptionalBoolHeader(
       req.headers["x-headrace-require-model"],
       "x-headrace-require-model",
@@ -3334,7 +3456,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           providerHealthMultipliers: authBroker.getProviderHealthMultipliers(tickNow),
           quotaReservations,
           guardrails: activeGuardrailsCfg,
-          trafficClass: "interactive" as const,
+          trafficClass: effectiveTrafficClass,
           ...(activeGuardrailsCfg.enabled
             ? { currentSpend: guardrailsService.getCurrentSpend(tickNow) }
             : {}),
@@ -3363,6 +3485,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
                 blindModels,
                 requireClientTools: needsClientTools,
                 requiredCapabilities,
+                excludeFamilies: profileExcludedFamilies,
+                preferredProviders: profilePreferredProviders,
+                excludedProviders: profileExcludedProviders,
+                trafficClass: effectiveTrafficClass,
                 routerOptions: sharedRouterOptions,
               }).decision
             : routeTask(
@@ -3398,6 +3524,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
                   sessionId,
                   stickyAccountId: sessionId ? stickySessions.get(sessionId) : undefined,
                   excludeAccountIds: excludedAccountIds,
+                  excludeFamilies: profileExcludedFamilies,
+                  preferredProviders: profilePreferredProviders,
+                  excludedProviders: profileExcludedProviders,
+                  trafficClass: effectiveTrafficClass,
                   requireClientTools: needsClientTools,
                   requiredCapabilities,
                 },
@@ -3446,6 +3576,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
                 score: selected.breakdown.totalScore,
                 spilloverUrgency: selected.breakdown.spilloverUrgency,
                 reason: decision.explanation,
+                ...(activeProfile
+                  ? { extraHeaders: { "x-headrace-profile": activeProfile.id } }
+                  : {}),
               })
             : {
                 "x-headrace-account": sanitizeHeaderValue(account.id),
@@ -3456,6 +3589,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
                 "x-headrace-score": selected.breakdown.totalScore.toFixed(3),
                 "x-headrace-spillover-urgency": selected.breakdown.spilloverUrgency.toFixed(2),
                 "x-headrace-reason": sanitizeHeaderValue(decision.explanation),
+                ...(activeProfile
+                  ? { "x-headrace-profile": sanitizeHeaderValue(activeProfile.id) }
+                  : {}),
               };
 
         const anthropicBlocks = new AnthropicBlockWriter((event, data) => {
@@ -3791,6 +3927,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
                   attempts: attempt,
                   score: selected.breakdown,
                   explanation: decision.explanation,
+                  ...(activeProfile ? { profileId: activeProfile.id } : {}),
                 },
               },
               headraceHeaders,
@@ -3826,6 +3963,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
                 attempts: attempt,
                 score: selected.breakdown,
                 explanation: decision.explanation,
+                ...(activeProfile ? { profileId: activeProfile.id } : {}),
               },
             },
             headraceHeaders,
@@ -5501,7 +5639,27 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           "interactive",
         );
 
-        const routingRequest: RoutingRequest = {
+        let explainProfile: RoutingProfile | null = null;
+        if (body.profile !== undefined) {
+          if (typeof body.profile !== "string" || !body.profile.trim()) {
+            throw httpError(400, "Field 'profile' must be a non-empty string.");
+          }
+          let safeProfileId: string;
+          try {
+            safeProfileId = assertSafeProfileId(body.profile);
+          } catch (err) {
+            throw httpError(
+              400,
+              err instanceof Error ? err.message : "Invalid routing profile ID.",
+            );
+          }
+          explainProfile = profilesService.getProfile(safeProfileId);
+          if (!explainProfile) {
+            throw httpError(400, `Unknown routing profile '${safeProfileId}'.`);
+          }
+        }
+
+        let routingRequest: RoutingRequest = {
           promptSummary:
             typeof body.promptSummary === "string" ? body.promptSummary : "Route simulation",
           taskClass,
@@ -5513,6 +5671,24 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           requireZeroDataRetention,
           trafficClass,
         };
+        if (explainProfile) {
+          try {
+            routingRequest = applyProfileToRoutingRequest(routingRequest, explainProfile, {
+              taskClass: body.taskClass !== undefined || parsedPreferred.taskClass !== undefined,
+              preset: body.preset !== undefined || parsedPreferred.preset !== undefined,
+              weight: body.weight !== undefined,
+              trustTier: body.trustTier !== undefined,
+              requireZeroDataRetention: body.requireZeroDataRetention !== undefined,
+              trafficClass: body.trafficClass !== undefined,
+            });
+          } catch (err) {
+            if (err instanceof ProfileValidationError) {
+              throw httpError(400, err.message);
+            }
+            throw err;
+          }
+        }
+        const effectiveExplainTrafficClass = routingRequest.trafficClass ?? trafficClass;
 
         const customModels = store.loadCustomModels();
         const activeGuardrailsCfg = guardrailsService.getConfig();
@@ -5523,7 +5699,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           customBenchmarkPriors: customModels.benchmarkPriors,
           trajectories: trajectoryTracker.forecastPool(visibleAccounts, nowMs),
           guardrails: activeGuardrailsCfg,
-          trafficClass,
+          trafficClass: effectiveExplainTrafficClass,
           ...(activeGuardrailsCfg.enabled
             ? { currentSpend: guardrailsService.getCurrentSpend(nowMs) }
             : {}),
@@ -6792,6 +6968,26 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         return;
       }
 
+      if (
+        await profilesService.handleHttpRequest(req, res, url, {
+          sendJson,
+          readJsonBody: readOptionalJsonBody,
+          assertAdminAuthorized: assertPoolAdminAuthorized,
+        })
+      ) {
+        return;
+      }
+
+      if (
+        await schedulerService.handleHttpRequest(req, res, url, {
+          sendJson,
+          readJsonBody: readOptionalJsonBody,
+          assertAdminAuthorized: assertPoolAdminAuthorized,
+        })
+      ) {
+        return;
+      }
+
       if (method === "POST" && url.pathname === "/v1/chat/completions") {
         const { includeUsageInStream, ...body } = parseOpenAiChatBody(
           await readJsonBody(req, MAX_COMPLETION_BODY_BYTES),
@@ -6888,6 +7084,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
   if (resolvedAutoSyncIntervalMs > 0) {
     scheduleNextAutoSync(Math.min(AUTOSYNC_INITIAL_DELAY_MAX_MS, resolvedAutoSyncIntervalMs));
   }
+  schedulerService.start();
 
   return {
     server,
@@ -6915,6 +7112,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     authHealthService,
     autopilotService,
     efficiencyService,
+    profilesService,
+    schedulerService,
     persistAuthStateNow,
     probePoolNow,
     autoSyncNow,
@@ -6926,6 +7125,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       alertService.close();
       arenaService.close();
       closePromise = (async () => {
+        await schedulerService.close();
         if (backgroundProbeTimer) {
           clearInterval(backgroundProbeTimer);
           backgroundProbeTimer = null;

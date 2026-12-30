@@ -697,6 +697,8 @@ export function routeTask(
   const requiredCaps = request.requiredCapabilities ?? [];
   const excludedAccounts = new Set(request.excludeAccountIds ?? []);
   const excludedFamilies = new Set(request.excludeFamilies ?? []);
+  const excludedProviders = new Set(request.excludedProviders ?? []);
+  const preferredProviders = new Set(request.preferredProviders ?? []);
   const trustTier = request.trustTier ?? "private";
   const needZeroRetention = request.requireZeroDataRetention === true || trustTier === "regulated";
 
@@ -731,6 +733,16 @@ export function routeTask(
         accountLabel: account.label,
         reasonCode: "account_excluded",
         detail: "Excluded by caller (already attempted or explicitly skipped).",
+      });
+      continue;
+    }
+
+    if (excludedProviders.has(account.provider)) {
+      disqualified.push({
+        accountId: account.id,
+        accountLabel: account.label,
+        reasonCode: "provider_excluded",
+        detail: `Provider '${account.provider}' excluded by routing profile/policy.`,
       });
       continue;
     }
@@ -1073,6 +1085,7 @@ export function routeTask(
       const cacheAffinity = isSticky ? 1 : isPreferredAccount ? 0.65 : 0;
       const modelPreferenceBonus =
         request.preferredModel && request.preferredModel === modelId ? 0.05 : 0;
+      const providerPreferenceBonus = preferredProviders.has(account.provider) ? 0.08 : 0;
       const marginalCostPenalty = computeMarginalCostPenalty(account, spec);
 
       const totalScore = round4(
@@ -1082,7 +1095,8 @@ export function routeTask(
           weights.affinity * cacheAffinity +
           weights.health * baseHealth -
           weights.cost * marginalCostPenalty +
-          modelPreferenceBonus,
+          modelPreferenceBonus +
+          providerPreferenceBonus,
       );
 
       const reasons: string[] = [];
@@ -1114,6 +1128,9 @@ export function routeTask(
       reasons.push(`eval(${request.taskClass})=${evalScore.toFixed(2)}`);
       if (isSticky) {
         reasons.push("warm prompt-cache affinity");
+      }
+      if (providerPreferenceBonus > 0) {
+        reasons.push(`preferred provider '${account.provider}'`);
       }
       if (account.billingKind === "api_payg") {
         reasons.push(`PAYG fallback (~$${spec.paygBlendedCostPer1M}/1M)`);

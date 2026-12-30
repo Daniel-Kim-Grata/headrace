@@ -203,6 +203,10 @@ export interface RoutingRequest {
   requireZeroDataRetention?: boolean;
   /** Optional traffic class used by autonomous quota/spend guardrails (defaults to "interactive"). */
   trafficClass?: TrafficClass;
+  /** Optional provider preference list (adds +0.08 score boost). */
+  preferredProviders?: ProviderKind[];
+  /** Optional provider exclusion list (disqualifies with 'provider_excluded'). */
+  excludedProviders?: ProviderKind[];
 }
 
 export type WindowTrajectoryState =
@@ -346,6 +350,7 @@ export interface DisqualifiedCandidate {
     | "health_unavailable"
     | "concurrency_full"
     | "account_excluded"
+    | "provider_excluded"
     | "family_excluded"
     | "model_unsupported"
     | "missing_capability"
@@ -637,7 +642,15 @@ export interface RadarReport {
 
 export interface AuditEntry {
   timestamp: string;
-  kind: "route" | "failover" | "compose" | "auth_transition" | "replan" | "calibrate" | "autopilot";
+  kind:
+    | "route"
+    | "failover"
+    | "compose"
+    | "auth_transition"
+    | "replan"
+    | "calibrate"
+    | "autopilot"
+    | "scheduler";
   summary: string;
   payload: Record<string, unknown>;
 }
@@ -658,6 +671,160 @@ export interface StickyRoutingWindowStats {
   newSessions: number;
   hitRate: number | null;
   switchHotspots: StickySwitchHotspot[];
+}
+
+export type RoutingProfileSource = "builtin" | "user";
+
+export interface RoutingProfile {
+  schemaVersion: 1;
+  id: string;
+  source: RoutingProfileSource;
+  description?: string;
+  preset: RoutingPreset;
+  taskClass?: TaskClass;
+  weight?: TaskWeight;
+  trustTier?: TrustTier;
+  requireZeroDataRetention?: boolean;
+  preferredProviders?: ProviderKind[];
+  excludedProviders?: ProviderKind[];
+  excludedFamilies?: ModelFamily[];
+  trafficClass?: TrafficClass;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface RoutingProfileSaveInput {
+  id: string;
+  description?: string;
+  preset: RoutingPreset;
+  taskClass?: TaskClass;
+  weight?: TaskWeight;
+  trustTier?: TrustTier;
+  requireZeroDataRetention?: boolean;
+  preferredProviders?: ProviderKind[];
+  excludedProviders?: ProviderKind[];
+  excludedFamilies?: ModelFamily[];
+  trafficClass?: TrafficClass;
+}
+
+export interface ModelCatalogAccountAvailability {
+  accountId: string;
+  accountLabel: string;
+  provider: ProviderKind;
+  billingKind: AccountBillingKind;
+  poolId?: string;
+  available: boolean;
+  reason?: string;
+  remainingPercent: number | null;
+  hoursUntilReset: number | null;
+  paceStatus?: "surplus_expiring" | "on_pace" | "burning_fast" | "exhausted" | "unknown";
+}
+
+export interface ModelCatalogEntry {
+  modelId: string;
+  family: ModelFamily;
+  providers: ProviderKind[];
+  contextWindow: number;
+  capabilities: ModelCapability[];
+  paygBlendedCostPer1M: number;
+  available: boolean;
+  availableAccountCount: number;
+  totalAccountCount: number;
+  bestRemainingPercent: number | null;
+  empiricalTrials: number;
+  rankScore: number;
+  scores: Record<TaskClass, number>;
+  accounts: ModelCatalogAccountAvailability[];
+}
+
+export interface ModelCatalogMatrix {
+  schemaVersion: 1;
+  capturedAt: string;
+  filter: {
+    taskClass?: TaskClass;
+    provider?: ProviderKind;
+    availableOnly: boolean;
+  };
+  summary: {
+    totalModels: number;
+    availableModels: number;
+    providers: ProviderKind[];
+  };
+  entries: ModelCatalogEntry[];
+}
+
+export type ScheduledTaskKind =
+  | "alerts_evaluate"
+  | "autopilot_tick"
+  | "diagnostic_snapshot"
+  | "recipe_dry_run"
+  | "recipe_live";
+
+export type ScheduleRunStatus = "ok" | "skipped_headroom" | "skipped_guardrail" | "error";
+
+export interface ScheduleRunEntry {
+  runAt: string;
+  status: ScheduleRunStatus;
+  durationMs: number;
+  summary: string;
+  skipReason?: string;
+  error?: string;
+}
+
+export interface ScheduledTaskRecord {
+  schemaVersion: 1;
+  id: string;
+  kind: ScheduledTaskKind;
+  enabled: boolean;
+  description?: string;
+  intervalMinutes?: number;
+  utcHour?: number;
+  utcMinute?: number;
+  recipeId?: string;
+  goal?: string;
+  allowLiveExecution?: boolean;
+  createdAt: string;
+  updatedAt: string;
+  lastRunAt: string | null;
+  lastStatus: ScheduleRunStatus | null;
+  lastSkipReason?: string | null;
+  nextRunAt: string | null;
+  runCount: number;
+  recentRuns: ScheduleRunEntry[];
+}
+
+export interface ScheduleAdmissionResult {
+  admitted: boolean;
+  status?: "skipped_headroom" | "skipped_guardrail";
+  reason?: string;
+}
+
+export interface AskUsageSummary {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+}
+
+export interface AskConsensusParticipant {
+  workerId: string;
+  provider?: ProviderKind;
+  modelId?: string;
+  accountId?: string;
+  status: string;
+  durationMs?: number;
+  tokens?: number;
+  excerpt: string;
+}
+
+export interface AskConsensusSummary {
+  swarmId: string;
+  status: string;
+  consensusText: string;
+  synthesizerModelId?: string;
+  synthesizerAccountId?: string;
+  participants: AskConsensusParticipant[];
+  totalTokens: number;
+  durationMs?: number;
 }
 
 export interface SpilloverLedgerEntry {

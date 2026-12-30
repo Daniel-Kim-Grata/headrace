@@ -43,3 +43,6 @@ export * from "./diagnostics.js";
 export * from "./authHealth.js";
 export * from "./autopilot.js";
 export * from "./efficiency.js";
+export * from "./profiles.js";
+export * from "./scheduler.js";
+export * from "./ask.js";

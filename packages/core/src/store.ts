@@ -267,6 +267,8 @@ export class HeadraceStore {
   readonly recipesPath: string;
   readonly guardrailsPath: string;
   readonly autopilotPath: string;
+  readonly profilesPath: string;
+  readonly schedulesPath: string;
   readonly hiveDir: string;
   readonly hiveCoordDir: string;
   readonly vaultDir: string;
@@ -286,6 +288,8 @@ export class HeadraceStore {
     this.recipesPath = path.join(this.homeDir, "recipes.json");
     this.guardrailsPath = path.join(this.homeDir, "guardrails.json");
     this.autopilotPath = path.join(this.homeDir, "autopilot.json");
+    this.profilesPath = path.join(this.homeDir, "profiles.json");
+    this.schedulesPath = path.join(this.homeDir, "schedules.json");
     this.hiveDir = path.join(this.homeDir, "state", "hive");
     this.hiveCoordDir = path.join(this.homeDir, "state", "hive-coord");
     this.vaultDir = path.join(this.homeDir, "vault", "accounts");

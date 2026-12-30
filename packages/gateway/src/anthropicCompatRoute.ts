@@ -3,11 +3,14 @@ import {
   type AccountRecord,
   type AnthropicModelResolution,
   type ModelCapability,
+  type ModelFamily,
+  type ProviderKind,
   type RouterOptions,
   type RoutingDecision,
   type RoutingPreset,
   type TaskClass,
   type TaskWeight,
+  type TrafficClass,
   type TrustTier,
   estimateAnthropicInputTokens,
   getAnthropicFailoverEquivalents,
@@ -150,6 +153,10 @@ export interface ResolveAnthropicRouteCandidatesOptions {
   requireClientTools?: boolean;
   requiredCapabilities?: ModelCapability[];
   minContextWindow?: number;
+  excludeFamilies?: ModelFamily[];
+  preferredProviders?: ProviderKind[];
+  excludedProviders?: ProviderKind[];
+  trafficClass?: TrafficClass;
   routerOptions?: RouterOptions;
 }
 
@@ -229,6 +236,10 @@ export function resolveAnthropicRouteCandidates(
     requireClientTools: options.requireClientTools,
     requiredCapabilities: options.requiredCapabilities,
     minContextWindow: options.minContextWindow,
+    excludeFamilies: options.excludeFamilies ? [...options.excludeFamilies] : undefined,
+    preferredProviders: options.preferredProviders ? [...options.preferredProviders] : undefined,
+    excludedProviders: options.excludedProviders ? [...options.excludedProviders] : undefined,
+    trafficClass: options.trafficClass,
   };
 
   const modelInput = options.rawRequestedModel ?? options.requestedModel;

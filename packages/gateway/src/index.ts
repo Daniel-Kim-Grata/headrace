@@ -18,3 +18,6 @@ export * from "./diagnosticsService.js";
 export * from "./authHealthService.js";
 export * from "./autopilotService.js";
 export * from "./efficiencyService.js";
+export * from "./profilesService.js";
+export * from "./schedulerService.js";
+export * from "./dashboardProfiles.js";

@@ -43,6 +43,12 @@ import {
   renderHistoryStylesCss,
 } from "./dashboardHistory.js";
 import {
+  renderProfilesScriptJs,
+  renderProfilesStylesCss,
+  renderQaRouteProfileSelectHtml,
+  renderRouteProfilePickerHtml,
+} from "./dashboardProfiles.js";
+import {
   renderRecipesPickerHtml,
   renderRecipesScriptJs,
   renderRecipesStylesCss,
@@ -596,6 +602,7 @@ export function renderDashboardHtml(): string {
     ${renderReplayStylesCss()}
     ${renderSessionsStylesCss()}
     ${renderEfficiencyStylesCss()}
+    ${renderProfilesStylesCss()}
   </style>
 </head>
 <body>
@@ -672,6 +679,7 @@ export function renderDashboardHtml(): string {
 
       <div id="qa-panel-route" style="display:none;">
         <div class="controls" style="margin-bottom:8px;">
+          ${renderQaRouteProfileSelectHtml()}
           <select id="qa-route-class" aria-label="Quick Route task class">
             <option value="backend_implementation">backend_implementation</option>
             <option value="architecture_planning">architecture_planning</option>
@@ -933,6 +941,7 @@ export function renderDashboardHtml(): string {
     <div class="grid-2">
       <section class="card">
         <h2>Routing Simulator (Explainable Score Breakdown)</h2>
+        ${renderRouteProfilePickerHtml()}
         <div class="controls">
           <select id="route-class" aria-label="Routing Simulator Task Class">
             <option value="backend_implementation">backend_implementation</option>
@@ -1755,6 +1764,13 @@ export function renderDashboardHtml(): string {
           typeof globalThis.__headraceEfficiencyUi.clearEfficiencyView === "function"
         ) {
           globalThis.__headraceEfficiencyUi.clearEfficiencyView();
+        }
+        if (
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceProfilesUi &&
+          typeof globalThis.__headraceProfilesUi.clearProfilesView === "function"
+        ) {
+          globalThis.__headraceProfilesUi.clearProfilesView();
         }
         for (const lockedId of ["infra-locked-note", "telemetry-locked-note", "usage-locked-note"]) {
           const lockedEl = document.getElementById(lockedId);
@@ -2655,11 +2671,18 @@ export function renderDashboardHtml(): string {
 
       async function runRoute() {
         const reqSeq = ++routeSeq;
+        const activeProfileId =
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceProfilesUi &&
+          typeof globalThis.__headraceProfilesUi.getActiveRouteProfileId === "function"
+            ? globalThis.__headraceProfilesUi.getActiveRouteProfileId()
+            : "";
         const payload = {
           promptSummary: "Dashboard simulation",
           taskClass: document.getElementById("route-class").value,
           preset: document.getElementById("route-preset").value,
           weight: document.getElementById("route-weight").value,
+          ...(activeProfileId ? { profile: activeProfileId } : {}),
         };
         const res = await fetchJsonSafe("/api/route/explain", {
           method: "POST",
@@ -3501,6 +3524,11 @@ export function renderDashboardHtml(): string {
           globalThis.__headraceGuardrailsUi &&
           typeof globalThis.__headraceGuardrailsUi.loadGuardrails === "function"
             ? globalThis.__headraceGuardrailsUi.loadGuardrails()
+            : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceProfilesUi &&
+          typeof globalThis.__headraceProfilesUi.loadProfiles === "function"
+            ? globalThis.__headraceProfilesUi.loadProfiles()
             : Promise.resolve(),
           ]);
         } finally {
@@ -4476,6 +4504,12 @@ export function renderDashboardHtml(): string {
           btn.textContent = "Explaining...";
         }
         try {
+          const activeQaProfileId =
+            typeof globalThis !== "undefined" &&
+            globalThis.__headraceProfilesUi &&
+            typeof globalThis.__headraceProfilesUi.getActiveQaRouteProfileId === "function"
+              ? globalThis.__headraceProfilesUi.getActiveQaRouteProfileId()
+              : "";
           const res = await fetchJsonSafe("/api/route/explain", {
             method: "POST",
             headers: { "content-type": "application/json" },
@@ -4485,6 +4519,7 @@ export function renderDashboardHtml(): string {
               taskClass: (clsEl && clsEl.value) || "backend_implementation",
               preset: (presetEl && presetEl.value) || "balanced",
               weight: (weightEl && weightEl.value) || "medium",
+              ...(activeQaProfileId ? { profile: activeQaProfileId } : {}),
             }),
           });
           if (!isCurrent()) return;
@@ -4742,6 +4777,11 @@ export function renderDashboardHtml(): string {
           typeof globalThis.__headraceGuardrailsUi.loadGuardrails === "function"
             ? globalThis.__headraceGuardrailsUi.loadGuardrails()
             : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceProfilesUi &&
+          typeof globalThis.__headraceProfilesUi.loadProfiles === "function"
+            ? globalThis.__headraceProfilesUi.loadProfiles()
+            : Promise.resolve(),
           typeof globalThis !== "undefined" && globalThis.__headraceArenaUi
             ? globalThis.__headraceArenaUi.loadRecentArenas()
             : Promise.resolve(),
@@ -4854,6 +4894,11 @@ export function renderDashboardHtml(): string {
           globalThis.__headraceGuardrailsUi &&
           typeof globalThis.__headraceGuardrailsUi.loadGuardrails === "function"
             ? globalThis.__headraceGuardrailsUi.loadGuardrails()
+            : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceProfilesUi &&
+          typeof globalThis.__headraceProfilesUi.loadProfiles === "function"
+            ? globalThis.__headraceProfilesUi.loadProfiles()
             : Promise.resolve(),
             typeof globalThis !== "undefined" && globalThis.__headraceArenaUi
               ? globalThis.__headraceArenaUi.loadRecentArenas()
@@ -5167,6 +5212,7 @@ export function renderDashboardHtml(): string {
       ${renderReplayScriptJs()}
       ${renderSessionsScriptJs()}
       ${renderEfficiencyScriptJs()}
+      ${renderProfilesScriptJs()}
 
       renderConnectSnippet();
       loadPool()
@@ -5202,6 +5248,11 @@ export function renderDashboardHtml(): string {
           globalThis.__headraceGuardrailsUi &&
           typeof globalThis.__headraceGuardrailsUi.loadGuardrails === "function"
             ? globalThis.__headraceGuardrailsUi.loadGuardrails()
+            : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceProfilesUi &&
+          typeof globalThis.__headraceProfilesUi.loadProfiles === "function"
+            ? globalThis.__headraceProfilesUi.loadProfiles()
             : Promise.resolve(),
               typeof globalThis !== "undefined" && globalThis.__headraceArenaUi
                 ? globalThis.__headraceArenaUi.loadRecentArenas()
