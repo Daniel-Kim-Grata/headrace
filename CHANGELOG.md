@@ -2,6 +2,16 @@
 
 All notable changes to Headrace are documented in this file.
 
+## [1.5.0] - 2026-12-29
+
+Autonomous Guardrails, Zero-PII Replay & Markdown Export, and One-Command Cross-Harness MCP Auto-Setup release.
+
+### Added
+- **Autonomous Quota & Spend Guardrails (`@headrace/core`, `@headrace/gateway`, `@headrace/cli`)**: Added `HeadraceStore.guardrailsPath`, `packages/core/src/guardrails.ts`, `packages/gateway/src/guardrailsService.ts`, `packages/gateway/src/dashboardGuardrails.ts`, and `packages/cli/src/guardrailsCommand.ts` (`headrace guardrails [show|set|reset|check]`, `GET/PUT /api/guardrails`, `POST /api/guardrails/evaluate`, Cockpit section `10` `#guardrails-card` + shortcut `0`, and optional `trafficClass` routing across `routeTask()`, `/api/route/explain`, and MCP `headrace_route_task` while preserving the exact 26-tool MCP surface). Supports atomic `0600` `$HEADRACE_HOME/guardrails.json` persistence under `withVaultLock("guardrails")`, 5-tier interactive-exempt reserve floors (`pool > account > provider:pool > provider > default`, including dual-pool Antigravity), soft/hard UTC daily & monthly USD-equivalent caps, and configurable breach policies (`warn`, `downgrade_local`, `block_non_free`).
+- **Swarm & Arena Replay, Latency Waterfall & Markdown Export (`@headrace/core`, `@headrace/gateway`, `@headrace/cli`)**: Added `HeadraceStore.loadArenaRun()`, `packages/core/src/replay.ts`, `packages/gateway/src/replayService.ts`, `packages/gateway/src/dashboardReplay.ts`, and `packages/cli/src/replayCommand.ts` (`headrace replay [<id>|--latest] [--type swarm|arena] [--format text|md|json] [--out <file>]`, `GET /api/swarms/:id/export`, `GET /api/arena/:id/export`, and Cockpit `#replay-modal` with CSS latency waterfall, Debate/Judge summaries, Copy Markdown, and safe Blob `.md` download). Strips host paths, emails, account IDs, UUIDs, and secrets across every field and enforces symlink/FIFO-refusing atomic `0600` `--out` writes.
+- **One-Command Cross-Harness MCP Auto-Setup & Audit (`@headrace/core`, `@headrace/gateway`, `@headrace/cli`)**: Added `packages/core/src/harnessSetup.ts`, `packages/gateway/src/setupService.ts`, and `packages/cli/src/setupCommand.ts` (`headrace setup [--dry-run|--apply] [--harnesses all|antigravity,claude,codex,cursor,gemini]`, `GET /api/setup/status`). Discovers and audits Antigravity (`~/.gemini/config/mcp_config.json` with legacy `~/.gemini/antigravity/mcp_config.json` fallback), Claude Code (`~/.claude.json` + `~/.claude-account*/.claude.json`), Codex CLI (`~/.codex/config.toml` via surgical comment/table-preserving TOML updater that strips leaked secret subtables), Cursor (`~/.cursor/mcp.json`), and Gemini CLI (`~/.gemini/settings.json`), flagging inline secret leaks symbolically without echoing secret values and applying idempotent zero-token `headrace mcp` registrations with atomic `0600` `.bak.<epoch>` backups.
+- **Stable macOS LaunchAgent Node Path (`@headrace/cli`)**: Updated `installDaemon()` in `packages/cli/src/daemon.ts` to resolve `/opt/homebrew/bin/node` or `/usr/local/bin/node` when matching `process.execPath` via `realpathSync` so `com.headrace.gateway.plist` survives Homebrew Node version upgrades.
+
 ## [1.4.1] - 2026-12-29
 
 Live telemetry responsiveness, TUI refresh reliability, and Wave 28C polish patch.

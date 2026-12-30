@@ -1,0 +1,699 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  ALL_HARNESS_IDS,
+  HarnessSetupValidationError,
+  applyHarnessSetup,
+  auditHarnesses,
+  projectSafeHarnessAudit,
+  resolveDefaultHeadraceBinPath,
+  updateCodexConfigToml,
+  validateSetupBinPath,
+} from "../src/harnessSetup.js";
+
+const NOW = Date.parse("2026-12-29T19:00:00.000Z");
+const tempDirs: string[] = [];
+
+function makeTempHome(prefix = "headrace-v15-setup-"): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function writeFileMkdir(filePath: string, content: string): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, content, { encoding: "utf8", mode: 0o644 });
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("Headrace v1.5.0 Pillar 3 Core — Cross-Harness MCP Audit & Auto-Setup", () => {
+  it("reports all 5 harnesses as uninstalled on an empty homeDir with modern Antigravity displayPath", () => {
+    const home = makeTempHome();
+    const report = auditHarnesses({ homeDir: home, nowMs: NOW });
+
+    expect(report.schemaVersion).toBe(1);
+    expect(report.auditedAt).toBe(new Date(NOW).toISOString());
+    expect(report.entries.map((e) => e.harness)).toEqual([...ALL_HARNESS_IDS]);
+    expect(report.summary).toEqual({
+      configured_clean: 0,
+      configured_with_secret_leak: 0,
+      missing: 0,
+      uninstalled: 5,
+      invalid_config: 0,
+    });
+
+    const agy = report.entries.find((e) => e.harness === "antigravity");
+    expect(agy?.installed).toBe(false);
+    expect(agy?.status).toBe("uninstalled");
+    expect(agy?.displayPath).toBe("~/.gemini/config/mcp_config.json");
+  });
+
+  it("resolves Antigravity modern ~/.gemini/config/mcp_config.json with fallback to legacy ~/.gemini/antigravity/mcp_config.json", () => {
+    // 1. Legacy only -> falls back to ~/.gemini/antigravity/mcp_config.json
+    const legacyHome = makeTempHome();
+    const legacyFile = path.join(legacyHome, ".gemini", "antigravity", "mcp_config.json");
+    writeFileMkdir(
+      legacyFile,
+      JSON.stringify({
+        mcpServers: {
+          headrace: { command: "headrace", args: ["mcp"] },
+        },
+      }),
+    );
+
+    const legacyReport = auditHarnesses({
+      homeDir: legacyHome,
+      harnesses: ["antigravity"],
+      nowMs: NOW,
+    });
+    expect(legacyReport.entries).toHaveLength(1);
+    expect(legacyReport.entries[0]?.displayPath).toBe("~/.gemini/antigravity/mcp_config.json");
+    expect(legacyReport.entries[0]?.installed).toBe(true);
+    expect(legacyReport.entries[0]?.status).toBe("configured_clean");
+
+    // 2. Modern directory present (even without mcp_config.json yet) takes precedence over legacy
+    const bothHome = makeTempHome();
+    fs.mkdirSync(path.join(bothHome, ".gemini", "config"), { recursive: true });
+    writeFileMkdir(
+      path.join(bothHome, ".gemini", "antigravity", "mcp_config.json"),
+      JSON.stringify({ mcpServers: { headrace: { command: "headrace", args: ["mcp"] } } }),
+    );
+
+    const bothReport = auditHarnesses({
+      homeDir: bothHome,
+      harnesses: ["antigravity"],
+      nowMs: NOW,
+    });
+    expect(bothReport.entries[0]?.displayPath).toBe("~/.gemini/config/mcp_config.json");
+    expect(bothReport.entries[0]?.installed).toBe(true);
+    expect(bothReport.entries[0]?.status).toBe("missing");
+
+    // Applying creates the modern mcp_config.json and leaves legacy untouched
+    const applied = applyHarnessSetup({
+      homeDir: bothHome,
+      harnesses: ["antigravity"],
+      binPath: "/usr/local/bin/headrace",
+      dryRun: false,
+      nowMs: NOW,
+    });
+    expect(applied.results[0]?.action).toBe("updated");
+    expect(applied.results[0]?.displayPath).toBe("~/.gemini/config/mcp_config.json");
+    const modernWritten = JSON.parse(
+      fs.readFileSync(path.join(bothHome, ".gemini", "config", "mcp_config.json"), "utf8"),
+    ) as { mcpServers: { headrace: { command: string; args: string[] } } };
+    expect(modernWritten.mcpServers.headrace).toEqual({
+      command: "/usr/local/bin/headrace",
+      args: ["mcp"],
+    });
+  });
+
+  it("discovers Claude Code primary + .claude-account* profiles, skips symlinked profile dirs, and honors includeClaudeProfiles=false", () => {
+    const home = makeTempHome();
+    const outsideDir = makeTempHome("headrace-v15-outside-");
+
+    writeFileMkdir(
+      path.join(home, ".claude.json"),
+      JSON.stringify({
+        numStartups: 5,
+        mcpServers: {
+          sibling: { type: "stdio", command: "npx", args: ["-y", "sibling-mcp"] },
+        },
+      }),
+    );
+    writeFileMkdir(
+      path.join(home, ".claude-account1", ".claude.json"),
+      JSON.stringify({
+        mcpServers: {
+          headrace: { type: "stdio", command: "headrace", args: ["mcp"], env: {} },
+        },
+      }),
+    );
+    fs.mkdirSync(path.join(home, ".claude-account2"), { recursive: true });
+
+    // Symlinked profile directory MUST be skipped!
+    fs.symlinkSync(outsideDir, path.join(home, ".claude-account-evil"));
+
+    const reportWithProfiles = auditHarnesses({
+      homeDir: home,
+      harnesses: ["claude"],
+      includeClaudeProfiles: true,
+      nowMs: NOW,
+    });
+    expect(reportWithProfiles.entries.map((e) => e.displayPath)).toEqual([
+      "~/.claude.json",
+      "~/.claude-account1/.claude.json",
+      "~/.claude-account2/.claude.json",
+    ]);
+    expect(reportWithProfiles.entries.map((e) => e.status)).toEqual([
+      "missing",
+      "configured_clean",
+      "missing",
+    ]);
+    expect(reportWithProfiles.entries[1]?.profileLabel).toBe("claude-account1");
+    expect(reportWithProfiles.entries[2]?.profileLabel).toBe("claude-account2");
+
+    const reportWithoutProfiles = auditHarnesses({
+      homeDir: home,
+      harnesses: ["claude"],
+      includeClaudeProfiles: false,
+      nowMs: NOW,
+    });
+    expect(reportWithoutProfiles.entries.map((e) => e.displayPath)).toEqual(["~/.claude.json"]);
+
+    // Applying updates primary + account2 (leaves account1 unchanged, never touches symlinked outsideDir)
+    const applyRes = applyHarnessSetup({
+      homeDir: home,
+      harnesses: ["claude"],
+      binPath: "headrace",
+      includeClaudeProfiles: true,
+      dryRun: false,
+      nowMs: NOW,
+    });
+    expect(applyRes.results.map((r) => [r.displayPath, r.action])).toEqual([
+      ["~/.claude.json", "updated"],
+      ["~/.claude-account1/.claude.json", "unchanged"],
+      ["~/.claude-account2/.claude.json", "updated"],
+    ]);
+    expect(fs.existsSync(path.join(outsideDir, ".claude.json"))).toBe(false);
+
+    // Verify Claude Code shape preserves sibling MCP servers & root fields
+    const primary = JSON.parse(fs.readFileSync(path.join(home, ".claude.json"), "utf8")) as {
+      numStartups: number;
+      mcpServers: Record<string, unknown>;
+    };
+    expect(primary.numStartups).toBe(5);
+    expect(primary.mcpServers.sibling).toEqual({
+      type: "stdio",
+      command: "npx",
+      args: ["-y", "sibling-mcp"],
+    });
+    expect(primary.mcpServers.headrace).toEqual({
+      type: "stdio",
+      command: "headrace",
+      args: ["mcp"],
+      env: {},
+    });
+  });
+
+  it("detects every secret leak vector without ever emitting raw secret values in audit or error text", () => {
+    const home = makeTempHome();
+    const SECRET_ENV = "hr_live_env_secret_9876543210abcdef";
+    const SECRET_HEADER = "Bearer sk-proj-headersecret1234567890abcdef";
+    const SECRET_ARG = "tok_live_inlinearg_1234567890abcdef";
+    const SECRET_URL = "pass_url_secret_777777";
+    const SECRET_CODEX_ENV = "hr_codex_env_secret_abcdef1234567890";
+    const SECRET_CODEX_HDR = "Bearer codex_hdr_secret_1234567890abcdef";
+    const SECRET_SETTINGS = "sk-ant-settingsleak1234567890abcdef";
+
+    // Antigravity: env secret key
+    writeFileMkdir(
+      path.join(home, ".gemini", "config", "mcp_config.json"),
+      JSON.stringify({
+        mcpServers: {
+          headrace: {
+            command: "headrace",
+            args: ["mcp"],
+            env: { HEADRACE_GATEWAY_TOKEN: SECRET_ENV },
+          },
+        },
+      }),
+    );
+
+    // Claude: inline --auth-token arg + read-only settings.json leak
+    writeFileMkdir(
+      path.join(home, ".claude.json"),
+      JSON.stringify({
+        mcpServers: {
+          headrace: {
+            type: "stdio",
+            command: "headrace",
+            args: ["mcp", "--auth-token", SECRET_ARG],
+          },
+        },
+      }),
+    );
+    writeFileMkdir(
+      path.join(home, ".claude", "settings.json"),
+      JSON.stringify({
+        mcpServers: {
+          headrace: {
+            command: "headrace",
+            args: ["mcp"],
+            env: { ANTHROPIC_API_KEY: SECRET_SETTINGS },
+          },
+        },
+      }),
+    );
+
+    // Codex: [mcp_servers.headrace.env] + [mcp_servers.headrace.http_headers]
+    writeFileMkdir(
+      path.join(home, ".codex", "config.toml"),
+      [
+        "[mcp_servers.headrace]",
+        'command = "headrace"',
+        'args = ["mcp"]',
+        "",
+        "[mcp_servers.headrace.env]",
+        `HEADRACE_GATEWAY_TOKEN = "${SECRET_CODEX_ENV}"`,
+        "",
+        "[mcp_servers.headrace.http_headers]",
+        `Authorization = "${SECRET_CODEX_HDR}"`,
+        "",
+      ].join("\n"),
+    );
+
+    // Cursor: headers secret
+    writeFileMkdir(
+      path.join(home, ".cursor", "mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          headrace: {
+            url: "http://127.0.0.1:7842/mcp",
+            headers: { Authorization: SECRET_HEADER },
+          },
+        },
+      }),
+    );
+
+    // Gemini CLI: URL userinfo & query secret
+    writeFileMkdir(
+      path.join(home, ".gemini", "settings.json"),
+      JSON.stringify({
+        mcpServers: {
+          headrace: {
+            url: `https://alice:${SECRET_URL}@127.0.0.1:7842/mcp?api_key=query_secret_value_1234`,
+          },
+        },
+      }),
+    );
+
+    const report = auditHarnesses({ homeDir: home, nowMs: NOW });
+    expect(report.summary.configured_with_secret_leak).toBe(6);
+
+    const byDisplay = new Map(report.entries.map((e) => [e.displayPath, e]));
+    expect(byDisplay.get("~/.gemini/config/mcp_config.json")?.secretReasons).toContain(
+      "env_secret_key",
+    );
+    expect(byDisplay.get("~/.claude.json")?.secretReasons).toContain("inline_token_arg");
+    expect(byDisplay.get("~/.claude/settings.json")?.secretReasons).toContain("env_secret_key");
+    expect(byDisplay.get("~/.codex/config.toml")?.secretReasons).toEqual(
+      expect.arrayContaining([
+        "env_secret_key",
+        "headers_secret",
+        "toml_env_subtable",
+        "toml_http_headers_subtable",
+      ]),
+    );
+    expect(byDisplay.get("~/.cursor/mcp.json")?.secretReasons).toContain("headers_secret");
+    expect(byDisplay.get("~/.gemini/settings.json")?.secretReasons).toEqual(
+      expect.arrayContaining(["url_userinfo_secret", "url_query_secret"]),
+    );
+
+    // CRITICAL: Assert ZERO raw secret values leak anywhere in raw OR safe projected reports!
+    const serializedRaw = JSON.stringify(report);
+    const serializedSafe = JSON.stringify(projectSafeHarnessAudit(report));
+    for (const secret of [
+      SECRET_ENV,
+      SECRET_HEADER,
+      SECRET_ARG,
+      SECRET_URL,
+      SECRET_CODEX_ENV,
+      SECRET_CODEX_HDR,
+      SECRET_SETTINGS,
+      "query_secret_value_1234",
+    ]) {
+      expect(serializedRaw).not.toContain(secret);
+      expect(serializedSafe).not.toContain(secret);
+    }
+
+    // Applying cleans all 5 writable configs and NEVER writes to ~/.claude/settings.json
+    const settingsBefore = fs.readFileSync(path.join(home, ".claude", "settings.json"), "utf8");
+    const applied = applyHarnessSetup({
+      homeDir: home,
+      binPath: "/usr/local/bin/headrace",
+      allowLiveSwarms: true,
+      dryRun: false,
+      nowMs: NOW,
+    });
+    expect(applied.results).toHaveLength(5);
+    expect(
+      applied.results.every((r) => r.action === "updated" && r.statusAfter === "configured_clean"),
+    ).toBe(true);
+    expect(fs.readFileSync(path.join(home, ".claude", "settings.json"), "utf8")).toBe(
+      settingsBefore,
+    );
+
+    // Does NOT false-positive on --auth-token-file (file path, not inline secret)
+    const tokenFileHome = makeTempHome();
+    writeFileMkdir(
+      path.join(tokenFileHome, ".cursor", "mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          headrace: {
+            command: "headrace",
+            args: ["mcp", "--auth-token-file", "/Users/alice/.headrace/vault/gateway-auth.token"],
+          },
+        },
+      }),
+    );
+    const tokenFileAudit = auditHarnesses({
+      homeDir: tokenFileHome,
+      harnesses: ["cursor"],
+      nowMs: NOW,
+    });
+    expect(tokenFileAudit.entries[0]?.status).toBe("configured_clean");
+    expect(tokenFileAudit.entries[0]?.secretReasons).toEqual([]);
+  });
+
+  it("surgically updates Codex config.toml preserving comments, multiline strings, sibling tables, and default_tools_approval_mode byte-for-byte", () => {
+    const originalToml = [
+      "# Top-level Codex config",
+      'model = "gpt-5.3-codex"',
+      'approval_policy = "on-request"',
+      "",
+      "# Comment mentioning [mcp_servers.headrace] should stay intact",
+      "[mcp_servers.filesystem]",
+      'command = "npx"',
+      'args = ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]',
+      "",
+      "[prompts.review]",
+      'template = """',
+      "[mcp_servers.headrace]",
+      'command = "fake-inside-multiline-string"',
+      '"""',
+      "",
+      "[prompts.literal_note]",
+      "raw = '''",
+      "[mcp_servers.headrace.env]",
+      "NOT_A_REAL_TABLE = 'keep-me'",
+      "'''",
+      "",
+      "# Headrace MCP block",
+      "[mcp_servers.headrace]",
+      'command = "headrace"',
+      "args = [",
+      '  "mcp",',
+      '  "--auth-token",',
+      '  "tok_old_secret_1234567890",',
+      "]",
+      'default_tools_approval_mode = "approve"',
+      "",
+      "[mcp_servers.headrace.env]",
+      'HEADRACE_GATEWAY_TOKEN = "tok_old_secret_1234567890"',
+      "",
+      "[mcp_servers.headrace.http_headers]",
+      'Authorization = "Bearer tok_old_secret_1234567890"',
+      "",
+      "# User plugins must remain byte-for-byte identical",
+      "[plugins.my_plugin]",
+      "enabled = true",
+      'endpoint = "https://plugins.example.com"',
+      "",
+      '[projects."/Users/dev/repo"]',
+      'trust_level = "trusted"',
+      "",
+    ].join("\n");
+
+    const updated = updateCodexConfigToml(originalToml, {
+      binPath: "/opt/headrace/bin/headrace",
+      args: ["mcp", "--allow-live-swarms", "--allow-admin"],
+    });
+
+    const expectedToml = [
+      "# Top-level Codex config",
+      'model = "gpt-5.3-codex"',
+      'approval_policy = "on-request"',
+      "",
+      "# Comment mentioning [mcp_servers.headrace] should stay intact",
+      "[mcp_servers.filesystem]",
+      'command = "npx"',
+      'args = ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]',
+      "",
+      "[prompts.review]",
+      'template = """',
+      "[mcp_servers.headrace]",
+      'command = "fake-inside-multiline-string"',
+      '"""',
+      "",
+      "[prompts.literal_note]",
+      "raw = '''",
+      "[mcp_servers.headrace.env]",
+      "NOT_A_REAL_TABLE = 'keep-me'",
+      "'''",
+      "",
+      "# Headrace MCP block",
+      "[mcp_servers.headrace]",
+      'command = "/opt/headrace/bin/headrace"',
+      'args = ["mcp", "--allow-live-swarms", "--allow-admin"]',
+      'default_tools_approval_mode = "approve"',
+      "",
+      "# User plugins must remain byte-for-byte identical",
+      "[plugins.my_plugin]",
+      "enabled = true",
+      'endpoint = "https://plugins.example.com"',
+      "",
+      '[projects."/Users/dev/repo"]',
+      'trust_level = "trusted"',
+      "",
+    ].join("\n");
+
+    expect(updated).toBe(expectedToml);
+    expect(updated).not.toContain("tok_old_secret_1234567890");
+    expect(updated).not.toContain("HEADRACE_GATEWAY_TOKEN");
+    expect(updated).not.toContain("[mcp_servers.headrace.http_headers]");
+
+    // Escapes backslash and quotes in binPath and rejects CR/LF/NUL
+    const escaped = updateCodexConfigToml("", {
+      binPath: 'C:\\Program Files\\Headrace\\"bin"\\headrace.exe',
+      args: ["mcp"],
+    });
+    expect(escaped).toContain(
+      'command = "C:\\\\Program Files\\\\Headrace\\\\\\"bin\\"\\\\headrace.exe"',
+    );
+
+    expect(() => validateSetupBinPath("")).toThrow(HarnessSetupValidationError);
+    expect(() => validateSetupBinPath("headrace\n[evil]")).toThrow(HarnessSetupValidationError);
+    expect(() => validateSetupBinPath("headrace\r")).toThrow(HarnessSetupValidationError);
+    expect(() => validateSetupBinPath("headrace\0")).toThrow(HarnessSetupValidationError);
+  });
+
+  it("refuses symlinks (target & ancestor), corrupt JSON/TOML, non-regular files, and oversized configs", () => {
+    const home = makeTempHome();
+    const externalDir = makeTempHome("headrace-v15-ext-");
+    const externalTarget = path.join(externalDir, "secret-target.json");
+    fs.writeFileSync(externalTarget, '{"untouched": true}\n', "utf8");
+
+    // 1. Antigravity: symlinked ancestor dir ~/.gemini/config -> externalDir
+    fs.mkdirSync(path.join(home, ".gemini"), { recursive: true });
+    fs.symlinkSync(externalDir, path.join(home, ".gemini", "config"));
+
+    // 2. Claude: symlinked config file ~/.claude.json -> externalTarget
+    fs.symlinkSync(externalTarget, path.join(home, ".claude.json"));
+
+    // 3. Codex: corrupt TOML
+    writeFileMkdir(
+      path.join(home, ".codex", "config.toml"),
+      '[mcp_servers.headrace\nbroken = "unterminated\n',
+    );
+
+    // 4. Cursor: corrupt JSON containing a secret MUST NOT echo the secret in error text
+    const CORRUPT_JSON_SECRET = "hr_corrupt_json_secret_9876543210";
+    writeFileMkdir(
+      path.join(home, ".cursor", "mcp.json"),
+      `{"mcpServers": ${CORRUPT_JSON_SECRET}}`,
+    );
+
+    // 5. Gemini CLI: non-regular file (directory at settings.json)
+    fs.mkdirSync(path.join(home, ".gemini", "settings.json"), { recursive: true });
+
+    const audit = auditHarnesses({ homeDir: home, nowMs: NOW });
+    expect(audit.summary.invalid_config).toBe(5);
+    expect(JSON.stringify(audit)).not.toContain(CORRUPT_JSON_SECRET);
+    expect(JSON.stringify(projectSafeHarnessAudit(audit))).not.toContain(CORRUPT_JSON_SECRET);
+    for (const entry of audit.entries) {
+      expect(entry.status).toBe("invalid_config");
+      expect(entry.error).toBeTruthy();
+    }
+
+    const applied = applyHarnessSetup({ homeDir: home, dryRun: false, nowMs: NOW });
+    expect(applied.results).toHaveLength(5);
+    for (const r of applied.results) {
+      expect(r.action).toBe("error");
+      expect(r.statusAfter).toBe("invalid_config");
+    }
+
+    // External symlink target MUST remain completely untouched!
+    expect(fs.readFileSync(externalTarget, "utf8")).toBe('{"untouched": true}\n');
+
+    // Oversized > 8 MiB config rejected
+    const bigHome = makeTempHome();
+    const bigFile = path.join(bigHome, ".cursor", "mcp.json");
+    writeFileMkdir(bigFile, `{"pad":"${"x".repeat(8 * 1024 * 1024 + 100)}"}`);
+    const bigAudit = auditHarnesses({ homeDir: bigHome, harnesses: ["cursor"], nowMs: NOW });
+    expect(bigAudit.entries[0]?.status).toBe("invalid_config");
+    expect(bigAudit.entries[0]?.error).toContain("byte safety limit");
+  });
+
+  it("writes 0600 backups and 0600 atomic configs, preserves sibling MCP servers, and is idempotent on second run", () => {
+    const home = makeTempHome();
+    writeFileMkdir(
+      path.join(home, ".gemini", "config", "mcp_config.json"),
+      JSON.stringify({ mcpServers: { sibling: { command: "other", args: [] } } }),
+    );
+    writeFileMkdir(
+      path.join(home, ".claude.json"),
+      JSON.stringify({ mcpServers: { sibling: { type: "stdio", command: "other", args: [] } } }),
+    );
+    writeFileMkdir(
+      path.join(home, ".codex", "config.toml"),
+      '[mcp_servers.sibling]\ncommand = "other"\nargs = []\n',
+    );
+    writeFileMkdir(
+      path.join(home, ".cursor", "mcp.json"),
+      JSON.stringify({ mcpServers: { sibling: { command: "other", args: [] } } }),
+    );
+    writeFileMkdir(
+      path.join(home, ".gemini", "settings.json"),
+      JSON.stringify({ theme: "dark", mcpServers: { sibling: { command: "other", args: [] } } }),
+    );
+
+    // Dry-run default makes zero modifications and zero backups
+    const dryRes = applyHarnessSetup({ homeDir: home, nowMs: NOW });
+    expect(dryRes.dryRun).toBe(true);
+    expect(dryRes.results.every((r) => r.action === "would_update")).toBe(true);
+    expect(dryRes.results.every((r) => r.backupPath === undefined)).toBe(true);
+
+    // First real apply
+    const first = applyHarnessSetup({
+      homeDir: home,
+      binPath: "/usr/local/bin/headrace",
+      allowLiveSwarms: true,
+      dryRun: false,
+      nowMs: NOW,
+    });
+    expect(first.dryRun).toBe(false);
+    expect(first.results).toHaveLength(5);
+
+    const backupPaths: string[] = [];
+    for (const r of first.results) {
+      expect(r.action).toBe("updated");
+      expect(r.statusBefore).toBe("missing");
+      expect(r.statusAfter).toBe("configured_clean");
+      expect(r.backupPath).toBeTruthy();
+      if (r.backupPath) {
+        backupPaths.push(r.backupPath);
+        expect(fs.existsSync(r.backupPath)).toBe(true);
+        expect(fs.statSync(r.backupPath).mode & 0o777).toBe(0o600);
+      }
+    }
+
+    // Check 0600 permissions on all written configs and zero leftover .tmp files
+    for (const rel of [
+      ".gemini/config/mcp_config.json",
+      ".claude.json",
+      ".codex/config.toml",
+      ".cursor/mcp.json",
+      ".gemini/settings.json",
+    ]) {
+      const full = path.join(home, rel);
+      expect(fs.statSync(full).mode & 0o777).toBe(0o600);
+      const siblings = fs.readdirSync(path.dirname(full));
+      expect(siblings.filter((f) => f.includes(".tmp."))).toEqual([]);
+    }
+
+    // Gemini CLI preserved `theme` and `sibling`
+    const geminiJson = JSON.parse(
+      fs.readFileSync(path.join(home, ".gemini", "settings.json"), "utf8"),
+    ) as { theme: string; mcpServers: Record<string, unknown> };
+    expect(geminiJson.theme).toBe("dark");
+    expect(geminiJson.mcpServers.sibling).toEqual({ command: "other", args: [] });
+    expect(geminiJson.mcpServers.headrace).toEqual({
+      command: "/usr/local/bin/headrace",
+      args: ["mcp", "--allow-live-swarms"],
+    });
+
+    // Second apply with identical options -> idempotent ("unchanged"), ZERO new backups
+    const second = applyHarnessSetup({
+      homeDir: home,
+      binPath: "/usr/local/bin/headrace",
+      allowLiveSwarms: true,
+      dryRun: false,
+      nowMs: NOW + 10_000,
+    });
+    expect(second.results).toHaveLength(5);
+    for (const r of second.results) {
+      expect(r.action).toBe("unchanged");
+      expect(r.backupPath).toBeUndefined();
+      expect(r.statusBefore).toBe("configured_clean");
+      expect(r.statusAfter).toBe("configured_clean");
+    }
+
+    // Confirm exact backup count didn't grow
+    const allBackupsAfterSecond = [
+      path.join(home, ".gemini", "config"),
+      home,
+      path.join(home, ".codex"),
+      path.join(home, ".cursor"),
+      path.join(home, ".gemini"),
+    ].flatMap((dir) => fs.readdirSync(dir).filter((f) => f.includes(".bak.")));
+    expect(allBackupsAfterSecond).toHaveLength(backupPaths.length);
+  });
+
+  it("projects safe zero-PII audit stripping absolutePath, command, OS username, host paths, emails, and secrets", () => {
+    const home = makeTempHome("headrace-v15-pii-");
+    const secret = "sk-proj-leakedvalue1234567890abcdef";
+    writeFileMkdir(
+      path.join(home, ".cursor", "mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          headrace: {
+            command: path.join(home, ".local", "bin", "headrace"),
+            args: [
+              "mcp",
+              "--home",
+              `${home}/.headrace`,
+              "--auth-token",
+              secret,
+              "alice@corp.example",
+            ],
+          },
+        },
+      }),
+    );
+
+    // Also test resolveDefaultHeadraceBinPath
+    expect(resolveDefaultHeadraceBinPath(home)).toBe("headrace");
+    writeFileMkdir(path.join(home, ".local", "bin", "headrace"), "#!/bin/sh\n");
+    expect(resolveDefaultHeadraceBinPath(home)).toBe(path.join(home, ".local", "bin", "headrace"));
+
+    const raw = auditHarnesses({ homeDir: home, harnesses: ["cursor"], nowMs: NOW });
+    // Inject an error containing host path & email to verify projection scrubbing too
+    raw.entries[0] = {
+      ...(raw.entries[0] as NonNullable<(typeof raw.entries)[number]>),
+      error: `Failed reading ${home}/.cursor/mcp.json for bob@corp.example with ${secret}`,
+    };
+
+    const safe = projectSafeHarnessAudit(raw);
+    expect(safe.entries).toHaveLength(1);
+    const entry = safe.entries[0] as Record<string, unknown>;
+    expect("absolutePath" in entry).toBe(false);
+    expect("command" in entry).toBe(false);
+    expect(entry.binaryConfigured).toBe(true);
+    expect(entry.displayPath).toBe("~/.cursor/mcp.json");
+
+    const serialized = JSON.stringify(safe);
+    expect(serialized).not.toContain(home);
+    expect(serialized).not.toContain(os.homedir());
+    expect(serialized).not.toContain(secret);
+    expect(serialized).not.toContain("alice@corp.example");
+    expect(serialized).not.toContain("bob@corp.example");
+  });
+});

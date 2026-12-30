@@ -35,3 +35,6 @@ export * from "./subscriptionCosts.js";
 export * from "./repoAttribution.js";
 export * from "./calibration.js";
 export * from "./recipes.js";
+export * from "./guardrails.js";
+export * from "./replay.js";
+export * from "./harnessSetup.js";

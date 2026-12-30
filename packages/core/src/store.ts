@@ -265,6 +265,7 @@ export class HeadraceStore {
   readonly swarmsDir: string;
   readonly arenasPath: string;
   readonly recipesPath: string;
+  readonly guardrailsPath: string;
   readonly hiveDir: string;
   readonly hiveCoordDir: string;
   readonly vaultDir: string;
@@ -282,6 +283,7 @@ export class HeadraceStore {
     this.swarmsDir = path.join(this.homeDir, "state", "swarms");
     this.arenasPath = path.join(this.homeDir, "state", "arenas.json");
     this.recipesPath = path.join(this.homeDir, "recipes.json");
+    this.guardrailsPath = path.join(this.homeDir, "guardrails.json");
     this.hiveDir = path.join(this.homeDir, "state", "hive");
     this.hiveCoordDir = path.join(this.homeDir, "state", "hive-coord");
     this.vaultDir = path.join(this.homeDir, "vault", "accounts");
@@ -812,6 +814,26 @@ export class HeadraceStore {
       (a, b) => Date.parse(b.completedAt || b.createdAt) - Date.parse(a.completedAt || a.createdAt),
     );
     return runs.slice(0, safeLimit);
+  }
+
+  /**
+   * Loads a single persisted Arena run by strict validated `arenaId` from `$HEADRACE_HOME/state/arenas.json`.
+   */
+  loadArenaRun(arenaId: string): ArenaRunRecord | null {
+    const trimmed = typeof arenaId === "string" ? arenaId.trim() : "";
+    if (
+      !trimmed ||
+      trimmed === "." ||
+      trimmed === ".." ||
+      trimmed === "__proto__" ||
+      trimmed === "constructor" ||
+      trimmed === "prototype" ||
+      !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$/.test(trimmed)
+    ) {
+      throw new Error(`Invalid arenaId '${arenaId}'.`);
+    }
+    const runs = this.listArenaRuns(200);
+    return runs.find((r) => r.arenaId === trimmed) ?? null;
   }
 }
 

@@ -925,6 +925,25 @@ async function bootstrapLaunchAgentWithRetry(
   }
 }
 
+export function resolveStableNodeExecPath(execPath = process.execPath): string {
+  const candidates = ["/opt/homebrew/bin/node", "/usr/local/bin/node"];
+  try {
+    const resolvedExec = fs.realpathSync(execPath);
+    for (const candidate of candidates) {
+      try {
+        if (fs.realpathSync(candidate) === resolvedExec) {
+          return candidate;
+        }
+      } catch {
+        // Ignore missing candidate symlink
+      }
+    }
+  } catch {
+    // Fall back to execPath if realpath fails
+  }
+  return execPath;
+}
+
 export async function installDaemon(
   options: DaemonLifecycleOptions = {},
   deps: DaemonDeps = {},
@@ -959,7 +978,7 @@ export async function installDaemon(
 
   const xml = generateLaunchAgentPlist({
     label: LAUNCH_AGENT_LABEL,
-    nodePath: deps.nodePath ?? process.execPath,
+    nodePath: deps.nodePath ?? resolveStableNodeExecPath(),
     binPath: deps.binPath ?? resolveCliBinPath(),
     headraceHome,
     port,

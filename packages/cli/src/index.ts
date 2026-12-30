@@ -106,11 +106,14 @@ import { runArenaCommand } from "./arenaCommand.js";
 import { runCalibrateCommand } from "./calibrateCommand.js";
 import { runCostsCommand } from "./costsCommand.js";
 import { DEFAULT_DAEMON_AUTOSYNC_INTERVAL_MS, readGatewayTokenFile } from "./daemon.js";
+import { runGuardrailsCommand } from "./guardrailsCommand.js";
 import { runHandoffCommand } from "./handoffCommand.js";
 import { runHistoryCommand } from "./historyCommand.js";
 import { runMcpCommand } from "./mcpStdio.js";
 import { runEnvCommand, runWrapCommand } from "./proxyWrapCommand.js";
 import { runRecipeCommand } from "./recipeCommand.js";
+import { runReplayCommand } from "./replayCommand.js";
+import { runSetupCommand } from "./setupCommand.js";
 import {
   type CliRuntimeDeps,
   collectDoctorExtras,
@@ -154,6 +157,7 @@ export {
   resolveDaemonLogPath,
   resolveDefaultLaunchPath,
   resolvePlistPath,
+  resolveStableNodeExecPath,
   restartDaemon,
   startDaemon,
   stopDaemon,
@@ -178,9 +182,12 @@ export { runAlertsCommand } from "./alertsCommand.js";
 export { type RunArenaCommandParams, runArenaCommand } from "./arenaCommand.js";
 export { runCalibrateCommand } from "./calibrateCommand.js";
 export { runCostsCommand } from "./costsCommand.js";
+export { runGuardrailsCommand } from "./guardrailsCommand.js";
 export { type RunHandoffCommandParams, runHandoffCommand } from "./handoffCommand.js";
 export { runHistoryCommand } from "./historyCommand.js";
 export { runRecipeCommand } from "./recipeCommand.js";
+export { runReplayCommand } from "./replayCommand.js";
+export { runSetupCommand } from "./setupCommand.js";
 export {
   WATCH_VIEW_TABS,
   type WatchKeyAction,
@@ -273,6 +280,10 @@ const BOOLEAN_FLAGS = new Set([
   "unset",
   "no-health-check",
   "list",
+  "latest",
+  "enable",
+  "disable",
+  "include-claude-profiles",
   "by-repo",
 ]);
 
@@ -458,6 +469,19 @@ const VALUE_FLAGS = new Set([
   "target",
   "account",
   "tool",
+  "reserve-floor",
+  "provider-floor",
+  "pool-floor",
+  "soft-daily",
+  "hard-daily",
+  "soft-monthly",
+  "hard-monthly",
+  "on-exceeded",
+  "traffic-class",
+  "type",
+  "format",
+  "harnesses",
+  "bin",
 ]);
 
 const VALID_TASK_CLASSES = new Set<TaskClass>([
@@ -727,6 +751,9 @@ Usage:
       Aggregate real Arena, Swarm, and Spillover Ledger outcomes into empirical model calibration scores and apply them to routing priors.
 
   headrace recipe <list | show <id> | save <id> | delete <id> | run <id>>
+  headrace guardrails [show|set|reset|check] [--reserve-floor <0..95>] [--hard-daily <usd>] [--on-exceeded <policy>]
+  headrace replay [<id>|--latest] [--type swarm|arena] [--format text|md|json] [--out <file>]
+  headrace setup [--dry-run|--apply] [--harnesses all|antigravity,claude,codex,cursor,gemini] [--allow-live-swarms]
                   [--goal "<text>"] [--workspace <ws>] [--vars '<json-or-k=v>'] [--file <jsonPath>]
                   [--name <n>] [--mode <m>] [--preset <p>] [--rounds <1..4>] [--parallel <1..8>]
                   [--dry-run] [--gateway <url>] [--auth-token-file <path>] [--admin-token-file <path>] [--home <dir>] [--json]
@@ -4958,6 +4985,42 @@ export async function runCli(
 
   if (cmd === "recipe") {
     return runRecipeCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "guardrails") {
+    return runGuardrailsCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "replay") {
+    return runReplayCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "setup") {
+    return runSetupCommand({
       positionals: positionals.slice(1),
       flags,
       store,

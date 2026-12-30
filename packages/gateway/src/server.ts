@@ -150,6 +150,7 @@ import {
 } from "./completionProtocols.js";
 import { type CostsService, createCostsService } from "./costsService.js";
 import { renderDashboardHtml } from "./dashboard.js";
+import { type GuardrailsService, createGuardrailsService } from "./guardrailsService.js";
 import { type HandoffService, createHandoffService } from "./handoffService.js";
 import { type HistoryService, createHistoryService } from "./historyService.js";
 import { httpError } from "./httpError.js";
@@ -164,6 +165,8 @@ import {
   projectSafeSwarmRecord,
 } from "./mcp.js";
 import { type RecipesService, createRecipesService } from "./recipesService.js";
+import { type ReplayService, createReplayService } from "./replayService.js";
+import { type SetupService, createSetupService } from "./setupService.js";
 
 const SAFE_RUN_ID_REGEX = /^[a-zA-Z0-9._-]{1,96}$/;
 
@@ -362,6 +365,8 @@ export interface GatewayOptions {
   alertPlatform?: NodeJS.Platform;
   /** Optional error hook when macOS or webhook alert delivery fails. */
   onAlertNotifierError?: (channel: "macos" | "webhook", message: string) => void;
+  /** Optional override for cross-harness MCP audit home directory (tests). */
+  setupHomeDir?: string;
   /** Optional deterministic clock provider for tests. */
   nowMs?: () => number;
 }
@@ -384,6 +389,9 @@ export interface RunningGateway {
   costsService: CostsService;
   calibrationService: CalibrationService;
   recipesService: RecipesService;
+  guardrailsService: GuardrailsService;
+  replayService: ReplayService;
+  setupService: SetupService;
   persistAuthStateNow(): Promise<void>;
   probePoolNow(): Promise<{ probed: number; refreshed: number; transitions: string[] }>;
   autoSyncNow(): Promise<AutoSyncStatus>;
@@ -2899,6 +2907,24 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     nowMs: nowFn,
   });
 
+  const guardrailsService = createGuardrailsService({
+    store,
+    getAccounts: activeAccountsView,
+    nowMs: nowFn,
+  });
+
+  const replayService = createReplayService({
+    getSwarmRun: (id) => managedSwarms.get(id)?.record ?? store.loadSwarmRun(id),
+    getArenaRun: (id) => arenaService.getArena(id),
+    homeDir: os.homedir(),
+    nowMs: nowFn,
+  });
+
+  const setupService = createSetupService({
+    homeDir: options.setupHomeDir ?? os.homedir(),
+    nowMs: nowFn,
+  });
+
   const getCachedHostHeadroom = (nowMs: number): SanitizedHostHeadroomReport => {
     if (cachedHeadroom && cachedHeadroom.expiresAt > nowMs) {
       return cachedHeadroom.value;
@@ -3103,6 +3129,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           trajectories: trajectoryTracker.forecastPool(visibleAccounts, tickNow),
           providerHealthMultipliers: authBroker.getProviderHealthMultipliers(tickNow),
           quotaReservations,
+          guardrails: guardrailsService.getConfig(),
+          trafficClass: "interactive" as const,
+          currentSpend: guardrailsService.getCurrentSpend(tickNow),
         };
         const excludedAccountIds =
           deletingAccountIds.size > 0
@@ -5166,6 +5195,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           alertService,
           handoffService,
           historyService,
+          guardrailsService,
           assertPoolAdminAuthorized: () => assertPoolAdminAuthorized(req),
           projectSafeAccount,
         });
@@ -5224,6 +5254,13 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           );
         }
 
+        const trafficClass = parseStrictEnum(
+          body.trafficClass,
+          new Set(["interactive", "background", "swarm", "arena"] as const),
+          "trafficClass",
+          "interactive",
+        );
+
         const routingRequest: RoutingRequest = {
           promptSummary:
             typeof body.promptSummary === "string" ? body.promptSummary : "Route simulation",
@@ -5234,6 +5271,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           preferredModel: parsedPreferred.concreteModel,
           requireModel,
           requireZeroDataRetention,
+          trafficClass,
         };
 
         const customModels = store.loadCustomModels();
@@ -5243,6 +5281,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           customModelCatalog: customModels.models,
           customBenchmarkPriors: customModels.benchmarkPriors,
           trajectories: trajectoryTracker.forecastPool(visibleAccounts, nowMs),
+          guardrails: guardrailsService.getConfig(),
+          trafficClass,
+          currentSpend: guardrailsService.getCurrentSpend(nowMs),
           providerHealthMultipliers: authBroker.getProviderHealthMultipliers(nowMs),
           quotaReservations,
         });
@@ -6468,6 +6509,24 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         return;
       }
 
+      if (
+        await guardrailsService.handleHttpRequest(req, res, url, {
+          sendJson,
+          readJsonBody: readOptionalJsonBody,
+          assertAdminAuthorized: assertPoolAdminAuthorized,
+        })
+      ) {
+        return;
+      }
+
+      if (await replayService.handleHttpRequest(req, res, url, { sendJson })) {
+        return;
+      }
+
+      if (await setupService.handleHttpRequest(req, res, url, { sendJson })) {
+        return;
+      }
+
       if (method === "POST" && url.pathname === "/v1/chat/completions") {
         const { includeUsageInStream, ...body } = parseOpenAiChatBody(
           await readJsonBody(req, MAX_COMPLETION_BODY_BYTES),
@@ -6583,6 +6642,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     costsService,
     calibrationService,
     recipesService,
+    guardrailsService,
+    replayService,
+    setupService,
     persistAuthStateNow,
     probePoolNow,
     autoSyncNow,

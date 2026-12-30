@@ -40,6 +40,7 @@ import {
   type SwarmWorkerSpec,
   type TaskClass,
   type TaskWeight,
+  type TrafficClass,
   type TrustTier,
   VaultLockTimeoutError,
   WORKFLOW_PACKS,
@@ -87,6 +88,7 @@ import {
   handleAlertsMcpCall,
 } from "./alertService.js";
 import { type ArenaService, HEADRACE_ARENA_MCP_TOOL, handleArenaMcpCall } from "./arenaService.js";
+import type { GuardrailsService } from "./guardrailsService.js";
 import {
   HEADRACE_SESSION_HANDOFF_MCP_TOOL,
   type HandoffService,
@@ -194,6 +196,7 @@ export interface McpContext {
   alertService?: AlertService;
   handoffService?: HandoffService;
   historyService?: HistoryService;
+  guardrailsService?: GuardrailsService;
   assertPoolAdminAuthorized?: () => void;
   projectSafeAccount: (account: AccountRecord) => Record<string, unknown>;
 }
@@ -290,6 +293,7 @@ export const HEADRACE_MCP_TOOLS: McpToolDefinition[] = [
         trustTier: { type: "string", enum: [...VALID_TRUST_TIERS] },
         requireZeroDataRetention: { type: "boolean" },
         preferredModel: { type: "string" },
+        trafficClass: { type: "string", enum: ["interactive", "background", "swarm", "arena"] },
       },
       required: ["promptSummary"],
       additionalProperties: false,
@@ -1164,6 +1168,12 @@ export async function handleMcpJsonRpcRequest(
         ) {
           throw new McpParamError("MCP parameter 'requireZeroDataRetention' must be a boolean.");
         }
+        const trafficClass = parseOptionalEnum<TrafficClass>(
+          args.trafficClass,
+          new Set<TrafficClass>(["interactive", "background", "swarm", "arena"]),
+          "trafficClass",
+          "interactive",
+        );
         payload = routeTask(
           ctx.accounts,
           {
@@ -1174,6 +1184,7 @@ export async function handleMcpJsonRpcRequest(
             trustTier,
             requireZeroDataRetention: args.requireZeroDataRetention as boolean | undefined,
             preferredModel: parsedPreferred.concreteModel,
+            trafficClass,
           },
           {
             nowMs: ctx.nowMs,
@@ -1183,6 +1194,13 @@ export async function handleMcpJsonRpcRequest(
             trajectories,
             providerHealthMultipliers: ctx.authBroker.getProviderHealthMultipliers(ctx.nowMs),
             quotaReservations: ctx.quotaReservations,
+            ...(ctx.guardrailsService
+              ? {
+                  guardrails: ctx.guardrailsService.getConfig(),
+                  trafficClass,
+                  currentSpend: ctx.guardrailsService.getCurrentSpend(ctx.nowMs),
+                }
+              : {}),
           },
         );
       } else if (toolName === "headrace_compose_goal") {

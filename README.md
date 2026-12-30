@@ -2,7 +2,7 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D22-339933.svg)](package.json)
-[![Release v1.4.0](https://img.shields.io/badge/Release-v1.4.0-38bdf8.svg)](https://github.com/Daniel-Kim-Grata/headrace/releases)
+[![Release v1.5.0](https://img.shields.io/badge/Release-v1.5.0-38bdf8.svg)](https://github.com/Daniel-Kim-Grata/headrace/releases)
 
 **Headrace picks an account and model for each coding task.** It weighs model performance, remaining quota and reset times. If your first choice is unavailable, it can reroute the work to another account.
 

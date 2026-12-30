@@ -23,6 +23,11 @@ import {
   renderDebateStylesCss,
 } from "./dashboardDebate.js";
 import {
+  renderGuardrailsCardHtml,
+  renderGuardrailsScriptJs,
+  renderGuardrailsStylesCss,
+} from "./dashboardGuardrails.js";
+import {
   renderHandoffModalHtml,
   renderHandoffScriptJs,
   renderHandoffStylesCss,
@@ -37,6 +42,12 @@ import {
   renderRecipesScriptJs,
   renderRecipesStylesCss,
 } from "./dashboardRecipes.js";
+import {
+  renderReplayModalHtml,
+  renderReplayScriptJs,
+  renderReplayStylesCss,
+  renderSwarmReplayTriggerHtml,
+} from "./dashboardReplay.js";
 import {
   renderUsageReposScriptJs,
   renderUsageReposSectionHtml,
@@ -571,6 +582,8 @@ export function renderDashboardHtml(): string {
     ${renderUsageReposStylesCss()}
     ${renderCalibrationStylesCss()}
     ${renderRecipesStylesCss()}
+    ${renderGuardrailsStylesCss()}
+    ${renderReplayStylesCss()}
   </style>
 </head>
 <body>
@@ -602,6 +615,7 @@ export function renderDashboardHtml(): string {
       <button class="chip-btn" id="jump-alerts-btn" title="Jump to Quota Alerts (7)">7 Alerts</button>
       <button class="chip-btn" id="jump-history-btn" title="Jump to Telemetry History &amp; ROI (8)">8 History</button>
       <button class="chip-btn" id="jump-calibration-btn" title="Jump to Empirical Auto-Calibration (9)">9 Calibrate</button>
+      <button class="chip-btn" id="jump-guardrails-btn" title="Jump to Autonomous Quota &amp; Spend Guardrails (0)">0 Guardrails</button>
       <button class="secondary small" id="shortcuts-help-btn" title="Toggle Keyboard Shortcuts (?)">?</button>
     </div>
     <div class="toolbar-hint" id="toolbar-hint" style="display:none;"></div>
@@ -756,7 +770,10 @@ export function renderDashboardHtml(): string {
     <section class="card" id="swarm-card">
       <div class="dag-head" style="margin-bottom:12px;">
         <h2 style="margin:0;">Multi-Model Swarm Mission Control</h2>
-        <span class="badge family" id="swarm-status-pill">idle</span>
+        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+          <span class="badge family" id="swarm-status-pill">idle</span>
+          ${renderSwarmReplayTriggerHtml()}
+        </div>
       </div>
       ${renderRecipesPickerHtml()}
       <div class="controls">
@@ -1012,8 +1029,11 @@ export function renderDashboardHtml(): string {
     ${renderHistoryCardHtml()}
 
     ${renderCalibrationCardHtml()}
+
+    ${renderGuardrailsCardHtml()}
   </main>
   ${renderHandoffModalHtml()}
+  ${renderReplayModalHtml()}
 
   <script>
     (function () {
@@ -1383,6 +1403,14 @@ export function renderDashboardHtml(): string {
           setShortcutsHelpOpen(false);
           closed = true;
         }
+        if (
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceReplayUi &&
+          typeof globalThis.__headraceReplayUi.closeReplayModal === "function" &&
+          globalThis.__headraceReplayUi.closeReplayModal()
+        ) {
+          closed = true;
+        }
         return closed;
       }
 
@@ -1488,6 +1516,13 @@ export function renderDashboardHtml(): string {
           typeof globalThis.__headraceRecipesUi.syncAdminState === "function"
         ) {
           globalThis.__headraceRecipesUi.syncAdminState();
+        }
+        if (
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceGuardrailsUi &&
+          typeof globalThis.__headraceGuardrailsUi.syncAdminState === "function"
+        ) {
+          globalThis.__headraceGuardrailsUi.syncAdminState();
         }
       }
 
@@ -1678,6 +1713,20 @@ export function renderDashboardHtml(): string {
           typeof globalThis.__headraceRecipesUi.clearRecipesView === "function"
         ) {
           globalThis.__headraceRecipesUi.clearRecipesView();
+        }
+        if (
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceGuardrailsUi &&
+          typeof globalThis.__headraceGuardrailsUi.clearGuardrailsView === "function"
+        ) {
+          globalThis.__headraceGuardrailsUi.clearGuardrailsView();
+        }
+        if (
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceReplayUi &&
+          typeof globalThis.__headraceReplayUi.clearReplayModal === "function"
+        ) {
+          globalThis.__headraceReplayUi.clearReplayModal();
         }
         for (const lockedId of ["infra-locked-note", "telemetry-locked-note", "usage-locked-note"]) {
           const lockedEl = document.getElementById(lockedId);
@@ -3415,6 +3464,11 @@ export function renderDashboardHtml(): string {
           typeof globalThis.__headraceRecipesUi.loadRecipes === "function"
             ? globalThis.__headraceRecipesUi.loadRecipes()
             : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceGuardrailsUi &&
+          typeof globalThis.__headraceGuardrailsUi.loadGuardrails === "function"
+            ? globalThis.__headraceGuardrailsUi.loadGuardrails()
+            : Promise.resolve(),
           ]);
         } finally {
           if (reqSession === sessionSeq && reqSyncSeq === syncActionSeq) {
@@ -3751,6 +3805,15 @@ export function renderDashboardHtml(): string {
       }
 
       function renderSwarmRecordView(record, dryRunPlan) {
+        if (
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceReplayUi &&
+          typeof globalThis.__headraceReplayUi.setActiveSwarm === "function"
+        ) {
+          globalThis.__headraceReplayUi.setActiveSwarm(
+            !dryRunPlan && record && record.swarmId ? String(record.swarmId) : "",
+          );
+        }
         liveSwarmWorkers = new Map();
         if (dryRunPlan && Array.isArray(dryRunPlan.workers)) {
           for (const pw of dryRunPlan.workers) {
@@ -4566,6 +4629,11 @@ export function renderDashboardHtml(): string {
           typeof globalThis.__headraceRecipesUi.loadRecipes === "function"
             ? globalThis.__headraceRecipesUi.loadRecipes()
             : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceGuardrailsUi &&
+          typeof globalThis.__headraceGuardrailsUi.loadGuardrails === "function"
+            ? globalThis.__headraceGuardrailsUi.loadGuardrails()
+            : Promise.resolve(),
           typeof globalThis !== "undefined" && globalThis.__headraceArenaUi
             ? globalThis.__headraceArenaUi.loadRecentArenas()
             : Promise.resolve(),
@@ -4633,6 +4701,9 @@ export function renderDashboardHtml(): string {
         } else if (key === "9") {
           if (typeof ev.preventDefault === "function") ev.preventDefault();
           jumpToSection("calibration-card");
+        } else if (key === "0") {
+          if (typeof ev.preventDefault === "function") ev.preventDefault();
+          jumpToSection("guardrails-card");
         }
       }
 
@@ -4670,6 +4741,11 @@ export function renderDashboardHtml(): string {
           globalThis.__headraceRecipesUi &&
           typeof globalThis.__headraceRecipesUi.loadRecipes === "function"
             ? globalThis.__headraceRecipesUi.loadRecipes()
+            : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceGuardrailsUi &&
+          typeof globalThis.__headraceGuardrailsUi.loadGuardrails === "function"
+            ? globalThis.__headraceGuardrailsUi.loadGuardrails()
             : Promise.resolve(),
             typeof globalThis !== "undefined" && globalThis.__headraceArenaUi
               ? globalThis.__headraceArenaUi.loadRecentArenas()
@@ -4789,6 +4865,10 @@ export function renderDashboardHtml(): string {
       const jumpCalBtn = document.getElementById("jump-calibration-btn");
       if (jumpCalBtn && typeof jumpCalBtn.addEventListener === "function") {
         jumpCalBtn.addEventListener("click", () => { jumpToSection("calibration-card"); });
+      }
+      const jumpGuardrailsBtn = document.getElementById("jump-guardrails-btn");
+      if (jumpGuardrailsBtn && typeof jumpGuardrailsBtn.addEventListener === "function") {
+        jumpGuardrailsBtn.addEventListener("click", () => { jumpToSection("guardrails-card"); });
       }
       document.getElementById("qa-close-btn").addEventListener("click", () => { setQuickDrawerOpen(false); });
       document.getElementById("qa-tab-ask").addEventListener("click", () => { setQuickActionTab("ask"); });
@@ -4975,6 +5055,8 @@ export function renderDashboardHtml(): string {
       ${renderUsageReposScriptJs()}
       ${renderCalibrationScriptJs()}
       ${renderRecipesScriptJs()}
+      ${renderGuardrailsScriptJs()}
+      ${renderReplayScriptJs()}
 
       renderConnectSnippet();
       loadPool()
@@ -5005,6 +5087,11 @@ export function renderDashboardHtml(): string {
           globalThis.__headraceRecipesUi &&
           typeof globalThis.__headraceRecipesUi.loadRecipes === "function"
             ? globalThis.__headraceRecipesUi.loadRecipes()
+            : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceGuardrailsUi &&
+          typeof globalThis.__headraceGuardrailsUi.loadGuardrails === "function"
+            ? globalThis.__headraceGuardrailsUi.loadGuardrails()
             : Promise.resolve(),
               typeof globalThis !== "undefined" && globalThis.__headraceArenaUi
                 ? globalThis.__headraceArenaUi.loadRecentArenas()

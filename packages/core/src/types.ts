@@ -201,6 +201,8 @@ export interface RoutingRequest {
   excludeAccountIds?: string[];
   trustTier?: TrustTier;
   requireZeroDataRetention?: boolean;
+  /** Optional traffic class used by autonomous quota/spend guardrails (defaults to "interactive"). */
+  trafficClass?: TrafficClass;
 }
 
 export type WindowTrajectoryState =
@@ -352,7 +354,9 @@ export interface DisqualifiedCandidate {
     | "trust_tier_denied"
     | "zero_retention_required"
     | "plan_limit_reached"
-    | "burst_exhausted";
+    | "burst_exhausted"
+    | "guardrail_reserve_floor"
+    | "guardrail_budget_blocked";
   detail: string;
 }
 
@@ -365,6 +369,7 @@ export interface RoutingDecision {
   disqualified: DisqualifiedCandidate[];
   usedQualityFloorFallback: boolean;
   explanation: string;
+  guardrails?: GuardrailEvaluationResult;
 }
 
 export interface PoolSpilloverSummary {
@@ -1086,6 +1091,61 @@ export interface PoolRunwayReport {
     exhaustedCount: number;
     topAction: string | null;
   };
+}
+
+export type TrafficClass = "interactive" | "background" | "swarm" | "arena";
+
+export type GuardrailBreachPolicy = "warn" | "downgrade_local" | "block_non_free";
+
+export interface GuardrailsConfig {
+  schemaVersion: 1;
+  enabled: boolean;
+  defaultReserveFloorPct?: number;
+  providerReserveFloors?: Partial<Record<ProviderKind, number>>;
+  poolReserveFloors?: Record<string, number>;
+  softDailyUsd?: number | null;
+  hardDailyUsd?: number | null;
+  softMonthlyUsd?: number | null;
+  hardMonthlyUsd?: number | null;
+  onBudgetExceeded: GuardrailBreachPolicy;
+  updatedAt?: string;
+}
+
+export interface GuardrailCurrentSpend {
+  dailyUsd?: number;
+  monthlyUsd?: number;
+}
+
+export interface GuardrailBreach {
+  kind: "soft_daily_usd" | "hard_daily_usd" | "soft_monthly_usd" | "hard_monthly_usd";
+  severity: "soft" | "hard";
+  currentUsd: number;
+  limitUsd: number;
+  policy: GuardrailBreachPolicy;
+  message: string;
+}
+
+export interface GuardrailProtectedPool {
+  accountId: string;
+  accountLabel: string;
+  provider: ProviderKind;
+  poolId?: string;
+  remainingPercent: number;
+  reserveFloorPct: number;
+  source: "pool" | "provider" | "default";
+}
+
+export interface GuardrailEvaluationResult {
+  evaluatedAt: string;
+  enabled: boolean;
+  trafficClass: TrafficClass;
+  policy: GuardrailBreachPolicy;
+  currentSpend: { dailyUsd: number; monthlyUsd: number };
+  breaches: GuardrailBreach[];
+  protectedPools: GuardrailProtectedPool[];
+  hardBudgetExceeded: boolean;
+  action: "allow" | "warn" | "downgrade_local" | "block_non_free";
+  recommendedActions: string[];
 }
 
 export * from "./hiveTypes.js";

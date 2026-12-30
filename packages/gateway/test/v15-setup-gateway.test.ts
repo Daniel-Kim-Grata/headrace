@@ -1,0 +1,194 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { SafeHarnessAuditReport } from "@headrace/core";
+import { afterEach, describe, expect, it } from "vitest";
+import { type RunningGateway, createSetupService, startGateway } from "../src/index.js";
+
+const NOW = Date.parse("2026-12-29T19:00:00.000Z");
+const tempDirs: string[] = [];
+const openGateways: RunningGateway[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function writeFileMkdir(filePath: string, content: string): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, content, { encoding: "utf8", mode: 0o600 });
+}
+
+afterEach(async () => {
+  while (openGateways.length > 0) {
+    const gw = openGateways.pop();
+    if (gw) await gw.close();
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("Headrace v1.5.0 Pillar 3 Gateway — GET /api/setup/status", () => {
+  it("enforces Bearer auth, returns zero-PII safe audit projection, and returns 405 + Allow: GET on non-GET", async () => {
+    const headraceHome = makeTempDir("headrace-v15-setup-hr-");
+    const setupHomeDir = makeTempDir("headrace-v15-setup-userhome-");
+    const authToken = "s".repeat(48);
+
+    const SEEDED_ENV_SECRET = "hr_live_gw_env_secret_999999888888";
+    const SEEDED_ARG_SECRET = "tok_live_gw_arg_secret_777777666666";
+    const SEEDED_CODEX_SECRET = "Bearer sk-proj-gwcodexsecret1234567890abcdef";
+    const SEEDED_EMAIL = "private-user@corp.example";
+
+    // Antigravity modern path: clean
+    writeFileMkdir(
+      path.join(setupHomeDir, ".gemini", "config", "mcp_config.json"),
+      JSON.stringify({
+        mcpServers: {
+          headrace: {
+            command: path.join(setupHomeDir, ".local", "bin", "headrace"),
+            args: ["mcp", "--allow-live-swarms"],
+          },
+        },
+      }),
+    );
+
+    // Claude primary: secret leak via env + email in arg
+    writeFileMkdir(
+      path.join(setupHomeDir, ".claude.json"),
+      JSON.stringify({
+        mcpServers: {
+          headrace: {
+            type: "stdio",
+            command: path.join(setupHomeDir, ".local", "bin", "headrace"),
+            args: ["mcp", "--auth-token", SEEDED_ARG_SECRET, SEEDED_EMAIL],
+            env: { HEADRACE_GATEWAY_TOKEN: SEEDED_ENV_SECRET },
+          },
+        },
+      }),
+    );
+
+    // Codex: secret leak via [mcp_servers.headrace.http_headers]
+    writeFileMkdir(
+      path.join(setupHomeDir, ".codex", "config.toml"),
+      [
+        "[mcp_servers.headrace]",
+        `command = "${path.join(setupHomeDir, ".local", "bin", "headrace")}"`,
+        'args = ["mcp"]',
+        "",
+        "[mcp_servers.headrace.http_headers]",
+        `Authorization = "${SEEDED_CODEX_SECRET}"`,
+        "",
+      ].join("\n"),
+    );
+
+    // Cursor: missing headrace entry
+    writeFileMkdir(
+      path.join(setupHomeDir, ".cursor", "mcp.json"),
+      JSON.stringify({ mcpServers: { other: { command: "other", args: [] } } }),
+    );
+
+    // Gemini CLI: corrupt JSON -> invalid_config
+    writeFileMkdir(path.join(setupHomeDir, ".gemini", "settings.json"), "{ invalid");
+
+    const gw = await startGateway({
+      host: "127.0.0.1",
+      port: 0,
+      headraceHome,
+      setupHomeDir,
+      authToken,
+      accounts: [],
+      nowMs: () => NOW,
+    });
+    openGateways.push(gw);
+
+    // 1. Unauthenticated request -> 401
+    const unauth = await fetch(`${gw.url}/api/setup/status`);
+    expect(unauth.status).toBe(401);
+
+    // 2. Authenticated GET -> 200 safe projection with hardened headers
+    const bearerHeaders = { authorization: `Bearer ${authToken}` };
+    const res = await fetch(`${gw.url}/api/setup/status`, { headers: bearerHeaders });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+
+    const rawBody = await res.text();
+    const body = JSON.parse(rawBody) as SafeHarnessAuditReport;
+
+    expect(body.schemaVersion).toBe(1);
+    expect(body.auditedAt).toBe(new Date(NOW).toISOString());
+    expect(body.summary).toEqual({
+      configured_clean: 1,
+      configured_with_secret_leak: 2,
+      missing: 1,
+      uninstalled: 0,
+      invalid_config: 1,
+    });
+
+    const byDisplay = new Map(body.entries.map((e) => [e.displayPath, e]));
+    expect(byDisplay.get("~/.gemini/config/mcp_config.json")?.status).toBe("configured_clean");
+    expect(byDisplay.get("~/.gemini/config/mcp_config.json")?.binaryConfigured).toBe(true);
+    expect(byDisplay.get("~/.claude.json")?.status).toBe("configured_with_secret_leak");
+    expect(byDisplay.get("~/.codex/config.toml")?.status).toBe("configured_with_secret_leak");
+    expect(byDisplay.get("~/.cursor/mcp.json")?.status).toBe("missing");
+    expect(byDisplay.get("~/.cursor/mcp.json")?.binaryConfigured).toBe(false);
+    expect(byDisplay.get("~/.gemini/settings.json")?.status).toBe("invalid_config");
+
+    // Verify ZERO absolutePath or command keys exist on any entry
+    for (const entry of body.entries) {
+      expect("absolutePath" in entry).toBe(false);
+      expect("command" in entry).toBe(false);
+    }
+
+    // Verify ZERO host paths, OS username, temp dir, emails, or seeded secrets leak over HTTP!
+    const osUser = os.userInfo().username;
+    expect(rawBody).not.toContain(setupHomeDir);
+    expect(rawBody).not.toContain(os.homedir());
+    expect(rawBody).not.toContain(os.tmpdir());
+    if (osUser && osUser.length >= 3) {
+      expect(rawBody).not.toContain(`/Users/${osUser}`);
+      expect(rawBody).not.toContain(`/home/${osUser}`);
+    }
+    expect(rawBody).not.toContain(SEEDED_ENV_SECRET);
+    expect(rawBody).not.toContain(SEEDED_ARG_SECRET);
+    expect(rawBody).not.toContain(SEEDED_CODEX_SECRET);
+    expect(rawBody).not.toContain(SEEDED_EMAIL);
+
+    // 3. Non-GET methods -> 405 with Allow: GET (strictly read-only!)
+    for (const method of ["POST", "PUT", "DELETE", "PATCH"]) {
+      const mRes = await fetch(`${gw.url}/api/setup/status`, {
+        method,
+        headers: { ...bearerHeaders, "content-type": "application/json" },
+        ...(method === "POST" || method === "PUT" || method === "PATCH"
+          ? { body: JSON.stringify({ apply: true }) }
+          : {}),
+      });
+      expect(mRes.status).toBe(405);
+      expect(mRes.headers.get("allow")).toBe("GET");
+    }
+
+    // Verify read-only: cursor config was NOT modified
+    const cursorAfter = JSON.parse(
+      fs.readFileSync(path.join(setupHomeDir, ".cursor", "mcp.json"), "utf8"),
+    ) as { mcpServers: Record<string, unknown> };
+    expect(cursorAfter.mcpServers.headrace).toBeUndefined();
+  });
+
+  it("createSetupService returns deterministic status and ignores unrelated routes", async () => {
+    const setupHomeDir = makeTempDir("headrace-v15-setup-unit-");
+    const service = createSetupService({ homeDir: setupHomeDir, nowMs: () => NOW });
+    const status = service.getStatus();
+    expect(status.summary.uninstalled).toBe(5);
+
+    const handled = await service.handleHttpRequest(
+      { method: "GET" } as never,
+      {} as never,
+      new URL("http://127.0.0.1:7842/api/other"),
+      { sendJson: () => {} },
+    );
+    expect(handled).toBe(false);
+  });
+});
