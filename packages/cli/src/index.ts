@@ -103,11 +103,14 @@ import {
 } from "@headrace/sandboxes";
 import { runAlertsCommand } from "./alertsCommand.js";
 import { runArenaCommand } from "./arenaCommand.js";
+import { runAuthSupervisorCommand } from "./authCommand.js";
+import { runAutopilotCommand } from "./autopilotCommand.js";
 import { runBundleCommand } from "./bundleCommand.js";
 import { runCalibrateCommand } from "./calibrateCommand.js";
 import { runCostsCommand } from "./costsCommand.js";
 import { DEFAULT_DAEMON_AUTOSYNC_INTERVAL_MS, readGatewayTokenFile } from "./daemon.js";
 import { runDoctorCommand } from "./doctorCommand.js";
+import { runEfficiencyCommand } from "./efficiencyCommand.js";
 import { runGuardrailsCommand } from "./guardrailsCommand.js";
 import { runHandoffCommand } from "./handoffCommand.js";
 import { runHistoryCommand } from "./historyCommand.js";
@@ -292,6 +295,7 @@ const BOOLEAN_FLAGS = new Set([
   "include-claude-profiles",
   "fix",
   "by-repo",
+  "refresh",
 ]);
 
 async function readBoundedResponseText(res: Response, maxBytes: number): Promise<string> {
@@ -764,7 +768,10 @@ Usage:
   headrace setup [--dry-run|--apply] [--harnesses all|antigravity,claude,codex,cursor,gemini] [--allow-live-swarms]
   headrace sessions [list|show <id>] [--status all|active|stalled] [--repo <name>] [--tool claude|codex|antigravity|gemini]
   headrace bundle [--format md|json] [--out <file>] [--gateway <url>]
-  headrace doctor [--fix] [--dry-run] [--json]
+  headrace doctor [--fix] [--dry-run] [--allow-live-swarms] [--json]
+  headrace auth [status|guide|verify] [--account <id>] [--refresh] [--gateway <url>] [--json]
+  headrace autopilot [status|set|run|reset] [--auto-calibrate on|off] [--reset-alerts on|off] [--dry-run] [--gateway <url>] [--json]
+  headrace efficiency [--hours <1..720>] [--refresh] [--gateway <url>] [--json]
                   [--goal "<text>"] [--workspace <ws>] [--vars '<json-or-k=v>'] [--file <jsonPath>]
                   [--name <n>] [--mode <m>] [--preset <p>] [--rounds <1..4>] [--parallel <1..8>]
                   [--dry-run] [--gateway <url>] [--auth-token-file <path>] [--admin-token-file <path>] [--home <dir>] [--json]
@@ -2873,8 +2880,32 @@ export async function runCli(
     return 0;
   }
 
+  const v09Helpers = {
+    validProviders: VALID_PROVIDERS,
+    validPresets: VALID_PRESETS,
+    validTrustTiers: VALID_TRUST_TIERS,
+    parseStrictIntFlag,
+    validateEnumFlag,
+    readGatewayTokenFile,
+    withSigintAbort,
+    loadHydratedPoolContext,
+    resolveCliWorkspace,
+  };
+
   if (cmd === "auth") {
     const sub = positionals[1] ?? "status";
+    if (sub === "status" || sub === "guide" || sub === "verify") {
+      return runAuthSupervisorCommand({
+        positionals: positionals.slice(1),
+        flags,
+        store,
+        homeOverride,
+        nowMs,
+        io,
+        helpers: v09Helpers,
+        deps,
+      });
+    }
     const pool = loadOrCreatePool(store, nowMs);
 
     if (sub === "login") {
@@ -3235,7 +3266,7 @@ export async function runCli(
     }
 
     io.stderr(
-      `Unknown auth subcommand '${sub}'. Use login, reset, status, health, init-token, set-secret, list-secrets, or delete-secret.`,
+      `Unknown auth subcommand '${sub}'. Use login, reset, status, guide, verify, health, init-token, set-secret, list-secrets, or delete-secret.`,
     );
     return 1;
   }
@@ -4921,18 +4952,6 @@ export async function runCli(
     }
   }
 
-  const v09Helpers = {
-    validProviders: VALID_PROVIDERS,
-    validPresets: VALID_PRESETS,
-    validTrustTiers: VALID_TRUST_TIERS,
-    parseStrictIntFlag,
-    validateEnumFlag,
-    readGatewayTokenFile,
-    withSigintAbort,
-    loadHydratedPoolContext,
-    resolveCliWorkspace,
-  };
-
   if (cmd === "arena") {
     return runArenaCommand({
       positionals: positionals.slice(1),
@@ -5174,6 +5193,32 @@ export async function runCli(
 
   if (cmd === "doctor") {
     return runDoctorCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
+      nowMs,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "autopilot") {
+    return runAutopilotCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
+      nowMs,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "efficiency") {
+    return runEfficiencyCommand({
       positionals: positionals.slice(1),
       flags,
       store,

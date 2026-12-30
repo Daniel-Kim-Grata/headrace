@@ -62,6 +62,7 @@ import {
   type RoutingRequest,
   SPILLOVER_LEDGER_CSV_HEADER,
   type SpilloverSeriesBucketKind,
+  type StickyRoutingWindowStats,
   type SwarmAgentRole,
   type SwarmEvent,
   type SwarmEventKind,
@@ -136,6 +137,8 @@ import {
   resolveAnthropicRouteCandidates,
 } from "./anthropicCompatRoute.js";
 import { type ArenaService, createArenaService, handleArenaHttpRequest } from "./arenaService.js";
+import { type AuthHealthService, createAuthHealthService } from "./authHealthService.js";
+import { type AutopilotService, createAutopilotService } from "./autopilotService.js";
 import { type CalibrationService, createCalibrationService } from "./calibrationService.js";
 import {
   AnthropicBlockWriter,
@@ -151,6 +154,7 @@ import {
 import { type CostsService, createCostsService } from "./costsService.js";
 import { renderDashboardHtml } from "./dashboard.js";
 import { type DiagnosticsService, createDiagnosticsService } from "./diagnosticsService.js";
+import { type EfficiencyService, createEfficiencyService } from "./efficiencyService.js";
 import { type GuardrailsService, createGuardrailsService } from "./guardrailsService.js";
 import { type HandoffService, createHandoffService } from "./handoffService.js";
 import { type HistoryService, createHistoryService } from "./historyService.js";
@@ -398,6 +402,9 @@ export interface RunningGateway {
   setupService: SetupService;
   sessionsService: SessionsService;
   diagnosticsService: DiagnosticsService;
+  authHealthService: AuthHealthService;
+  autopilotService: AutopilotService;
+  efficiencyService: EfficiencyService;
   persistAuthStateNow(): Promise<void>;
   probePoolNow(): Promise<{ probed: number; refreshed: number; transitions: string[] }>;
   autoSyncNow(): Promise<AutoSyncStatus>;
@@ -1271,6 +1278,38 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     options.persistAuthState ?? Boolean(options.headraceHome || !options.accounts);
   const persistPoolState = options.persistPoolState ?? !options.accounts;
   const stickySessions = new Map<string, string>();
+  const MAX_STICKY_HOTSPOTS = 64;
+  let stickyEvaluatedRequests = 0;
+  let stickyHitsCount = 0;
+  let stickySwitchesCount = 0;
+  let stickyNewSessionsCount = 0;
+  const stickyHotspots = new Map<
+    string,
+    {
+      switches: number;
+      hits: number;
+      lastReason: "failover_or_floor" | "account_removed" | "reassigned";
+    }
+  >();
+  const getStickyRoutingSnapshot = (): StickyRoutingWindowStats => {
+    const denom = stickyHitsCount + stickySwitchesCount;
+    return {
+      trackedSessions: stickySessions.size,
+      evaluatedRequests: stickyEvaluatedRequests,
+      stickyHits: stickyHitsCount,
+      stickySwitches: stickySwitchesCount,
+      newSessions: stickyNewSessionsCount,
+      hitRate: denom > 0 ? Math.round((stickyHitsCount / denom) * 10_000) / 10_000 : null,
+      switchHotspots: [...stickyHotspots.entries()]
+        .map(([key, val]) => ({
+          key,
+          switches: val.switches,
+          hits: val.hits,
+          lastReason: val.lastReason,
+        }))
+        .sort((a, b) => b.switches - a.switches || b.hits - a.hits || a.key.localeCompare(b.key)),
+    };
+  };
   const inFlightProbeAccountIds = new Set<string>();
   const deletingAccountIds = new Set<string>();
   const activeAccountsView = (): AccountRecord[] =>
@@ -2288,6 +2327,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             await alertService
               .evaluateNow(runway, evalAccounts, { nowMs: evalNowMs })
               .catch(() => {});
+            await autopilotService.onAutoSyncTick(evalAccounts, evalNowMs).catch(() => {});
           }
         }
       } catch (err) {
@@ -2990,6 +3030,65 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     nowMs: nowFn,
   });
 
+  const clearStaleAuthFailures = async (
+    accountIds: readonly string[],
+    atMs: number,
+  ): Promise<string[]> => {
+    if (accountIds.length === 0) return [];
+    const targetSet = new Set(accountIds);
+    return withPoolMutation(async () => {
+      const cleared: string[] = [];
+      for (const account of activeAccountsView()) {
+        if (!targetSet.has(account.id)) continue;
+        if (account.health === "disabled") continue;
+        account.health = "healthy";
+        account.cooldownUntil = undefined;
+        account.lastHealthMessage = undefined;
+        account.lastRefreshedAt = new Date(atMs).toISOString();
+        authBroker.resetAccountHealth(account, atMs, true);
+        authBroker.markAccountMutated(account.id, atMs);
+        cleared.push(account.id);
+      }
+      if (cleared.length > 0) {
+        lastPoolMutationMs = atMs;
+        if (persistPoolState) {
+          await persistPoolSnapshot(accounts);
+        }
+        if (persistAuthState) {
+          await authBroker.resetAccountsInStore(store, cleared, atMs);
+          await persistAuthStateNow();
+        }
+      }
+      return cleared;
+    });
+  };
+
+  const authHealthService = createAuthHealthService({
+    getAccounts: activeAccountsView,
+    authBroker,
+    persistAuthState,
+    getLocalTelemetry: (atMs, opts) => getCachedLocalTelemetry(atMs, opts),
+    probePoolNow,
+    clearStaleAuthFailures,
+    homeDir: options.setupHomeDir ?? os.homedir(),
+    nowMs: nowFn,
+  });
+
+  const autopilotService = createAutopilotService({
+    store,
+    getAccounts: activeAccountsView,
+    homeDir: options.setupHomeDir ?? os.homedir(),
+    nowMs: nowFn,
+  });
+
+  const efficiencyService = createEfficiencyService({
+    store,
+    getLocalTelemetry: (atMs, opts) => getCachedLocalTelemetry(atMs, opts),
+    getStickyRoutingSnapshot,
+    homeDir: options.setupHomeDir ?? os.homedir(),
+    nowMs: nowFn,
+  });
+
   const getCachedProbe = async (nowMs: number): Promise<HostCapabilities> => {
     if (cachedProbe && cachedProbe.expiresAt > nowMs) {
       return cachedProbe.value;
@@ -3156,6 +3255,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         );
       }
     }
+
+    const initialStickyAccountId = sessionId ? stickySessions.get(sessionId) : undefined;
+    let lastStickyHit: boolean | undefined;
+    let lastStickySwitched: boolean | undefined;
 
     try {
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
@@ -3472,6 +3575,40 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
               }
               scheduleAuthStatePersist();
               if (sessionId) {
+                stickyEvaluatedRequests += 1;
+                const hotspotKey = `${account.provider}:${selected.modelId}`;
+                if (!initialStickyAccountId) {
+                  stickyNewSessionsCount += 1;
+                  lastStickyHit = false;
+                  lastStickySwitched = false;
+                } else if (initialStickyAccountId === account.id) {
+                  stickyHitsCount += 1;
+                  lastStickyHit = true;
+                  lastStickySwitched = false;
+                  const existingHotspot = stickyHotspots.get(hotspotKey);
+                  if (existingHotspot) {
+                    existingHotspot.hits += 1;
+                  }
+                } else {
+                  stickySwitchesCount += 1;
+                  lastStickyHit = false;
+                  lastStickySwitched = true;
+                  const prevExists = accounts.some(
+                    (a) => a.id === initialStickyAccountId && !deletingAccountIds.has(a.id),
+                  );
+                  const reason: "failover_or_floor" | "account_removed" | "reassigned" = !prevExists
+                    ? "account_removed"
+                    : attempt > 1
+                      ? "failover_or_floor"
+                      : "reassigned";
+                  const existingHotspot = stickyHotspots.get(hotspotKey);
+                  if (existingHotspot) {
+                    existingHotspot.switches += 1;
+                    existingHotspot.lastReason = reason;
+                  } else if (stickyHotspots.size < MAX_STICKY_HOTSPOTS) {
+                    stickyHotspots.set(hotspotKey, { switches: 1, hits: 0, lastReason: reason });
+                  }
+                }
                 setStickySession(stickySessions, sessionId, account.id);
               }
             }
@@ -3503,6 +3640,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
                 attempt,
                 taskClass,
                 score: selected.breakdown.totalScore,
+                ...(lastStickyHit !== undefined ? { stickyHit: lastStickyHit } : {}),
+                ...(lastStickySwitched !== undefined ? { stickySwitched: lastStickySwitched } : {}),
               },
             });
             store.appendLedgerEntry(
@@ -4436,15 +4575,13 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         return;
       }
 
-      if (method === "GET" && url.pathname === "/api/auth/health") {
-        const visibleAccounts = activeAccountsView();
-        const transitions = authBroker.reconcileClock(visibleAccounts, nowMs);
-        sendJson(res, 200, {
-          persisted: persistAuthState,
-          transitions,
-          providerHealthMultipliers: authBroker.getProviderHealthMultipliers(nowMs),
-          diagnostics: authBroker.getDiagnostics(visibleAccounts, nowMs),
-        });
+      if (
+        await authHealthService.handleHttpRequest(req, res, url, {
+          sendJson,
+          readJsonBody: readOptionalJsonBody,
+          assertAdminAuthorized: assertPoolAdminAuthorized,
+        })
+      ) {
         return;
       }
 
@@ -6588,6 +6725,20 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         return;
       }
 
+      if (
+        await autopilotService.handleHttpRequest(req, res, url, {
+          sendJson,
+          readJsonBody: readOptionalJsonBody,
+          assertAdminAuthorized: assertPoolAdminAuthorized,
+        })
+      ) {
+        return;
+      }
+
+      if (await efficiencyService.handleHttpRequest(req, res, url, { sendJson })) {
+        return;
+      }
+
       if (method === "POST" && url.pathname === "/v1/chat/completions") {
         const { includeUsageInStream, ...body } = parseOpenAiChatBody(
           await readJsonBody(req, MAX_COMPLETION_BODY_BYTES),
@@ -6708,6 +6859,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     setupService,
     sessionsService,
     diagnosticsService,
+    authHealthService,
+    autopilotService,
+    efficiencyService,
     persistAuthStateNow,
     probePoolNow,
     autoSyncNow,

@@ -15,3 +15,6 @@ export * from "./replayService.js";
 export * from "./setupService.js";
 export * from "./sessionsService.js";
 export * from "./diagnosticsService.js";
+export * from "./authHealthService.js";
+export * from "./autopilotService.js";
+export * from "./efficiencyService.js";

@@ -2,6 +2,15 @@
 
 All notable changes to Headrace are documented in this file.
 
+## [1.7.0] - 2026-12-29
+
+Multi-Account Auth Health Supervisor & Guided Recovery, Quota-Reset Autopilot & Scheduled Auto-Calibration, and Prompt-Cache Stickiness & Token Efficiency Telemetry release.
+
+### Added
+- **Multi-Account Auth Health Supervisor & Guided Recovery (`@headrace/core`, `@headrace/gateway`, `@headrace/cli`)**: Added `packages/core/src/authHealth.ts`, `packages/gateway/src/authHealthService.ts`, and `packages/cli/src/authCommand.ts` (`headrace auth [status|guide|verify]`, `GET /api/auth/health`, `POST /api/auth/verify`). Classifies every configured provider/profile into an urgency-ranked 6-state taxonomy (`auth_expired`, `expiring_soon`, `no_models`, `offline`, `degraded`, `healthy`), generates strictly templated, zero-secret, zero-PII, safe-tilde (`~/.claude-account2`) copy-pasteable recovery checklists, preserves all v0.5+ `/api/auth/health` fields (`persisted`, `transitions`, `providerHealthMultipliers`, `diagnostics`), and adds admin-gated `POST /api/auth/verify` single-flight re-probing and stale failure clearing (never re-enabling `disabled` accounts).
+- **Quota-Reset Autopilot & Scheduled Auto-Calibration (`@headrace/core`, `@headrace/gateway`, `@headrace/cli`)**: Added `HeadraceStore.autopilotPath`, `packages/core/src/autopilot.ts`, `packages/gateway/src/autopilotService.ts`, and `packages/cli/src/autopilotCommand.ts` (`headrace autopilot [status|set|run|reset]`, `GET/PUT /api/autopilot`, `POST /api/autopilot/run`, hooked cleanly into `autoSyncNow()`). Persists opt-in config & window-transition snapshots atomically (`0600`, symlink-refusing, `"autopilot"` -> `"eval-observations"` lock order), detects quota recovery jumps and window advances to emit `"Heavy swarm window open now"` vs `"Wait Xm for reset"` recommendations, and gates zero-LLM-call scheduled empirical auto-calibration behind cooldown, minimum ledger samples, and fail-closed `maxAutoDriftPct` drift protection.
+- **Prompt-Cache Stickiness & Token Efficiency Telemetry (`@headrace/core`, `@headrace/gateway`, `@headrace/cli`)**: Added `packages/core/src/efficiency.ts`, `packages/gateway/src/efficiencyService.ts`, `packages/gateway/src/dashboardEfficiency.ts`, and `packages/cli/src/efficiencyCommand.ts` (`headrace efficiency [--hours 1..720] [--refresh]`, `GET /api/efficiency?hours=24`, and pure-DOM Cockpit section inside `#usage-card` preserving `26-Tool MCP` and `#sessions-filter-bar`). Computes per-tool & per-model prompt-cache hit ratio, gross/overhead/net USD cache savings aligned to model catalog pricing, uncached waste estimates, live + audit-tail sticky-routing hit rate (zero raw `sessionId` stored), zero-PII switch/cold-cache hotspots, and actionable efficiency advisories.
+
 ## [1.6.0] - 2026-12-29
 
 Guardrail Budget Alert Episodes, Unified Multi-Harness Sessions Explorer, and Self-Healing Doctor + Zero-PII Diagnostic Bundle release.

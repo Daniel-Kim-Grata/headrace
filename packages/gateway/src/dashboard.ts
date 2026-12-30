@@ -23,6 +23,11 @@ import {
   renderDebateStylesCss,
 } from "./dashboardDebate.js";
 import {
+  renderEfficiencyScriptJs,
+  renderEfficiencySectionHtml,
+  renderEfficiencyStylesCss,
+} from "./dashboardEfficiency.js";
+import {
   renderGuardrailsCardHtml,
   renderGuardrailsScriptJs,
   renderGuardrailsStylesCss,
@@ -590,6 +595,7 @@ export function renderDashboardHtml(): string {
     ${renderGuardrailsStylesCss()}
     ${renderReplayStylesCss()}
     ${renderSessionsStylesCss()}
+    ${renderEfficiencyStylesCss()}
   </style>
 </head>
 <body>
@@ -772,6 +778,7 @@ export function renderDashboardHtml(): string {
         </div>
       </div>
       ${renderUsageReposSectionHtml()}
+      ${renderEfficiencySectionHtml()}
     </section>
 
     <section class="card" id="swarm-card">
@@ -1741,6 +1748,13 @@ export function renderDashboardHtml(): string {
           typeof globalThis.__headraceSessionsUi.clearSessionsView === "function"
         ) {
           globalThis.__headraceSessionsUi.clearSessionsView();
+        }
+        if (
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceEfficiencyUi &&
+          typeof globalThis.__headraceEfficiencyUi.clearEfficiencyView === "function"
+        ) {
+          globalThis.__headraceEfficiencyUi.clearEfficiencyView();
         }
         for (const lockedId of ["infra-locked-note", "telemetry-locked-note", "usage-locked-note"]) {
           const lockedEl = document.getElementById(lockedId);
@@ -3648,6 +3662,13 @@ export function renderDashboardHtml(): string {
             ) {
               globalThis.__headraceUsageReposUi.clearUsageReposView();
             }
+            if (
+              typeof globalThis !== "undefined" &&
+              globalThis.__headraceEfficiencyUi &&
+              typeof globalThis.__headraceEfficiencyUi.clearEfficiencyView === "function"
+            ) {
+              globalThis.__headraceEfficiencyUi.clearEfficiencyView();
+            }
             tableWrap.append(el("div", "out", "Usage unavailable: " + res.error));
             return;
           }
@@ -3794,6 +3815,16 @@ export function renderDashboardHtml(): string {
             globalThis.__headraceUsageReposUi.renderUsageByRepo(
               Array.isArray(data.byRepo) ? data.byRepo : [],
               data.windowHours || windowHours
+            );
+          }
+          if (
+            typeof globalThis !== "undefined" &&
+            globalThis.__headraceEfficiencyUi &&
+            typeof globalThis.__headraceEfficiencyUi.loadEfficiency === "function"
+          ) {
+            void globalThis.__headraceEfficiencyUi.loadEfficiency(
+              data.windowHours || windowHours,
+              forceRefresh === true
             );
           }
         } finally {
@@ -5135,6 +5166,7 @@ export function renderDashboardHtml(): string {
       ${renderGuardrailsScriptJs()}
       ${renderReplayScriptJs()}
       ${renderSessionsScriptJs()}
+      ${renderEfficiencyScriptJs()}
 
       renderConnectSnippet();
       loadPool()

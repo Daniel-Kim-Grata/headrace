@@ -637,9 +637,27 @@ export interface RadarReport {
 
 export interface AuditEntry {
   timestamp: string;
-  kind: "route" | "failover" | "compose" | "auth_transition" | "replan" | "calibrate";
+  kind: "route" | "failover" | "compose" | "auth_transition" | "replan" | "calibrate" | "autopilot";
   summary: string;
   payload: Record<string, unknown>;
+}
+
+export interface StickySwitchHotspot {
+  /** Safe provider:model slug (zero PII, zero raw session IDs or host paths). */
+  key: string;
+  switches: number;
+  hits: number;
+  lastReason: "failover_or_floor" | "account_removed" | "reassigned";
+}
+
+export interface StickyRoutingWindowStats {
+  trackedSessions: number;
+  evaluatedRequests: number;
+  stickyHits: number;
+  stickySwitches: number;
+  newSessions: number;
+  hitRate: number | null;
+  switchHotspots: StickySwitchHotspot[];
 }
 
 export interface SpilloverLedgerEntry {

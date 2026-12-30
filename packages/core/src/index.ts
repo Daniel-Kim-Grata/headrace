@@ -40,3 +40,6 @@ export * from "./replay.js";
 export * from "./harnessSetup.js";
 export * from "./sessions.js";
 export * from "./diagnostics.js";
+export * from "./authHealth.js";
+export * from "./autopilot.js";
+export * from "./efficiency.js";
