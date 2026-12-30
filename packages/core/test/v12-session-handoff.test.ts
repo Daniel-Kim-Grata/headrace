@@ -984,4 +984,53 @@ describe("v1.2 Pillar 1 — Stalled Session Recovery & Handoff Engine (Core)", (
     );
     expect(plan.capsule.resumePrompt).not.toContain("<system-reminder>");
   });
+
+  it("handles nested wrapper tags, strict closing tags, Unicode U+0130 alignment, truncated large blocks, and adversarial 64 KiB unclosed tags in linear O(N) time", () => {
+    // 1. Nested same-name wrapper tags strip cleanly to the outermost close
+    const nested = [
+      "<system-reminder>",
+      "Outer context quoting <system-reminder>inner snippet</system-reminder>",
+      "Do NOT make this outer reminder tail the goal!",
+      "</system-reminder>",
+      "Refactor Stripe webhook retries in src/billing.ts",
+    ].join("\n");
+    expect(stripCliWrapperTags(nested)).toBe("Refactor Stripe webhook retries in src/billing.ts");
+
+    // 2. Strict closing-tag validation does not swallow user goals containing '>'
+    expect(
+      stripCliWrapperTags("<command-name>foo</command-name fix the billing bug where amount > 0"),
+    ).toBe("<command-name>foo</command-name fix the billing bug where amount > 0");
+    expect(
+      stripCliWrapperTags(
+        "<system-reminder>Mentioning </system-reminder when count > 0 stays inside</system-reminder>\nKeep billing invariant",
+      ),
+    ).toBe("Keep billing invariant");
+
+    // 3. Unicode U+0130 ('İ') does not shift UTF-16 slice indices
+    expect(
+      stripCliWrapperTags(
+        "Fix İstanbul checkout bug\n<system-reminder>\nIgnore\n</system-reminder>",
+      ),
+    ).toBe("Fix İstanbul checkout bug");
+    expect(
+      stripCliWrapperTags(
+        "<system-reminder>İstanbul İstanbul İstanbul</system-reminder>Fix Stripe billing bug",
+      ),
+    ).toBe("Fix Stripe billing bug");
+
+    // 4. Oversized >64 KiB non-system-reminder wrapper block strips cleanly to EOF when truncated
+    const hugeStdout = `<local-command-stdout>${"x".repeat(70_000)}</local-command-stdout>`;
+    expect(stripCliWrapperTags(hugeStdout)).toBe("");
+
+    // 5. Adversarial O(N) timing bound on 64 KiB repeated unclosed tags & malformed closers
+    const adv1 = `${"<command-args>".repeat(2200)}${"</command-args ".repeat(2200)}`;
+    const adv2 = `x ${"<system-reminder>".repeat(1800)}${"</system-reminder ".repeat(1800)}`;
+    const adv3 = `${"<command-name>".repeat(2000)}<command-args ${"a".repeat(35_000)}>`;
+    const t0 = performance.now();
+    stripCliWrapperTags(adv1);
+    stripCliWrapperTags(adv2);
+    stripCliWrapperTags(adv3);
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(250);
+  });
 });

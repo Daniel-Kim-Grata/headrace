@@ -2359,5 +2359,64 @@ describe("v0.9.0 live local telemetry extractors, PII scrubbing, pool sync, and 
     expect(serialized).not.toContain("alice@example.com");
     expect(serialized).not.toContain("primary@example.com");
     expect(serialized).not.toContain("/Users/alice");
+
+    // Path-bearing cand.id, secret-bearing cand.label (uppercase [REDACTED]), and >64-char PII labels
+    // MUST fall back safely without leaking paths, usernames, or partial redaction markers.
+    const hostileHome = makeTempDir("headrace-claude-hostile-labels-");
+    for (const dirName of [".claude-a", ".claude-b", ".claude-c", ".claude-d"]) {
+      fs.mkdirSync(path.join(hostileHome, dirName), { recursive: true });
+    }
+    const longPiiLabel = `${"Work Profile ".repeat(6)}secret.user@corp.example.com`;
+    const hostileSnap = await collectLocalTelemetry({
+      homeDir: hostileHome,
+      nowMs: NOW,
+      execFile: mockClaudeExec,
+      fetch: async () => ({ ok: false, status: 503, json: async () => ({}) }),
+      claudeConfigDirs: [
+        {
+          id: "/Users/alice/.claude-work",
+          label: "alice@example.com",
+          dir: path.join(hostileHome, ".claude-a"),
+          useHostHome: false,
+        },
+        {
+          id: "C:\\Users\\bob\\.claude-corp",
+          label: "/Users/bob/.claude",
+          dir: path.join(hostileHome, ".claude-b"),
+          useHostHome: false,
+        },
+        {
+          id: "claude-code-account2",
+          label: "Claude sk-ant-api03-1234567890abcdefghijklmnop",
+          dir: path.join(hostileHome, ".claude-c"),
+          useHostHome: false,
+        },
+        {
+          id: "claude-code-account3",
+          label: longPiiLabel,
+          dir: path.join(hostileHome, ".claude-d"),
+          useHostHome: false,
+        },
+      ],
+    });
+    const labels = hostileSnap.providers
+      .filter((p) => p.provider === "anthropic")
+      .map((p) => p.label);
+    expect(labels).toEqual([
+      "Claude Code",
+      "Claude Code",
+      "Claude Code (Account 2)",
+      "Claude Code (Account 3)",
+    ]);
+    const labelPayload = JSON.stringify({
+      labels,
+      usageLabels: hostileSnap.usageByModel.map((u) => u.accountLabel),
+      sessionLabels: hostileSnap.activeSessions.map((s) => s.accountLabel),
+    });
+    expect(labelPayload).not.toContain("/Users/alice");
+    expect(labelPayload).not.toContain("C:\\\\Users\\\\bob");
+    expect(labelPayload).not.toContain("sk-ant-api03");
+    expect(labelPayload).not.toContain("[REDACTED]");
+    expect(labelPayload).not.toContain("secret.user@corp.example.com");
   });
 });

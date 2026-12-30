@@ -282,9 +282,10 @@ function computeSubscriptionPlanGroup(provider: ProviderKind, rawGroupId: string
 
 function sanitizeShortLabel(raw: unknown, maxLen = 64): string | undefined {
   if (typeof raw !== "string") return undefined;
-  const cleaned = scrubSensitiveTelemetryText(raw).slice(0, maxLen).trim();
-  if (!cleaned || cleaned.includes("[redacted")) return undefined;
-  return cleaned;
+  const scrubbed = scrubSensitiveTelemetryText(raw);
+  if (!scrubbed || /\[redacted/i.test(scrubbed)) return undefined;
+  const cleaned = scrubbed.slice(0, maxLen).trim();
+  return cleaned || undefined;
 }
 
 function parseTimestampMs(raw: unknown): number | undefined {
@@ -1625,7 +1626,12 @@ function resolveSafeClaudeProfileLabel(cand: ClaudeProfileCandidate): string {
   if (acctMatch?.[1]) {
     return `Claude Code (Account ${acctMatch[1]})`;
   }
-  return sanitizeShortLabel(cand.id) ?? "Claude Code";
+  const idTrimmed = typeof cand.id === "string" ? cand.id.trim() : "";
+  if (idTrimmed && !idTrimmed.includes("/") && !idTrimmed.includes("\\")) {
+    const cleanedId = sanitizeShortLabel(idTrimmed);
+    if (cleanedId) return cleanedId;
+  }
+  return "Claude Code";
 }
 
 function isPrimaryClaudeProfileCandidate(cand: ClaudeProfileCandidate): boolean {

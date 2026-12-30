@@ -114,162 +114,247 @@ const ORPHAN_WRAPPER_CLOSING_TAG_REGEX =
 
 const MAX_GOAL_SANITIZE_CHARS = 65_536;
 
+function isAsciiWhitespace(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13;
+}
+
+function toAsciiLowerCase(input: string): string {
+  // Strictly 1:1 UTF-16 code-unit length-preserving ASCII lowercasing (unlike String.toLowerCase(),
+  // which expands e.g. 'İ' U+0130 into 2 code units and shifts subsequent slice offsets).
+  return input.replace(/[A-Z]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) + 32));
+}
+
+interface WrapperTagToken {
+  kind: "open" | "close";
+  tagIdx: number;
+  start: number;
+  end: number;
+  selfClosing: boolean;
+  truncatedOpen: boolean;
+}
+
 /**
- * Pure linear-time sanitizer that strips Claude Code / CLI XML wrapper metadata blocks
+ * Guaranteed O(N) linear-time sanitizer that strips Claude Code / CLI XML wrapper metadata blocks
  * (`<system-reminder>`, `<command-*>`, `<local-command-*>`, `<ADDITIONAL_METADATA>`, and
- * unclosed leading/standalone `<system-reminder>` blocks) before extracting a human goal.
+ * unclosed leading/standalone wrapper blocks) before extracting a human goal.
  */
 export function stripCliWrapperTags(raw: string): string {
   if (typeof raw !== "string" || !raw) return "";
-  const bounded =
-    raw.length > MAX_GOAL_SANITIZE_CHARS ? raw.slice(0, MAX_GOAL_SANITIZE_CHARS) : raw;
-  const lower = bounded.toLowerCase();
+  const wasTruncated = raw.length > MAX_GOAL_SANITIZE_CHARS;
+  const bounded = wasTruncated ? raw.slice(0, MAX_GOAL_SANITIZE_CHARS) : raw;
+  const lower = toAsciiLowerCase(bounded);
+  const len = lower.length;
 
-  // Cached next-index cursor per tag guarantees strictly O(N) forward scanning even on adversarial input.
-  const nextTagPos = new Array<number>(CLI_WRAPPER_TAG_NAMES.length).fill(0);
+  // Phase 1: Single-pass strictly O(N) tokenization of valid open/close wrapper tags.
+  // Maintain a monotonic cached `nextGtPos` so repeated unclosed `<tag ...` never re-scans to EOF.
+  const tokens: WrapperTagToken[] = [];
+  let nextGtPos = -1;
+  let searchPos = 0;
+
+  while (searchPos < len) {
+    const lt = lower.indexOf("<", searchPos);
+    if (lt === -1) break;
+    searchPos = lt + 1;
+
+    const isClose = lt + 1 < len && lower.charCodeAt(lt + 1) === 47; // '/'
+    const nameStart = isClose ? lt + 2 : lt + 1;
+
+    let matchedTagIdx = -1;
+    let afterName = -1;
+    for (let t = 0; t < CLI_WRAPPER_TAG_NAMES.length; t += 1) {
+      const tag = CLI_WRAPPER_TAG_NAMES[t];
+      if (!tag) continue;
+      if (lower.startsWith(tag, nameStart)) {
+        const endOfName = nameStart + tag.length;
+        if (isClose) {
+          // Strict closing tag: only optional ASCII whitespace followed immediately by '>'.
+          let j = endOfName;
+          while (j < len && isAsciiWhitespace(lower.charCodeAt(j))) j += 1;
+          if (j < len && lower.charCodeAt(j) === 62) {
+            matchedTagIdx = t;
+            afterName = j + 1;
+          }
+        } else {
+          const nextCode = endOfName < len ? lower.charCodeAt(endOfName) : -1;
+          if (
+            nextCode === -1 ||
+            nextCode === 62 || // '>'
+            nextCode === 47 || // '/'
+            isAsciiWhitespace(nextCode)
+          ) {
+            matchedTagIdx = t;
+            afterName = endOfName;
+          }
+        }
+        break;
+      }
+    }
+
+    if (matchedTagIdx === -1) continue;
+
+    if (isClose) {
+      tokens.push({
+        kind: "close",
+        tagIdx: matchedTagIdx,
+        start: lt,
+        end: afterName,
+        selfClosing: false,
+        truncatedOpen: false,
+      });
+      searchPos = afterName;
+      continue;
+    }
+
+    // Open tag: find closing '>' using monotonic cached `nextGtPos` (strictly O(N) across entire string).
+    if (nextGtPos < afterName && nextGtPos !== len) {
+      const foundGt = lower.indexOf(">", afterName);
+      nextGtPos = foundGt === -1 ? len : foundGt;
+    }
+
+    if (nextGtPos < len) {
+      const openEnd = nextGtPos + 1;
+      const selfClosing = openEnd >= lt + 2 && lower.charCodeAt(openEnd - 2) === 47;
+      tokens.push({
+        kind: "open",
+        tagIdx: matchedTagIdx,
+        start: lt,
+        end: openEnd,
+        selfClosing,
+        truncatedOpen: false,
+      });
+      // Advance by 1 past '<' if another `<tag` could appear inside malformed attrs, OR past openEnd?
+      // Advancing to openEnd matches standard XML tag boundaries and guarantees monotonic O(N).
+      searchPos = openEnd;
+    } else if (CLI_WRAPPER_TAG_NAMES[matchedTagIdx] === "system-reminder") {
+      tokens.push({
+        kind: "open",
+        tagIdx: matchedTagIdx,
+        start: lt,
+        end: len,
+        selfClosing: false,
+        truncatedOpen: true,
+      });
+      break;
+    }
+  }
+
+  if (tokens.length === 0) {
+    return bounded.trim();
+  }
+
+  // Phase 2: O(K) balanced stack matching per tag + sorted close-token index for unbalanced fallback.
+  const matchedCloseEnd = new Array<number>(tokens.length).fill(-1);
+  const openStacks: number[][] = Array.from({ length: CLI_WRAPPER_TAG_NAMES.length }, () => []);
+  const closesByTag: WrapperTagToken[][] = Array.from(
+    { length: CLI_WRAPPER_TAG_NAMES.length },
+    () => [],
+  );
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (!tok) continue;
+    const stack = openStacks[tok.tagIdx];
+    const closeList = closesByTag[tok.tagIdx];
+    if (!stack || !closeList) continue;
+
+    if (tok.kind === "open") {
+      if (!tok.selfClosing && !tok.truncatedOpen) {
+        stack.push(i);
+      }
+    } else {
+      closeList.push(tok);
+      const openIdx = stack.pop();
+      if (openIdx !== undefined) {
+        matchedCloseEnd[openIdx] = tok.end;
+      }
+    }
+  }
+
+  // Phase 3: Single left-to-right emission pass (strictly O(N + K)).
+  const closePtr = new Array<number>(CLI_WRAPPER_TAG_NAMES.length).fill(0);
   const chunks: string[] = [];
   let hasSubstantiveText = false;
   let pos = 0;
 
-  while (pos < bounded.length) {
-    let bestStart = -1;
-    let bestOpenEnd = -1;
-    let bestTag = "";
-    let bestIsTruncatedOpenTag = false;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (!tok || tok.start < pos) continue;
 
-    for (let t = 0; t < CLI_WRAPPER_TAG_NAMES.length; t += 1) {
-      const tag = CLI_WRAPPER_TAG_NAMES[t];
-      if (!tag) continue;
-      let cursor = Math.max(pos, nextTagPos[t] ?? 0);
-      if (cursor >= bounded.length) continue;
-
-      const needle = `<${tag}`;
-      let foundStart = -1;
-      let foundOpenEnd = -1;
-      let truncatedOpen = false;
-
-      while (cursor < lower.length) {
-        const idx = lower.indexOf(needle, cursor);
-        if (idx === -1) {
-          nextTagPos[t] = bounded.length;
-          break;
-        }
-        const afterNameIdx = idx + needle.length;
-        const nextCh = lower[afterNameIdx];
-        if (
-          nextCh === undefined ||
-          nextCh === ">" ||
-          nextCh === " " ||
-          nextCh === "\t" ||
-          nextCh === "\n" ||
-          nextCh === "\r" ||
-          nextCh === "/"
-        ) {
-          const gtIdx = lower.indexOf(">", afterNameIdx);
-          if (gtIdx !== -1) {
-            foundStart = idx;
-            foundOpenEnd = gtIdx + 1;
-            nextTagPos[t] = idx;
-            break;
-          }
-          if (tag === "system-reminder") {
-            foundStart = idx;
-            foundOpenEnd = bounded.length;
-            truncatedOpen = true;
-            nextTagPos[t] = idx;
-            break;
-          }
-          nextTagPos[t] = bounded.length;
-          break;
-        }
-        cursor = idx + 1;
+    if (tok.kind === "close") {
+      // Orphan closing tag outside any wrapper block: emit preceding text and strip the orphan tag.
+      if (tok.start > pos) {
+        const before = bounded.slice(pos, tok.start);
+        chunks.push(before);
+        if (before.trim().length > 0) hasSubstantiveText = true;
       }
-
-      if (foundStart !== -1 && (bestStart === -1 || foundStart < bestStart)) {
-        bestStart = foundStart;
-        bestOpenEnd = foundOpenEnd;
-        bestTag = tag;
-        bestIsTruncatedOpenTag = truncatedOpen;
-        if (bestStart === pos) break;
-      }
+      pos = tok.end;
+      continue;
     }
 
-    if (bestStart === -1) {
-      const rest = bounded.slice(pos);
-      if (rest) {
-        chunks.push(rest);
-        if (rest.trim().length > 0) hasSubstantiveText = true;
-      }
-      break;
-    }
-
-    if (bestStart > pos) {
-      const before = bounded.slice(pos, bestStart);
+    if (tok.start > pos) {
+      const before = bounded.slice(pos, tok.start);
       chunks.push(before);
       if (before.trim().length > 0) hasSubstantiveText = true;
     }
 
-    if (bestIsTruncatedOpenTag) {
+    if (tok.truncatedOpen) {
       if (!hasSubstantiveText) {
-        pos = bounded.length;
+        pos = len;
         break;
       }
-      chunks.push(bounded.slice(bestStart, bestOpenEnd));
-      pos = bestOpenEnd;
+      chunks.push(bounded.slice(tok.start, tok.end));
+      pos = tok.end;
       continue;
     }
 
-    // Self-closing wrapper tag (e.g. `<command-args/>`).
-    if (bounded[bestOpenEnd - 2] === "/") {
-      pos = bestOpenEnd;
+    if (tok.selfClosing) {
+      pos = tok.end;
       continue;
     }
 
-    // Search for matching closing tag `</tag>`.
-    const closeNeedle = `</${bestTag}`;
-    let closeSearch = bestOpenEnd;
-    let closeEnd = -1;
-    while (closeSearch < lower.length) {
-      const cIdx = lower.indexOf(closeNeedle, closeSearch);
-      if (cIdx === -1) break;
-      const afterClose = cIdx + closeNeedle.length;
-      const ch = lower[afterClose];
-      if (ch === ">" || ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
-        const gtIdx = lower.indexOf(">", afterClose);
-        if (gtIdx !== -1) {
-          closeEnd = gtIdx + 1;
-          break;
-        }
+    const balancedEnd = matchedCloseEnd[i] ?? -1;
+    if (balancedEnd !== -1) {
+      pos = balancedEnd;
+      continue;
+    }
+
+    // Unbalanced open fallback: O(1) amortized lookup of the next strict closing tag after tok.end.
+    const closeList = closesByTag[tok.tagIdx];
+    let ptr = closePtr[tok.tagIdx] ?? 0;
+    if (closeList) {
+      while (ptr < closeList.length && (closeList[ptr]?.start ?? -1) < tok.end) {
+        ptr += 1;
       }
-      closeSearch = cIdx + 1;
+      closePtr[tok.tagIdx] = ptr;
+      const fallbackClose = closeList[ptr];
+      if (fallbackClose) {
+        pos = fallbackClose.end;
+        continue;
+      }
     }
 
-    if (closeEnd !== -1) {
-      pos = closeEnd;
-      continue;
-    }
-
-    // Unclosed tag handling:
-    // Strip unclosed leading `<system-reminder>` (or standalone line `<system-reminder>\n...`)
-    // to EOF so truncated reminder payloads never become the extracted goal, while preserving
-    // mid-sentence literal references like "Strip <system-reminder> tags from transcripts".
+    // No closing tag exists anywhere after tok.end.
+    const tag = CLI_WRAPPER_TAG_NAMES[tok.tagIdx] ?? "";
     const atLineStart =
-      bestStart === 0 || bounded[bestStart - 1] === "\n" || bounded[bestStart - 1] === "\r";
+      tok.start === 0 || bounded[tok.start - 1] === "\n" || bounded[tok.start - 1] === "\r";
     const followedByLineEnd =
-      bestOpenEnd >= bounded.length ||
-      bounded[bestOpenEnd] === "\n" ||
-      bounded[bestOpenEnd] === "\r";
+      tok.end >= len || bounded[tok.end] === "\n" || bounded[tok.end] === "\r";
+
     if (
-      bestTag === "system-reminder" &&
-      (!hasSubstantiveText || (atLineStart && followedByLineEnd))
+      (!hasSubstantiveText && (tag === "system-reminder" || wasTruncated || followedByLineEnd)) ||
+      (tag === "system-reminder" && atLineStart && followedByLineEnd)
     ) {
-      pos = bounded.length;
+      pos = len;
       break;
     }
 
-    chunks.push(bounded.slice(bestStart, bestOpenEnd));
+    chunks.push(bounded.slice(tok.start, tok.end));
     hasSubstantiveText = true;
-    pos = bestOpenEnd;
+    pos = tok.end;
+  }
+
+  if (pos < len) {
+    chunks.push(bounded.slice(pos));
   }
 
   return chunks.join("").replace(ORPHAN_WRAPPER_CLOSING_TAG_REGEX, "").trim();
