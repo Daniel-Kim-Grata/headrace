@@ -8,6 +8,7 @@ import {
   HeadraceStore,
   type LocalTelemetrySnapshot,
   loadAutopilotDocument,
+  saveAutopilotConfig,
 } from "@headrace/core";
 import { afterEach, describe, expect, it } from "vitest";
 import { createAutopilotService } from "../src/autopilotService.js";
@@ -471,5 +472,154 @@ describe("v1.7.0 Pillar 2 — Gateway /api/autopilot & Auto-Sync Integration", (
     expect(r2).toEqual(r3);
     expect(r1.calibrationOutcome).toBe("skipped_disabled");
     expect(concStore.loadObservations()).toHaveLength(0);
+  });
+
+  it("rejects mode 'reset' with extra config fields (400), supports mode 'replace' round-trip, and executes opted-in autoSyncNow() ticks", async () => {
+    const authToken = ["hr", "v17", "ap", "auth", "55555"].join("_");
+    const adminToken = ["hr", "v17", "ap", "admin", "66666"].join("_");
+    const homeDir = makeTempHome();
+    seedLedgerSamples(homeDir, 12, BASE_NOW);
+
+    let syncStep = 0;
+    const collectLocalTelemetryFn = async (): Promise<LocalTelemetrySnapshot> => {
+      syncStep += 1;
+      const frac = syncStep === 1 ? 0.12 : 0.96;
+      const nowMs = BASE_NOW + syncStep * 5 * MINUTE_MS;
+      return {
+        capturedAt: new Date(nowMs).toISOString(),
+        providers: [
+          {
+            accountId: "claude-local",
+            label: "Claude Local",
+            provider: "anthropic",
+            adapterKind: "claude_cli",
+            installed: true,
+            authenticated: true,
+            planTier: "claude-max",
+            useHostHome: true,
+            models: ["claude-opus-4-6"],
+            windows: [
+              {
+                kind: "burst_5h",
+                remainingFraction: frac,
+                windowDurationMs: 5 * HOUR_MS,
+                resetsAt: new Date(nowMs + 5 * HOUR_MS).toISOString(),
+              },
+            ],
+            activeSessions: [],
+            usage: [],
+            advisories: [],
+          },
+        ],
+        activeSessions: [],
+        stalledSessions: [],
+        usageByModel: [],
+        totalEstimatedCostUsd: 0,
+        ollamaModels: [],
+        ollamaLoadedModels: [],
+        advisories: [],
+      };
+    };
+
+    const gw = await startGateway({
+      host: "127.0.0.1",
+      port: 0,
+      headraceHome: homeDir,
+      accounts: [],
+      authToken,
+      adminToken,
+      autoSyncIntervalMs: 0,
+      probeIntervalMs: 0,
+      collectLocalTelemetryFn,
+      nowMs: () => BASE_NOW + syncStep * 5 * MINUTE_MS,
+    });
+    gateways.push(gw);
+
+    // 1. Reject mode: "reset" combined with extra config fields with 400
+    const badReset = await fetch(`${gw.url}/api/autopilot`, {
+      method: "PUT",
+      headers: {
+        authorization: `Bearer ${authToken}`,
+        "x-headrace-admin-token": adminToken,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ mode: "reset", autoCalibrateEnabled: true }),
+    });
+    expect(badReset.status).toBe(400);
+    expect(badReset.headers.get("cache-control")).toBe("no-store");
+    expect(badReset.headers.get("x-content-type-options")).toBe("nosniff");
+
+    // 2. mode: "replace" round-trip resets unspecified fields back to safe defaults
+    const mergePut = await fetch(`${gw.url}/api/autopilot`, {
+      method: "PUT",
+      headers: {
+        authorization: `Bearer ${authToken}`,
+        "x-headrace-admin-token": adminToken,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        mode: "merge",
+        autoCalibrateEnabled: true,
+        resetAlertsEnabled: true,
+        minNewLedgerSamples: 25,
+        calibrateCooldownHours: 12,
+        maxAutoDriftPct: 20,
+      }),
+    });
+    expect(mergePut.status).toBe(200);
+
+    const replacePut = await fetch(`${gw.url}/api/autopilot`, {
+      method: "PUT",
+      headers: {
+        authorization: `Bearer ${authToken}`,
+        "x-headrace-admin-token": adminToken,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        mode: "replace",
+        autoCalibrateEnabled: true,
+        minNewLedgerSamples: 8,
+      }),
+    });
+    expect(replacePut.status).toBe(200);
+    const replaceBody = (await replacePut.json()) as { config: AutopilotConfig };
+    expect(replaceBody.config.autoCalibrateEnabled).toBe(true);
+    expect(replaceBody.config.minNewLedgerSamples).toBe(8);
+    expect(replaceBody.config.resetAlertsEnabled).toBe(false);
+    expect(replaceBody.config.calibrateCooldownHours).toBe(24);
+    expect(replaceBody.config.maxAutoDriftPct).toBe(15);
+
+    const verifyGet = await fetch(`${gw.url}/api/autopilot`, {
+      headers: { authorization: `Bearer ${authToken}` },
+    });
+    expect(verifyGet.status).toBe(200);
+    const verifyBody = (await verifyGet.json()) as { config: AutopilotConfig };
+    expect(verifyBody.config).toEqual(replaceBody.config);
+
+    // 3. Opted-in autoSyncNow() tick applies calibration on tick 1 and records reset alert + cooldown on tick 2
+    const store = new HeadraceStore(homeDir);
+    await saveAutopilotConfig(
+      store,
+      {
+        autoCalibrateEnabled: true,
+        resetAlertsEnabled: true,
+        minNewLedgerSamples: 10,
+        calibrateCooldownHours: 24,
+        maxAutoDriftPct: 15,
+      },
+      { nowMs: BASE_NOW },
+    );
+
+    await gw.autoSyncNow();
+    const afterTick1 = loadAutopilotDocument(store);
+    expect(afterTick1.state.lastCalibrationOutcome).toBe("applied");
+    expect(afterTick1.state.lastCalibrationAppliedCount).toBeGreaterThanOrEqual(1);
+    expect(store.loadObservations().length).toBeGreaterThanOrEqual(1);
+
+    await gw.autoSyncNow();
+    const afterTick2 = loadAutopilotDocument(store);
+    expect(afterTick2.state.lastCalibrationOutcome).toBe("skipped_cooldown");
+    expect(afterTick2.state.recentResetTransitions).toHaveLength(1);
+    expect(afterTick2.state.recentResetTransitions[0]?.reason).toBe("threshold_recovery_jump");
   });
 });

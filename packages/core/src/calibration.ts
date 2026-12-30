@@ -139,6 +139,7 @@ export interface ComputeCalibrationOptions {
 export interface ApplyCalibrationOptions extends ComputeCalibrationOptions {
   mode?: "merge" | "replace";
   dryRun?: boolean;
+  maxAutoDriftPct?: number;
 }
 
 export interface ApplyCalibrationResult {
@@ -148,6 +149,9 @@ export interface ApplyCalibrationResult {
   appliedCount: number;
   totalObservationsCount: number;
   report: CalibrationReport;
+  blockedByDriftGuard?: boolean;
+  driftBlockedPairs?: number;
+  maxObservedDriftPct?: number;
 }
 
 export interface ResetCalibrationOptions {
@@ -169,6 +173,12 @@ function clamp(value: number, min: number, max: number): number {
 
 function clamp01(value: number): number {
   return clamp(value, 0, 1);
+}
+
+function round2(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  const rounded = Math.round(value * 100) / 100;
+  return Object.is(rounded, -0) ? 0 : rounded;
 }
 
 function round4(value: number): number {
@@ -1251,6 +1261,24 @@ function buildMergedObservations(
   return [...preservedGlobal, ...workspaceScoped, ...proposed.map((o) => ({ ...o }))];
 }
 
+function evaluateCalibrationReportDrift(
+  report: CalibrationReport,
+  maxAutoDriftPct: number,
+): { maxObservedDriftPct: number; driftBlockedPairs: number } {
+  let maxObservedDriftPct = 0;
+  let driftBlockedPairs = 0;
+  for (const entry of report.entries) {
+    if (!entry.eligible) continue;
+    const driftPct = round2(Math.abs(entry.deltaFromCurrent) * 100);
+    if (driftPct > maxObservedDriftPct) maxObservedDriftPct = driftPct;
+    if (driftPct > maxAutoDriftPct) driftBlockedPairs += 1;
+  }
+  return {
+    maxObservedDriftPct: round2(maxObservedDriftPct),
+    driftBlockedPairs,
+  };
+}
+
 /**
  * Applies proposed EmpiricalObservation[] updates atomically to `$HEADRACE_HOME/eval-overrides.json`
  * under `withVaultLock(store.locksDir, "eval-observations", ...)` (same lock as swarmRunner/dagRunner).
@@ -1272,6 +1300,20 @@ export async function applyStoreCalibration(
       `Invalid calibration mode '${String(mode)}': expected 'merge' or 'replace'.`,
     );
   }
+  let maxAutoDriftPct: number | undefined;
+  if (opts.maxAutoDriftPct !== undefined) {
+    if (
+      typeof opts.maxAutoDriftPct !== "number" ||
+      !Number.isFinite(opts.maxAutoDriftPct) ||
+      opts.maxAutoDriftPct < 0 ||
+      opts.maxAutoDriftPct > 100
+    ) {
+      throw new CalibrationValidationError(
+        `Invalid 'maxAutoDriftPct': expected a finite number between 0 and 100.`,
+      );
+    }
+    maxAutoDriftPct = round2(opts.maxAutoDriftPct);
+  }
   const dryRun = opts.dryRun === true;
   const nowMs =
     typeof opts.nowMs === "number" && Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
@@ -1289,12 +1331,24 @@ export async function applyStoreCalibration(
     const report = computeStoreCalibration(store, computeOpts);
     const existing = loadSafeExistingObservations(store);
     const projected = buildMergedObservations(existing, report.proposedObservations, mode);
+    const drift =
+      maxAutoDriftPct !== undefined
+        ? evaluateCalibrationReportDrift(report, maxAutoDriftPct)
+        : undefined;
+    const blocked = drift !== undefined && drift.driftBlockedPairs > 0;
     return {
       applied: false,
       dryRun: true,
       mode,
-      appliedCount: report.proposedObservations.length,
-      totalObservationsCount: projected.length,
+      appliedCount: blocked ? 0 : report.proposedObservations.length,
+      totalObservationsCount: blocked ? existing.length : projected.length,
+      ...(drift !== undefined
+        ? {
+            blockedByDriftGuard: blocked,
+            driftBlockedPairs: drift.driftBlockedPairs,
+            maxObservedDriftPct: drift.maxObservedDriftPct,
+          }
+        : {}),
       report,
     };
   }
@@ -1308,6 +1362,25 @@ export async function applyStoreCalibration(
 
     const preReport = computeStoreCalibration(store, computeOpts);
     const existing = loadSafeExistingObservations(store);
+
+    const drift =
+      maxAutoDriftPct !== undefined
+        ? evaluateCalibrationReportDrift(preReport, maxAutoDriftPct)
+        : undefined;
+    if (drift !== undefined && drift.driftBlockedPairs > 0) {
+      return {
+        applied: false,
+        dryRun: false,
+        mode,
+        appliedCount: 0,
+        totalObservationsCount: existing.length,
+        blockedByDriftGuard: true,
+        driftBlockedPairs: drift.driftBlockedPairs,
+        maxObservedDriftPct: drift.maxObservedDriftPct,
+        report: preReport,
+      };
+    }
+
     const nextObservations = buildMergedObservations(
       existing,
       preReport.proposedObservations,
@@ -1338,6 +1411,13 @@ export async function applyStoreCalibration(
       mode,
       appliedCount: preReport.proposedObservations.length,
       totalObservationsCount: nextObservations.length,
+      ...(drift !== undefined
+        ? {
+            blockedByDriftGuard: false,
+            driftBlockedPairs: 0,
+            maxObservedDriftPct: drift.maxObservedDriftPct,
+          }
+        : {}),
       report: refreshedReport,
     };
   });

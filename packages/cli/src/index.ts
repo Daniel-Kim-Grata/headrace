@@ -494,6 +494,10 @@ const VALUE_FLAGS = new Set([
   "harnesses",
   "bin",
   "status",
+  "auto-calibrate",
+  "reset-alerts",
+  "cooldown-hours",
+  "max-drift",
 ]);
 
 const VALID_TASK_CLASSES = new Set<TaskClass>([
@@ -763,19 +767,24 @@ Usage:
       Aggregate real Arena, Swarm, and Spillover Ledger outcomes into empirical model calibration scores and apply them to routing priors.
 
   headrace recipe <list | show <id> | save <id> | delete <id> | run <id>>
+                  [--goal "<text>"] [--workspace <ws>] [--vars '<json-or-k=v>'] [--file <jsonPath>]
+                  [--name <n>] [--mode <m>] [--preset <p>] [--rounds <1..4>] [--parallel <1..8>]
+                  [--dry-run] [--gateway <url>] [--auth-token-file <path>] [--admin-token-file <path>] [--home <dir>] [--json]
+      List, inspect, save, delete, and run built-in or user-saved multi-model Swarm Recipes.
+
   headrace guardrails [show|set|reset|check] [--reserve-floor <0..95>] [--hard-daily <usd>] [--on-exceeded <policy>]
   headrace replay [<id>|--latest] [--type swarm|arena] [--format text|md|json] [--out <file>]
   headrace setup [--dry-run|--apply] [--harnesses all|antigravity,claude,codex,cursor,gemini] [--allow-live-swarms]
   headrace sessions [list|show <id>] [--status all|active|stalled] [--repo <name>] [--tool claude|codex|antigravity|gemini]
   headrace bundle [--format md|json] [--out <file>] [--gateway <url>]
   headrace doctor [--fix] [--dry-run] [--allow-live-swarms] [--json]
-  headrace auth [status|guide|verify] [--account <id>] [--refresh] [--gateway <url>] [--json]
-  headrace autopilot [status|set|run|reset] [--auto-calibrate on|off] [--reset-alerts on|off] [--dry-run] [--gateway <url>] [--json]
-  headrace efficiency [--hours <1..720>] [--refresh] [--gateway <url>] [--json]
-                  [--goal "<text>"] [--workspace <ws>] [--vars '<json-or-k=v>'] [--file <jsonPath>]
-                  [--name <n>] [--mode <m>] [--preset <p>] [--rounds <1..4>] [--parallel <1..8>]
-                  [--dry-run] [--gateway <url>] [--auth-token-file <path>] [--admin-token-file <path>] [--home <dir>] [--json]
-      List, inspect, save, delete, and run built-in or user-saved multi-model Swarm Recipes.
+
+  headrace auth [status|guide|verify] [--account <id>] [--refresh] [--gateway <url>] [--home <dir>] [--json]
+  headrace autopilot [status|set|run|reset] [--auto-calibrate on|off] [--reset-alerts on|off]
+                     [--min-samples <1..1000>] [--cooldown-hours <1..720>] [--max-drift <1..50>]
+                     [--dry-run] [--gateway <url>] [--home <dir>] [--json]
+  headrace efficiency [--hours <1..720>] [--refresh] [--gateway <url>] [--home <dir>] [--json]
+      Run proactive auth supervisor checks, opt-in quota-reset autopilot / auto-calibration, and token efficiency analytics.
 
   headrace wrap [options] <claude|codex> [tool-args...]
       Launch Claude Code or Codex CLI through your local Headrace failover gateway (auto-loads 0600 vault token into child process memory only, unsets ambient ANTHROPIC_API_KEY, and forwards all trailing CLI flags verbatim).
@@ -844,8 +853,9 @@ Usage:
   headrace auth reset <accountId> [--home <dir>] [--json]
       Put an account back in rotation after you fix its API key or configuration.
 
-  headrace auth status [accountId] [--home <dir>] [--json]
-      Run zero-burn auth/quota status checks across CLI accounts.
+  headrace auth [status|guide|verify] [accountId] [--account <id>] [--refresh]
+                [--gateway <url>] [--auth-token-file <path>] [--admin-token-file <path>] [--home <dir>] [--json]
+      Run proactive auth supervisor status checks, recovery guides, or zero-burn credential verification across accounts.
 
   headrace auth health [--home <dir>] [--json]
       Inspect persistent AuthBroker FSM health, circuit breakers, and proactive token refresh state.
@@ -3028,41 +3038,6 @@ export async function runCli(
         io.stderr(err instanceof Error ? err.message : String(err));
         return 1;
       }
-    }
-
-    if (sub === "status") {
-      const filterId = positionals[2];
-      const targets = filterId ? pool.filter((a) => a.id === filterId) : pool;
-      if (filterId && targets.length === 0) {
-        io.stderr(`Account '${filterId}' not found in pool.`);
-        return 1;
-      }
-      const adapters = new AdapterRegistry(undefined, { headraceHome: homeOverride });
-      const results: Array<{ accountId: string; adapter: string; ok: boolean; detail: string }> =
-        [];
-      for (const acc of targets) {
-        let adapterName: string = acc.adapterKind ?? "openai_compat";
-        try {
-          adapterName = adapters.resolve(acc).name;
-        } catch {
-          // Keep default name
-        }
-        const probe = await adapters.probeQuota(acc);
-        results.push({
-          accountId: acc.id,
-          adapter: adapterName,
-          ok: probe.ok,
-          detail: probe.ok ? `${probe.quota.windows.length} quota windows` : probe.error,
-        });
-      }
-      if (asJson) {
-        io.stdout(JSON.stringify(results, null, 2));
-        return 0;
-      }
-      for (const r of results) {
-        io.stdout(`${r.ok ? "✓" : "·"} ${r.accountId.padEnd(20)} (${r.adapter}) — ${r.detail}`);
-      }
-      return 0;
     }
 
     if (sub === "reset") {

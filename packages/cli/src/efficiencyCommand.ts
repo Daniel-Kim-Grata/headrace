@@ -202,11 +202,12 @@ export async function runEfficiencyCommand(opts: EfficiencyCommandOptions): Prom
       io.stderr("Flag '--gateway' requires a valid HTTP or HTTPS URL.");
       return 1;
     }
+    const scrubInit = makeScrubber([], userHomeDir);
     const rawGatewayUrl = flags.gateway.trim();
     try {
       validateUpstreamBaseUrl(rawGatewayUrl);
     } catch (err) {
-      io.stderr(err instanceof Error ? err.message : "Invalid '--gateway' URL.");
+      io.stderr(scrubInit(err instanceof Error ? err.message : "Invalid '--gateway' URL."));
       return 1;
     }
 
@@ -233,8 +234,13 @@ export async function runEfficiencyCommand(opts: EfficiencyCommandOptions): Prom
         readTokenFile: helpers.readGatewayTokenFile,
       });
     } catch (err) {
-      const scrubInit = makeScrubber([], userHomeDir);
       io.stderr(scrubInit(err instanceof Error ? err.message : String(err)));
+      return 1;
+    }
+
+    // Never attach or allow --auth-token-file for a non-loopback gateway URL.
+    if (!target.isLoopback && authTokenFile) {
+      io.stderr("Refusing to attach gateway auth token to a non-loopback '--gateway' URL.");
       return 1;
     }
 

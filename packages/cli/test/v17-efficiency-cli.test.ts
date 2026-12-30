@@ -295,9 +295,42 @@ describe("v1.7.0 Pillar 3 CLI: headrace efficiency", () => {
     expect(errText).not.toContain(synHr);
     expect(errText).not.toContain(tmpRoot);
     expect(errText).not.toContain("\u001b");
+
+    // 4. Non-loopback gateway with --auth-token-file pointing OUTSIDE $HEADRACE_HOME/vault/
+    //    MUST fail closed with exit 1 without issuing any HTTP request or leaking token/path!
+    const outsideToken = "b".repeat(64);
+    const outsideTokenFile = path.join(tmpRoot, "outside-auth.token");
+    fs.writeFileSync(outsideTokenFile, `${outsideToken}\n`, { mode: 0o600 });
+    let nonLoopbackFetchCalled = false;
+    const nonLoopbackTokenCap = createCapturingIo();
+    const nonLoopbackTokenCode = await runCli(
+      [
+        "efficiency",
+        "--gateway",
+        "https://remote.example.com",
+        "--auth-token-file",
+        outsideTokenFile,
+        "--home",
+        home,
+      ],
+      nonLoopbackTokenCap.io,
+      {
+        watchEnv: { HOME: tmpRoot },
+        fetch: (async () => {
+          nonLoopbackFetchCalled = true;
+          return new Response("{}", { status: 200 });
+        }) as typeof fetch,
+      },
+    );
+    expect(nonLoopbackTokenCode).toBe(1);
+    expect(nonLoopbackFetchCalled).toBe(false);
+    const nonLoopbackErr = nonLoopbackTokenCap.err.join("\n");
+    expect(nonLoopbackErr).toContain("non-loopback");
+    expect(nonLoopbackErr).not.toContain(outsideToken);
+    expect(nonLoopbackErr).not.toContain(tmpRoot);
   });
 
-  it("exits 1 on invalid --hours, unknown flags, unexpected positionals, or invalid --gateway URLs", async () => {
+  it("exits 1 on invalid --hours, unknown flags, unexpected positionals, or invalid --gateway URLs and scrubs validateUpstreamBaseUrl errors", async () => {
     const tmpRoot = makeTempDir("headrace-v17-eff-cli-invalid-");
     const home = path.join(tmpRoot, "headrace-home");
 
@@ -321,5 +354,30 @@ describe("v1.7.0 Pillar 3 CLI: headrace efficiency", () => {
       expect(code, `expected exit 1 for: headrace ${argv.join(" ")}`).toBe(1);
       expect(cap.err.length).toBeGreaterThan(0);
     }
+
+    // Verify validateUpstreamBaseUrl errors are scrubbed of tokens and host OS usernames
+    const fakeUser = "zelda-operator";
+    const synSk = ["sk", "ant", "SyntheticBadGwHost99"].join("-");
+    const badGwTokenCap = createCapturingIo();
+    const badGwTokenCode = await runCli(
+      ["efficiency", "--gateway", `http://${synSk}.example:7842`, "--home", home],
+      badGwTokenCap.io,
+      { watchEnv: { HOME: `/Users/${fakeUser}` } },
+    );
+    expect(badGwTokenCode).toBe(1);
+    const badGwTokenErr = badGwTokenCap.err.join("\n");
+    expect(badGwTokenErr).toContain("Refusing insecure upstream protocol");
+    expect(badGwTokenErr.toLowerCase()).not.toContain(synSk.toLowerCase());
+
+    const badGwUserCap = createCapturingIo();
+    const badGwUserCode = await runCli(
+      ["efficiency", "--gateway", `http://${fakeUser}.internal:7842`, "--home", home],
+      badGwUserCap.io,
+      { watchEnv: { HOME: `/Users/${fakeUser}` } },
+    );
+    expect(badGwUserCode).toBe(1);
+    const badGwUserErr = badGwUserCap.err.join("\n");
+    expect(badGwUserErr).toContain("Refusing insecure upstream protocol");
+    expect(badGwUserErr).not.toContain(fakeUser);
   });
 });

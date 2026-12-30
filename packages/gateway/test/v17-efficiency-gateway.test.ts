@@ -5,7 +5,12 @@ import vm from "node:vm";
 import { AdapterRegistry, MockProviderAdapter } from "@headrace/adapters";
 import { type EfficiencyReport, type LocalTelemetrySnapshot, createDemoPool } from "@headrace/core";
 import { afterEach, describe, expect, it } from "vitest";
-import { type RunningGateway, renderDashboardHtml, startGateway } from "../src/index.js";
+import {
+  HEADRACE_MCP_TOOLS,
+  type RunningGateway,
+  renderDashboardHtml,
+  startGateway,
+} from "../src/index.js";
 
 const NOW = Date.parse("2026-12-29T20:00:00.000Z");
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -163,6 +168,7 @@ describe("v1.7.0 Pillar 3 Gateway: /api/efficiency, Live Sticky Routing & Cockpi
 
     // 5. Strict query allowlist rejections -> 400 + no-store + nosniff
     const badQueries = [
+      "?",
       "?foo=bar",
       "?HOURS=24",
       "?hours=24&hours=48",
@@ -311,8 +317,9 @@ describe("v1.7.0 Pillar 3 Gateway: /api/efficiency, Live Sticky Routing & Cockpi
       expect(html, `rendered dashboard must not contain forbidden API '${tok}'`).not.toContain(tok);
     }
 
-    // 2. Preserves 26-Tool MCP pill, #sessions-filter-bar before #active-sessions-list,
-    //    and #usage-efficiency-section inside #usage-card directly after #usage-repos-section
+    // 2. Preserves 26-Tool MCP pill, exact 26-tool MCP contract, #sessions-filter-bar before
+    //    #active-sessions-list, and #usage-efficiency-section inside #usage-card directly after #usage-repos-section
+    expect(HEADRACE_MCP_TOOLS).toHaveLength(26);
     expect(html).toContain("26-Tool MCP");
     const filterIdx = html.indexOf('id="sessions-filter-bar"');
     const activeListIdx = html.indexOf('id="active-sessions-list"');
@@ -742,6 +749,223 @@ describe("v1.7.0 Pillar 3 Gateway: /api/efficiency, Live Sticky Routing & Cockpi
       expect(tags).not.toContain("script");
       expect(harness.collectText(wrap)).toContain(canary);
       expect(requestedUrls).toEqual(["/api/efficiency?hours=24"]);
+    }
+
+    // --- Test E: Non-401 loadUsageRadar() HTTP 500 failure calls clearEfficiencyView(), clearing
+    //             #efficiency-summary-wrap AND aborting/invalidating an in-flight /api/efficiency fetch
+    //             so a late 200 cannot overwrite the errored card ---
+    {
+      const heldEff: Array<{
+        url: string;
+        signal?: AbortSignal;
+        resolve: (resp: unknown) => void;
+      }> = [];
+      let holdEff = false;
+      let usageFail500 = false;
+
+      const harness = createCockpitVm((input, init) => {
+        const url = String(input);
+        if (url.startsWith("/api/alerts/events")) return Promise.resolve(okJson({}, 503));
+        if (url === "/api/pool/status") return Promise.resolve(okJson(basePoolPayload));
+        if (url.startsWith("/api/usage")) {
+          if (usageFail500) {
+            return Promise.resolve(okJson({ error: "Usage collector failed" }, 500));
+          }
+          return Promise.resolve(defaultFallbackResponse());
+        }
+        if (url.startsWith("/api/efficiency")) {
+          if (holdEff) {
+            return new Promise((resolve) => {
+              heldEff.push({ url, signal: init?.signal ?? undefined, resolve });
+            });
+          }
+          return Promise.resolve(okJson(sampleEfficiency(24, "pre-error-model")));
+        }
+        return Promise.resolve(defaultFallbackResponse());
+      });
+
+      await new Promise((r) => setTimeout(r, 40));
+      const wrap = harness.getEl("efficiency-summary-wrap");
+      expect(harness.collectText(wrap)).toContain("pre-error-model");
+
+      // Launch an in-flight /api/efficiency fetch before triggering failing loadUsageRadar()
+      holdEff = true;
+      const pInFlight = harness.effUi.loadEfficiency(168, false);
+      expect(heldEff).toHaveLength(1);
+      expect(heldEff[0]?.signal?.aborted).toBe(false);
+
+      // Fail /api/usage with HTTP 500 via end-to-end #refresh-usage-btn click
+      usageFail500 = true;
+      harness.getEl("refresh-usage-btn").listeners.click?.[0]?.({});
+      await new Promise((r) => setTimeout(r, 35));
+
+      expect(heldEff[0]?.signal?.aborted).toBe(true);
+      expect(wrap.children).toHaveLength(0);
+      expect(harness.collectText(harness.getEl("usage-table-wrap"))).toContain(
+        "Usage unavailable: Usage collector failed",
+      );
+      expect(harness.getEl("auth-banner-msg").textContent).not.toContain("HTTP 401");
+
+      // Resolve the aborted in-flight /api/efficiency fetch late with 200 -> MUST NOT overwrite!
+      heldEff[0]?.resolve(okJson(sampleEfficiency(168, "LATE-200-AFTER-USAGE-500")));
+      await pInFlight;
+      await new Promise((r) => setTimeout(r, 20));
+      expect(wrap.children).toHaveLength(0);
+      expect(harness.collectText(wrap)).not.toContain("LATE-200-AFTER-USAGE-500");
+    }
+
+    // --- Test F: End-to-end #usage-window-select change (24 -> 168) and #refresh-usage-btn click
+    //             driving loadUsageRadar() -> loadEfficiency() with updated hours=168 URL ---
+    {
+      const usageUrls: string[] = [];
+      const effUrls: string[] = [];
+
+      const harness = createCockpitVm((input) => {
+        const url = String(input);
+        if (url.startsWith("/api/alerts/events")) return Promise.resolve(okJson({}, 503));
+        if (url === "/api/pool/status") return Promise.resolve(okJson(basePoolPayload));
+        if (url.startsWith("/api/usage")) {
+          usageUrls.push(url);
+          const reqWin = url.includes("windowHours=168") ? 168 : 24;
+          return Promise.resolve(
+            okJson({
+              windowHours: reqWin,
+              totals: {
+                totalLocalTokens: 100_000,
+                localEstimatedCostUsd: 1.2,
+                estimatedRescuedSpilloverUsd: 0.4,
+                estimatedAvoidedPaygUsd: 0.8,
+              },
+              byModel: [],
+              byRepo: [],
+              activeSessions: [],
+              stalledSessions: [],
+              runway: { entries: [], summary: {} },
+            }),
+          );
+        }
+        if (url.startsWith("/api/efficiency")) {
+          effUrls.push(url);
+          const reqHours = url.includes("hours=168") ? 168 : 24;
+          return Promise.resolve(
+            okJson(sampleEfficiency(reqHours, reqHours === 168 ? "model-168h" : "model-24h")),
+          );
+        }
+        return Promise.resolve(defaultFallbackResponse());
+      });
+
+      await new Promise((r) => setTimeout(r, 40));
+      const wrap = harness.getEl("efficiency-summary-wrap");
+      expect(usageUrls).toContain("/api/usage?windowHours=24");
+      expect(effUrls).toContain("/api/efficiency?hours=24");
+      expect(harness.collectText(wrap)).toContain("model-24h");
+      expect(harness.collectText(wrap)).toContain("(24h)");
+
+      // Change #usage-window-select from 24 -> 168
+      const winSel = harness.getEl("usage-window-select");
+      winSel.value = "168";
+      winSel.listeners.change?.[0]?.({});
+      await new Promise((r) => setTimeout(r, 40));
+
+      expect(usageUrls).toContain("/api/usage?windowHours=168");
+      expect(effUrls).toContain("/api/efficiency?hours=168");
+      expect(harness.collectText(wrap)).toContain("model-168h");
+      expect(harness.collectText(wrap)).toContain("(168h)");
+
+      // Click #refresh-usage-btn while on 168h window
+      const refreshBtn = harness.getEl("refresh-usage-btn");
+      refreshBtn.listeners.click?.[0]?.({});
+      await new Promise((r) => setTimeout(r, 40));
+
+      expect(usageUrls).toContain("/api/usage?windowHours=168&refresh=1");
+      expect(effUrls).toContain("/api/efficiency?hours=168&refresh=1");
+      expect(refreshBtn.disabled).toBe(false);
+      expect(refreshBtn.textContent).toBe("Refresh Usage");
+    }
+
+    // --- Test G: Non-401 /api/efficiency HTTP 500 rendering cleanly inside #efficiency-summary-wrap,
+    //             request-time hours snapshot fallback when report.hours is omitted, and
+    //             cold_cache_repo badge showing "% hit" instead of "0 sw" ---
+    {
+      let mode: "boot" | "error500" | "omittedHours" | "emptyOmittedHours" = "boot";
+      const harness = createCockpitVm((input) => {
+        const url = String(input);
+        if (url.startsWith("/api/alerts/events")) return Promise.resolve(okJson({}, 503));
+        if (url === "/api/pool/status") return Promise.resolve(okJson(basePoolPayload));
+        if (url.startsWith("/api/efficiency")) {
+          if (mode === "error500") {
+            return Promise.resolve(okJson({ error: "Efficiency engine unavailable" }, 500));
+          }
+          if (mode === "omittedHours") {
+            const full = sampleEfficiency(168, "omitted-hours-model");
+            const { hours: _omitted, ...withoutHours } = full;
+            return Promise.resolve(
+              okJson({
+                ...withoutHours,
+                hotspots: [
+                  {
+                    label: "cold-repo-zero-sw",
+                    kind: "cold_cache_repo",
+                    switches: 0,
+                    turns: 9,
+                    cacheHitPct: 18.5,
+                    providers: ["anthropic"],
+                    detail: "Cold prompt cache (18.5% hit rate).",
+                  },
+                  {
+                    label: "cold-repo-stalled",
+                    kind: "cold_cache_repo",
+                    switches: 2,
+                    turns: 11,
+                    cacheHitPct: 10,
+                    providers: ["openai"],
+                    detail: "2 stalled sessions.",
+                  },
+                ],
+              }),
+            );
+          }
+          if (mode === "emptyOmittedHours") {
+            return Promise.resolve(
+              okJson({
+                schemaVersion: 1,
+                totals: { totalPromptInputTokens: 0 },
+                stickyRouting: { evaluatedRequests: 0 },
+                hotspots: [],
+              }),
+            );
+          }
+          return Promise.resolve(okJson(sampleEfficiency(24, "boot-ok")));
+        }
+        return Promise.resolve(defaultFallbackResponse());
+      });
+
+      await new Promise((r) => setTimeout(r, 40));
+      const wrap = harness.getEl("efficiency-summary-wrap");
+      expect(harness.collectText(wrap)).toContain("boot-ok");
+
+      // 1. Non-401 /api/efficiency HTTP 500 renders cleanly in #efficiency-summary-wrap without locking
+      mode = "error500";
+      await harness.effUi.loadEfficiency(24, true);
+      expect(harness.collectText(wrap)).toContain(
+        "Efficiency telemetry unavailable: Efficiency engine unavailable",
+      );
+      expect(harness.getEl("auth-banner-msg").textContent).not.toContain("HTTP 401");
+
+      // 2. Omitted report.hours falls back to request-time hours snapshot (168h) + cold_cache_repo badge
+      mode = "omittedHours";
+      await harness.effUi.loadEfficiency(168, false);
+      const renderedText = harness.collectText(wrap);
+      expect(renderedText).toContain("omitted-hours-model");
+      expect(renderedText).toContain("(168h)");
+      expect(renderedText).toContain("cold_cache_repo · 18.5% hit");
+      expect(renderedText).not.toContain("cold_cache_repo · 0 sw");
+      expect(renderedText).toContain("cold_cache_repo · 2 sw");
+
+      // 3. Empty report with omitted hours falls back to request-time hours snapshot (72h)
+      mode = "emptyOmittedHours";
+      await harness.effUi.loadEfficiency(72, false);
+      expect(harness.collectText(wrap)).toContain("last 72h yet.");
     }
   });
 });

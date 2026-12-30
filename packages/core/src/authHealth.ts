@@ -157,7 +157,7 @@ const VALID_ACTION_KINDS: ReadonlySet<AuthRecoveryAction["kind"]> = new Set([
 
 const FORBIDDEN_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const SAFE_PROFILE_BASENAME_REGEX = /^\.[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$/;
-const SAFE_SECRET_SLUG_REGEX = /^[a-zA-Z0-9._-]{1,64}$/;
+const SAFE_SECRET_SLUG_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const SAFE_ENV_VAR_REGEX = /^[A-Z][A-Z0-9_]{1,63}$/;
 const SAFE_OLLAMA_MODEL_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,63}$/;
 const SAFE_ACTION_ID_REGEX = /^[a-zA-Z0-9._-]{1,64}$/;
@@ -181,6 +181,16 @@ const BLOCKED_ENV_VAR_NAMES = new Set([
   "SENDGRID_API_KEY",
   "SLACK_BOT_TOKEN",
   "DISCORD_TOKEN",
+  "PATH",
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+  "DYLD_INSERT_LIBRARIES",
+  "NODE_OPTIONS",
+  "BASH_ENV",
+  "PROMPT_COMMAND",
+  "IFS",
+  "HOME",
+  "SHELL",
 ]);
 
 const FILE_URI_REGEX = /file:\/\/(?:[^\s"'`<>|;:,)]|:(?![\s"'`<>|;,)]|$))+/gi;
@@ -763,6 +773,93 @@ function isSafePoolAccountSlug(raw: string, ctx: ScrubContext): boolean {
   return !containsSensitiveTokenOrPii(raw, ctx);
 }
 
+function sanitizePoolAccountIdWithContext(
+  rawAccountId: unknown,
+  fallbackIndex: number,
+  ctx: ScrubContext,
+  usedSafeIds?: Set<string>,
+): string {
+  const cleaned =
+    typeof rawAccountId === "string" ? stripAnsiAndC1Controls(rawAccountId).trim() : "";
+  if (isSafePoolAccountSlug(cleaned, ctx)) {
+    usedSafeIds?.add(cleaned);
+    return cleaned;
+  }
+  let idx = Math.max(1, Math.floor(fallbackIndex));
+  while (usedSafeIds?.has(`account-${idx}`)) {
+    idx += 1;
+  }
+  const safe = `account-${idx}`;
+  usedSafeIds?.add(safe);
+  return safe;
+}
+
+function buildSafeAccountIdMapWithContext(
+  rawAccountIds: readonly string[],
+  ctx: ScrubContext,
+  usedSafeIds: Set<string> = new Set(),
+): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const raw of rawAccountIds) {
+    const cleaned = typeof raw === "string" ? stripAnsiAndC1Controls(raw).trim() : "";
+    if (isSafePoolAccountSlug(cleaned, ctx)) {
+      usedSafeIds.add(cleaned);
+    }
+  }
+  for (let i = 0; i < rawAccountIds.length; i += 1) {
+    const raw = rawAccountIds[i];
+    if (typeof raw !== "string" || map.has(raw)) continue;
+    map.set(raw, sanitizePoolAccountIdWithContext(raw, i + 1, ctx, usedSafeIds));
+  }
+  return map;
+}
+
+function replaceUnsafeRawAccountIdInText(text: string, rawId: string, safeId: string): string {
+  if (!text || !rawId || rawId === safeId) return text;
+  const cleanedRaw = stripAnsiAndC1Controls(rawId).trim();
+  const cleanedText = stripAnsiAndC1Controls(text).trim();
+  if (cleanedRaw && cleanedText === cleanedRaw) {
+    return safeId;
+  }
+  let out = text;
+  if (rawId.length >= 3 && out.includes(rawId)) {
+    out = out.split(rawId).join(safeId);
+  }
+  if (cleanedRaw.length >= 3 && cleanedRaw !== rawId && out.includes(cleanedRaw)) {
+    out = out.split(cleanedRaw).join(safeId);
+  }
+  return out;
+}
+
+/**
+ * Projects a single pool account identifier to a safe slug (or deterministic `account-<n>`
+ * placeholder) using strict substring host OS username and PII/secret checks.
+ */
+export function sanitizePoolAccountId(
+  rawAccountId: unknown,
+  fallbackIndex = 1,
+  homeDir?: string,
+): string {
+  const effectiveHome =
+    typeof homeDir === "string" && homeDir.trim() ? homeDir.trim() : os.homedir();
+  const ctx = buildScrubContext(effectiveHome);
+  return sanitizePoolAccountIdWithContext(rawAccountId, fallbackIndex, ctx);
+}
+
+/**
+ * Builds a deterministic, collision-free mapping from raw pool account IDs to their
+ * projected safe account IDs so entries, advisories, diagnostics, and clearedAccountIds agree.
+ */
+export function buildSafeAccountIdMap(
+  rawAccountIds: readonly string[],
+  homeDir?: string,
+): Map<string, string> {
+  const effectiveHome =
+    typeof homeDir === "string" && homeDir.trim() ? homeDir.trim() : os.homedir();
+  const ctx = buildScrubContext(effectiveHome);
+  return buildSafeAccountIdMapWithContext(rawAccountIds, ctx);
+}
+
 function normalizeComparableConfigDir(
   rawDir: string | undefined,
   homeDir: string,
@@ -871,15 +968,18 @@ export function findMatchingTelemetryProvider(
     }
   }
 
-  // Pass 4: single unambiguous provider+adapter match when account has no explicit configDir
-  if (!account.configDir) {
+  // Pass 4: single unambiguous host-bound provider+adapter match when account has no explicit configDir.
+  // Match liveTelemetry.ts / runway.ts invariant: NEVER match an isolated-vault account
+  // (useHostHome !== true, e.g. useHostHome === false) against host telemetry (p.useHostHome === true).
+  if (!account.configDir && account.useHostHome === true) {
     const candidates: Array<{ provider: LocalProviderTelemetry; index: number }> = [];
     for (let i = 0; i < providers.length; i += 1) {
       if (!isAvailable(i)) continue;
       const p = providers[i];
       if (!p || p.provider !== account.provider) continue;
       if (account.adapterKind && p.adapterKind !== account.adapterKind) continue;
-      if (p.adapterKind === "claude_cli" && p.configDir && !p.useHostHome) continue;
+      if (p.useHostHome !== true) continue;
+      if (p.configDir && accDir && defaultHostConfigDirForAccount(p, homeDir) !== accDir) continue;
       candidates.push({ provider: p, index: i });
     }
     if (candidates.length === 1) {
@@ -1083,12 +1183,24 @@ function classifyAndBuildEntry(params: {
   expiringSoonThresholdMs: number;
   ctx: ScrubContext;
   fallbackIndex: number;
+  safeAccountId?: string;
 }): AuthHealthEntry {
-  const { account, diag, telemetry, nowMs, homeDir, expiringSoonThresholdMs, ctx, fallbackIndex } =
-    params;
+  const {
+    account,
+    diag,
+    telemetry,
+    nowMs,
+    homeDir,
+    expiringSoonThresholdMs,
+    ctx,
+    fallbackIndex,
+    safeAccountId: precomputedSafeAccountId,
+  } = params;
 
   const isPoolAccount = account !== undefined;
   const rawAccountId = account?.id ?? telemetry?.accountId ?? `account-${fallbackIndex}`;
+  const safeAccountId =
+    precomputedSafeAccountId ?? sanitizePoolAccountIdWithContext(rawAccountId, fallbackIndex, ctx);
   const provider: ProviderKind = account?.provider ?? telemetry?.provider ?? "custom";
   const adapterKind: AdapterKind | undefined = account?.adapterKind ?? telemetry?.adapterKind;
   const isLocalOllama =
@@ -1180,13 +1292,10 @@ function classifyAndBuildEntry(params: {
   // 3. Non-local -> offline (uninstalled CLI) | auth_expired | expiring_soon | no_models | degraded | healthy
   let status: AuthSupervisorStatus;
   let summary: string;
-  const safeIdDisplay = isSafePoolAccountSlug(rawAccountId, ctx)
-    ? rawAccountId
-    : `account-${fallbackIndex}`;
 
   if (configuredHealth === "disabled") {
     status = "offline";
-    summary = `Account disabled in pool; run 'headrace pool enable ${safeIdDisplay}' to re-enable.`;
+    summary = `Account disabled in pool; run 'headrace pool enable ${safeAccountId}' to re-enable.`;
   } else if (isLocalOllama) {
     if ((telemetry && !telemetry.authenticated) || effectiveHealth === "circuit_open") {
       status = "offline";
@@ -1296,10 +1405,12 @@ function classifyAndBuildEntry(params: {
 
   const lastProbedAt = pickNewerValidIso(account?.lastProbedAt, diag?.lastProbedAt);
   const lastRefreshedAt = pickNewerValidIso(account?.lastRefreshedAt, diag?.lastRefreshedAt);
+  const rawLabel = account?.label ?? telemetry?.label ?? safeAccountId;
+  const sanitizedLabel = replaceUnsafeRawAccountIdInText(rawLabel, rawAccountId, safeAccountId);
 
   return {
-    accountId: rawAccountId,
-    label: account?.label ?? telemetry?.label ?? rawAccountId,
+    accountId: safeAccountId,
+    label: sanitizedLabel,
     provider,
     ...(adapterKind ? { adapterKind } : {}),
     billingKind,
@@ -1452,6 +1563,12 @@ export function buildAuthHealthReport(
   const telemetryProviders = input.telemetry?.providers ?? [];
   const claimedTelemetry = new Set<number>();
   const rawEntries: AuthHealthEntry[] = [];
+  const usedSafeIds = new Set<string>();
+  const poolSafeIdMap = buildSafeAccountIdMapWithContext(
+    input.accounts.map((a) => a.id),
+    ctx,
+    usedSafeIds,
+  );
 
   for (let i = 0; i < input.accounts.length; i += 1) {
     const account = input.accounts[i];
@@ -1475,6 +1592,9 @@ export function buildAuthHealthReport(
         expiringSoonThresholdMs,
         ctx,
         fallbackIndex: i + 1,
+        safeAccountId:
+          poolSafeIdMap.get(account.id) ??
+          sanitizePoolAccountIdWithContext(account.id, i + 1, ctx, usedSafeIds),
       }),
     );
   }
@@ -1484,6 +1604,13 @@ export function buildAuthHealthReport(
     if (claimedTelemetry.has(i)) continue;
     const providerTelemetry = telemetryProviders[i];
     if (!providerTelemetry) continue;
+    const fallbackIdx = rawEntries.length + 1;
+    const safeTelemetryId = sanitizePoolAccountIdWithContext(
+      providerTelemetry.accountId,
+      fallbackIdx,
+      ctx,
+      usedSafeIds,
+    );
     rawEntries.push(
       classifyAndBuildEntry({
         telemetry: providerTelemetry,
@@ -1491,7 +1618,8 @@ export function buildAuthHealthReport(
         homeDir,
         expiringSoonThresholdMs,
         ctx,
-        fallbackIndex: rawEntries.length + 1,
+        fallbackIndex: fallbackIdx,
+        safeAccountId: safeTelemetryId,
       }),
     );
   }
@@ -1514,7 +1642,7 @@ export function buildAuthHealthReport(
 const CLAUDE_REAUTH_WITH_ALIAS_REGEX =
   /^CLAUDE_CONFIG_DIR=(~\/\.[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}) claude auth login$/;
 const OLLAMA_PULL_CMD_REGEX = /^ollama pull ([a-zA-Z0-9][a-zA-Z0-9._:/-]{0,63})$/;
-const SET_SECRET_CMD_REGEX = /^headrace auth set-secret ([a-zA-Z0-9._-]{1,64})$/;
+const SET_SECRET_CMD_REGEX = /^headrace auth set-secret ([a-zA-Z0-9][a-zA-Z0-9._-]{0,63})$/;
 const EXPORT_ENV_CMD_REGEX = /^export ([A-Z][A-Z0-9_]{1,63})="<api-key>"$/;
 const VERIFY_ACCOUNT_CMD_REGEX =
   /^headrace auth verify --account ([a-zA-Z0-9][a-zA-Z0-9._-]{0,79})$/;
@@ -1597,20 +1725,31 @@ export function projectSafeAuthHealthReport(
 
   const rawEntries = Array.isArray(report?.entries) ? report.entries : [];
   const safeEntries: AuthHealthEntry[] = [];
+  const usedSafeIds = new Set<string>();
+  const rawEntryIds = rawEntries.map((e) =>
+    e && typeof e.accountId === "string" ? e.accountId : "",
+  );
+  const entrySafeIdMap = buildSafeAccountIdMapWithContext(rawEntryIds, ctx, usedSafeIds);
+  const unsafeRawToSafe: Array<[string, string]> = [];
 
   for (let i = 0; i < rawEntries.length; i += 1) {
     const entry = rawEntries[i];
     if (!entry || typeof entry !== "object") continue;
 
-    const rawId =
-      typeof entry.accountId === "string" ? stripAnsiAndC1Controls(entry.accountId).trim() : "";
-    const safeAccountId = isSafePoolAccountSlug(rawId, ctx) ? rawId : `account-${i + 1}`;
+    const rawOriginalId = typeof entry.accountId === "string" ? entry.accountId : "";
+    const safeAccountId =
+      rawOriginalId.length > 0 && entrySafeIdMap.has(rawOriginalId)
+        ? (entrySafeIdMap.get(rawOriginalId) as string)
+        : sanitizePoolAccountIdWithContext(rawOriginalId, i + 1, ctx, usedSafeIds);
+    if (rawOriginalId && rawOriginalId !== safeAccountId) {
+      unsafeRawToSafe.push([rawOriginalId, safeAccountId]);
+    }
 
-    const scrubbedLabel = scrubWithContext(
-      typeof entry.label === "string" ? entry.label : safeAccountId,
-      ctx,
-      effectiveHome,
-    );
+    const rawLabel =
+      typeof entry.label === "string"
+        ? replaceUnsafeRawAccountIdInText(entry.label, rawOriginalId, safeAccountId)
+        : safeAccountId;
+    const scrubbedLabel = scrubWithContext(rawLabel, ctx, effectiveHome);
     const safeLabel = scrubbedLabel || safeAccountId;
 
     const safeProvider: ProviderKind = VALID_PROVIDERS.has(entry.provider)
@@ -1729,10 +1868,15 @@ export function projectSafeAuthHealthReport(
 
   const seenAdvisories = new Set<string>();
   const safeAdvisories: string[] = [];
+  unsafeRawToSafe.sort((a, b) => b[0].length - a[0].length);
   if (Array.isArray(report?.advisories)) {
     for (const rawAdv of report.advisories) {
       if (typeof rawAdv !== "string") continue;
-      const scrubbed = scrubWithContext(rawAdv, ctx, effectiveHome);
+      let normalizedAdv = rawAdv;
+      for (const [rawId, safeId] of unsafeRawToSafe) {
+        normalizedAdv = replaceUnsafeRawAccountIdInText(normalizedAdv, rawId, safeId);
+      }
+      const scrubbed = scrubWithContext(normalizedAdv, ctx, effectiveHome);
       if (scrubbed && !seenAdvisories.has(scrubbed)) {
         seenAdvisories.add(scrubbed);
         safeAdvisories.push(scrubbed);
@@ -1757,10 +1901,11 @@ export interface SelectClearableStaleAuthInput {
   accountId?: string;
   probedCount?: number;
   refreshedCount?: number;
-  probedOkIds?: ReadonlySet<string>;
-  probeAuthExpiredIds?: ReadonlySet<string>;
+  probedOkIds?: ReadonlySet<string> | readonly string[];
+  probeAuthExpiredIds?: ReadonlySet<string> | readonly string[];
   preLastProbedAt?: ReadonlyMap<string, string | undefined>;
   preLastRefreshedAt?: ReadonlyMap<string, string | undefined>;
+  preTokenExpiresAt?: ReadonlyMap<string, string | undefined>;
   transitions?: readonly string[];
   preNowMs: number;
   nowMs: number;
@@ -1782,6 +1927,18 @@ export function selectClearableStaleAuthAccountIds(input: SelectClearableStaleAu
   for (const d of input.preDiagnostics ?? []) {
     preDiagById.set(d.accountId, d);
   }
+  const probedOkSet: ReadonlySet<string> | undefined =
+    input.probedOkIds === undefined
+      ? undefined
+      : input.probedOkIds instanceof Set
+        ? input.probedOkIds
+        : new Set(input.probedOkIds);
+  const probeAuthExpiredSet: ReadonlySet<string> | undefined =
+    input.probeAuthExpiredIds === undefined
+      ? undefined
+      : input.probeAuthExpiredIds instanceof Set
+        ? input.probeAuthExpiredIds
+        : new Set(input.probeAuthExpiredIds);
 
   const telemetryProviders = input.telemetry?.providers ?? [];
   const claimed = new Set<number>();
@@ -1798,10 +1955,14 @@ export function selectClearableStaleAuthAccountIds(input: SelectClearableStaleAu
     const diag = diagById.get(account.id);
     const preDiag = preDiagById.get(account.id);
     const effectiveHealth = diag?.effectiveHealth ?? account.health;
+    const accountTokenExpMs = parseIsoMs(account.tokenExpiresAt);
+    const preAccountTokenExpMs = parseIsoMs(input.preTokenExpiresAt?.get(account.id));
 
     const hadStaleIssue =
       account.health !== "healthy" ||
       effectiveHealth !== "healthy" ||
+      (accountTokenExpMs !== undefined && accountTokenExpMs <= input.nowMs) ||
+      (preAccountTokenExpMs !== undefined && preAccountTokenExpMs <= input.preNowMs) ||
       (diag?.consecutiveFailures ?? 0) > 0 ||
       (diag?.cooldownRemainingMs ?? 0) > 0 ||
       diag?.circuitHalfOpen === true ||
@@ -1816,7 +1977,7 @@ export function selectClearableStaleAuthAccountIds(input: SelectClearableStaleAu
     if (!hadStaleIssue) continue;
 
     // Negative vetoes: refuse clearing if fresh probe or telemetry indicates still broken.
-    if (input.probeAuthExpiredIds?.has(account.id)) continue;
+    if (probeAuthExpiredSet?.has(account.id)) continue;
     if (
       input.transitions?.some(
         (t) => t.startsWith(`${account.id}:`) && t.includes("-> auth_expired"),
@@ -1834,16 +1995,8 @@ export function selectClearableStaleAuthAccountIds(input: SelectClearableStaleAu
     if (tele && !tele.authenticated) continue;
     if (isLocalOllama && tele && tele.models.length === 0) continue;
 
-    const prevProbedAt = input.preLastProbedAt?.get(account.id);
-    const curProbedMs = parseIsoMs(account.lastProbedAt);
-    const probedNowOk =
-      input.probedOkIds?.has(account.id) === true ||
-      (account.lastProbedAt !== undefined && account.lastProbedAt !== prevProbedAt) ||
-      ((input.probedCount ?? 0) > 0 &&
-        curProbedMs !== undefined &&
-        curProbedMs >= input.preNowMs &&
-        account.billingKind !== "api_payg" &&
-        account.billingKind !== "local_free");
+    // Require explicit per-account `probedOkIds` confirmation (never infer from unscoped probedCount).
+    const probedNowOk = probedOkSet?.has(account.id) === true;
 
     const telemetryNowOk =
       tele !== undefined &&

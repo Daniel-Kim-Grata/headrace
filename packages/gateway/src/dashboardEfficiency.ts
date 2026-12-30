@@ -440,12 +440,19 @@ export function renderEfficiencyScriptJs(): string {
               const h = hotspots[i] || {};
               const item = effEl("div", "efficiency-item");
               const head = effEl("div", "efficiency-item-head");
+              const hotspotBadgeText =
+                h.kind === "cold_cache_repo" &&
+                Number(h.switches || 0) === 0 &&
+                typeof h.cacheHitPct === "number" &&
+                Number.isFinite(h.cacheHitPct)
+                  ? "cold_cache_repo · " + Number(h.cacheHitPct).toFixed(1) + "% hit"
+                  : String(h.kind || "hotspot") + " · " + String(h.switches || 0) + " sw";
               head.append(
                 effEl("span", "efficiency-item-title", String(h.label || "unknown")),
                 effEl(
                   "span",
                   h.kind === "sticky_switch" ? "badge critical" : "badge throttled",
-                  String(h.kind || "hotspot") + " · " + String(h.switches || 0) + " sw",
+                  hotspotBadgeText,
                 ),
               );
               item.append(head);

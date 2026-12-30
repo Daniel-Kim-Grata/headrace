@@ -406,7 +406,13 @@ export interface RunningGateway {
   autopilotService: AutopilotService;
   efficiencyService: EfficiencyService;
   persistAuthStateNow(): Promise<void>;
-  probePoolNow(): Promise<{ probed: number; refreshed: number; transitions: string[] }>;
+  probePoolNow(): Promise<{
+    probed: number;
+    refreshed: number;
+    transitions: string[];
+    probedOkIds?: string[];
+    probeAuthExpiredIds?: string[];
+  }>;
   autoSyncNow(): Promise<AutoSyncStatus>;
   getAutoSyncStatus(): AutoSyncStatus;
   close(): Promise<void>;
@@ -1467,16 +1473,40 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     probed: number;
     refreshed: number;
     transitions: string[];
+    probedOkIds?: string[];
+    probeAuthExpiredIds?: string[];
   }> | null = null;
 
   const isActiveHealthForProbeError = (health: AccountHealthState): boolean =>
     health !== "disabled" && health !== "auth_expired" && health !== "auth_refreshing";
   const isDisabledHealth = (health: AccountHealthState): boolean => health === "disabled";
+  const isProbeAuthExpiredMessage = (account: AccountRecord, message: string): boolean =>
+    classifyProviderError({
+      accountId: account.id,
+      provider: account.provider,
+      message,
+    }) === "auth_expired" || /\b(?:401|unauthenticated)\b/i.test(message);
+  const applyProbeTokenExpiry = (
+    target: AccountRecord,
+    probeTokenExpiresAt: string | undefined,
+    probeDoneMs: number,
+  ): void => {
+    if (typeof probeTokenExpiresAt === "string" && probeTokenExpiresAt.trim().length > 0) {
+      target.tokenExpiresAt = probeTokenExpiresAt;
+    } else if (typeof target.tokenExpiresAt === "string") {
+      const existingExpMs = Date.parse(target.tokenExpiresAt);
+      if (Number.isFinite(existingExpMs) && existingExpMs <= probeDoneMs) {
+        target.tokenExpiresAt = undefined;
+      }
+    }
+  };
 
   const probePoolNow = async (): Promise<{
     probed: number;
     refreshed: number;
     transitions: string[];
+    probedOkIds?: string[];
+    probeAuthExpiredIds?: string[];
   }> => {
     if (probePoolInFlight) return probePoolInFlight;
     probePoolInFlight = (async () => {
@@ -1488,6 +1518,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       let probed = 0;
       let refreshed = 0;
       let authStateChanged = false;
+      const probedOkIds = new Set<string>();
+      const probeAuthExpiredIds = new Set<string>();
 
       const probeSnapshot = [...visibleAccounts];
       const isCurrentActiveAccount = (target: AccountRecord): boolean =>
@@ -1526,6 +1558,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             } else {
               // Persist terminal auth_expired transitions too, not just successes.
               authStateChanged = true;
+              if (account.health === "auth_expired") {
+                probeAuthExpiredIds.add(account.id);
+              }
               if (account.health !== prevHealth && !isDisabledHealth(account.health)) {
                 transitions.push(`${account.id}: ${prevHealth} -> ${account.health}`);
               }
@@ -1549,18 +1584,18 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
               const doneMs = nowFn();
               account.quota = mergeQuotaSnapshot(account.quota, quotaRes.quota);
               account.lastProbedAt = new Date(doneMs).toISOString();
+              applyProbeTokenExpiry(account, quotaRes.tokenExpiresAt, doneMs);
               trajectoryTracker.recordSnapshot(account.id, quotaRes.quota, doneMs);
               probed += 1;
+              probedOkIds.add(account.id);
             } else {
+              const isProbeAuthErr = isProbeAuthExpiredMessage(account, quotaRes.error);
               const canActOnProbeAuthErr = isActiveHealthForProbeError(account.health);
-              if (
-                canActOnProbeAuthErr &&
-                classifyProviderError({
-                  accountId: account.id,
-                  provider: account.provider,
-                  message: quotaRes.error,
-                }) === "auth_expired"
-              ) {
+              if (isProbeAuthErr && !canActOnProbeAuthErr) {
+                // Account is already auth_expired (or inactive for probe error FSM transitions):
+                // still record probeAuthExpiredIds so verify never spuriously clears it.
+                probeAuthExpiredIds.add(account.id);
+              } else if (canActOnProbeAuthErr && isProbeAuthErr) {
                 // Zero-burn probe detected an expired/signed-out session before live traffic hit it:
                 // attempt self-healing refresh once if configured, otherwise quarantine as auth_expired.
                 const prevHealth = account.health;
@@ -1590,53 +1625,59 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
                         const retryMs = nowFn();
                         account.quota = mergeQuotaSnapshot(account.quota, retryProbe.quota);
                         account.lastProbedAt = new Date(retryMs).toISOString();
+                        applyProbeTokenExpiry(account, retryProbe.tokenExpiresAt, retryMs);
                         trajectoryTracker.recordSnapshot(account.id, retryProbe.quota, retryMs);
                         probed += 1;
-                      } else if (
-                        isActiveHealthForProbeError(account.health) &&
-                        classifyProviderError({
-                          accountId: account.id,
-                          provider: account.provider,
-                          message: retryProbe.error,
-                        }) === "auth_expired"
-                      ) {
-                        // Refresh resolved ok, yet the provider still rejects the vault as unauthenticated:
-                        // quarantine as auth_expired to prevent infinite refresh loops.
-                        const postHealHealth = account.health;
-                        authBroker.recordError(
-                          account,
-                          {
-                            accountId: account.id,
-                            provider: account.provider,
-                            message: retryProbe.error,
-                          },
-                          nowFn(),
-                        );
-                        authStateChanged = true;
-                        if (account.health !== postHealHealth) {
-                          transitions.push(`${account.id}: ${postHealHealth} -> ${account.health}`);
+                        probedOkIds.add(account.id);
+                      } else if (isProbeAuthExpiredMessage(account, retryProbe.error)) {
+                        probeAuthExpiredIds.add(account.id);
+                        if (isActiveHealthForProbeError(account.health)) {
+                          // Refresh resolved ok, yet the provider still rejects the vault as unauthenticated:
+                          // quarantine as auth_expired to prevent infinite refresh loops.
+                          const postHealHealth = account.health;
+                          authBroker.recordError(
+                            account,
+                            {
+                              accountId: account.id,
+                              provider: account.provider,
+                              message: retryProbe.error,
+                            },
+                            nowFn(),
+                          );
+                          authStateChanged = true;
+                          if (account.health !== postHealHealth) {
+                            transitions.push(
+                              `${account.id}: ${postHealHealth} -> ${account.health}`,
+                            );
+                          }
                         }
                       }
                     }
-                  } else if (!healRes.retryable) {
-                    authStateChanged = true;
-                    if (account.health !== prevHealth && !isDisabledHealth(account.health)) {
-                      transitions.push(`${account.id}: ${prevHealth} -> ${account.health}`);
+                  } else {
+                    probeAuthExpiredIds.add(account.id);
+                    if (!healRes.retryable) {
+                      authStateChanged = true;
+                      if (account.health !== prevHealth && !isDisabledHealth(account.health)) {
+                        transitions.push(`${account.id}: ${prevHealth} -> ${account.health}`);
+                      }
                     }
                   }
-                } else if (!refreshDeferred) {
-                  authBroker.recordError(
-                    account,
-                    {
-                      accountId: account.id,
-                      provider: account.provider,
-                      message: quotaRes.error,
-                    },
-                    nowFn(),
-                  );
-                  authStateChanged = true;
-                  if (account.health !== prevHealth) {
-                    transitions.push(`${account.id}: ${prevHealth} -> ${account.health}`);
+                } else {
+                  probeAuthExpiredIds.add(account.id);
+                  if (!refreshDeferred) {
+                    authBroker.recordError(
+                      account,
+                      {
+                        accountId: account.id,
+                        provider: account.provider,
+                        message: quotaRes.error,
+                      },
+                      nowFn(),
+                    );
+                    authStateChanged = true;
+                    if (account.health !== prevHealth) {
+                      transitions.push(`${account.id}: ${prevHealth} -> ${account.health}`);
+                    }
                   }
                 }
               }
@@ -1658,7 +1699,13 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         const runway = computeAlertRunway(evalNowMs);
         await alertService.evaluateNow(runway, evalAccounts, { nowMs: evalNowMs }).catch(() => {});
       }
-      return { probed, refreshed, transitions };
+      return {
+        probed,
+        refreshed,
+        transitions,
+        probedOkIds: [...probedOkIds],
+        probeAuthExpiredIds: [...probeAuthExpiredIds],
+      };
     })().finally(() => {
       probePoolInFlight = null;
     });
@@ -3045,6 +3092,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         account.cooldownUntil = undefined;
         account.lastHealthMessage = undefined;
         account.lastRefreshedAt = new Date(atMs).toISOString();
+        if (typeof account.tokenExpiresAt === "string") {
+          const expMs = Date.parse(account.tokenExpiresAt);
+          if (Number.isFinite(expMs) && expMs <= atMs) {
+            account.tokenExpiresAt = undefined;
+          }
+        }
         authBroker.resetAccountHealth(account, atMs, true);
         authBroker.markAccountMutated(account.id, atMs);
         cleared.push(account.id);

@@ -58,17 +58,17 @@ const VALID_STICKY_REASONS: ReadonlySet<"failover_or_floor" | "account_removed" 
   new Set(["failover_or_floor", "account_removed", "reassigned"]);
 
 const FILE_URI_REGEX = /file:\/\/(?:[^\s"'`<>|;:,)]|:(?![\s"'`<>|;,)]|$))+/gi;
-const POSIX_HOME_PATH_REGEX = /(?:\/private)?(?:\/Users|\/home)\/[^/\s"'`<>|;:,)]+/g;
-const WINDOWS_HOME_PATH_REGEX = /[A-Za-z]:[\\/]Users[\\/][^\\/\s"'`<>|;:,)]+/gi;
-const TEMP_OR_PRIVATE_PATH_REGEX = /(?:\/private)?\/(?:var\/folders|tmp)\/[^\s"'`:,;<>()[\]{}]+/g;
+const POSIX_HOME_PATH_REGEX = /(?:\/private)?(?:\/Users|\/home)\/[^\s"'`<>|;:,)]+/gi;
+const WINDOWS_HOME_PATH_REGEX = /[A-Za-z]:[\\/]Users[\\/][^\s"'`<>|;:,)]+/gi;
+const TEMP_OR_PRIVATE_PATH_REGEX = /(?:\/private)?\/(?:var\/folders|tmp)\/[^\s"'`:,;<>|()[\]{}]+/gi;
 
 const EMAIL_REGEX = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const BEARER_INLINE_REGEX = /\bBearer\s+\S{4,}/gi;
 const HEADRACE_TOKEN_REGEX = /(?<![A-Za-z0-9])(?:hr|hrgw)_[A-Za-z0-9._-]{6,}(?![A-Za-z0-9])/gi;
 const SHORT_SK_TOKEN_REGEX =
-  /(?<![A-Za-z0-9])sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}(?![A-Za-z0-9])/g;
+  /(?<![A-Za-z0-9])(?:sk-(?:ant|proj|live|test)?-?[A-Za-z0-9_-]{8,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9_-]{6,}|xox[baprs]-[A-Za-z0-9_-]{8,}|xai-[A-Za-z0-9_-]{12,}|(?:gsk|hf)_[A-Za-z0-9_-]{12,}|ya29\.[A-Za-z0-9_.-]{12,})(?![A-Za-z0-9])/gi;
 const SHORT_GH_TOKEN_REGEX =
-  /(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,})(?![A-Za-z0-9])/g;
+  /(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,})(?![A-Za-z0-9])/gi;
 const SHORT_GOOGLE_KEY_REGEX = /(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{8,}(?![A-Za-z0-9])/g;
 const AWS_KEY_REGEX = /(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])/g;
 const GLPAT_TOKEN_REGEX = /(?<![A-Za-z0-9])glpat-[A-Za-z0-9._-]{6,}(?![A-Za-z0-9])/gi;
@@ -81,7 +81,7 @@ const UUID_REGEX =
   /(?<![A-Za-z0-9])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![A-Za-z0-9])/gi;
 
 const SECRET_CHECK_REGEX =
-  /(?<![A-Za-z0-9])(?:hr_|hrgw_|sk-|sk_live_|sk_test_|rk_live_|rk_test_|gh[pousr]_|github_pat_|AIza|AKIA|ASIA|xox[baprs]-|glpat-|ya29\.|xai-|gsk_|hf_|eyJ[A-Za-z0-9_-]{6,}\.|acct_|account_|org_|usr_|user_|sub_|cus_)/i;
+  /(?<![A-Za-z0-9])(?:hr_|hrgw_|sk-|sk_live_|sk_test_|rk_live_|rk_test_|pk_live_|pk_test_|gh[pousr]_|github_pat_|AIza|AKIA|ASIA|xox[baprs]-|glpat-|ya29\.|xai-|gsk_|hf_|eyJ[A-Za-z0-9_-]{6,}\.|acct_|account_|org_|usr_|user_|sub_|cus_)/i;
 const HEX_CHECK_REGEX = /(?<![A-Za-z0-9])[0-9a-f]{32,}(?![A-Za-z0-9])/i;
 const UUID_CHECK_REGEX =
   /(?<![A-Za-z0-9])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![A-Za-z0-9])/i;
@@ -433,8 +433,19 @@ export function scrubEfficiencyText(raw: string, homeDir = os.homedir()): string
   if (typeof raw !== "string" || !raw) return "";
   let out = stripEfficiencyAnsiAndControlChars(raw);
 
-  // Redact file:// URIs before generic home/tmp replacements.
-  out = out.replace(FILE_URI_REGEX, "<redacted-path>");
+  // Redact file:// URIs and Windows user paths before generic home/tmp replacements.
+  out = out
+    .replace(FILE_URI_REGEX, "<redacted-path>")
+    .replace(WINDOWS_HOME_PATH_REGEX, "<redacted-path>");
+
+  const normalizeDirVariant = (value: string | undefined): string | undefined => {
+    if (typeof value !== "string") return undefined;
+    const trimmed = value.replace(/[\\/]+$/, "");
+    if (trimmed.length <= 1 || trimmed === "/" || /^[A-Za-z]:$/.test(trimmed)) {
+      return undefined;
+    }
+    return trimmed;
+  };
 
   const resolvedHome = path.resolve(homeDir);
   const processHome = path.resolve(os.homedir());
@@ -447,29 +458,39 @@ export function scrubEfficiencyText(raw: string, homeDir = os.homedir()): string
         os.homedir(),
         processHome,
         safeRealpathSync(os.homedir()),
-      ].filter((v): v is string => typeof v === "string" && v.length > 1 && v !== "/"),
+      ]
+        .map(normalizeDirVariant)
+        .filter((v): v is string => typeof v === "string"),
     ),
   ].sort((a, b) => b.length - a.length);
 
   for (const h of homeVariants) {
-    out = out.replace(new RegExp(escapeRegex(h), "g"), "~");
+    const prefix = h.startsWith("/") && !/^\/private\//i.test(h) ? "(?:/private)?" : "";
+    out = out.replace(
+      new RegExp(`${prefix}${escapeRegex(h)}(?:[\\\\/][^\\s"'\`<>|;:,)]*)?`, "gi"),
+      "<redacted-path>",
+    );
   }
 
   const tmpVariants = [
     ...new Set(
-      [os.tmpdir(), path.resolve(os.tmpdir()), safeRealpathSync(os.tmpdir())].filter(
-        (v): v is string => typeof v === "string" && v.length > 1 && v !== "/",
-      ),
+      [os.tmpdir(), path.resolve(os.tmpdir()), safeRealpathSync(os.tmpdir())]
+        .map(normalizeDirVariant)
+        .filter((v): v is string => typeof v === "string"),
     ),
   ].sort((a, b) => b.length - a.length);
 
   for (const t of tmpVariants) {
-    out = out.replace(new RegExp(escapeRegex(t), "g"), "<redacted-path>");
+    const prefix = t.startsWith("/") && !/^\/private\//i.test(t) ? "(?:/private)?" : "";
+    out = out.replace(
+      new RegExp(`${prefix}${escapeRegex(t)}(?:[\\\\/][^\\s"'\`<>|;:,)]*)?`, "gi"),
+      "<redacted-path>",
+    );
   }
 
   out = out
-    .replace(POSIX_HOME_PATH_REGEX, "~")
-    .replace(WINDOWS_HOME_PATH_REGEX, "~")
+    .replace(POSIX_HOME_PATH_REGEX, "<redacted-path>")
+    .replace(WINDOWS_HOME_PATH_REGEX, "<redacted-path>")
     .replace(TEMP_OR_PRIVATE_PATH_REGEX, "<redacted-path>");
 
   out = redactPotentialSecrets(out)
@@ -1472,10 +1493,21 @@ export function projectSafeEfficiencyReport(
     .filter((a): a is EfficiencyAdvisory => Boolean(a && typeof a === "object"))
     .slice(0, MAX_ADVISORIES)
     .map((a) => {
-      const cleanedCode = stripEfficiencyAnsiAndControlChars(String(a.code ?? "advisory"))
-        .trim()
-        .toLowerCase();
-      const code = SAFE_ADVISORY_CODE_REGEX.test(cleanedCode) ? cleanedCode : "advisory";
+      const rawCleanedCode = stripEfficiencyAnsiAndControlChars(
+        String(a.code ?? "advisory"),
+      ).trim();
+      const cleanedCode = rawCleanedCode.toLowerCase();
+      const hasSensitiveCode =
+        !SAFE_ADVISORY_CODE_REGEX.test(cleanedCode) ||
+        SECRET_CHECK_REGEX.test(rawCleanedCode) ||
+        SECRET_CHECK_REGEX.test(cleanedCode) ||
+        HEX_CHECK_REGEX.test(cleanedCode) ||
+        UUID_CHECK_REGEX.test(cleanedCode) ||
+        redactPotentialSecrets(rawCleanedCode) !== rawCleanedCode ||
+        redactPotentialSecrets(cleanedCode) !== cleanedCode ||
+        containsHostOsUsername(rawCleanedCode, homeDir) ||
+        containsHostOsUsername(cleanedCode, homeDir);
+      const code = hasSensitiveCode ? "advisory" : cleanedCode;
       const severity: "info" | "warn" = a.severity === "warn" ? "warn" : "info";
       return {
         code,

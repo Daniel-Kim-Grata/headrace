@@ -1,13 +1,18 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import os from "node:os";
 import {
+  type AccountAuthDiagnostics,
+  type AccountHealthState,
   type AccountRecord,
   type AuthBroker,
   type AuthHealthSupervisorReport,
   type LocalTelemetrySnapshot,
+  type ProviderKind,
   assertSafeAccountId,
   buildAuthHealthReport,
+  buildSafeAccountIdMap,
   projectSafeAuthHealthReport,
+  sanitizePoolAccountId,
   scrubAuthHealthText,
   selectClearableStaleAuthAccountIds,
 } from "@headrace/core";
@@ -31,6 +36,28 @@ const FORBIDDEN_HOST_PATH_KEYS = new Set([
   "headracehome",
 ]);
 const SAFE_KEY_DISPLAY_REGEX = /^[a-zA-Z0-9_.-]{1,40}$/;
+const STRICT_ISO_TIMESTAMP_REGEX =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+const VALID_DIAG_PROVIDERS: ReadonlySet<ProviderKind> = new Set([
+  "openai",
+  "anthropic",
+  "google",
+  "antigravity",
+  "openrouter",
+  "local",
+  "custom",
+]);
+const VALID_DIAG_HEALTH_STATES: ReadonlySet<AccountHealthState> = new Set([
+  "healthy",
+  "degraded",
+  "throttled_burst",
+  "throttled_weekly",
+  "auth_refreshing",
+  "auth_expired",
+  "circuit_open",
+  "disabled",
+]);
 
 const SAFE_RESPONSE_HEADERS: Record<string, string> = {
   "cache-control": "no-store",
@@ -45,7 +72,13 @@ export interface AuthHealthServiceDeps {
     atMs: number,
     opts?: { forceRefresh?: boolean; windowHours?: number },
   ) => Promise<LocalTelemetrySnapshot>;
-  probePoolNow: () => Promise<{ probed: number; refreshed: number; transitions: string[] }>;
+  probePoolNow: () => Promise<{
+    probed: number;
+    refreshed: number;
+    transitions: string[];
+    probedOkIds?: string[];
+    probeAuthExpiredIds?: string[];
+  }>;
   clearStaleAuthFailures: (accountIds: readonly string[], nowMs: number) => Promise<string[]>;
   homeDir?: string;
   nowMs?: () => number;
@@ -261,6 +294,40 @@ function toRecordMultipliers(raw: Partial<Record<string, number>>): Record<strin
   return out;
 }
 
+function toStrictIsoOrUndefined(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || !STRICT_ISO_TIMESTAMP_REGEX.test(trimmed)) return undefined;
+  const ms = Date.parse(trimmed);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : undefined;
+}
+
+function replaceUnsafeRawId(text: string, rawId: string, safeId: string): string {
+  if (!text || !rawId || rawId === safeId) return text;
+  if (text.trim() === rawId.trim()) return safeId;
+  if (rawId.length >= 3 && text.includes(rawId)) {
+    return text.split(rawId).join(safeId);
+  }
+  return text;
+}
+
+function scrubTransitionLine(
+  rawTransition: string,
+  rawToSafe: ReadonlyMap<string, string>,
+  homeDir: string,
+): string {
+  let line = rawTransition;
+  const colonIdx = line.indexOf(":");
+  if (colonIdx > 0) {
+    const rawPrefix = line.slice(0, colonIdx);
+    const mapped = rawToSafe.get(rawPrefix);
+    if (mapped && mapped !== rawPrefix) {
+      line = `${mapped}${line.slice(colonIdx)}`;
+    }
+  }
+  return scrubAuthHealthText(line, homeDir);
+}
+
 export function createAuthHealthService(deps: AuthHealthServiceDeps): AuthHealthService {
   const nowFn = deps.nowMs ?? (() => Date.now());
   const homeDir = deps.homeDir ?? os.homedir();
@@ -276,6 +343,10 @@ export function createAuthHealthService(deps: AuthHealthServiceDeps): AuthHealth
   }): AuthHealthPayload => {
     const { accounts, transitions, telemetry, telemetryFailed, nowMs } = params;
     const rawDiagnostics = deps.authBroker.getDiagnostics(accounts, nowMs);
+    const rawToSafeAccountId = buildSafeAccountIdMap(
+      accounts.map((a) => a.id),
+      homeDir,
+    );
     const rawReport = buildAuthHealthReport({
       accounts,
       diagnostics: rawDiagnostics,
@@ -290,14 +361,72 @@ export function createAuthHealthService(deps: AuthHealthServiceDeps): AuthHealth
     }
     const report = projectSafeAuthHealthReport(rawReport, homeDir);
 
-    const safeDiagnostics = rawDiagnostics.map((d) => ({
-      ...d,
-      label: scrubAuthHealthText(d.label, homeDir) || d.accountId,
-      ...(d.lastHealthMessage !== undefined
-        ? { lastHealthMessage: scrubAuthHealthText(d.lastHealthMessage, homeDir) }
-        : {}),
-    }));
-    const safeTransitions = transitions.map((t) => scrubAuthHealthText(t, homeDir));
+    const safeDiagnostics: AccountAuthDiagnostics[] = rawDiagnostics.map((d, idx) => {
+      const safeAccountId =
+        rawToSafeAccountId.get(d.accountId) ?? sanitizePoolAccountId(d.accountId, idx + 1, homeDir);
+      const safeLabelSource =
+        typeof d.label === "string"
+          ? replaceUnsafeRawId(d.label, d.accountId, safeAccountId)
+          : safeAccountId;
+      const safeLabel = scrubAuthHealthText(safeLabelSource, homeDir) || safeAccountId;
+      const safeLastProbedAt = toStrictIsoOrUndefined(d.lastProbedAt);
+      const safeLastRefreshedAt = toStrictIsoOrUndefined(d.lastRefreshedAt);
+      const safeLastHealthMessage =
+        typeof d.lastHealthMessage === "string"
+          ? scrubAuthHealthText(
+              replaceUnsafeRawId(d.lastHealthMessage, d.accountId, safeAccountId),
+              homeDir,
+            )
+          : undefined;
+
+      return {
+        accountId: safeAccountId,
+        label: safeLabel,
+        provider: VALID_DIAG_PROVIDERS.has(d.provider) ? d.provider : "custom",
+        configuredHealth: VALID_DIAG_HEALTH_STATES.has(d.configuredHealth)
+          ? d.configuredHealth
+          : "degraded",
+        effectiveHealth: VALID_DIAG_HEALTH_STATES.has(d.effectiveHealth)
+          ? d.effectiveHealth
+          : "degraded",
+        reliabilityScore:
+          typeof d.reliabilityScore === "number" && Number.isFinite(d.reliabilityScore)
+            ? Math.max(0, Math.min(1, d.reliabilityScore))
+            : 0,
+        consecutiveFailures:
+          typeof d.consecutiveFailures === "number" && Number.isFinite(d.consecutiveFailures)
+            ? Math.max(0, Math.floor(d.consecutiveFailures))
+            : 0,
+        consecutiveSuccesses:
+          typeof d.consecutiveSuccesses === "number" && Number.isFinite(d.consecutiveSuccesses)
+            ? Math.max(0, Math.floor(d.consecutiveSuccesses))
+            : 0,
+        circuitHalfOpen: d.circuitHalfOpen === true,
+        cooldownRemainingMs:
+          typeof d.cooldownRemainingMs === "number" && Number.isFinite(d.cooldownRemainingMs)
+            ? Math.max(0, Math.round(d.cooldownRemainingMs))
+            : 0,
+        needsProactiveRefresh: d.needsProactiveRefresh === true,
+        tokenTtlFractionRemaining:
+          typeof d.tokenTtlFractionRemaining === "number" &&
+          Number.isFinite(d.tokenTtlFractionRemaining)
+            ? Math.max(0, Math.min(1, d.tokenTtlFractionRemaining))
+            : null,
+        providerHealthMultiplier:
+          typeof d.providerHealthMultiplier === "number" &&
+          Number.isFinite(d.providerHealthMultiplier)
+            ? d.providerHealthMultiplier
+            : 1,
+        ...(safeLastProbedAt ? { lastProbedAt: safeLastProbedAt } : {}),
+        ...(safeLastRefreshedAt ? { lastRefreshedAt: safeLastRefreshedAt } : {}),
+        ...(safeLastHealthMessage !== undefined
+          ? { lastHealthMessage: safeLastHealthMessage }
+          : {}),
+      };
+    });
+    const safeTransitions = transitions.map((t) =>
+      scrubTransitionLine(t, rawToSafeAccountId, homeDir),
+    );
     const providerHealthMultipliers = toRecordMultipliers(
       deps.authBroker.getProviderHealthMultipliers(nowMs),
     );
@@ -336,6 +465,9 @@ export function createAuthHealthService(deps: AuthHealthServiceDeps): AuthHealth
     const preLastRefreshedAt = new Map<string, string | undefined>(
       preAccounts.map((a) => [a.id, a.lastRefreshedAt]),
     );
+    const preTokenExpiresAt = new Map<string, string | undefined>(
+      preAccounts.map((a) => [a.id, a.tokenExpiresAt]),
+    );
 
     const probeResult = await deps.probePoolNow();
     const postProbeNowMs = nowFn();
@@ -356,8 +488,13 @@ export function createAuthHealthService(deps: AuthHealthServiceDeps): AuthHealth
         accountId: opts.accountId,
         probedCount: probeResult.probed,
         refreshedCount: probeResult.refreshed,
+        ...(probeResult.probedOkIds ? { probedOkIds: new Set(probeResult.probedOkIds) } : {}),
+        ...(probeResult.probeAuthExpiredIds
+          ? { probeAuthExpiredIds: new Set(probeResult.probeAuthExpiredIds) }
+          : {}),
         preLastProbedAt,
         preLastRefreshedAt,
+        preTokenExpiresAt,
         transitions: combinedProbeTransitions,
         preNowMs,
         nowMs: postProbeNowMs,
@@ -378,11 +515,18 @@ export function createAuthHealthService(deps: AuthHealthServiceDeps): AuthHealth
     const finalNowMs = nowFn();
     const finalAccounts = deps.getAccounts();
     const finalReconcileTransitions = deps.authBroker.reconcileClock(finalAccounts, finalNowMs);
+    const rawToSafeFinal = buildSafeAccountIdMap(
+      finalAccounts.map((a) => a.id),
+      homeDir,
+    );
+    const safeClearedAccountIds = clearedAccountIds.map(
+      (id, idx) => rawToSafeFinal.get(id) ?? sanitizePoolAccountId(id, idx + 1, homeDir),
+    );
     const allTransitions = [
       ...new Set([
         ...combinedProbeTransitions,
         ...finalReconcileTransitions,
-        ...clearedAccountIds.map((id) => `${id}: stale_auth_cleared -> healthy`),
+        ...safeClearedAccountIds.map((safeId) => `${safeId}: stale_auth_cleared -> healthy`),
       ]),
     ];
 
@@ -398,7 +542,7 @@ export function createAuthHealthService(deps: AuthHealthServiceDeps): AuthHealth
       verifiedAt: new Date(finalNowMs).toISOString(),
       probed: probeResult.probed,
       refreshed: probeResult.refreshed,
-      clearedAccountIds,
+      clearedAccountIds: safeClearedAccountIds,
       transitions: report.transitions,
       report,
     };

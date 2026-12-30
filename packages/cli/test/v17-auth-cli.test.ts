@@ -524,4 +524,249 @@ describe("@headrace/cli v1.7.0 auth supervisor (status, guide, verify) & legacy 
     expect(loginParsed.accountId).toBe("claude-max-1");
     expect(loginParsed.adapterKind).toBe("claude_cli");
   });
+
+  it("offline verify clears stale tokenExpiresAt, preserves freshly probed quota/trajectories past resetAtMs in auth-state.json, and scrubs clearedAccountIds", async () => {
+    const home = makeTempDir("headrace-cli-v17-stale-traj-");
+    const userHome = "/Users/alice";
+    const syntheticHrId = ["hr", "CliUnsafeId123456"].join("_");
+    const store = new HeadraceStore(home);
+    store.initDirs();
+
+    const pool: AccountRecord[] = [
+      {
+        id: "claude-max-2",
+        label: "Claude Max #2",
+        provider: "anthropic",
+        planName: "claude-max-20x",
+        billingKind: "subscription",
+        adapterKind: "claude_cli",
+        configDir: path.join(userHome, ".claude-account2"),
+        models: ["claude-opus-4-6"],
+        maxConcurrency: 2,
+        activeTasks: 0,
+        zeroDataRetention: false,
+        allowedTrustTiers: ["public", "private"],
+        health: "auth_expired",
+        tokenExpiresAt: iso(NOW - 2 * HOUR_MS),
+        reliabilityScore: 0.4,
+        quota: { capturedAt: iso(NOW - HOUR_MS), source: "local_telemetry", windows: [] },
+      },
+      {
+        id: "alice1",
+        label: "alice1",
+        provider: "openai",
+        planName: "chatgpt-pro",
+        billingKind: "subscription",
+        adapterKind: "codex_cli",
+        models: ["gpt-5.3-codex"],
+        maxConcurrency: 2,
+        activeTasks: 0,
+        zeroDataRetention: false,
+        allowedTrustTiers: ["public", "private"],
+        health: "auth_expired",
+        tokenExpiresAt: iso(NOW - HOUR_MS),
+        reliabilityScore: 0.4,
+        quota: { capturedAt: iso(NOW - HOUR_MS), source: "local_telemetry", windows: [] },
+      },
+      {
+        id: syntheticHrId,
+        label: syntheticHrId,
+        provider: "google",
+        planName: "gemini-pro",
+        billingKind: "subscription",
+        adapterKind: "gemini_cli",
+        models: ["gemini-2.5-pro"],
+        maxConcurrency: 2,
+        activeTasks: 0,
+        zeroDataRetention: false,
+        allowedTrustTiers: ["public", "private"],
+        health: "auth_expired",
+        reliabilityScore: 0.4,
+        quota: { capturedAt: iso(NOW - HOUR_MS), source: "local_telemetry", windows: [] },
+      },
+    ];
+    store.savePool(pool);
+
+    const freshFutureExp = iso(NOW + 12 * HOUR_MS);
+    const fakeAdapter: ProviderAdapter = {
+      name: "fake-cli-stale-traj",
+      supports: () => true,
+      complete: async () => ({
+        ok: false,
+        error: { accountId: "claude-max-2", provider: "anthropic", message: "unused" },
+      }),
+      probeQuota: async (acc) => ({
+        ok: true,
+        ...(acc.id === "alice1" ? { tokenExpiresAt: freshFutureExp } : {}),
+        quota: {
+          capturedAt: iso(NOW),
+          source: "cli_rpc",
+          windows: [
+            {
+              kind: "weekly",
+              remainingFraction: 0.88,
+              windowDurationMs: 7 * DAY_MS,
+              resetsAt: iso(NOW + 5 * DAY_MS),
+            },
+          ],
+        },
+      }),
+    };
+
+    const verifyIo = createCapturingIo();
+    const exitCode = await runCli(["auth", "verify", "--home", home, "--json"], verifyIo.io, {
+      nowMs: () => NOW,
+      watchEnv: { HOME: userHome },
+      adapters: new AdapterRegistry([fakeAdapter]),
+      collectLocalTelemetry: async () => ({
+        capturedAt: iso(NOW),
+        providers: [],
+        activeSessions: [],
+        stalledSessions: [],
+        usageByModel: [],
+        usageByRepo: [],
+        totalEstimatedCostUsd: 0,
+        ollamaModels: [],
+        ollamaLoadedModels: [],
+        advisories: [],
+      }),
+    });
+
+    expect(exitCode).toBe(0);
+    const rawStdout = verifyIo.out.join("\n");
+    expect(rawStdout.toLowerCase()).not.toContain("alice1");
+    expect(rawStdout.toLowerCase()).not.toContain("alice");
+    expect(rawStdout).not.toContain(syntheticHrId);
+
+    const parsed = JSON.parse(rawStdout) as {
+      clearedAccountIds: string[];
+      report: AuthHealthSupervisorReport;
+    };
+    expect(parsed.clearedAccountIds).toEqual(["claude-max-2", "account-2", "account-3"]);
+
+    // claude-max-2 stale past tokenExpiresAt cleared -> status healthy & authenticated=true
+    const claudeEntry = parsed.report.entries.find((e) => e.accountId === "claude-max-2");
+    expect(claudeEntry?.status).toBe("healthy");
+    expect(claudeEntry?.authenticated).toBe(true);
+    expect(claudeEntry?.tokenExpiresAt).toBeUndefined();
+
+    // alice1 (projected as account-2) received fresh probe.tokenExpiresAt -> preserved
+    const aliceEntry = parsed.report.entries.find((e) => e.accountId === "account-2");
+    expect(aliceEntry?.status).toBe("healthy");
+    expect(aliceEntry?.tokenExpiresAt).toBe(freshFutureExp);
+
+    // Persisted pool.json reflects cleared stale tokenExpiresAt and copied fresh tokenExpiresAt
+    const diskPool = store.loadPool();
+    expect(diskPool.find((a) => a.id === "claude-max-2")?.tokenExpiresAt).toBeUndefined();
+    expect(diskPool.find((a) => a.id === "alice1")?.tokenExpiresAt).toBe(freshFutureExp);
+
+    // Persisted auth-state.json preserves freshly probed quota + trajectory past resetAtMs!
+    const savedAuth = store.loadAuthState();
+    expect(savedAuth?.resetAtMs?.["claude-max-2"]).toBe(NOW);
+    expect(savedAuth?.accounts["claude-max-2"]?.lastProbedAt).toBe(iso(NOW + 1));
+    expect(savedAuth?.accounts["claude-max-2"]?.quota?.windows).toHaveLength(1);
+    expect(savedAuth?.accounts["claude-max-2"]?.quota?.windows[0]?.remainingFraction).toBe(0.88);
+    expect(savedAuth?.trajectories?.["claude-max-2"]?.weekly).toHaveLength(1);
+    expect(savedAuth?.trajectories?.["claude-max-2"]?.weekly?.[0]?.timestampMs).toBe(NOW + 1);
+  });
+
+  it("does not synthesize or write demo pool on empty pool.json, scrubs invalid --gateway errors, and exits 1 on gateway verify --account <unknown>", async () => {
+    const emptyHome = makeTempDir("headrace-cli-v17-empty-");
+    const userHome = makeTempDir("headrace-cli-v17-empty-user-");
+    const store = new HeadraceStore(emptyHome);
+
+    const discoveredOnlyTelemetry: LocalTelemetrySnapshot = {
+      capturedAt: iso(NOW),
+      providers: [
+        {
+          provider: "anthropic",
+          adapterKind: "claude_cli",
+          accountId: "claude-code-primary",
+          label: "Claude Code Local",
+          installed: true,
+          authenticated: true,
+          useHostHome: true,
+          models: ["claude-opus-4-6"],
+          windows: [],
+          activeSessions: [],
+          usage: [],
+          advisories: [],
+        },
+      ],
+      activeSessions: [],
+      stalledSessions: [],
+      usageByModel: [],
+      usageByRepo: [],
+      totalEstimatedCostUsd: 0,
+      ollamaModels: [],
+      ollamaLoadedModels: [],
+      advisories: [],
+    };
+
+    const offlineDeps = {
+      nowMs: () => NOW,
+      watchEnv: { HOME: userHome },
+      collectLocalTelemetry: async () => discoveredOnlyTelemetry,
+    };
+
+    // 1. Offline status on empty pool shows ONLY discovered local telemetry (no 5 demo accounts)
+    const statusIo = createCapturingIo();
+    expect(
+      await runCli(["auth", "status", "--home", emptyHome, "--json"], statusIo.io, offlineDeps),
+    ).toBe(0);
+    const statusReport = JSON.parse(statusIo.out.join("\n")) as AuthHealthSupervisorReport;
+    expect(statusReport.summary.total).toBe(1);
+    expect(statusReport.entries.map((e) => e.accountId)).toEqual(["claude-code-primary"]);
+    expect(fs.existsSync(store.poolPath)).toBe(false);
+
+    // 2. Offline verify on empty pool NEVER synthesizes or writes demo accounts to pool.json
+    const verifyIo = createCapturingIo();
+    expect(
+      await runCli(["auth", "verify", "--home", emptyHome, "--json"], verifyIo.io, offlineDeps),
+    ).toBe(0);
+    const verifyParsed = JSON.parse(verifyIo.out.join("\n")) as {
+      probed: number;
+      clearedAccountIds: string[];
+      report: AuthHealthSupervisorReport;
+    };
+    expect(verifyParsed.probed).toBe(0);
+    expect(verifyParsed.clearedAccountIds).toEqual([]);
+    expect(verifyParsed.report.summary.total).toBe(1);
+    expect(verifyParsed.report.entries.map((e) => e.accountId)).toEqual(["claude-code-primary"]);
+    expect(fs.existsSync(store.poolPath)).toBe(false);
+
+    // 3. Invalid --gateway URL error is scrubbed before printing to stderr
+    const badGwIo = createCapturingIo();
+    const synthTok = ["sk", "ant", "SyntheticBadUrl123456"].join("-");
+    expect(
+      await runCli(["auth", "status", "--gateway", `file:///Users/alice/${synthTok}`], badGwIo.io, {
+        watchEnv: { HOME: "/Users/alice" },
+      }),
+    ).toBe(1);
+    const badGwErr = badGwIo.err.join("\n");
+    expect(badGwErr).not.toContain("/Users/alice");
+    expect(badGwErr).not.toContain(synthTok);
+
+    // 4. Gateway `verify --account <unknown>` exits 1 consistently with offline verify & gateway status
+    const gwHome = makeTempDir("headrace-cli-v17-gw-unk-");
+    const gw = await startGateway({
+      port: 0,
+      headraceHome: gwHome,
+      setupHomeDir: userHome,
+      accounts: makeCliPool(userHome),
+      collectLocalTelemetryFn: async () => makeCliTelemetry(userHome, true),
+      nowMs: () => NOW,
+    });
+    openGateways.push(gw);
+
+    const unknownVerifyIo = createCapturingIo();
+    expect(
+      await runCli(
+        ["auth", "verify", "--account", "nonexistent-acct", "--gateway", gw.url],
+        unknownVerifyIo.io,
+        { watchEnv: { HOME: userHome } },
+      ),
+    ).toBe(1);
+    expect(unknownVerifyIo.err.join("\n")).toContain("nonexistent-acct");
+  });
 });

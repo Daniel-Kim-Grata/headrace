@@ -10,17 +10,21 @@ import {
   HeadraceStore,
   type SpilloverLedgerEntry,
   type SwarmRunRecord,
+  applyStoreCalibration,
   buildResetWindowRecommendations,
   captureQuotaWindowSnapshot,
+  computeStoreCalibration,
   detectQuotaResetTransitions,
   evaluateAutopilotTick,
   formatAutopilotStatus,
   loadAutopilotDocument,
+  projectSafeAutopilotCalibrationPreview,
   projectSafeAutopilotResult,
   resetAutopilotConfig,
   saveAutopilotConfig,
   scrubAutopilotText,
   validateAutopilotConfig,
+  withVaultLock,
 } from "../src/index.js";
 
 const MINUTE_MS = 60_000;
@@ -643,5 +647,301 @@ describe("v1.7.0 Pillar 2 — Core Quota-Reset Autopilot & Auto-Calibration", ()
       BASE_NOW,
     );
     expect(manyWindows).toHaveLength(128);
+  });
+
+  it("closes TOCTOU drift-guard bypass inside the eval-observations lock for applyStoreCalibration and evaluateAutopilotTick", async () => {
+    // 1. Direct concurrent applyStoreCalibration TOCTOU test
+    const directStore = makeTempStore();
+    appendSyntheticLedgerSamples(directStore, 12, {
+      modelId: "claude-opus-4-6",
+      taskClass: "backend_implementation",
+      nowMs: BASE_NOW,
+    });
+
+    // Before the race, drift from prior is tiny (< 10%).
+    const preRaceReport = computeStoreCalibration(directStore, { nowMs: BASE_NOW });
+    const preEntry = preRaceReport.entries.find(
+      (e) => e.modelId === "claude-opus-4-6" && e.taskClass === "backend_implementation",
+    );
+    expect(preEntry?.eligible).toBe(true);
+    expect(Math.abs(preEntry?.deltaFromCurrent ?? 0) * 100).toBeLessThan(10);
+
+    const conflictingOverrides = [
+      {
+        modelId: "claude-opus-4-6",
+        taskClass: "backend_implementation" as const,
+        trials: 40,
+        successes: 0,
+        updatedAt: new Date(BASE_NOW).toISOString(),
+      },
+    ];
+
+    let pendingApply: ReturnType<typeof applyStoreCalibration> | undefined;
+    await withVaultLock(directStore.locksDir, "eval-observations", async () => {
+      // Kick off applyStoreCalibration while the lock is held; it waits on "eval-observations".
+      pendingApply = applyStoreCalibration(directStore, {
+        mode: "merge",
+        dryRun: false,
+        nowMs: BASE_NOW,
+        maxAutoDriftPct: 10,
+      });
+      // Concurrent writer mutates eval-overrides.json before releasing the lock.
+      directStore.saveObservations(conflictingOverrides);
+    });
+
+    const lockedRes = await pendingApply;
+    expect(lockedRes).toBeDefined();
+    expect(lockedRes?.applied).toBe(false);
+    expect(lockedRes?.blockedByDriftGuard).toBe(true);
+    expect(lockedRes?.appliedCount).toBe(0);
+    expect(lockedRes?.driftBlockedPairs).toBe(1);
+    expect(lockedRes?.maxObservedDriftPct).toBeGreaterThan(50);
+    // eval-overrides.json MUST NOT be overwritten and NO calibrate audit written.
+    expect(directStore.loadObservations()).toEqual(conflictingOverrides);
+    expect(directStore.readRecentAudit(10).filter((a) => a.kind === "calibrate")).toHaveLength(0);
+
+    // 2. End-to-end evaluateAutopilotTick TOCTOU test:
+    // Gate check sees empty eval-overrides.json and decides to apply, then concurrent writer
+    // mutates eval-overrides.json under "eval-observations" before applyStoreCalibration acquires it.
+    const tickStore = makeTempStore();
+    await saveAutopilotConfig(
+      tickStore,
+      {
+        autoCalibrateEnabled: true,
+        minNewLedgerSamples: 5,
+        maxAutoDriftPct: 10,
+      },
+      { nowMs: BASE_NOW },
+    );
+    appendSyntheticLedgerSamples(tickStore, 12, {
+      modelId: "claude-opus-4-6",
+      taskClass: "backend_implementation",
+      nowMs: BASE_NOW,
+    });
+
+    const origLoadObservations = tickStore.loadObservations.bind(tickStore);
+    let gateReadCalls = 0;
+    let resolveGateRead: (() => void) | undefined;
+    const gateReadDone = new Promise<void>((resolve) => {
+      resolveGateRead = resolve;
+    });
+    tickStore.loadObservations = () => {
+      const obs = origLoadObservations();
+      gateReadCalls += 1;
+      if (gateReadCalls === 1) {
+        tickStore.loadObservations = origLoadObservations;
+        resolveGateRead?.();
+      }
+      return obs;
+    };
+
+    const accounts = [
+      makeSubscriptionAccount({
+        id: "claude-1",
+        label: "Claude Max #1",
+        windows: [
+          {
+            kind: "burst_5h",
+            remainingFraction: 0.9,
+            windowDurationMs: 5 * HOUR_MS,
+            resetsAt: new Date(BASE_NOW + 4 * HOUR_MS).toISOString(),
+          },
+        ],
+      }),
+    ];
+
+    let pendingTick: ReturnType<typeof evaluateAutopilotTick> | undefined;
+    await withVaultLock(tickStore.locksDir, "eval-observations", async () => {
+      pendingTick = evaluateAutopilotTick(tickStore, accounts, { nowMs: BASE_NOW + 1_000 });
+      await gateReadDone;
+      // Inject high-drift overrides after gate passed, before applyStoreCalibration gets lock.
+      tickStore.saveObservations(conflictingOverrides);
+    });
+
+    const tickRes = await pendingTick;
+    expect(tickRes).toBeDefined();
+    expect(tickRes?.calibrationOutcome).toBe("skipped_drift_guard");
+    expect(tickRes?.appliedCount).toBe(0);
+    expect(tickRes?.driftBlockedPairs).toBe(1);
+    expect(tickRes?.maxObservedDriftPct).toBeGreaterThan(50);
+    expect(tickRes?.state.lastCalibrationOutcome).toBe("skipped_drift_guard");
+    expect(tickRes?.state.lastDriftBlockedPairs).toBe(1);
+    expect(tickRes?.state.lastCalibratedAt).toBeNull();
+    expect(tickRes?.state.lastCalibratedLedgerCount).toBe(0);
+    expect(tickStore.loadObservations()).toEqual(conflictingOverrides);
+    expect(tickStore.readRecentAudit(20).filter((a) => a.kind === "autopilot")).toHaveLength(0);
+    expect(tickStore.readRecentAudit(20).filter((a) => a.kind === "calibrate")).toHaveLength(0);
+  });
+
+  it("guards detectQuotaResetTransitions against NaN fractions, invalid resetsAt, and backward clock skew, and aligns HEADRACE_TOKEN_REGEX", () => {
+    const validPrevReset = new Date(BASE_NOW + 30 * MINUTE_MS).toISOString();
+    const validNextReset = new Date(BASE_NOW + 5 * HOUR_MS).toISOString();
+    const baseEntry: AutopilotWindowSnapshotEntry = {
+      key: "claude-1:default:burst_5h",
+      accountId: "claude-1",
+      label: "Claude Max #1",
+      provider: "anthropic",
+      kind: "burst_5h",
+      remainingFraction: 0.1,
+      resetsAt: validPrevReset,
+      capturedAt: new Date(BASE_NOW).toISOString(),
+    };
+
+    // 1. NaN / non-finite remainingFraction MUST be skipped (never clamped NaN -> 0)
+    expect(
+      detectQuotaResetTransitions(
+        [{ ...baseEntry, remainingFraction: Number.NaN }],
+        [
+          {
+            ...baseEntry,
+            remainingFraction: 0.95,
+            resetsAt: validNextReset,
+            capturedAt: new Date(BASE_NOW + 5 * MINUTE_MS).toISOString(),
+          },
+        ],
+        { nowMs: BASE_NOW + 5 * MINUTE_MS },
+      ),
+    ).toEqual([]);
+
+    expect(
+      detectQuotaResetTransitions(
+        [baseEntry],
+        [
+          {
+            ...baseEntry,
+            remainingFraction: Number.POSITIVE_INFINITY,
+            resetsAt: validNextReset,
+            capturedAt: new Date(BASE_NOW + 5 * MINUTE_MS).toISOString(),
+          },
+        ],
+        { nowMs: BASE_NOW + 5 * MINUTE_MS },
+      ),
+    ).toEqual([]);
+
+    // 2. Backward capturedAt clock skew MUST be skipped
+    expect(
+      detectQuotaResetTransitions(
+        [{ ...baseEntry, capturedAt: new Date(BASE_NOW + 30 * MINUTE_MS).toISOString() }],
+        [
+          {
+            ...baseEntry,
+            remainingFraction: 0.96,
+            resetsAt: validNextReset,
+            capturedAt: new Date(BASE_NOW).toISOString(),
+          },
+        ],
+        { nowMs: BASE_NOW + 35 * MINUTE_MS },
+      ),
+    ).toEqual([]);
+
+    // 3. Invalid / hostile resetsAt MUST be omitted instead of leaking raw strings
+    expect(
+      detectQuotaResetTransitions(
+        [{ ...baseEntry, resetsAt: "\u001b[31malice@corp.com /Users/alice/secret" }],
+        [
+          {
+            ...baseEntry,
+            remainingFraction: 0.96,
+            resetsAt: validNextReset,
+            capturedAt: new Date(BASE_NOW + 5 * MINUTE_MS).toISOString(),
+          },
+        ],
+        { nowMs: BASE_NOW + 5 * MINUTE_MS },
+      ),
+    ).toEqual([]);
+
+    // 4. Short 6-char dotted Headrace gateway tokens match aligned HEADRACE_TOKEN_REGEX
+    const shortHr = ["hr", "ab.123"].join("_");
+    const shortHrgw = ["hrgw", "xy.987"].join("_");
+    const scrubbed = scrubAutopilotText(`Auth failed with ${shortHr} and ${shortHrgw}`);
+    expect(scrubbed).not.toContain(shortHr);
+    expect(scrubbed).not.toContain(shortHrgw);
+  });
+
+  it("whitelists and scrubs calibrationPreview via projectSafeAutopilotCalibrationPreview", () => {
+    expect(projectSafeAutopilotCalibrationPreview(null)).toBeUndefined();
+    expect(projectSafeAutopilotCalibrationPreview(undefined)).toBeUndefined();
+    expect(projectSafeAutopilotCalibrationPreview([])).toBeUndefined();
+    expect(projectSafeAutopilotCalibrationPreview("raw-string")).toBeUndefined();
+    expect(
+      projectSafeAutopilotCalibrationPreview({
+        nextOutcome: "\u001b[31malice@corp.com",
+        totalLedgerEntries: 10,
+      }),
+    ).toBeUndefined();
+
+    const synthToken = ["sk", "ant", "SyntheticPreviewTest123456"].join("-");
+    const hostile = JSON.parse(
+      JSON.stringify({
+        totalLedgerEntries: 18,
+        newLedgerSamples: 12,
+        minNewLedgerSamples: 10,
+        eligiblePairs: 3,
+        proposedUpdates: 2,
+        maxObservedDriftPct: 7.456,
+        driftBlockedPairs: 0,
+        nextOutcome: "dry_run_ready",
+        cooldownRemainingMinutes: 0,
+        injectedAnsi: "\u001b[31mPWNED",
+        injectedEmail: "alice@corp.com",
+        injectedPath: "/Users/alice/.headrace/vault",
+        injectedToken: synthToken,
+      }),
+    );
+    hostile.negativeField = -99;
+    hostile.extraNested = { secret: synthToken };
+
+    const safe = projectSafeAutopilotCalibrationPreview(hostile);
+    expect(safe).toEqual({
+      totalLedgerEntries: 18,
+      newLedgerSamples: 12,
+      minNewLedgerSamples: 10,
+      eligiblePairs: 3,
+      proposedUpdates: 2,
+      maxObservedDriftPct: 7.46,
+      driftBlockedPairs: 0,
+      nextOutcome: "dry_run_ready",
+      cooldownRemainingMinutes: 0,
+    });
+    expect(Object.keys(safe ?? {}).sort()).toEqual([
+      "cooldownRemainingMinutes",
+      "driftBlockedPairs",
+      "eligiblePairs",
+      "maxObservedDriftPct",
+      "minNewLedgerSamples",
+      "newLedgerSamples",
+      "nextOutcome",
+      "proposedUpdates",
+      "totalLedgerEntries",
+    ]);
+    const serialized = JSON.stringify(safe);
+    expect(serialized).not.toContain("alice@corp.com");
+    expect(serialized).not.toContain("/Users/alice");
+    expect(serialized).not.toContain(synthToken);
+    expect(serialized).not.toContain("\u001b");
+
+    // Non-finite / negative numeric fields sanitize safely to finite non-negative numbers
+    const sanitizedBadNums = projectSafeAutopilotCalibrationPreview({
+      totalLedgerEntries: -5,
+      newLedgerSamples: Number.NaN,
+      minNewLedgerSamples: 0,
+      eligiblePairs: Number.POSITIVE_INFINITY,
+      proposedUpdates: "bad",
+      maxObservedDriftPct: Number.POSITIVE_INFINITY,
+      driftBlockedPairs: -3,
+      nextOutcome: "skipped_disabled",
+      cooldownRemainingMinutes: -12,
+    });
+    expect(sanitizedBadNums).toEqual({
+      totalLedgerEntries: 0,
+      newLedgerSamples: 0,
+      minNewLedgerSamples: DEFAULT_AUTOPILOT_CONFIG.minNewLedgerSamples,
+      eligiblePairs: 0,
+      proposedUpdates: 0,
+      maxObservedDriftPct: 0,
+      driftBlockedPairs: 0,
+      nextOutcome: "skipped_disabled",
+      cooldownRemainingMinutes: 0,
+    });
   });
 });

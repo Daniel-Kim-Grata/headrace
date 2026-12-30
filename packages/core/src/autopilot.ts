@@ -259,7 +259,7 @@ const UUID_REGEX =
 const OPAQUE_ID_REGEX =
   /(?<![A-Za-z0-9])(?:acct|account|org|usr|user|sub|cus|proj|sess|workspace)_[A-Za-z0-9_-]{4,}(?![A-Za-z0-9])/gi;
 const BEARER_INLINE_REGEX = /\bBearer\s+\S{4,}/gi;
-const HEADRACE_TOKEN_REGEX = /(?<![A-Za-z0-9_])hr(?:gw)?_[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_])/gi;
+const HEADRACE_TOKEN_REGEX = /(?<![A-Za-z0-9_])hr(?:gw)?_[A-Za-z0-9._-]{6,}(?![A-Za-z0-9])/gi;
 const SECRET_TOKEN_REGEX =
   /(?<![A-Za-z0-9])(?:eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}|sk-(?:ant|proj|live|test)?-?[A-Za-z0-9_-]{8,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|glpat-[A-Za-z0-9._-]{6,}|AIza[0-9A-Za-z_-]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|xai-[A-Za-z0-9]{10,}|(?:gsk|hf)_[A-Za-z0-9]{10,}|ya29\.[A-Za-z0-9_-]{8,}|(?:AKIA|ASIA)[0-9A-Z]{12,})(?![A-Za-z0-9])/gi;
 const STANDALONE_HEX_TOKEN_REGEX = /(?<![A-Za-z0-9])[a-f0-9]{32,}(?![A-Za-z0-9])/gi;
@@ -1106,6 +1106,44 @@ export function projectSafeResetRecommendations(
   return out;
 }
 
+export function projectSafeAutopilotCalibrationPreview(
+  raw: unknown,
+): AutopilotCalibrationPreview | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  if (
+    typeof raw.nextOutcome !== "string" ||
+    !VALID_OUTCOMES.has(raw.nextOutcome as AutopilotCalibrationOutcome)
+  ) {
+    return undefined;
+  }
+
+  const minNewLedgerSamples =
+    typeof raw.minNewLedgerSamples === "number" &&
+    Number.isFinite(raw.minNewLedgerSamples) &&
+    raw.minNewLedgerSamples >= MIN_AUTOPILOT_LEDGER_SAMPLES
+      ? Math.min(MAX_AUTOPILOT_LEDGER_SAMPLES, Math.floor(raw.minNewLedgerSamples))
+      : DEFAULT_AUTOPILOT_CONFIG.minNewLedgerSamples;
+
+  const maxObservedDriftPct =
+    typeof raw.maxObservedDriftPct === "number" &&
+    Number.isFinite(raw.maxObservedDriftPct) &&
+    raw.maxObservedDriftPct > 0
+      ? round2(Math.min(100, raw.maxObservedDriftPct))
+      : 0;
+
+  return {
+    totalLedgerEntries: nonNegInt(raw.totalLedgerEntries),
+    newLedgerSamples: nonNegInt(raw.newLedgerSamples),
+    minNewLedgerSamples,
+    eligiblePairs: nonNegInt(raw.eligiblePairs),
+    proposedUpdates: nonNegInt(raw.proposedUpdates),
+    maxObservedDriftPct,
+    driftBlockedPairs: nonNegInt(raw.driftBlockedPairs),
+    nextOutcome: raw.nextOutcome as AutopilotCalibrationOutcome,
+    cooldownRemainingMinutes: nonNegInt(raw.cooldownRemainingMinutes),
+  };
+}
+
 export function projectSafeAutopilotResult(
   result: AutopilotTickResult,
   homeDir?: string,
@@ -1363,10 +1401,35 @@ export function detectQuotaResetTransitions(
     const prev = prevByKey.get(next.key);
     if (!prev) continue;
 
+    if (
+      typeof prev.remainingFraction !== "number" ||
+      !Number.isFinite(prev.remainingFraction) ||
+      typeof next.remainingFraction !== "number" ||
+      !Number.isFinite(next.remainingFraction)
+    ) {
+      continue;
+    }
+
+    const prevCapturedMs =
+      typeof prev.capturedAt === "string" ? Date.parse(prev.capturedAt) : Number.NaN;
+    const nextCapturedMs =
+      typeof next.capturedAt === "string" ? Date.parse(next.capturedAt) : Number.NaN;
+    if (
+      Number.isFinite(prevCapturedMs) &&
+      Number.isFinite(nextCapturedMs) &&
+      nextCapturedMs < prevCapturedMs
+    ) {
+      continue;
+    }
+
+    const prevResetsIso = parseIsoTimestamp(prev.resetsAt);
+    const nextResetsIso = parseIsoTimestamp(next.resetsAt);
+    if (!prevResetsIso || !nextResetsIso) continue;
+
     const prevFrac = clamp01(prev.remainingFraction);
     const nextFrac = clamp01(next.remainingFraction);
-    const prevResetMs = Date.parse(prev.resetsAt);
-    const nextResetMs = Date.parse(next.resetsAt);
+    const prevResetMs = Date.parse(prevResetsIso);
+    const nextResetMs = Date.parse(nextResetsIso);
 
     let reason: QuotaResetTransition["reason"] | null = null;
     if (prevFrac < RESET_JUMP_PREV_THRESHOLD && nextFrac >= RESET_JUMP_NEXT_THRESHOLD) {
@@ -1406,8 +1469,8 @@ export function detectQuotaResetTransitions(
       previousRemainingPct: prevPct,
       currentRemainingPct: currPct,
       deltaPct,
-      previousResetsAt: parseIsoTimestamp(prev.resetsAt) ?? prev.resetsAt,
-      currentResetsAt: parseIsoTimestamp(next.resetsAt) ?? next.resetsAt,
+      previousResetsAt: prevResetsIso,
+      currentResetsAt: nextResetsIso,
       detectedAt,
       reason,
       recommendation,
@@ -1753,30 +1816,51 @@ export async function evaluateAutopilotTick(
     }
 
     let appliedCount = 0;
+    let finalOutcome: AutopilotCalibrationOutcome = gate.outcome;
+    let finalMaxObservedDriftPct = gate.maxObservedDriftPct;
+    let finalDriftBlockedPairs = gate.driftBlockedPairs;
+    let finalProposedUpdates = gate.proposedUpdates;
+
     if (gate.outcome === "applied") {
       // Lock hierarchy strictly maintained: "autopilot" (already held) -> "eval-observations".
       const applyRes = await applyStoreCalibration(store, {
         mode: "merge",
         dryRun: false,
         nowMs,
+        maxAutoDriftPct: config.maxAutoDriftPct,
       });
-      appliedCount = applyRes.appliedCount;
 
-      store.appendAudit({
-        timestamp: capturedAt,
-        kind: "autopilot",
-        summary: `Autopilot applied empirical model calibration: ${appliedCount} pair(s) updated (${gate.newLedgerSamples} new ledger sample(s), max drift ${gate.maxObservedDriftPct.toFixed(1)}%).`,
-        payload: {
-          action: "auto_calibrate",
-          outcome: "applied",
-          appliedCount,
-          newLedgerSamples: gate.newLedgerSamples,
-          totalLedgerEntries: gate.totalLedgerEntries,
-          maxObservedDriftPct: gate.maxObservedDriftPct,
-          maxAutoDriftPct: config.maxAutoDriftPct,
-          resetTransitionsDetected: detectedTransitions.length,
-        },
-      });
+      if (applyRes.blockedByDriftGuard) {
+        finalOutcome = "skipped_drift_guard";
+        appliedCount = 0;
+        finalDriftBlockedPairs = applyRes.driftBlockedPairs ?? 1;
+        finalMaxObservedDriftPct = applyRes.maxObservedDriftPct ?? gate.maxObservedDriftPct;
+        finalProposedUpdates = applyRes.report.summary.proposedUpdates;
+      } else if (applyRes.applied) {
+        appliedCount = applyRes.appliedCount;
+        finalMaxObservedDriftPct = applyRes.maxObservedDriftPct ?? gate.maxObservedDriftPct;
+        finalDriftBlockedPairs = 0;
+
+        store.appendAudit({
+          timestamp: capturedAt,
+          kind: "autopilot",
+          summary: `Autopilot applied empirical model calibration: ${appliedCount} pair(s) updated (${gate.newLedgerSamples} new ledger sample(s), max drift ${finalMaxObservedDriftPct.toFixed(1)}%).`,
+          payload: {
+            action: "auto_calibrate",
+            outcome: "applied",
+            appliedCount,
+            newLedgerSamples: gate.newLedgerSamples,
+            totalLedgerEntries: gate.totalLedgerEntries,
+            maxObservedDriftPct: finalMaxObservedDriftPct,
+            maxAutoDriftPct: config.maxAutoDriftPct,
+            resetTransitionsDetected: detectedTransitions.length,
+          },
+        });
+      } else {
+        finalOutcome = "skipped_no_updates";
+        appliedCount = 0;
+        finalDriftBlockedPairs = 0;
+      }
     }
 
     const nextRecentTransitions =
@@ -1790,14 +1874,14 @@ export async function evaluateAutopilotTick(
     const nextState: AutopilotPersistedState = {
       schemaVersion: 1,
       lastTickAt: capturedAt,
-      lastCalibratedAt: gate.outcome === "applied" ? capturedAt : prevState.lastCalibratedAt,
+      lastCalibratedAt: finalOutcome === "applied" ? capturedAt : prevState.lastCalibratedAt,
       lastCalibratedLedgerCount:
-        gate.outcome === "applied" ? gate.totalLedgerEntries : prevState.lastCalibratedLedgerCount,
+        finalOutcome === "applied" ? gate.totalLedgerEntries : prevState.lastCalibratedLedgerCount,
       lastCalibrationAppliedCount:
-        gate.outcome === "applied" ? appliedCount : prevState.lastCalibrationAppliedCount,
-      lastCalibrationOutcome: gate.outcome,
-      ...(gate.outcome === "skipped_drift_guard" && gate.driftBlockedPairs > 0
-        ? { lastDriftBlockedPairs: gate.driftBlockedPairs }
+        finalOutcome === "applied" ? appliedCount : prevState.lastCalibrationAppliedCount,
+      lastCalibrationOutcome: finalOutcome,
+      ...(finalOutcome === "skipped_drift_guard" && finalDriftBlockedPairs > 0
+        ? { lastDriftBlockedPairs: finalDriftBlockedPairs }
         : {}),
       recentResetTransitions: nextRecentTransitions,
       lastWindowSnapshot: nextSnapshot,
@@ -1818,12 +1902,12 @@ export async function evaluateAutopilotTick(
         state: nextState,
         resetTransitions: detectedTransitions,
         recommendations,
-        calibrationOutcome: gate.outcome,
+        calibrationOutcome: finalOutcome,
         newLedgerSamples: gate.newLedgerSamples,
         appliedCount,
-        maxObservedDriftPct: gate.maxObservedDriftPct,
-        driftBlockedPairs: gate.driftBlockedPairs,
-        proposedUpdatesCount: gate.proposedUpdates,
+        maxObservedDriftPct: finalMaxObservedDriftPct,
+        driftBlockedPairs: finalDriftBlockedPairs,
+        proposedUpdatesCount: finalProposedUpdates,
         totalLedgerEntries: gate.totalLedgerEntries,
       },
       effectiveHome,
@@ -1879,10 +1963,10 @@ export function formatAutopilotStatus(
     `Outcome: ${outcome} | Last Tick: ${lastTickLabel} | Last Calibrated: ${lastCalLabel} (applied: ${input.appliedCount ?? state.lastCalibrationAppliedCount})`,
   );
 
-  if (input.calibrationPreview) {
-    const p = input.calibrationPreview;
+  const safePreview = projectSafeAutopilotCalibrationPreview(input.calibrationPreview);
+  if (safePreview) {
     lines.push(
-      `Calibration Preview: next=${p.nextOutcome} | newSamples=${p.newLedgerSamples}/${p.minNewLedgerSamples} (ledger=${p.totalLedgerEntries}) | proposed=${p.proposedUpdates} | maxDrift=${p.maxObservedDriftPct}% (blocked=${p.driftBlockedPairs})${p.cooldownRemainingMinutes > 0 ? ` | cooldown=${p.cooldownRemainingMinutes}m` : ""}`,
+      `Calibration Preview: next=${safePreview.nextOutcome} | newSamples=${safePreview.newLedgerSamples}/${safePreview.minNewLedgerSamples} (ledger=${safePreview.totalLedgerEntries}) | proposed=${safePreview.proposedUpdates} | maxDrift=${safePreview.maxObservedDriftPct}% (blocked=${safePreview.driftBlockedPairs})${safePreview.cooldownRemainingMinutes > 0 ? ` | cooldown=${safePreview.cooldownRemainingMinutes}m` : ""}`,
     );
   } else if (typeof input.newLedgerSamples === "number") {
     const driftNote =

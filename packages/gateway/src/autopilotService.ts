@@ -232,7 +232,13 @@ function parsePutAutopilotBody(raw: unknown): {
     patch[key] = raw[key];
   }
 
-  // Validate any supplied config fields strictly (including when mode === "reset").
+  if (mode === "reset" && Object.keys(patch).length > 0) {
+    throw new AutopilotValidationError(
+      'Mode "reset" cannot be combined with configuration fields; send {"mode":"reset"} only.',
+    );
+  }
+
+  // Validate any supplied config fields strictly.
   validateAutopilotConfig(patch, { mode: mode === "replace" ? "replace" : "merge" });
 
   return {

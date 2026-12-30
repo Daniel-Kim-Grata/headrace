@@ -1,17 +1,22 @@
 import os from "node:os";
 import { AdapterRegistry, validateUpstreamBaseUrl } from "@headrace/adapters";
 import {
+  type AccountRecord,
+  AuthBroker,
   type AuthHealthSupervisorReport,
   type HeadraceStore,
   type LocalTelemetrySnapshot,
+  QuotaTrajectoryTracker,
   assertSafeAccountId,
   buildAuthHealthReport,
+  buildSafeAccountIdMap,
   classifyProviderError,
   collectLocalTelemetry,
   formatAuthHealthTable,
   formatAuthRecoveryGuide,
   mergeQuotaSnapshot,
   projectSafeAuthHealthReport,
+  sanitizePoolAccountId,
   scrubAuthHealthText,
   selectClearableStaleAuthAccountIds,
   withVaultLock,
@@ -155,6 +160,33 @@ function filterReportByAccount(
   );
 }
 
+function scrubTransitionLine(
+  rawTransition: string,
+  rawToSafe: ReadonlyMap<string, string>,
+  scrub: (text: string) => string,
+): string {
+  let line = rawTransition;
+  const colonIdx = line.indexOf(":");
+  if (colonIdx > 0) {
+    const rawPrefix = line.slice(0, colonIdx);
+    const mapped = rawToSafe.get(rawPrefix);
+    if (mapped && mapped !== rawPrefix) {
+      line = `${mapped}${line.slice(colonIdx)}`;
+    }
+  }
+  return scrub(line);
+}
+
+function isProbeAuthExpiredMessage(account: AccountRecord, message: string): boolean {
+  return (
+    classifyProviderError({
+      accountId: account.id,
+      provider: account.provider,
+      message,
+    }) === "auth_expired" || /\b(?:401|unauthenticated)\b/i.test(message)
+  );
+}
+
 function printVerifyTextResult(
   io: CliCommandIo,
   res: {
@@ -257,7 +289,12 @@ export async function runAuthSupervisorCommand(
     try {
       validateUpstreamBaseUrl(rawGatewayUrl);
     } catch (err) {
-      io.stderr(err instanceof Error ? err.message : "Invalid '--gateway' URL.");
+      io.stderr(
+        scrubAuthHealthText(
+          err instanceof Error ? err.message : "Invalid '--gateway' URL.",
+          userHomeDir,
+        ),
+      );
       return 1;
     }
 
@@ -349,13 +386,19 @@ export async function runAuthSupervisorCommand(
         }
 
         const safeReport = projectSafeAuthHealthReport(parsed.report, userHomeDir);
-        const effectiveReport = accountId
-          ? (filterReportByAccount(safeReport, accountId, userHomeDir) ?? safeReport)
-          : safeReport;
+        let effectiveReport = safeReport;
+        if (accountId) {
+          const filtered = filterReportByAccount(safeReport, accountId, userHomeDir);
+          if (!filtered) {
+            io.stderr(scrub(`Account '${accountId}' not found in auth health report.`));
+            return 1;
+          }
+          effectiveReport = filtered;
+        }
         const safeCleared = Array.isArray(parsed.clearedAccountIds)
           ? parsed.clearedAccountIds
               .filter((id): id is string => typeof id === "string")
-              .map((id) => scrub(id))
+              .map((id, idx) => sanitizePoolAccountId(scrub(id), idx + 1, userHomeDir))
           : [];
         const safeTransitions = Array.isArray(parsed.transitions)
           ? parsed.transitions
@@ -440,21 +483,26 @@ export async function runAuthSupervisorCommand(
     }
   }
 
-  // Offline local mode
+  // Offline local mode (never synthesize demo accounts when pool.json is empty)
   const effectiveNowMs = deps?.nowMs ? deps.nowMs() : opts.nowMs;
   const collectFn = deps?.collectLocalTelemetry ?? collectLocalTelemetry;
   const scrubLocal = makeScrubber([], userHomeDir);
 
   try {
-    const { pool, authBroker, trajectoryTracker } = helpers.loadHydratedPoolContext(
-      store,
-      effectiveNowMs,
-    );
+    const pool = store.loadPool();
+    const authBroker = new AuthBroker({ lockDir: store.locksDir });
+    const trajectoryTracker = new QuotaTrajectoryTracker();
+    try {
+      authBroker.loadFromStore(store, pool, trajectoryTracker, effectiveNowMs);
+    } catch {
+      // Ignore unreadable auth-state in CLI offline paths.
+    }
+    trajectoryTracker.recordPool(pool, effectiveNowMs);
 
     if (sub === "verify") {
       const targetPool = accountId ? pool.filter((a) => a.id === accountId) : pool;
       if (accountId && targetPool.length === 0) {
-        io.stderr(`Account '${accountId}' not found in pool.`);
+        io.stderr(scrubLocal(`Account '${accountId}' not found in pool.`));
         return 1;
       }
 
@@ -466,10 +514,15 @@ export async function runAuthSupervisorCommand(
       const preLastProbedAt = new Map<string, string | undefined>(
         pool.map((a) => [a.id, a.lastProbedAt]),
       );
+      const preTokenExpiresAt = new Map<string, string | undefined>(
+        pool.map((a) => [a.id, a.tokenExpiresAt]),
+      );
 
       let probed = 0;
       const probedOkIds = new Set<string>();
       const probeAuthExpiredIds = new Set<string>();
+      const probedQuotas = new Map<string, AccountRecord["quota"]>();
+      const probedTokenExpiresAt = new Map<string, string>();
       const transitions: string[] = [...reconcileBefore];
       const nowIso = new Date(effectiveNowMs).toISOString();
 
@@ -480,16 +533,22 @@ export async function runAuthSupervisorCommand(
           if (probe.ok) {
             probed += 1;
             probedOkIds.add(acc.id);
+            probedQuotas.set(acc.id, probe.quota);
             acc.quota = mergeQuotaSnapshot(acc.quota, probe.quota);
             acc.lastProbedAt = nowIso;
-            trajectoryTracker.recordSnapshot(acc.id, probe.quota, effectiveNowMs);
-          } else if (
-            classifyProviderError({
-              accountId: acc.id,
-              provider: acc.provider,
-              message: probe.error,
-            }) === "auth_expired"
-          ) {
+            if (
+              typeof probe.tokenExpiresAt === "string" &&
+              probe.tokenExpiresAt.trim().length > 0
+            ) {
+              acc.tokenExpiresAt = probe.tokenExpiresAt;
+              probedTokenExpiresAt.set(acc.id, probe.tokenExpiresAt);
+            } else if (typeof acc.tokenExpiresAt === "string") {
+              const existingExpMs = Date.parse(acc.tokenExpiresAt);
+              if (Number.isFinite(existingExpMs) && existingExpMs <= effectiveNowMs) {
+                acc.tokenExpiresAt = undefined;
+              }
+            }
+          } else if (isProbeAuthExpiredMessage(acc, probe.error)) {
             probeAuthExpiredIds.add(acc.id);
           }
         } catch {
@@ -520,6 +579,7 @@ export async function runAuthSupervisorCommand(
         probedOkIds,
         probeAuthExpiredIds,
         preLastProbedAt,
+        preTokenExpiresAt,
         transitions,
         preNowMs: effectiveNowMs,
         nowMs: effectiveNowMs,
@@ -538,6 +598,12 @@ export async function runAuthSupervisorCommand(
           acc.cooldownUntil = undefined;
           acc.lastHealthMessage = undefined;
           acc.lastRefreshedAt = nowIso;
+          if (typeof acc.tokenExpiresAt === "string") {
+            const expMs = Date.parse(acc.tokenExpiresAt);
+            if (Number.isFinite(expMs) && expMs <= effectiveNowMs) {
+              acc.tokenExpiresAt = undefined;
+            }
+          }
           authBroker.resetAccountHealth(acc, effectiveNowMs, true);
           clearedAccountIds.push(id);
           transitions.push(`${id}: stale_auth_cleared -> healthy`);
@@ -564,6 +630,12 @@ export async function runAuthSupervisorCommand(
                   Number.isFinite(diskAcc.reliabilityScore) ? diskAcc.reliabilityScore : 0.98,
                   0.95,
                 );
+                if (typeof diskAcc.tokenExpiresAt === "string") {
+                  const expMs = Date.parse(diskAcc.tokenExpiresAt);
+                  if (Number.isFinite(expMs) && expMs <= effectiveNowMs) {
+                    diskAcc.tokenExpiresAt = undefined;
+                  }
+                }
                 dirty = true;
               }
               if (probedOkIds.has(diskAcc.id)) {
@@ -571,6 +643,15 @@ export async function runAuthSupervisorCommand(
                 if (memAcc) {
                   diskAcc.quota = mergeQuotaSnapshot(diskAcc.quota, memAcc.quota);
                   diskAcc.lastProbedAt = nowIso;
+                  const freshExp = probedTokenExpiresAt.get(diskAcc.id);
+                  if (freshExp) {
+                    diskAcc.tokenExpiresAt = freshExp;
+                  } else if (typeof diskAcc.tokenExpiresAt === "string") {
+                    const existingExpMs = Date.parse(diskAcc.tokenExpiresAt);
+                    if (Number.isFinite(existingExpMs) && existingExpMs <= effectiveNowMs) {
+                      diskAcc.tokenExpiresAt = undefined;
+                    }
+                  }
                   dirty = true;
                 }
               }
@@ -587,7 +668,32 @@ export async function runAuthSupervisorCommand(
           await authBroker.resetAccountsInStore(store, clearedAccountIds, effectiveNowMs);
         }
         if (probedOkIds.size > 0) {
-          await authBroker.saveToStore(store, pool, trajectoryTracker, effectiveNowMs + 1);
+          const probeDoneMs = effectiveNowMs + 1;
+          const probeDoneIso = new Date(probeDoneMs).toISOString();
+          const probeTracker = new QuotaTrajectoryTracker();
+          for (const id of probedOkIds) {
+            const acc = byId.get(id);
+            const rawQuota = probedQuotas.get(id);
+            if (!acc || !rawQuota) continue;
+            const rawCapturedMs = Date.parse(rawQuota.capturedAt);
+            const effectiveQuota: AccountRecord["quota"] = {
+              ...rawQuota,
+              capturedAt:
+                !Number.isFinite(rawCapturedMs) || rawCapturedMs <= effectiveNowMs
+                  ? probeDoneIso
+                  : rawQuota.capturedAt,
+              windows: rawQuota.windows.map((w) => {
+                const wMs = w.capturedAt ? Date.parse(w.capturedAt) : Number.NaN;
+                return !Number.isFinite(wMs) || wMs <= effectiveNowMs
+                  ? { ...w, capturedAt: probeDoneIso }
+                  : w;
+              }),
+            };
+            acc.quota = mergeQuotaSnapshot(acc.quota, effectiveQuota);
+            acc.lastProbedAt = probeDoneIso;
+            probeTracker.recordSnapshot(acc.id, effectiveQuota, probeDoneMs);
+          }
+          await authBroker.saveToStore(store, pool, probeTracker, probeDoneMs);
         }
       }
 
@@ -605,16 +711,26 @@ export async function runAuthSupervisorCommand(
         );
       }
       const safeReport = projectSafeAuthHealthReport(rawReport, userHomeDir);
-      const effectiveReport = accountId
-        ? (filterReportByAccount(safeReport, accountId, userHomeDir) ?? safeReport)
+      const rawToSafeAccountId = buildSafeAccountIdMap(
+        pool.map((a) => a.id),
+        userHomeDir,
+      );
+      const safeAccountFilter = accountId
+        ? (rawToSafeAccountId.get(accountId) ?? accountId)
+        : undefined;
+      const effectiveReport = safeAccountFilter
+        ? (filterReportByAccount(safeReport, safeAccountFilter, userHomeDir) ?? safeReport)
         : safeReport;
+      const safeClearedAccountIds = clearedAccountIds.map(
+        (id, idx) => rawToSafeAccountId.get(id) ?? sanitizePoolAccountId(id, idx + 1, userHomeDir),
+      );
 
       const resultPayload = {
         verifiedAt: nowIso,
         probed,
         refreshed: 0,
-        clearedAccountIds,
-        transitions: transitions.map((t) => scrubLocal(t)),
+        clearedAccountIds: safeClearedAccountIds,
+        transitions: transitions.map((t) => scrubTransitionLine(t, rawToSafeAccountId, scrubLocal)),
         report: effectiveReport,
       };
 

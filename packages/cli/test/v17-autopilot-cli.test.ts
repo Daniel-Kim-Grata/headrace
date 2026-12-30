@@ -4,14 +4,18 @@ import os from "node:os";
 import path from "node:path";
 import {
   type AccountRecord,
+  type AutopilotCalibrationPreview,
   type AutopilotConfig,
   type AutopilotTickResult,
   HeadraceStore,
+  type ResetWindowRecommendation,
   loadAutopilotDocument,
+  saveAutopilotConfig,
 } from "@headrace/core";
 import { startGateway } from "@headrace/gateway";
 import { afterEach, describe, expect, it } from "vitest";
 import { runAutopilotCommand } from "../src/autopilotCommand.js";
+import { runCli } from "../src/index.js";
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
@@ -483,5 +487,380 @@ describe("v1.7.0 Pillar 2 — CLI `headrace autopilot` Command", () => {
     expect(errOut).not.toContain("alice@corp.com");
     expect(errOut).not.toContain("/Users/alice");
     expect(errOut).not.toContain("\u001b");
+  });
+
+  it("parses all autopilot value flags end-to-end through runCli + parseArgs + VALUE_FLAGS", async () => {
+    const store = makeTempStore();
+    seedPoolAndLedger(store);
+    const cliIo = makeIo();
+
+    const rc = await runCli(
+      [
+        "autopilot",
+        "set",
+        "--auto-calibrate",
+        "on",
+        "--reset-alerts",
+        "on",
+        "--min-samples",
+        "5",
+        "--cooldown-hours",
+        "12",
+        "--max-drift",
+        "20",
+        "--home",
+        store.homeDir,
+        "--json",
+      ],
+      cliIo.io,
+    );
+
+    expect(rc).toBe(0);
+    expect(cliIo.err).toEqual([]);
+    const parsed = JSON.parse(cliIo.out.join("\n")) as { config: AutopilotConfig };
+    expect(parsed.config.autoCalibrateEnabled).toBe(true);
+    expect(parsed.config.resetAlertsEnabled).toBe(true);
+    expect(parsed.config.minNewLedgerSamples).toBe(5);
+    expect(parsed.config.calibrateCooldownHours).toBe(12);
+    expect(parsed.config.maxAutoDriftPct).toBe(20);
+
+    const persisted = loadAutopilotDocument(store);
+    expect(persisted.config).toEqual(parsed.config);
+  });
+
+  it("hydrates auth-state.json in offline autopilot status/run without recommending auth_expired accounts or firing spurious reset jumps", async () => {
+    const store = makeTempStore();
+    const staleCapturedAt = new Date(BASE_NOW - 10 * MINUTE_MS).toISOString();
+    const freshCapturedAt = new Date(BASE_NOW).toISOString();
+
+    // pool.json has stale healthy/high-quota entries
+    store.savePool([
+      {
+        id: "claude-1",
+        label: "Claude Max #1",
+        provider: "anthropic",
+        planName: "claude-max-20x",
+        billingKind: "subscription",
+        models: ["claude-opus-4-6"],
+        maxConcurrency: 4,
+        activeTasks: 0,
+        zeroDataRetention: true,
+        allowedTrustTiers: ["public", "private"],
+        health: "healthy",
+        reliabilityScore: 0.99,
+        quota: {
+          capturedAt: staleCapturedAt,
+          source: "local_telemetry",
+          windows: [
+            {
+              kind: "burst_5h",
+              remainingFraction: 0.95,
+              windowDurationMs: 5 * HOUR_MS,
+              resetsAt: new Date(BASE_NOW + 4 * HOUR_MS).toISOString(),
+            },
+          ],
+        },
+      },
+      {
+        id: "codex-1",
+        label: "Codex Pro",
+        provider: "openai",
+        planName: "chatgpt-pro",
+        billingKind: "subscription",
+        models: ["gpt-5.4"],
+        maxConcurrency: 4,
+        activeTasks: 0,
+        zeroDataRetention: true,
+        allowedTrustTiers: ["public", "private"],
+        health: "healthy",
+        reliabilityScore: 0.99,
+        quota: {
+          capturedAt: staleCapturedAt,
+          source: "local_telemetry",
+          windows: [
+            {
+              kind: "burst_5h",
+              remainingFraction: 0.95,
+              windowDurationMs: 5 * HOUR_MS,
+              resetsAt: new Date(BASE_NOW + 4 * HOUR_MS).toISOString(),
+            },
+          ],
+        },
+      },
+    ]);
+
+    // Seed prior snapshot at 12% so if stale pool.json (95%) were used, a false jump would fire!
+    await saveAutopilotConfig(
+      store,
+      { resetAlertsEnabled: true },
+      { nowMs: BASE_NOW - 5 * MINUTE_MS },
+    );
+    const seedDoc = loadAutopilotDocument(store);
+    fs.writeFileSync(
+      store.autopilotPath,
+      JSON.stringify(
+        {
+          ...seedDoc,
+          state: {
+            ...seedDoc.state,
+            lastTickAt: new Date(BASE_NOW - 2 * MINUTE_MS).toISOString(),
+            lastWindowSnapshot: [
+              {
+                key: "codex-1:default:burst_5h",
+                accountId: "codex-1",
+                label: "Codex Pro",
+                provider: "openai",
+                kind: "burst_5h",
+                remainingFraction: 0.12,
+                resetsAt: new Date(BASE_NOW + 45 * MINUTE_MS).toISOString(),
+                capturedAt: new Date(BASE_NOW - 2 * MINUTE_MS).toISOString(),
+              },
+            ],
+          },
+        },
+        null,
+        2,
+      ),
+      { mode: 0o600 },
+    );
+
+    // Live auth-state.json marks claude-1 as auth_expired and codex-1 as still at 15% remaining
+    store.saveAuthState({
+      schemaVersion: 1,
+      updatedAt: freshCapturedAt,
+      accounts: {
+        "claude-1": {
+          health: "auth_expired",
+          consecutiveFailures: 2,
+          consecutiveSuccesses: 0,
+          circuitHalfOpen: false,
+          stateUpdatedAtMs: BASE_NOW,
+        },
+        "codex-1": {
+          health: "throttled_burst",
+          consecutiveFailures: 0,
+          consecutiveSuccesses: 1,
+          circuitHalfOpen: false,
+          stateUpdatedAtMs: BASE_NOW,
+          quota: {
+            capturedAt: freshCapturedAt,
+            source: "local_telemetry",
+            windows: [
+              {
+                kind: "burst_5h",
+                remainingFraction: 0.15,
+                windowDurationMs: 5 * HOUR_MS,
+                resetsAt: new Date(BASE_NOW + 45 * MINUTE_MS).toISOString(),
+              },
+            ],
+          },
+        },
+      },
+      providerOutages: {},
+    });
+
+    // Offline status MUST NOT recommend auth_expired claude-1 and MUST show codex-1 at 15% (wait_for_reset)
+    const statusIo = makeIo();
+    expect(
+      await runAutopilotCommand({
+        positionals: ["status"],
+        flags: { json: true },
+        store,
+        nowMs: BASE_NOW,
+        io: statusIo.io,
+      }),
+    ).toBe(0);
+    const statusJson = JSON.parse(statusIo.out.join("\n")) as {
+      recommendations: ResetWindowRecommendation[];
+    };
+    expect(statusJson.recommendations.find((r) => r.accountId === "claude-1")).toBeUndefined();
+    const codexRec = statusJson.recommendations.find((r) => r.accountId === "codex-1");
+    expect(codexRec?.action).toBe("wait_for_reset");
+    expect(codexRec?.remainingPct).toBe(15);
+
+    // Offline run MUST NOT fire a spurious reset transition on codex-1
+    const runIo = makeIo();
+    expect(
+      await runAutopilotCommand({
+        positionals: ["run"],
+        flags: { json: true },
+        store,
+        nowMs: BASE_NOW,
+        io: runIo.io,
+      }),
+    ).toBe(0);
+    const runJson = JSON.parse(runIo.out.join("\n")) as AutopilotTickResult;
+    expect(runJson.resetTransitions).toEqual([]);
+    expect(runJson.recommendations.find((r) => r.accountId === "claude-1")).toBeUndefined();
+
+    // Corrupt auth-state.json falls back cleanly without throwing
+    fs.writeFileSync(store.authStatePath, "{broken-auth-state", { mode: 0o600 });
+    const corruptIo = makeIo();
+    expect(
+      await runAutopilotCommand({
+        positionals: ["status"],
+        flags: { json: true },
+        store,
+        nowMs: BASE_NOW,
+        io: corruptIo.io,
+      }),
+    ).toBe(0);
+  });
+
+  it("scrubs hostile calibrationPreview from --gateway and fails closed on empty {} or null responses", async () => {
+    const store = makeTempStore();
+    const validConfig: AutopilotConfig = {
+      schemaVersion: 1,
+      autoCalibrateEnabled: true,
+      resetAlertsEnabled: false,
+      minNewLedgerSamples: 10,
+      calibrateCooldownHours: 24,
+      maxAutoDriftPct: 15,
+    };
+    const validState = {
+      schemaVersion: 1,
+      lastTickAt: null,
+      lastCalibratedAt: null,
+      lastCalibratedLedgerCount: 0,
+      lastCalibrationAppliedCount: 0,
+      lastCalibrationOutcome: "never",
+      recentResetTransitions: [],
+      lastWindowSnapshot: [],
+    };
+    const synthSecret = ["glpat", "SyntheticGatewayPreview1234"].join("-");
+
+    // 1. Hostile calibrationPreview with unknown keys / ANSI / PII / token gets strictly whitelisted
+    const scrubIo = makeIo();
+    expect(
+      await runAutopilotCommand({
+        positionals: ["status"],
+        flags: { gateway: "http://127.0.0.1:7842", "plist-dir": store.homeDir, json: true },
+        store,
+        nowMs: BASE_NOW,
+        io: scrubIo.io,
+        deps: {
+          watchEnv: {},
+          fetch: (async () =>
+            new Response(
+              JSON.stringify({
+                config: validConfig,
+                state: validState,
+                recommendations: [],
+                calibrationPreview: {
+                  totalLedgerEntries: 15,
+                  newLedgerSamples: 12,
+                  minNewLedgerSamples: 10,
+                  eligiblePairs: 2,
+                  proposedUpdates: 1,
+                  maxObservedDriftPct: 4.5,
+                  driftBlockedPairs: 0,
+                  nextOutcome: "dry_run_ready",
+                  cooldownRemainingMinutes: 0,
+                  evilAnsi: "\u001b[31mPWNED",
+                  evilEmail: "alice@corp.com",
+                  evilPath: "/Users/alice/.headrace/vault",
+                  evilToken: synthSecret,
+                },
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            )) as typeof fetch,
+        },
+      }),
+    ).toBe(0);
+    const scrubRaw = scrubIo.out.join("\n");
+    expect(scrubRaw).not.toContain("alice@corp.com");
+    expect(scrubRaw).not.toContain("/Users/alice");
+    expect(scrubRaw).not.toContain(synthSecret);
+    expect(scrubRaw).not.toContain("\u001b");
+    const scrubParsed = JSON.parse(scrubRaw) as {
+      calibrationPreview?: AutopilotCalibrationPreview;
+    };
+    expect(scrubParsed.calibrationPreview).toEqual({
+      totalLedgerEntries: 15,
+      newLedgerSamples: 12,
+      minNewLedgerSamples: 10,
+      eligiblePairs: 2,
+      proposedUpdates: 1,
+      maxObservedDriftPct: 4.5,
+      driftBlockedPairs: 0,
+      nextOutcome: "dry_run_ready",
+      cooldownRemainingMinutes: 0,
+    });
+
+    // 2. Hostile calibrationPreview with invalid nextOutcome is dropped completely
+    const badEnumIo = makeIo();
+    expect(
+      await runAutopilotCommand({
+        positionals: ["status"],
+        flags: { gateway: "http://127.0.0.1:7842", "plist-dir": store.homeDir },
+        store,
+        nowMs: BASE_NOW,
+        io: badEnumIo.io,
+        deps: {
+          watchEnv: {},
+          fetch: (async () =>
+            new Response(
+              JSON.stringify({
+                config: validConfig,
+                state: validState,
+                recommendations: [],
+                calibrationPreview: {
+                  nextOutcome: "\u001b[31mINJECTED alice@corp.com",
+                  totalLedgerEntries: 10,
+                },
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            )) as typeof fetch,
+        },
+      }),
+    ).toBe(0);
+    const badEnumText = badEnumIo.out.join("\n");
+    expect(badEnumText).not.toContain("INJECTED");
+    expect(badEnumText).not.toContain("alice@corp.com");
+    expect(badEnumText).not.toContain("\u001b");
+
+    // 3. Fail closed (exit 1) on empty {}, null, array, or missing config/state on 200 responses
+    for (const malformedBody of ["{}", "null", "[]", JSON.stringify({ config: validConfig })]) {
+      const failIo = makeIo();
+      const rc = await runAutopilotCommand({
+        positionals: ["status"],
+        flags: { gateway: "http://127.0.0.1:7842", "plist-dir": store.homeDir, json: true },
+        store,
+        nowMs: BASE_NOW,
+        io: failIo.io,
+        deps: {
+          watchEnv: {},
+          fetch: (async () =>
+            new Response(malformedBody, {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            })) as typeof fetch,
+        },
+      });
+      expect(rc, `200 body ${malformedBody}`).toBe(1);
+      expect(failIo.out).toEqual([]);
+      expect(failIo.err.length).toBeGreaterThan(0);
+    }
+
+    // 4. Non-OK response with JSON null body does not throw TypeError
+    const nullErrIo = makeIo();
+    expect(
+      await runAutopilotCommand({
+        positionals: ["status"],
+        flags: { gateway: "http://127.0.0.1:7842", "plist-dir": store.homeDir },
+        store,
+        nowMs: BASE_NOW,
+        io: nullErrIo.io,
+        deps: {
+          watchEnv: {},
+          fetch: (async () =>
+            new Response("null", {
+              status: 500,
+              headers: { "content-type": "application/json" },
+            })) as typeof fetch,
+        },
+      }),
+    ).toBe(1);
+    expect(nullErrIo.err.length).toBeGreaterThan(0);
   });
 });

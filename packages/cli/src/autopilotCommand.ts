@@ -1,4 +1,5 @@
 import {
+  AuthBroker,
   type AutopilotCalibrationPreview,
   type AutopilotConfig,
   type AutopilotConfigPatch,
@@ -13,12 +14,14 @@ import {
   MIN_AUTOPILOT_COOLDOWN_HOURS,
   MIN_AUTOPILOT_LEDGER_SAMPLES,
   MIN_AUTOPILOT_MAX_DRIFT_PCT,
+  QuotaTrajectoryTracker,
   type ResetWindowRecommendation,
   buildResetWindowRecommendations,
   computeAutopilotCalibrationPreview,
   evaluateAutopilotTick,
   formatAutopilotStatus,
   loadAutopilotDocument,
+  projectSafeAutopilotCalibrationPreview,
   projectSafeAutopilotDocument,
   projectSafeAutopilotResult,
   projectSafeResetRecommendations,
@@ -200,6 +203,12 @@ function buildRequestSignal(callerSignal?: AbortSignal): AbortSignal {
     return AbortSignal.any([timeoutSignal, callerSignal]);
   }
   return timeoutSignal;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 function getFreshRecentTransitions(
@@ -469,18 +478,40 @@ export async function runAutopilotCommand(opts: AutopilotCommandOptions): Promis
         signal: buildRequestSignal(io.signal),
       });
       const text = await readBoundedText(res, MAX_GATEWAY_JSON_BYTES);
-      let parsed: Record<string, unknown> = {};
+      let parsed: Record<string, unknown> | null = null;
+      let parseFailed = false;
       if (text.trim()) {
         try {
-          parsed = JSON.parse(text) as Record<string, unknown>;
+          const rawJson: unknown = JSON.parse(text);
+          if (isPlainObject(rawJson)) {
+            parsed = rawJson;
+          } else {
+            parseFailed = true;
+          }
         } catch {
-          parsed = { error: text.slice(0, 200) };
+          parseFailed = true;
         }
       }
       if (!res.ok) {
         const msg =
-          typeof parsed.error === "string" ? parsed.error : `Gateway returned HTTP ${res.status}.`;
+          parsed && typeof parsed.error === "string"
+            ? parsed.error
+            : parseFailed && text.trim()
+              ? text.slice(0, 200)
+              : `Gateway returned HTTP ${res.status}.`;
         io.stderr(scrub(msg));
+        return 1;
+      }
+
+      if (!parsed) {
+        io.stderr(
+          "Gateway returned an invalid or empty autopilot response (expected a JSON object).",
+        );
+        return 1;
+      }
+
+      if (!isPlainObject(parsed.config) || !isPlainObject(parsed.state)) {
+        io.stderr("Gateway autopilot response is missing required 'config' or 'state' objects.");
         return 1;
       }
 
@@ -506,16 +537,15 @@ export async function runAutopilotCommand(opts: AutopilotCommandOptions): Promis
         },
         effectiveHome,
       );
+      const safePreview = projectSafeAutopilotCalibrationPreview(rawStatus.calibrationPreview);
       const safeStatus: AutopilotStatusOutput = {
         config: safeDoc.config,
         state: safeDoc.state,
         recommendations: projectSafeResetRecommendations(
-          rawStatus.recommendations ?? [],
+          Array.isArray(rawStatus.recommendations) ? rawStatus.recommendations : [],
           effectiveHome,
         ),
-        ...(rawStatus.calibrationPreview !== undefined
-          ? { calibrationPreview: rawStatus.calibrationPreview }
-          : {}),
+        ...(safePreview !== undefined ? { calibrationPreview: safePreview } : {}),
       };
 
       if (asJson) {
@@ -530,9 +560,22 @@ export async function runAutopilotCommand(opts: AutopilotCommandOptions): Promis
     }
   }
 
-  // Offline local store execution
+  // Offline local store execution (hydrate live auth-state without ever synthesizing demo pool)
   try {
     const accounts = store.loadPool();
+    if (accounts.length > 0) {
+      const authBroker = new AuthBroker({ lockDir: store.locksDir });
+      try {
+        authBroker.loadFromStore(store, accounts, new QuotaTrajectoryTracker(), nowMs);
+      } catch {
+        // Ignore missing or corrupt auth-state.json in offline CLI paths.
+      }
+      try {
+        authBroker.reconcileClock(accounts, nowMs);
+      } catch {
+        // Keep raw pool snapshot if clock reconciliation fails.
+      }
+    }
 
     if (subcommand === "run") {
       const tick = await evaluateAutopilotTick(store, accounts, {

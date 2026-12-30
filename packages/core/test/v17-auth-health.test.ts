@@ -8,6 +8,7 @@ import {
   type AuthHealthSupervisorReport,
   type LocalTelemetrySnapshot,
   buildAuthHealthReport,
+  findMatchingTelemetryProvider,
   formatAuthHealthTable,
   formatAuthRecoveryGuide,
   projectSafeAuthHealthReport,
@@ -662,5 +663,308 @@ describe("@headrace/core v1.7.0 Multi-Account Auth Health Supervisor", () => {
       nowMs: NOW,
     });
     expect(scoped).toEqual(["claude-recovered"]);
+  });
+
+  it("never matches isolated-vault useHostHome=false accounts against host telemetry in Pass 4, honors probeAuthExpiredIds veto, and rejects unscoped probedCount fallback", () => {
+    const homeDir = "/Users/alice";
+    const isolatedCodex = makeAccount({
+      id: "codex-vault-isolated",
+      label: "Codex Isolated Vault",
+      provider: "openai",
+      adapterKind: "codex_cli",
+      useHostHome: false,
+      vaultDir: "codex-vault-isolated",
+      health: "auth_expired",
+      lastProbedAt: iso(NOW),
+      reliabilityScore: 0.4,
+    });
+    const hostCodex = makeAccount({
+      id: "codex-host-primary",
+      label: "Codex Host Primary",
+      provider: "openai",
+      adapterKind: "codex_cli",
+      useHostHome: true,
+      health: "auth_expired",
+      reliabilityScore: 0.5,
+    });
+
+    const hostTelemetry: LocalTelemetrySnapshot["providers"] = [
+      {
+        provider: "openai",
+        adapterKind: "codex_cli",
+        accountId: "codex-cli-host",
+        label: "Host Codex CLI",
+        installed: true,
+        authenticated: true,
+        useHostHome: true,
+        models: ["gpt-5.3-codex"],
+        windows: [],
+        activeSessions: [],
+        usage: [],
+        advisories: [],
+      },
+    ];
+
+    // Pass 4 must NEVER match isolated-vault (useHostHome: false) to host telemetry (useHostHome: true)
+    expect(findMatchingTelemetryProvider(isolatedCodex, hostTelemetry, homeDir)).toBeUndefined();
+    // Host-bound account (useHostHome: true) DOES match host telemetry
+    expect(
+      findMatchingTelemetryProvider(hostCodex, hostTelemetry, homeDir)?.provider.accountId,
+    ).toBe("codex-cli-host");
+
+    // Unscoped probedCount > 0 with lastProbedAt >= preNowMs must NOT clear isolatedCodex when not in probedOkIds
+    const withoutProbedOk = selectClearableStaleAuthAccountIds({
+      accounts: [isolatedCodex],
+      telemetry: makeEmptyTelemetry(hostTelemetry),
+      probedCount: 2,
+      probedOkIds: new Set(["some-other-account"]),
+      preNowMs: NOW - 5_000,
+      nowMs: NOW,
+      homeDir,
+    });
+    expect(withoutProbedOk).toEqual([]);
+
+    // Same even when probedOkIds is omitted completely
+    const omittedProbedOk = selectClearableStaleAuthAccountIds({
+      accounts: [isolatedCodex],
+      telemetry: makeEmptyTelemetry(hostTelemetry),
+      probedCount: 2,
+      preNowMs: NOW - 5_000,
+      nowMs: NOW,
+      homeDir,
+    });
+    expect(omittedProbedOk).toEqual([]);
+
+    // probeAuthExpiredIds vetoes clearing even when host telemetry says authenticated=true AND probedOkIds contains it
+    const vetoed = selectClearableStaleAuthAccountIds({
+      accounts: [hostCodex],
+      telemetry: makeEmptyTelemetry(hostTelemetry),
+      probedCount: 1,
+      probedOkIds: new Set([hostCodex.id]),
+      probeAuthExpiredIds: new Set([hostCodex.id]),
+      preNowMs: NOW - 5_000,
+      nowMs: NOW,
+      homeDir,
+    });
+    expect(vetoed).toEqual([]);
+
+    // Explicitly passing isolatedCodex in probedOkIds (and not vetoed) clears it
+    const explicitlyProbedOk = selectClearableStaleAuthAccountIds({
+      accounts: [isolatedCodex],
+      telemetry: makeEmptyTelemetry(hostTelemetry),
+      probedCount: 1,
+      probedOkIds: new Set([isolatedCodex.id]),
+      preNowMs: NOW - 5_000,
+      nowMs: NOW,
+      homeDir,
+    });
+    expect(explicitlyProbedOk).toEqual([isolatedCodex.id]);
+  });
+
+  it("never leaks OS username-containing accountIds like alice1 or claudealice in advisories, entries, labels, or formatted output", () => {
+    const homeDir = "/Users/alice";
+    const accounts: AccountRecord[] = [
+      makeAccount({
+        id: "alice1",
+        label: "alice1",
+        provider: "anthropic",
+        adapterKind: "claude_cli",
+        health: "auth_expired",
+      }),
+      makeAccount({
+        id: "claudealice",
+        label: "Claude claudealice",
+        provider: "anthropic",
+        adapterKind: "claude_cli",
+        health: "auth_expired",
+      }),
+      makeAccount({
+        id: "claude-safe",
+        label: "Claude Safe",
+        provider: "anthropic",
+        adapterKind: "claude_cli",
+        health: "healthy",
+      }),
+    ];
+
+    const report = buildAuthHealthReport({
+      accounts,
+      nowMs: NOW,
+      homeDir,
+    });
+
+    expect(report.entries.map((e) => e.accountId)).toEqual([
+      "account-1",
+      "account-2",
+      "claude-safe",
+    ]);
+    expect(report.advisories.length).toBeGreaterThan(0);
+    expect(report.advisories.join("\n")).toContain("account-1");
+    expect(report.advisories.join("\n")).toContain("account-2");
+
+    const serialized = JSON.stringify(report).toLowerCase();
+    expect(serialized).not.toContain("alice1");
+    expect(serialized).not.toContain("claudealice");
+    expect(serialized).not.toContain("alice");
+
+    const table = formatAuthHealthTable(report).toLowerCase();
+    const guide = formatAuthRecoveryGuide(report).toLowerCase();
+    expect(table).not.toContain("alice");
+    expect(guide).not.toContain("alice");
+
+    // Direct projectSafeAuthHealthReport also scrubs unsafe raw IDs from pre-built advisories
+    const firstEntry = report.entries[0];
+    if (!firstEntry) throw new Error("expected first auth health entry");
+    const directProjected = projectSafeAuthHealthReport(
+      {
+        ...report,
+        entries: [
+          {
+            ...firstEntry,
+            accountId: "alice1",
+            label: "alice1",
+          },
+        ],
+        advisories: ["1 account(s) have expired auth (alice1); run 'headrace auth guide'."],
+      },
+      homeDir,
+    );
+    expect(JSON.stringify(directProjected).toLowerCase()).not.toContain("alice");
+    expect(directProjected.advisories[0]).toContain("account-1");
+  });
+
+  it("blocks dangerous shell/runtime env vars in BLOCKED_ENV_VAR_NAMES and rejects leading-dash / leading-dot secret slugs", () => {
+    const homeDir = "/Users/alice";
+    const dangerousEnvVars = [
+      "PATH",
+      "LD_PRELOAD",
+      "LD_LIBRARY_PATH",
+      "DYLD_INSERT_LIBRARIES",
+      "NODE_OPTIONS",
+      "BASH_ENV",
+      "PROMPT_COMMAND",
+      "IFS",
+      "HOME",
+      "SHELL",
+    ];
+
+    const accounts: AccountRecord[] = [
+      ...dangerousEnvVars.map((envVar, idx) =>
+        makeAccount({
+          id: `api-danger-${idx}`,
+          provider: "openai",
+          adapterKind: "openai_compat",
+          billingKind: "api_payg",
+          apiKeyEnvVar: envVar,
+          health: "auth_expired",
+        }),
+      ),
+      makeAccount({
+        id: "api-dash-slug",
+        provider: "openai",
+        adapterKind: "openai_compat",
+        billingKind: "api_payg",
+        apiKeySecretRef: "--flag-injection",
+        health: "auth_expired",
+      }),
+      makeAccount({
+        id: "api-dot-slug",
+        provider: "openai",
+        adapterKind: "openai_compat",
+        billingKind: "api_payg",
+        apiKeySecretRef: ".hidden-secret",
+        health: "auth_expired",
+      }),
+    ];
+
+    const report = buildAuthHealthReport({ accounts, nowMs: NOW, homeDir });
+
+    for (let idx = 0; idx < dangerousEnvVars.length; idx += 1) {
+      const envVar = dangerousEnvVars[idx];
+      if (!envVar) continue;
+      const entry = report.entries.find((e) => e.accountId === `api-danger-${idx}`);
+      const cmds = entry?.recoveryActions.map((a) => a.command).join("\n") ?? "";
+      expect(cmds, `Must never emit export ${envVar}`).not.toContain(`export ${envVar}=`);
+      expect(cmds).toContain(`headrace auth set-secret api-danger-${idx}`);
+    }
+
+    const dashEntry = report.entries.find((e) => e.accountId === "api-dash-slug");
+    expect(dashEntry?.recoveryActions.map((a) => a.command).join("\n")).not.toContain(
+      "--flag-injection",
+    );
+    const dotEntry = report.entries.find((e) => e.accountId === "api-dot-slug");
+    expect(dotEntry?.recoveryActions.map((a) => a.command).join("\n")).not.toContain(
+      ".hidden-secret",
+    );
+
+    // projectSafeAuthHealthReport also rejects tampered commands with leading-dash / leading-dot slugs or blocked env vars
+    const projected = projectSafeAuthHealthReport(
+      {
+        schemaVersion: 1,
+        capturedAt: iso(NOW),
+        summary: {
+          total: 1,
+          healthy: 0,
+          expiring_soon: 0,
+          auth_expired: 1,
+          degraded: 0,
+          no_models: 0,
+          offline: 0,
+          actionRequiredCount: 1,
+        },
+        entries: [
+          {
+            accountId: "api-check",
+            label: "API Check",
+            provider: "openai",
+            adapterKind: "openai_compat",
+            billingKind: "api_payg",
+            status: "auth_expired",
+            urgencyRank: 0,
+            effectiveHealth: "auth_expired",
+            authenticated: false,
+            modelCount: 1,
+            reliabilityScore: 0.5,
+            consecutiveFailures: 1,
+            cooldownRemainingMs: 0,
+            needsProactiveRefresh: false,
+            tokenTtlFractionRemaining: null,
+            summary: "Expired.",
+            recoveryActions: [
+              {
+                id: "bad-dash",
+                label: "Bad dash",
+                command: "headrace auth set-secret -rf",
+                kind: "configure_secret",
+              },
+              {
+                id: "bad-dot",
+                label: "Bad dot",
+                command: "headrace auth set-secret .env",
+                kind: "configure_secret",
+              },
+              {
+                id: "bad-env",
+                label: "Bad env",
+                command: 'export LD_PRELOAD="<api-key>"',
+                kind: "configure_secret",
+              },
+              {
+                id: "good-slug",
+                label: "Good slug",
+                command: "headrace auth set-secret openai-prod",
+                kind: "configure_secret",
+              },
+            ],
+          },
+        ],
+        advisories: [],
+      },
+      homeDir,
+    );
+
+    expect(projected.entries[0]?.recoveryActions.map((a) => a.command)).toEqual([
+      "headrace auth set-secret openai-prod",
+    ]);
   });
 });
