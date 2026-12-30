@@ -2,7 +2,7 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D22-339933.svg)](package.json)
-[![Release v1.3.0](https://img.shields.io/badge/Release-v1.3.0-38bdf8.svg)](https://github.com/Daniel-Kim-Grata/headrace/releases)
+[![Release v1.4.0](https://img.shields.io/badge/Release-v1.4.0-38bdf8.svg)](https://github.com/Daniel-Kim-Grata/headrace/releases)
 
 **Headrace picks an account and model for each coding task.** It weighs model performance, remaining quota and reset times. If your first choice is unavailable, it can reroute the work to another account.
 
@@ -31,9 +31,13 @@ The second pass excludes the first account and ranks the remaining options for t
 
 ---
 
-## v1.3.0 Highlights & Daily Driver Workflow
+## v1.4.0 Highlights & Daily Driver Workflow
 
-v1.3.0 upgrades Headrace's local-first daily driver with configurable subscription budgets (`headrace costs` + Cockpit inline editor), multi-round cross-family adversarial debate swarms (`headrace swarm run --mode debate --rounds 2`), per-repo spend attribution (`headrace usage --by-repo`), alongside one-command failover proxy launching (`headrace wrap` / `headrace env`), `planGroup`-aware stalled session recovery (`headrace handoff`), persisted telemetry history & ROI analytics (`headrace history`), and a 26-tool zero-secret MCP bridge (see the [**Daily Driver Operator Handbook**](docs/DAILY_DRIVER.md) for the full setup guide):
+v1.4.0 elevates Headrace's daily driver with an interactive 5-tab `headrace watch` TUI, empirical model auto-calibration from real Arena & Swarm history, and reusable parameterized multi-model Swarm Recipes — building on `v1.3.0`'s configurable subscription budgets, multi-round debate swarms, and per-repo spend attribution (see the [**Daily Driver Operator Handbook**](docs/DAILY_DRIVER.md) for the full setup guide):
+
+- **Interactive 5-Tab `headrace watch` TUI**: Navigate live terminal panels with `1`–`5` (`All`, `Quotas+Runway`, `Burn+Repos`, `Alerts`, `Sessions+Infra`) or Left/Right arrows, trigger single-flight local/gateway subscription sync (`s`), acknowledge active quota alerts (`a`), toggle color (`c`) or inline keybar (`?`), refresh (`r`), or exit cleanly (`q`/`Ctrl+C`) with guaranteed raw-mode restoration.
+- **Empirical Model Auto-Calibration (`headrace calibrate`)**: Aggregates real persisted Cross-Model Arena verdicts, Swarm worker success/latency records, and Spillover Ledger outcomes into `p50`/`p95` latency, win-rate, failure-rate, and quality-delta metrics (`headrace calibrate [show|apply|reset]`, `GET/POST /api/calibration`, Cockpit section `9`), writing atomic `0600` updates into `eval-overrides.json` so `routeTask()` continuously adapts to how models actually perform on your workload.
+- **Reusable Parameterized Swarm Recipes (`headrace recipe`)**: Launch proven multi-model templates (`pr-adversarial-review`, `architecture-debate`, `incident-root-cause`, `security-audit`, `doc-spec-synthesis`) or save your own reusable recipes (`$HEADRACE_HOME/recipes.json`, `0600`, strict single-pass `{{var}}` substitution, zero shell fields) from CLI (`headrace recipe list|show|save|delete|run`), `/api/recipes`, MCP `headrace_swarm_start` (`recipeId`/`recipeVars`), or the Cockpit Recipe Picker.
 
 - **Subscription Cost & Plan Configurator (`headrace costs` & Cockpit inline editor)**: Configure exact monthly subscription prices (`$0–$10,000`) per account, `planGroup`, or provider via `headrace costs [show|set|reset]`, admin-gated `GET/PUT /api/costs`, or the collapsible Cost Editor inside Cockpit section `8` (History & ROI). Persists atomically to `$HEADRACE_HOME/subscription-costs.json` (`0600`, `withVaultLock`) and recalculates subscription ROI & net savings live.
 - **Multi-Round Adversarial Debate Swarms (`headrace swarm run --mode debate --rounds 2`)**: Pit 2–4 distinct model families against each other across 1–4 structured rounds: Round 1 independent drafts -> Round `2..R` blind-anonymized cross-family critiques and rebuttals (`Debater A/B/C` with zero model/provider identity leaks) -> Final Judge delivering a Battle-Tested Consensus, Blind Spots Caught, Dissent Log, and Provenance Matrix across CLI, `/api/swarms`, MCP `headrace_swarm_start`, and Cockpit Mission Control.
@@ -60,7 +64,9 @@ v1.3.0 upgrades Headrace's local-first daily driver with configurable subscripti
 | `headrace daemon install --require-auth [--notify-macos]` | Install & start the macOS LaunchAgent (`com.headrace.gateway`, Interactive/Aqua QoS) with separate `0600` auth & admin token files, 5-min auto-sync, and optional macOS quota alert notifications (`status`, `start`, `stop`, `restart`, `logs`, `uninstall`). |
 | `headrace arena "<prompt>"` | Cross-Model Live A/B Arena comparing 2–4 models concurrently on TTFT, tok/s, USD equivalent & quota impact with blind 3rd-family rubric judging (`--models`, `--accounts`, `--count`, `--judge|--no-judge`, `--dry-run`, `--full`, `list`, `show <id>`). |
 | `headrace alerts` | Inspect, evaluate, and acknowledge proactive quota alerts (`--evaluate`, `--ack <id>`, `--ack-all`, `--severity`, `--warn`, `--critical`, `--surplus-hours`, `--all`, `--resolved`, `--gateway`, `--json`). |
-| `headrace watch` / `headrace top` | Live 6-panel terminal monitor (`--interval`, `--once`, `--no-color`, `--gateway`, `--preset`, `--hours`, `--json`). |
+| `headrace calibrate [show\|apply\|reset]` | Aggregate real Arena, Swarm, and Spillover Ledger outcomes into empirical model calibration scores and apply them to `routeTask()` priors (`--min-samples`, `--days`, `--model`, `--class`, `--dry-run`, `--gateway`, `--json`). |
+| `headrace recipe <list\|show\|save\|delete\|run>` | List, inspect, save, delete, and run built-in or user-saved multi-model Swarm Recipes (`--goal`, `--workspace`, `--vars`, `--file`, `--dry-run`, `--gateway`, `--json`). |
+| `headrace watch` / `headrace top` | Interactive 5-tab live terminal cockpit (`1`–`5` tabs, `r` refresh, `s` sync, `a` ack alerts, `c` color, `?` keybar, `q` quit; `--tab`, `--interval`, `--once`, `--no-color`, `--gateway`, `--json`). |
 | `headrace mcp` | Zero-secret-leak NDJSON stdio MCP server/bridge for all 26 tools (`--mode auto\|gateway\|direct`, `--standalone`, `--allow-live-swarms`, `--allow-admin`). |
 | `headrace open` | Open the local Cockpit Dashboard in your browser (`--gateway`, `--print-only`, `--json`). |
 | `headrace costs [show\|set\|reset]` | View and configure monthly subscription cost overrides (`$0–$10,000`) per account, `planGroup`, or provider (`--scope`, `--gateway`, `--json`). |

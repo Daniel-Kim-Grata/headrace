@@ -136,6 +136,7 @@ import {
   resolveAnthropicRouteCandidates,
 } from "./anthropicCompatRoute.js";
 import { type ArenaService, createArenaService, handleArenaHttpRequest } from "./arenaService.js";
+import { type CalibrationService, createCalibrationService } from "./calibrationService.js";
 import {
   AnthropicBlockWriter,
   type ParsedCompletionBody,
@@ -162,6 +163,7 @@ import {
   projectSafeSwarmDryRunPlan,
   projectSafeSwarmRecord,
 } from "./mcp.js";
+import { type RecipesService, createRecipesService } from "./recipesService.js";
 
 const SAFE_RUN_ID_REGEX = /^[a-zA-Z0-9._-]{1,96}$/;
 
@@ -380,6 +382,8 @@ export interface RunningGateway {
   handoffService: HandoffService;
   historyService: HistoryService;
   costsService: CostsService;
+  calibrationService: CalibrationService;
+  recipesService: RecipesService;
   persistAuthStateNow(): Promise<void>;
   probePoolNow(): Promise<{ probed: number; refreshed: number; transitions: string[] }>;
   autoSyncNow(): Promise<AutoSyncStatus>;
@@ -2018,6 +2022,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     nowMs: nowFn,
   });
 
+  const calibrationService = createCalibrationService({
+    store,
+    customModels: store.loadCustomModels(),
+    nowMs: nowFn,
+  });
+
   const handoffService = createHandoffService({
     getAccounts: activeAccountsView,
     store,
@@ -2877,6 +2887,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       },
     };
   };
+
+  const recipesService = createRecipesService({
+    store,
+    launchSwarm: (params) => launchOrSimulateSwarm(params),
+    nowMs: nowFn,
+  });
 
   const getCachedHostHeadroom = (nowMs: number): SanitizedHostHeadroomReport => {
     if (cachedHeadroom && cachedHeadroom.expiresAt > nowMs) {
@@ -5126,6 +5142,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
               fanoutCount: input.fanoutCount,
               ...(input.rounds !== undefined ? { debateRounds: input.rounds } : {}),
               tasks: input.tasks,
+              ...(input.workers ? { workers: input.workers } : {}),
               crossFamily: input.crossFamily,
               runSynthesizer: input.runSynthesizer,
               judgeModel: input.judgeModel,
@@ -6425,6 +6442,26 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         return;
       }
 
+      if (
+        await calibrationService.handleHttpRequest(req, res, url, {
+          sendJson,
+          readJsonBody: readOptionalJsonBody,
+          assertAdminAuthorized: assertPoolAdminAuthorized,
+        })
+      ) {
+        return;
+      }
+
+      if (
+        await recipesService.handleHttpRequest(req, res, url, {
+          sendJson,
+          readJsonBody: readOptionalJsonBody,
+          assertAdminAuthorized: assertPoolAdminAuthorized,
+        })
+      ) {
+        return;
+      }
+
       if (method === "POST" && url.pathname === "/v1/chat/completions") {
         const { includeUsageInStream, ...body } = parseOpenAiChatBody(
           await readJsonBody(req, MAX_COMPLETION_BODY_BYTES),
@@ -6538,6 +6575,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     handoffService,
     historyService,
     costsService,
+    calibrationService,
+    recipesService,
     persistAuthStateNow,
     probePoolNow,
     autoSyncNow,

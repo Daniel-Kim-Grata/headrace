@@ -8,3 +8,5 @@ export * from "./anthropicCompatRoute.js";
 export * from "./handoffService.js";
 export * from "./historyService.js";
 export * from "./costsService.js";
+export * from "./calibrationService.js";
+export * from "./recipesService.js";

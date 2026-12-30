@@ -632,7 +632,7 @@ export interface RadarReport {
 
 export interface AuditEntry {
   timestamp: string;
-  kind: "route" | "failover" | "compose" | "auth_transition" | "replan";
+  kind: "route" | "failover" | "compose" | "auth_transition" | "replan" | "calibrate";
   summary: string;
   payload: Record<string, unknown>;
 }

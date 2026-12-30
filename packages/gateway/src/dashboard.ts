@@ -11,6 +11,11 @@ import {
   renderArenaQuickTabHtml,
   renderArenaScriptJs,
 } from "./dashboardArena.js";
+import {
+  renderCalibrationCardHtml,
+  renderCalibrationScriptJs,
+  renderCalibrationStylesCss,
+} from "./dashboardCalibration.js";
 import { renderCostsScriptJs, renderCostsStylesCss } from "./dashboardCosts.js";
 import {
   renderDebateControlsHtml,
@@ -27,6 +32,11 @@ import {
   renderHistoryScriptJs,
   renderHistoryStylesCss,
 } from "./dashboardHistory.js";
+import {
+  renderRecipesPickerHtml,
+  renderRecipesScriptJs,
+  renderRecipesStylesCss,
+} from "./dashboardRecipes.js";
 import {
   renderUsageReposScriptJs,
   renderUsageReposSectionHtml,
@@ -559,6 +569,8 @@ export function renderDashboardHtml(): string {
     ${renderCostsStylesCss()}
     ${renderDebateStylesCss()}
     ${renderUsageReposStylesCss()}
+    ${renderCalibrationStylesCss()}
+    ${renderRecipesStylesCss()}
   </style>
 </head>
 <body>
@@ -589,6 +601,7 @@ export function renderDashboardHtml(): string {
       <button class="chip-btn" id="jump-arena-btn" title="Jump to Cross-Model Arena (6)">6 Arena</button>
       <button class="chip-btn" id="jump-alerts-btn" title="Jump to Quota Alerts (7)">7 Alerts</button>
       <button class="chip-btn" id="jump-history-btn" title="Jump to Telemetry History &amp; ROI (8)">8 History</button>
+      <button class="chip-btn" id="jump-calibration-btn" title="Jump to Empirical Auto-Calibration (9)">9 Calibrate</button>
       <button class="secondary small" id="shortcuts-help-btn" title="Toggle Keyboard Shortcuts (?)">?</button>
     </div>
     <div class="toolbar-hint" id="toolbar-hint" style="display:none;"></div>
@@ -745,6 +758,7 @@ export function renderDashboardHtml(): string {
         <h2 style="margin:0;">Multi-Model Swarm Mission Control</h2>
         <span class="badge family" id="swarm-status-pill">idle</span>
       </div>
+      ${renderRecipesPickerHtml()}
       <div class="controls">
         <input id="swarm-goal" placeholder="Swarm goal (e.g. Audit auth failover &amp; dual-pool quota routing across providers)" aria-label="Swarm Goal" />
         <select id="swarm-topology" aria-label="Swarm Topology">
@@ -996,6 +1010,8 @@ export function renderDashboardHtml(): string {
     ${renderAlertsCardHtml()}
 
     ${renderHistoryCardHtml()}
+
+    ${renderCalibrationCardHtml()}
   </main>
   ${renderHandoffModalHtml()}
 
@@ -1459,6 +1475,20 @@ export function renderDashboardHtml(): string {
         ) {
           globalThis.__headraceCostsUi.syncAdminState();
         }
+        if (
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceCalibrationUi &&
+          typeof globalThis.__headraceCalibrationUi.syncAdminState === "function"
+        ) {
+          globalThis.__headraceCalibrationUi.syncAdminState();
+        }
+        if (
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceRecipesUi &&
+          typeof globalThis.__headraceRecipesUi.syncAdminState === "function"
+        ) {
+          globalThis.__headraceRecipesUi.syncAdminState();
+        }
       }
 
       function showAuthBanner(msg, showUnlock) {
@@ -1634,6 +1664,20 @@ export function renderDashboardHtml(): string {
           typeof globalThis.__headraceUsageReposUi.clearUsageReposView === "function"
         ) {
           globalThis.__headraceUsageReposUi.clearUsageReposView();
+        }
+        if (
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceCalibrationUi &&
+          typeof globalThis.__headraceCalibrationUi.clearCalibrationView === "function"
+        ) {
+          globalThis.__headraceCalibrationUi.clearCalibrationView();
+        }
+        if (
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceRecipesUi &&
+          typeof globalThis.__headraceRecipesUi.clearRecipesView === "function"
+        ) {
+          globalThis.__headraceRecipesUi.clearRecipesView();
         }
         for (const lockedId of ["infra-locked-note", "telemetry-locked-note", "usage-locked-note"]) {
           const lockedEl = document.getElementById(lockedId);
@@ -3361,6 +3405,16 @@ export function renderDashboardHtml(): string {
           typeof globalThis.__headraceCostsUi.loadCosts === "function"
             ? globalThis.__headraceCostsUi.loadCosts()
             : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceCalibrationUi &&
+          typeof globalThis.__headraceCalibrationUi.loadCalibration === "function"
+            ? globalThis.__headraceCalibrationUi.loadCalibration()
+            : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceRecipesUi &&
+          typeof globalThis.__headraceRecipesUi.loadRecipes === "function"
+            ? globalThis.__headraceRecipesUi.loadRecipes()
+            : Promise.resolve(),
           ]);
         } finally {
           if (reqSession === sessionSeq && reqSyncSeq === syncActionSeq) {
@@ -4502,6 +4556,16 @@ export function renderDashboardHtml(): string {
           typeof globalThis.__headraceCostsUi.loadCosts === "function"
             ? globalThis.__headraceCostsUi.loadCosts()
             : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceCalibrationUi &&
+          typeof globalThis.__headraceCalibrationUi.loadCalibration === "function"
+            ? globalThis.__headraceCalibrationUi.loadCalibration()
+            : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceRecipesUi &&
+          typeof globalThis.__headraceRecipesUi.loadRecipes === "function"
+            ? globalThis.__headraceRecipesUi.loadRecipes()
+            : Promise.resolve(),
           typeof globalThis !== "undefined" && globalThis.__headraceArenaUi
             ? globalThis.__headraceArenaUi.loadRecentArenas()
             : Promise.resolve(),
@@ -4566,6 +4630,9 @@ export function renderDashboardHtml(): string {
         } else if (key === "8") {
           if (typeof ev.preventDefault === "function") ev.preventDefault();
           jumpToSection("history-card");
+        } else if (key === "9") {
+          if (typeof ev.preventDefault === "function") ev.preventDefault();
+          jumpToSection("calibration-card");
         }
       }
 
@@ -4593,6 +4660,16 @@ export function renderDashboardHtml(): string {
           globalThis.__headraceCostsUi &&
           typeof globalThis.__headraceCostsUi.loadCosts === "function"
             ? globalThis.__headraceCostsUi.loadCosts()
+            : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceCalibrationUi &&
+          typeof globalThis.__headraceCalibrationUi.loadCalibration === "function"
+            ? globalThis.__headraceCalibrationUi.loadCalibration()
+            : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceRecipesUi &&
+          typeof globalThis.__headraceRecipesUi.loadRecipes === "function"
+            ? globalThis.__headraceRecipesUi.loadRecipes()
             : Promise.resolve(),
             typeof globalThis !== "undefined" && globalThis.__headraceArenaUi
               ? globalThis.__headraceArenaUi.loadRecentArenas()
@@ -4709,6 +4786,10 @@ export function renderDashboardHtml(): string {
       if (jumpHistoryBtn && typeof jumpHistoryBtn.addEventListener === "function") {
         jumpHistoryBtn.addEventListener("click", () => { jumpToSection("history-card"); });
       }
+      const jumpCalBtn = document.getElementById("jump-calibration-btn");
+      if (jumpCalBtn && typeof jumpCalBtn.addEventListener === "function") {
+        jumpCalBtn.addEventListener("click", () => { jumpToSection("calibration-card"); });
+      }
       document.getElementById("qa-close-btn").addEventListener("click", () => { setQuickDrawerOpen(false); });
       document.getElementById("qa-tab-ask").addEventListener("click", () => { setQuickActionTab("ask"); });
       document.getElementById("qa-tab-route").addEventListener("click", () => { setQuickActionTab("route"); });
@@ -4804,6 +4885,74 @@ export function renderDashboardHtml(): string {
       document.getElementById("hive-consolidate-btn").addEventListener("click", () => { void runHiveConsolidate(); });
       document.getElementById("hive-handoff-btn").addEventListener("click", () => { void runHiveHandoff(); });
 
+      if (typeof globalThis !== "undefined") {
+        globalThis.__headraceSwarmHost = {
+          applyRecipeToForm(recipe) {
+            if (!recipe || typeof recipe !== "object") return;
+            const topoEl = document.getElementById("swarm-topology");
+            const presetEl = document.getElementById("swarm-preset");
+            const parEl = document.getElementById("swarm-parallel");
+            const cfEl = document.getElementById("swarm-cross-family");
+            const roundsEl = document.getElementById("swarm-rounds");
+            if (topoEl && recipe.topology) {
+              topoEl.value = recipe.topology;
+              if (
+                globalThis.__headraceDebateUi &&
+                typeof globalThis.__headraceDebateUi.syncDebateControls === "function"
+              ) {
+                globalThis.__headraceDebateUi.syncDebateControls();
+              }
+            }
+            if (presetEl && recipe.preset) presetEl.value = recipe.preset;
+            if (parEl && recipe.maxParallel) parEl.value = String(recipe.maxParallel);
+            if (cfEl && typeof recipe.crossFamily === "boolean") cfEl.checked = recipe.crossFamily;
+            if (roundsEl && recipe.debateRounds) roundsEl.value = String(recipe.debateRounds);
+          },
+          adoptLaunchedSwarmResult(data) {
+            if (!data || typeof data !== "object") return;
+            const reqSession = sessionSeq;
+            const reqStreamSeq = ++swarmStreamSeq;
+            const launchBtn = document.getElementById("swarm-launch-btn");
+            const cancelBtn = document.getElementById("swarm-cancel-btn");
+            liveSwarmWorkers = new Map();
+            liveSwarmEvents = [];
+            const workersGrid = document.getElementById("swarm-workers-grid");
+            if (workersGrid) workersGrid.replaceChildren();
+            const logEl = document.getElementById("swarm-events-log");
+            if (logEl) {
+              logEl.textContent = "";
+              logEl.style.display = "none";
+            }
+            const synthOut = document.getElementById("swarm-synthesis-out");
+            if (synthOut) {
+              synthOut.textContent = "";
+              synthOut.style.display = "none";
+            }
+            if (data.dryRun) {
+              setSwarmStatusPill(data.swarmId + " · dry-run", "memory");
+              renderSwarmRecordView(data.record, data.plan);
+              return;
+            }
+            activeSwarmId = data.swarmId;
+            setSwarmStatusPill(activeSwarmId + " · running", "critical");
+            if (launchBtn) {
+              launchBtn.disabled = true;
+              launchBtn.textContent = "Running...";
+            }
+            renderSwarmRecordView(data.record, null);
+            if (cancelBtn) {
+              cancelBtn.disabled = false;
+              cancelBtn.textContent = "Cancel Swarm";
+            }
+            void loadRecentSwarms();
+            void streamSwarmEvents(activeSwarmId, reqSession, reqStreamSeq);
+          },
+          triggerRouteRefresh() {
+            void runRoute();
+          },
+        };
+      }
+
       ${renderAlertsScriptJs()}
       ${renderArenaScriptJs()}
       ${renderHistoryScriptJs()}
@@ -4811,6 +4960,8 @@ export function renderDashboardHtml(): string {
       ${renderCostsScriptJs()}
       ${renderDebateScriptJs()}
       ${renderUsageReposScriptJs()}
+      ${renderCalibrationScriptJs()}
+      ${renderRecipesScriptJs()}
 
       renderConnectSnippet();
       loadPool()
@@ -4831,6 +4982,16 @@ export function renderDashboardHtml(): string {
           globalThis.__headraceCostsUi &&
           typeof globalThis.__headraceCostsUi.loadCosts === "function"
             ? globalThis.__headraceCostsUi.loadCosts()
+            : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceCalibrationUi &&
+          typeof globalThis.__headraceCalibrationUi.loadCalibration === "function"
+            ? globalThis.__headraceCalibrationUi.loadCalibration()
+            : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceRecipesUi &&
+          typeof globalThis.__headraceRecipesUi.loadRecipes === "function"
+            ? globalThis.__headraceRecipesUi.loadRecipes()
             : Promise.resolve(),
               typeof globalThis !== "undefined" && globalThis.__headraceArenaUi
                 ? globalThis.__headraceArenaUi.loadRecentArenas()

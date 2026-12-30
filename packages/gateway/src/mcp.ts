@@ -37,6 +37,7 @@ import {
   type RoutingPreset,
   type SwarmRunRecord,
   type SwarmTopology,
+  type SwarmWorkerSpec,
   type TaskClass,
   type TaskWeight,
   type TrustTier,
@@ -44,6 +45,7 @@ import {
   WORKFLOW_PACKS,
   type WorkflowPackId,
   assertSafeAccountId,
+  assertSafeRecipeId,
   assertSafeRecordId,
   assertSafeWorkspaceId,
   auditStoreLedger,
@@ -51,11 +53,13 @@ import {
   buildUsageReportPayload,
   collectHostInfraHealth,
   collectLocalTelemetry,
+  compileSwarmRecipe,
   composeGoal,
   computeAccountSpilloverUrgency,
   computePoolRunwayReport,
   consolidateHiveMemory,
   extractSafeRepoName,
+  getSwarmRecipe,
   lookupModelSpec,
   normalizePlanGroup,
   parseSafeRepoFilter,
@@ -139,6 +143,7 @@ export interface McpSwarmStartInput {
   fanoutCount?: number;
   rounds?: number;
   tasks?: string[];
+  workers?: SwarmWorkerSpec[];
   crossFamily: boolean;
   runSynthesizer: boolean;
   judgeModel?: string;
@@ -631,6 +636,17 @@ export const HEADRACE_MCP_TOOLS: McpToolDefinition[] = [
         runSynthesizer: { type: "boolean" },
         judgeModel: { type: "string" },
         judgeAccountId: { type: "string" },
+        recipeId: {
+          type: "string",
+          description:
+            "Optional built-in or user-saved Swarm Recipe ID (e.g. 'pr-adversarial-review', 'architecture-debate').",
+        },
+        recipeVars: {
+          type: "object",
+          additionalProperties: { type: "string" },
+          description:
+            "Optional template variables for the selected Swarm Recipe (goal/workspace default from top-level args).",
+        },
         trustTier: { type: "string", enum: [...VALID_TRUST_TIERS] },
         requireZeroDataRetention: { type: "boolean" },
         dryRun: {
@@ -1938,7 +1954,7 @@ export async function handleMcpJsonRpcRequest(
         const maxParallel = parseMcpOptionalInt(args.maxParallel, "maxParallel", 1, 8);
         const fanoutCount = parseMcpOptionalInt(args.fanoutCount, "fanoutCount", 1, 8);
         const rounds = parseMcpOptionalInt(args.rounds, "rounds", 1, 4);
-        if (rounds !== undefined && topology !== "debate") {
+        if (rounds !== undefined && args.recipeId === undefined && topology !== "debate") {
           throw new McpParamError(
             "MCP parameter 'rounds' is only supported when topology is 'debate'.",
           );
@@ -1973,7 +1989,7 @@ export async function handleMcpJsonRpcRequest(
           }
         }
 
-        const startInput: McpSwarmStartInput = {
+        let startInput: McpSwarmStartInput = {
           goal,
           topology,
           preset,
@@ -1992,18 +2008,105 @@ export async function handleMcpJsonRpcRequest(
           dryRun,
         };
 
+        if (args.recipeId !== undefined) {
+          let safeRecipeId: string;
+          try {
+            safeRecipeId = assertSafeRecipeId(args.recipeId);
+          } catch (e) {
+            throw new McpParamError(e instanceof Error ? e.message : "Invalid recipeId.");
+          }
+          const recipe = getSwarmRecipe(ctx.store, safeRecipeId);
+          if (!recipe) {
+            throw new McpParamError(`Swarm recipe '${safeRecipeId}' not found.`);
+          }
+          const mergedVars: Record<string, string> = {
+            goal,
+            ...(workspaceId ? { workspace: workspaceId } : {}),
+          };
+          if (args.recipeVars !== undefined) {
+            if (
+              !args.recipeVars ||
+              typeof args.recipeVars !== "object" ||
+              Array.isArray(args.recipeVars)
+            ) {
+              throw new McpParamError("MCP parameter 'recipeVars' must be a plain string map.");
+            }
+            const rawVars = args.recipeVars as Record<string, unknown>;
+            for (const [k, v] of Object.entries(rawVars)) {
+              if (
+                k === "__proto__" ||
+                k === "constructor" ||
+                k === "prototype" ||
+                k === "cwd" ||
+                k === "repoDir" ||
+                k === "workspacePath"
+              ) {
+                throw new McpParamError(`Forbidden key '${k}' in 'recipeVars'.`);
+              }
+              if (typeof v !== "string" || v.length > 8_000) {
+                throw new McpParamError(
+                  `MCP parameter 'recipeVars.${k}' must be a string (<= 8000 chars).`,
+                );
+              }
+              mergedVars[k] = v;
+            }
+          }
+          try {
+            const compiled = compileSwarmRecipe(recipe, mergedVars, {
+              ...(args.preset !== undefined ? { preset } : {}),
+              ...(workspaceId ? { workspaceId } : {}),
+              ...(args.trustTier !== undefined ? { trustTier } : {}),
+              ...(args.requireZeroDataRetention !== undefined ? { requireZeroDataRetention } : {}),
+              ...(maxParallel !== undefined ? { maxParallel } : {}),
+              ...(rounds !== undefined ? { debateRounds: rounds } : {}),
+            });
+            const si = compiled.swarmInput;
+            if (rounds !== undefined && si.topology !== "debate") {
+              throw new McpParamError(
+                "MCP parameter 'rounds' is only supported when recipe topology is 'debate'.",
+              );
+            }
+            startInput = {
+              goal: si.goal,
+              topology: si.topology,
+              preset: si.preset,
+              ...(si.workspaceId ? { workspaceId: si.workspaceId } : {}),
+              ...(si.packId ? { packId: si.packId } : {}),
+              ...(si.maxParallel !== undefined ? { maxParallel: si.maxParallel } : {}),
+              ...(si.fanoutCount !== undefined ? { fanoutCount: si.fanoutCount } : {}),
+              ...(si.debateRounds !== undefined ? { rounds: si.debateRounds } : {}),
+              ...(si.workers ? { workers: si.workers } : {}),
+              ...(tasks ? { tasks } : {}),
+              crossFamily: args.crossFamily !== undefined ? crossFamily : si.crossFamily,
+              runSynthesizer:
+                args.runSynthesizer !== undefined ? runSynthesizer : si.runSynthesizer,
+              ...(judgeModel ? { judgeModel } : {}),
+              ...(judgeAccountId ? { judgeAccountId } : {}),
+              trustTier: si.trustTier,
+              requireZeroDataRetention: si.requireZeroDataRetention,
+              dryRun,
+            };
+          } catch (e) {
+            if (e instanceof McpParamError) throw e;
+            throw new McpParamError(
+              e instanceof Error ? e.message : "Failed to compile swarm recipe.",
+            );
+          }
+        }
+
         if (ctx.startSwarm) {
           payload = await ctx.startSwarm(startInput);
         } else if (dryRun) {
           const dryRes = await executeSwarm(
             {
-              goal,
-              topology,
-              preset,
-              ...(rounds !== undefined ? { debateRounds: rounds } : {}),
-              ...(workspaceId ? { workspaceId } : {}),
-              trustTier,
-              requireZeroDataRetention,
+              goal: startInput.goal,
+              topology: startInput.topology,
+              preset: startInput.preset,
+              ...(startInput.rounds !== undefined ? { debateRounds: startInput.rounds } : {}),
+              ...(startInput.workspaceId ? { workspaceId: startInput.workspaceId } : {}),
+              ...(startInput.workers ? { workers: startInput.workers } : {}),
+              trustTier: startInput.trustTier,
+              requireZeroDataRetention: startInput.requireZeroDataRetention,
             },
             {
               accounts: ctx.accounts,
@@ -2013,17 +2116,17 @@ export async function handleMcpJsonRpcRequest(
               trajectoryTracker: ctx.trajectoryTracker,
               hiveStore: ctx.hiveStore,
               coordinationStore: coordStore,
-              workspaceId,
+              workspaceId: startInput.workspaceId,
               dryRun: true,
-              maxParallel,
-              fanoutCount,
-              ...(rounds !== undefined ? { debateRounds: rounds } : {}),
-              tasks,
-              crossFamily,
-              runSynthesizer,
-              judgeModel,
-              judgeAccountId,
-              packId,
+              maxParallel: startInput.maxParallel,
+              fanoutCount: startInput.fanoutCount,
+              ...(startInput.rounds !== undefined ? { debateRounds: startInput.rounds } : {}),
+              tasks: startInput.tasks,
+              crossFamily: startInput.crossFamily,
+              runSynthesizer: startInput.runSynthesizer,
+              judgeModel: startInput.judgeModel,
+              judgeAccountId: startInput.judgeAccountId,
+              packId: startInput.packId,
               nowMs: () => ctx.nowMs,
             },
           );

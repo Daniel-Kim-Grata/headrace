@@ -103,12 +103,14 @@ import {
 } from "@headrace/sandboxes";
 import { runAlertsCommand } from "./alertsCommand.js";
 import { runArenaCommand } from "./arenaCommand.js";
+import { runCalibrateCommand } from "./calibrateCommand.js";
 import { runCostsCommand } from "./costsCommand.js";
 import { DEFAULT_DAEMON_AUTOSYNC_INTERVAL_MS, readGatewayTokenFile } from "./daemon.js";
 import { runHandoffCommand } from "./handoffCommand.js";
 import { runHistoryCommand } from "./historyCommand.js";
 import { runMcpCommand } from "./mcpStdio.js";
 import { runEnvCommand, runWrapCommand } from "./proxyWrapCommand.js";
+import { runRecipeCommand } from "./recipeCommand.js";
 import {
   type CliRuntimeDeps,
   collectDoctorExtras,
@@ -174,9 +176,24 @@ export {
 export { type CliRuntimeDeps, findExecutableOnPath, runOpenCommand } from "./v09Commands.js";
 export { runAlertsCommand } from "./alertsCommand.js";
 export { type RunArenaCommandParams, runArenaCommand } from "./arenaCommand.js";
+export { runCalibrateCommand } from "./calibrateCommand.js";
 export { runCostsCommand } from "./costsCommand.js";
 export { type RunHandoffCommandParams, runHandoffCommand } from "./handoffCommand.js";
 export { runHistoryCommand } from "./historyCommand.js";
+export { runRecipeCommand } from "./recipeCommand.js";
+export {
+  WATCH_VIEW_TABS,
+  type WatchKeyAction,
+  type WatchTuiState,
+  type WatchViewTab,
+  type WatchViewTabSpec,
+  createInitialWatchTuiState,
+  parseWatchKeyEvents,
+  parseWatchTabFlag,
+  reduceWatchKeyEvent,
+  renderWatchInlineKeybar,
+  renderWatchTabBar,
+} from "./watchTui.js";
 export {
   type ParsedWrapArgv,
   type ProxySpawnFn,
@@ -413,6 +430,12 @@ const VALUE_FLAGS = new Set([
   "url",
   "rounds",
   "repo",
+  "tab",
+  "min-samples",
+  "file",
+  "vars",
+  "description",
+  "name",
   "billing",
   "ollama-url",
   "watch",
@@ -692,10 +715,22 @@ Usage:
                  [--gateway <url>] [--auth-token-file <path>] [--admin-token-file <path>] [--home <dir>] [--json]
       View and configure monthly subscription cost overrides ($0-$10,000) used across ROI analytics and the Cockpit History panel.
 
-  headrace watch [--interval <sec>] [--once] [--no-color] [--gateway <url>] [--auth-token-file <path>]
+  headrace watch [--tab all|quotas|burn|alerts|sessions] [--interval <sec>] [--once] [--no-color]
+                 [--gateway <url>] [--auth-token-file <path>] [--admin-token-file <path>]
                  [--preset <p>] [--hours <n>] [--home <dir>] [--json]
   headrace top   (alias for watch)
-      Interactive 6-panel live terminal dashboard showing subscriptions, dual-pool quotas, runway advisories, best model matrix, host infra, and recent events.
+      Interactive 5-tab live terminal cockpit (keys: 1-5 tabs, r refresh, s sync, a ack alerts, c color, ? keybar, q quit).
+
+  headrace calibrate [show | apply [--mode merge|replace] [--dry-run] | reset]
+                     [--min-samples <1..100>] [--days <1..365>] [--model <id>] [--class <tc>]
+                     [--gateway <url>] [--auth-token-file <path>] [--admin-token-file <path>] [--home <dir>] [--json]
+      Aggregate real Arena, Swarm, and Spillover Ledger outcomes into empirical model calibration scores and apply them to routing priors.
+
+  headrace recipe <list | show <id> | save <id> | delete <id> | run <id>>
+                  [--goal "<text>"] [--workspace <ws>] [--vars '<json-or-k=v>'] [--file <jsonPath>]
+                  [--name <n>] [--mode <m>] [--preset <p>] [--rounds <1..4>] [--parallel <1..8>]
+                  [--dry-run] [--gateway <url>] [--auth-token-file <path>] [--admin-token-file <path>] [--home <dir>] [--json]
+      List, inspect, save, delete, and run built-in or user-saved multi-model Swarm Recipes.
 
   headrace wrap [options] <claude|codex> [tool-args...]
       Launch Claude Code or Codex CLI through your local Headrace failover gateway (auto-loads 0600 vault token into child process memory only, unsets ambient ANTHROPIC_API_KEY, and forwards all trailing CLI flags verbatim).
@@ -4909,6 +4944,30 @@ export async function runCli(
     });
   }
 
+  if (cmd === "calibrate") {
+    return runCalibrateCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "recipe") {
+    return runRecipeCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
   if (cmd === "env") {
     return runEnvCommand({
       flags,
@@ -5195,6 +5254,8 @@ export async function runCli(
       io.stdout(`  Alerts API & SSE:  ${gw.url}/api/alerts (/api/alerts/events)`);
       io.stdout(`  Handoff API:       ${gw.url}/api/sessions/handoff`);
       io.stdout(`  History & ROI API: ${gw.url}/api/history`);
+      io.stdout(`  Calibration API:   ${gw.url}/api/calibration`);
+      io.stdout(`  Swarm Recipes API: ${gw.url}/api/recipes`);
       io.stdout(`  MCP JSON-RPC:      ${gw.url}/mcp (26 tools)`);
       io.stdout(`  Hive Memory API:   ${gw.url}/v1/hive/blackboard`);
       io.stdout(`  Hive Events SSE:   ${gw.url}/v1/hive/events`);

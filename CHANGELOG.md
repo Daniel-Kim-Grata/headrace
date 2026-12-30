@@ -2,6 +2,15 @@
 
 All notable changes to Headrace are documented in this file.
 
+## [1.4.0] - 2026-12-29
+
+Interactive TUI Cockpit, Empirical Model Auto-Calibration & Reusable Swarm Recipes release.
+
+### Added
+- **Interactive 5-Tab `headrace watch` TUI (`@headrace/cli`)**: Added `packages/cli/src/watchTui.ts` and upgraded `packages/cli/src/watchCommand.ts` (`headrace watch [--tab all|quotas|burn|alerts|sessions]`). Adds a CSI/SS3/OSC-safe raw TTY key parser (preventing arrow/function escape bytes from misfiring single-letter keybindings; mapping Left/Right arrows to previous/next tab), instantaneous 5-tab navigation (`1` All, `2` Quotas+Runway, `3` Burn+Repos, `4` Alerts, `5` Sessions+Infra), live `[s]` single-flight local/gateway subscription sync, `[a]` single-flight alert acknowledgment, `[c]` live ANSI color toggle, `[?]` inline keybar toggle, `[r]` refresh, `[q]`/`Ctrl+C` quit, and idempotent terminal restoration across `finally`, `SIGINT`, `SIGTERM`, and `exit` with clean non-TTY fallback.
+- **Empirical Model Auto-Calibration (`@headrace/core`, `@headrace/gateway`, `@headrace/cli`)**: Added `HeadraceStore.listArenaRuns()`, `packages/core/src/calibration.ts`, `packages/gateway/src/calibrationService.ts`, `packages/gateway/src/dashboardCalibration.ts`, and `packages/cli/src/calibrateCommand.ts` (`headrace calibrate [show|apply|reset]`, `GET/POST /api/calibration`, and Cockpit section `9` Calibration card). Deterministically aggregates persisted Cross-Model Arena runs, Swarm worker outcomes, and bounded Spillover Ledger entries (with `±2,500ms` anti-double-counting deduplication, linear-interpolated `p50`/`p95` latencies, Arena win rates, failure rates, and zero-PII numeric projection) into `EmpiricalObservation[]` updates atomically persisted to `$HEADRACE_HOME/eval-overrides.json` under the shared `"eval-observations"` vault lock to calibrate `routeTask()` scoring directly.
+- **Reusable Parameterized Swarm Recipes (`@headrace/core`, `@headrace/gateway`, `@headrace/cli`)**: Added `HeadraceStore.recipesPath`, `packages/core/src/recipes.ts`, `packages/gateway/src/recipesService.ts`, `packages/gateway/src/dashboardRecipes.ts`, and `packages/cli/src/recipeCommand.ts` (`headrace recipe <list|show|save|delete|run>`, `GET/POST/PUT/DELETE /api/recipes*`, `POST /api/recipes/:id/run`, MCP `headrace_swarm_start` `recipeId`/`recipeVars` support preserving the exact 26-tool MCP surface, and Cockpit Recipe Picker inside Swarm Mission Control). Ships 5 curated immutable built-in recipes (`pr-adversarial-review`, `architecture-debate`, `incident-root-cause`, `security-audit`, `doc-spec-synthesis`) plus atomic `0600` user recipes (`$HEADRACE_HOME/recipes.json`, max 64) with strict single-pass `{{var}}` substitution, DAG acyclicity checks, zero shell/exec fields, and fail-closed admin gating on mutations and live launches.
+
 ## [1.3.0] - 2026-12-29
 
 Subscription Budget Control, Multi-Round Adversarial Debate Swarms & Per-Repo Spend Attribution release.
