@@ -1,5 +1,7 @@
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
+import type https from "node:https";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -256,12 +258,14 @@ describe("v2.0.0 Pillar 2 — Gateway Notifications Service", () => {
     expect(userKeyParam.status).toBe(400);
     expect(((await userKeyParam.json()) as { error: string }).error).not.toContain("alexrivera");
 
-    // 4. PRE-PARSE 403 on PUT /api/notifications and POST /api/notifications/test BEFORE query/body parsing
+    // 4. PRE-PARSE 403 on PUT /api/notifications and POST /api/notifications/test BEFORE query/body parsing (with SAFE_HEADERS)
     const unauthPut = await fetch(`${url}/api/notifications?bad=1`, {
       method: "PUT",
       body: "{not-json",
     });
     expect(unauthPut.status).toBe(403);
+    expect(unauthPut.headers.get("cache-control")).toBe("no-store");
+    expect(unauthPut.headers.get("x-content-type-options")).toBe("nosniff");
     expect(readBodySpy).not.toHaveBeenCalled();
 
     const unauthTest = await fetch(`${url}/api/notifications/test?bad=1`, {
@@ -269,7 +273,47 @@ describe("v2.0.0 Pillar 2 — Gateway Notifications Service", () => {
       body: "{not-json",
     });
     expect(unauthTest.status).toBe(403);
+    expect(unauthTest.headers.get("cache-control")).toBe("no-store");
+    expect(unauthTest.headers.get("x-content-type-options")).toBe("nosniff");
     expect(readBodySpy).not.toHaveBeenCalled();
+
+    // 4b. Thrown admin auth errors containing host paths or secrets are scrubbed cleanly with SAFE_HEADERS on both PUT and POST /test
+    const leakyAdminToken = ["hrgw", "admin", "leak", "9876"].join("_");
+    for (const check of [
+      { method: "PUT", pathname: "/api/notifications" },
+      { method: "POST", pathname: "/api/notifications/test" },
+    ]) {
+      const directResHeaders: Record<string, string> = {};
+      let directStatus = 0;
+      let directBody: unknown;
+      const fakeReq = {
+        method: check.method,
+        url: check.pathname,
+        headers: {},
+      } as http.IncomingMessage;
+      const fakeRes = {} as http.ServerResponse;
+      await svc.handleHttpRequest(fakeReq, fakeRes, new URL(`http://127.0.0.1${check.pathname}`), {
+        sendJson: (_res, statusCode, body, extraHeaders) => {
+          directStatus = statusCode;
+          directBody = body;
+          if (extraHeaders) Object.assign(directResHeaders, extraHeaders);
+        },
+        readJsonBody: async () => {
+          throw new Error("should not parse body");
+        },
+        assertAdminAuthorized: () => {
+          throw httpError(
+            403,
+            `Admin check failed at /Users/alexrivera/secrets for ${leakyAdminToken}`,
+          );
+        },
+      });
+      expect(directStatus).toBe(403);
+      expect(directResHeaders["cache-control"]).toBe("no-store");
+      expect(directResHeaders["x-content-type-options"]).toBe("nosniff");
+      expect(JSON.stringify(directBody)).not.toContain("alexrivera");
+      expect(JSON.stringify(directBody)).not.toContain(leakyAdminToken);
+    }
 
     // 5. readJsonBody 400 error is scrubbed cleanly
     const badJsonPut = await fetch(`${url}/api/notifications`, {
@@ -902,5 +946,212 @@ describe("v2.0.0 Pillar 2 — Gateway Notifications Service", () => {
     expect(r500.status).toBe(500);
     const j500 = (await r500.json()) as { error: string };
     expect(j500.error).toBe("Internal server error.");
+  });
+
+  it("enforces pre-flight DNS even with custom fetchImpl, pins sockets via node:https when fetchImpl is unset, and rejects 3xx redirects", async () => {
+    const store = makeTempStore();
+    const secretTok = ["Pinned", "Sec", "Tok42"].join("-");
+    const secretPart = ["T999", "B888", secretTok].join("/");
+
+    // 1. Custom fetchImpl WITHOUT lookupImpl MUST still run pre-flight DNS lookup (never silently skipped!)
+    await saveNotificationsConfig(
+      store,
+      {
+        enabled: true,
+        allowedWebhookHosts: ["hooks.nonexistent.invalid", "hooks.example.test"],
+        rules: [
+          {
+            id: "no-lookup-hook",
+            enabled: true,
+            channel: "webhook",
+            events: ["test"],
+            minSeverity: "info",
+            webhookUrl: `https://hooks.nonexistent.invalid/services/${secretPart}`,
+          },
+          {
+            id: "pinned-hook",
+            enabled: true,
+            channel: "webhook",
+            events: ["test"],
+            minSeverity: "info",
+            webhookUrl: `https://hooks.example.test/services/${secretPart}`,
+          },
+        ],
+      },
+      { mode: "replace", nowMs: BASE_NOW },
+    );
+
+    const customFetchSpy = vi.fn();
+    const dnsRequiredSvc = makeService({
+      store,
+      nowMs: () => BASE_NOW,
+      fetchImpl: customFetchSpy as unknown as typeof fetch,
+    });
+    const dnsRequiredHttp = await startTestNotificationsHttp(dnsRequiredSvc);
+    const dnsFailRes = await fetch(`${dnsRequiredHttp.url}/api/notifications/test`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ruleId: "no-lookup-hook" }),
+    });
+    expect(dnsFailRes.status).toBe(200);
+    const dnsFailJson = (await dnsFailRes.json()) as {
+      failedCount: number;
+      receipt: { outcome: string; reason?: string };
+    };
+    expect(customFetchSpy).not.toHaveBeenCalled();
+    expect(dnsFailJson.failedCount).toBe(1);
+    expect(dnsFailJson.receipt.outcome).toBe("failed");
+    expect(JSON.stringify(dnsFailJson)).not.toContain(secretTok);
+
+    // 2. Default non-loopback HTTPS (no fetchImpl) uses socket-level IP pinning via node:https
+    const capturedOpts: https.RequestOptions[] = [];
+    const resumedResponses: number[] = [];
+    const destroyedResponses: number[] = [];
+
+    const makeMockHttpsRequest = (statusCode: number) =>
+      vi.fn((opts: https.RequestOptions, cb?: (res: http.IncomingMessage) => void) => {
+        capturedOpts.push(opts);
+        const req = new EventEmitter() as unknown as http.ClientRequest;
+        req.end = (() => {
+          queueMicrotask(() => {
+            const res = new EventEmitter() as unknown as http.IncomingMessage;
+            res.statusCode = statusCode;
+            res.resume = (() => {
+              resumedResponses.push(statusCode);
+              return res;
+            }) as typeof res.resume;
+            res.destroy = (() => {
+              destroyedResponses.push(statusCode);
+              return res;
+            }) as typeof res.destroy;
+            cb?.(res);
+          });
+          return req;
+        }) as typeof req.end;
+        req.destroy = (() => req) as typeof req.destroy;
+        return req;
+      });
+
+    // IPv4 pinning + 204 success + response body discarded via res.resume()
+    const pinnedOkHttps = makeMockHttpsRequest(204);
+    const pinnedOkSvc = makeService({
+      store,
+      nowMs: () => BASE_NOW,
+      lookupImpl: vi.fn().mockResolvedValue([{ address: "93.184.216.34", family: 4 }]),
+      httpsRequestImpl: pinnedOkHttps,
+    });
+    const pinnedOkHttp = await startTestNotificationsHttp(pinnedOkSvc);
+    const pinnedOkRes = await fetch(`${pinnedOkHttp.url}/api/notifications/test`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ruleId: "pinned-hook" }),
+    });
+    expect(pinnedOkRes.status).toBe(200);
+    const pinnedOkJson = (await pinnedOkRes.json()) as {
+      deliveredCount: number;
+      receipt: { outcome: string; httpStatus?: number; maskedWebhookUrl?: string };
+    };
+    expect(pinnedOkJson.deliveredCount).toBe(1);
+    expect(pinnedOkJson.receipt.outcome).toBe("sent");
+    expect(pinnedOkJson.receipt.httpStatus).toBe(204);
+    expect(pinnedOkJson.receipt.maskedWebhookUrl).toBe(
+      "https://hooks.example.test/[REDACTED_PATH]",
+    );
+    expect(JSON.stringify(pinnedOkJson)).not.toContain(secretTok);
+    expect(resumedResponses).toContain(204);
+
+    const firstOpts = capturedOpts[0];
+    expect(firstOpts?.hostname).toBe("hooks.example.test");
+    expect(firstOpts?.servername).toBe("hooks.example.test");
+    expect(firstOpts?.agent).toBe(false);
+    expect(firstOpts?.method).toBe("POST");
+    expect(typeof firstOpts?.lookup).toBe("function");
+
+    // Verify custom lookup handles BOTH { all: true } and single-address callback forms
+    let allResult: unknown;
+    firstOpts?.lookup?.("hooks.example.test", { all: true }, (_err, addr) => {
+      allResult = addr;
+    });
+    expect(allResult).toEqual([{ address: "93.184.216.34", family: 4 }]);
+
+    let singleAddr: unknown;
+    let singleFamily: unknown;
+    firstOpts?.lookup?.("hooks.example.test", {}, (_err, addr, family) => {
+      singleAddr = addr;
+      singleFamily = family;
+    });
+    expect(singleAddr).toBe("93.184.216.34");
+    expect(singleFamily).toBe(4);
+
+    // 3. 3xx redirect response MUST be rejected (never followed!) with body discarded
+    const redirectHttps = makeMockHttpsRequest(302);
+    const redirectSvc = makeService({
+      store,
+      nowMs: () => BASE_NOW,
+      lookupImpl: vi
+        .fn()
+        .mockResolvedValue([{ address: "2606:2800:220:1:248:1893:25c8:1946", family: 6 }]),
+      httpsRequestImpl: redirectHttps,
+    });
+    const redirectHttp = await startTestNotificationsHttp(redirectSvc);
+    const redirectRes = await fetch(`${redirectHttp.url}/api/notifications/test`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ruleId: "pinned-hook" }),
+    });
+    expect(redirectRes.status).toBe(200);
+    const redirectJson = (await redirectRes.json()) as {
+      failedCount: number;
+      receipt: { outcome: string; httpStatus?: number; reason?: string };
+    };
+    expect(redirectJson.failedCount).toBe(1);
+    expect(redirectJson.receipt.outcome).toBe("failed");
+    expect(redirectJson.receipt.httpStatus).toBe(302);
+    expect(redirectJson.receipt.reason).toMatch(/redirect/i);
+    expect(resumedResponses).toContain(302);
+    expect(destroyedResponses).toContain(302);
+    expect(JSON.stringify(redirectJson)).not.toContain(secretTok);
+
+    // Verify IPv6 pinned lookup on the redirect call
+    const ipv6Opts = capturedOpts[1];
+    let v6AllResult: unknown;
+    ipv6Opts?.lookup?.("hooks.example.test", { all: true }, (_err, addr) => {
+      v6AllResult = addr;
+    });
+    expect(v6AllResult).toEqual([{ address: "2606:2800:220:1:248:1893:25c8:1946", family: 6 }]);
+
+    // 4. close() aborts in-flight pinned HTTPS request cleanly via AbortSignal
+    let destroyedOnAbort = false;
+    let reqStartedResolve: (() => void) | undefined;
+    const reqStarted = new Promise<void>((resolve) => {
+      reqStartedResolve = resolve;
+    });
+    const slowPinnedSvc = makeService({
+      store,
+      nowMs: () => BASE_NOW,
+      lookupImpl: vi.fn().mockResolvedValue([{ address: "93.184.216.34", family: 4 }]),
+      httpsRequestImpl: vi.fn(() => {
+        const req = new EventEmitter() as unknown as http.ClientRequest;
+        req.end = (() => {
+          reqStartedResolve?.();
+          return req;
+        }) as typeof req.end;
+        req.destroy = (() => {
+          destroyedOnAbort = true;
+          return req;
+        }) as typeof req.destroy;
+        return req;
+      }),
+    });
+    const slowPinnedHttp = await startTestNotificationsHttp(slowPinnedSvc);
+    const pendingReq = fetch(`${slowPinnedHttp.url}/api/notifications/test`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ruleId: "pinned-hook" }),
+    }).catch(() => null);
+    await reqStarted;
+    await slowPinnedSvc.close();
+    await pendingReq;
+    expect(destroyedOnAbort).toBe(true);
   });
 });

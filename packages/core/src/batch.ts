@@ -6,6 +6,7 @@ import { evaluateGuardrails } from "./guardrails.js";
 import { redactPotentialSecrets } from "./hiveMemory.js";
 import { normalizePlanGroup, parseVirtualModelAlias } from "./poolOps.js";
 import {
+  BUILTIN_ROUTING_PROFILES,
   CANONICAL_TASK_CLASSES,
   ProfileValidationError,
   applyProfileToRoutingRequest,
@@ -284,6 +285,19 @@ export interface BatchItemDefaults {
   requireZeroDataRetention?: boolean;
   maxTokens?: number;
   systemPrompt?: string;
+}
+
+export type BatchRequestDefaults = BatchItemDefaults;
+
+export interface ParsedBatchInputDocument {
+  items: BatchItemInput[];
+  defaults?: BatchRequestDefaults;
+  maxConcurrency?: number;
+  trafficClass?: BatchTrafficClass;
+  timeoutSec?: number;
+  failFast?: boolean;
+  dryRun?: boolean;
+  stream?: boolean;
 }
 
 export interface BatchItemInput {
@@ -1218,12 +1232,34 @@ export function validateBatchRequest(raw: unknown, homeDir = os.homedir()): Batc
   };
 }
 
+function maxTrustTier(a?: TrustTier, b?: TrustTier): TrustTier | undefined {
+  if (a === undefined) return b;
+  if (b === undefined) return a;
+  return TRUST_TIER_RANK[a] >= TRUST_TIER_RANK[b] ? a : b;
+}
+
+function profileEnforcesZdr(profile: RoutingProfile | null | undefined): boolean {
+  return profile?.requireZeroDataRetention === true || profile?.trustTier === "regulated";
+}
+
+function lookupBuiltinProfile(profileId: string | undefined): RoutingProfile | null {
+  if (!profileId) return null;
+  return BUILTIN_ROUTING_PROFILES.find((p) => p.id === profileId) ?? null;
+}
+
 /**
- * Parses JSONL (one JSON object or plain string prompt per line) OR a JSON array
- * of items (objects or strings), bounded to `MAX_BATCH_BYTES` (512 KiB) and
- * `MAX_BATCH_ITEMS` (100).
+ * Parses a batch input document from JSONL (one JSON object or plain string prompt per line),
+ * a JSON array of items, a single JSON item object, OR a JSON batch-request object
+ * (`{ items, defaults?, maxConcurrency?, trafficClass?, timeoutSec?, failFast?, dryRun?, stream? }`),
+ * bounded to `MAX_BATCH_BYTES` (512 KiB) and `MAX_BATCH_ITEMS` (100).
+ *
+ * For JSONL / JSON arrays / single item objects, only `items` is populated; for a JSON
+ * batch-request object, validated `defaults` and explicit run options are preserved.
  */
-export function parseBatchInputContent(text: string, homeDir = os.homedir()): BatchItemInput[] {
+export function parseBatchInputDocument(
+  text: string,
+  homeDir = os.homedir(),
+): ParsedBatchInputDocument {
   if (typeof text !== "string") {
     throw new BatchValidationError("Batch input must be a UTF-8 string.");
   }
@@ -1269,7 +1305,7 @@ export function parseBatchInputContent(text: string, homeDir = os.homedir()): Ba
     if (parsedAsWholeJson) {
       if (Array.isArray(wholeParsed)) {
         const rawItems = wholeParsed.map((el, i) => normalizeEntry(el, `index ${i}`));
-        return validateBatchRequest({ items: rawItems }, homeDir).items;
+        return { items: validateBatchRequest({ items: rawItems }, homeDir).items };
       }
       if (isPlainObject(wholeParsed)) {
         if (Object.hasOwn(wholeParsed, "items") && !Object.hasOwn(wholeParsed, "prompt")) {
@@ -1279,9 +1315,25 @@ export function parseBatchInputContent(text: string, homeDir = os.homedir()): Ba
             "batch input object",
             homeDir,
           );
-          return validateBatchRequest(wholeParsed, homeDir).items;
+          const validated = validateBatchRequest(wholeParsed, homeDir);
+          return {
+            items: validated.items,
+            ...(validated.defaults ? { defaults: validated.defaults } : {}),
+            ...(Object.hasOwn(wholeParsed, "maxConcurrency")
+              ? { maxConcurrency: validated.maxConcurrency }
+              : {}),
+            ...(Object.hasOwn(wholeParsed, "trafficClass")
+              ? { trafficClass: validated.trafficClass }
+              : {}),
+            ...(Object.hasOwn(wholeParsed, "timeoutSec")
+              ? { timeoutSec: validated.timeoutSec }
+              : {}),
+            ...(Object.hasOwn(wholeParsed, "failFast") ? { failFast: validated.failFast } : {}),
+            ...(Object.hasOwn(wholeParsed, "dryRun") ? { dryRun: validated.dryRun } : {}),
+            ...(Object.hasOwn(wholeParsed, "stream") ? { stream: validated.stream } : {}),
+          };
         }
-        return validateBatchRequest({ items: [wholeParsed] }, homeDir).items;
+        return { items: validateBatchRequest({ items: [wholeParsed] }, homeDir).items };
       }
       throw new BatchValidationError(
         "Batch input JSON must be an array of items, a batch request object, or JSONL lines.",
@@ -1330,7 +1382,127 @@ export function parseBatchInputContent(text: string, homeDir = os.homedir()): Ba
     throw new BatchValidationError("Batch input contains no items.");
   }
 
-  return validateBatchRequest({ items: rawItems }, homeDir).items;
+  return { items: validateBatchRequest({ items: rawItems }, homeDir).items };
+}
+
+/**
+ * Parses JSONL (one JSON object or plain string prompt per line), a JSON array of items,
+ * or a JSON batch-request object, bounded to `MAX_BATCH_BYTES` (512 KiB) and
+ * `MAX_BATCH_ITEMS` (100). Any file-level `defaults` are propagated monotonically onto
+ * returned items (weakening `trustTier` or `requireZeroDataRetention` throws `BatchValidationError`).
+ */
+export function parseBatchInputContent(text: string, homeDir = os.homedir()): BatchItemInput[] {
+  const doc = parseBatchInputDocument(text, homeDir);
+  if (!doc.defaults) {
+    for (const item of doc.items) {
+      if (item.trustTier === "regulated" && item.requireZeroDataRetention === false) {
+        throw new BatchValidationError(
+          `Item '${item.id}' cannot disable requireZeroDataRetention when trustTier is 'regulated'.`,
+        );
+      }
+    }
+    return doc.items;
+  }
+
+  const d = doc.defaults;
+  if (d.trustTier === "regulated" && d.requireZeroDataRetention === false) {
+    throw new BatchValidationError(
+      "Batch defaults cannot disable requireZeroDataRetention when trustTier is 'regulated'.",
+    );
+  }
+  const defaultBuiltinProfile = lookupBuiltinProfile(d.profile);
+  if (
+    defaultBuiltinProfile?.trustTier !== undefined &&
+    d.trustTier !== undefined &&
+    TRUST_TIER_RANK[d.trustTier] < TRUST_TIER_RANK[defaultBuiltinProfile.trustTier]
+  ) {
+    throw new BatchValidationError(
+      `Batch defaults cannot downgrade trustTier from profile '${defaultBuiltinProfile.id}' ('${defaultBuiltinProfile.trustTier}') to '${d.trustTier}'.`,
+    );
+  }
+  if (profileEnforcesZdr(defaultBuiltinProfile) && d.requireZeroDataRetention === false) {
+    throw new BatchValidationError(
+      `Batch defaults cannot disable requireZeroDataRetention enforced by profile '${defaultBuiltinProfile?.id}'.`,
+    );
+  }
+
+  const floorTrustTier = maxTrustTier(d.trustTier, defaultBuiltinProfile?.trustTier);
+  const floorZdr =
+    d.requireZeroDataRetention === true ||
+    profileEnforcesZdr(defaultBuiltinProfile) ||
+    floorTrustTier === "regulated";
+
+  return doc.items.map((item) => {
+    if (
+      floorTrustTier !== undefined &&
+      item.trustTier !== undefined &&
+      TRUST_TIER_RANK[item.trustTier] < TRUST_TIER_RANK[floorTrustTier]
+    ) {
+      throw new BatchValidationError(
+        `Item '${item.id}' cannot downgrade trustTier from defaults ('${floorTrustTier}') to '${item.trustTier}'.`,
+      );
+    }
+    if (item.requireZeroDataRetention === false && (floorZdr || item.trustTier === "regulated")) {
+      throw new BatchValidationError(
+        `Item '${item.id}' cannot disable requireZeroDataRetention when ZDR or regulated trustTier is enforced.`,
+      );
+    }
+    if (item.profile && item.profile !== d.profile) {
+      const itemBuiltinProfile = lookupBuiltinProfile(item.profile);
+      if (itemBuiltinProfile) {
+        const effectiveItemProfileTrust: TrustTier = itemBuiltinProfile.trustTier ?? "private";
+        if (
+          floorTrustTier !== undefined &&
+          TRUST_TIER_RANK[effectiveItemProfileTrust] < TRUST_TIER_RANK[floorTrustTier]
+        ) {
+          throw new BatchValidationError(
+            `Item '${item.id}' profile '${itemBuiltinProfile.id}' cannot downgrade trustTier below batch defaults ('${floorTrustTier}').`,
+          );
+        }
+        if (floorZdr && itemBuiltinProfile.requireZeroDataRetention === false) {
+          throw new BatchValidationError(
+            `Item '${item.id}' profile '${itemBuiltinProfile.id}' cannot disable requireZeroDataRetention enforced by batch defaults.`,
+          );
+        }
+        if (profileEnforcesZdr(defaultBuiltinProfile) && !profileEnforcesZdr(itemBuiltinProfile)) {
+          throw new BatchValidationError(
+            `Item '${item.id}' cannot switch from ZDR profile '${defaultBuiltinProfile?.id}' to non-ZDR profile '${itemBuiltinProfile.id}'.`,
+          );
+        }
+      }
+    }
+
+    const switchesProfile = Boolean(item.profile && item.profile !== d.profile);
+    const propagatedTrustTier = switchesProfile
+      ? maxTrustTier(floorTrustTier, item.trustTier)
+      : maxTrustTier(d.trustTier, item.trustTier);
+    const propagatedZdr =
+      d.requireZeroDataRetention === true ||
+      item.requireZeroDataRetention === true ||
+      propagatedTrustTier === "regulated" ||
+      (switchesProfile && floorZdr)
+        ? true
+        : (item.requireZeroDataRetention ?? d.requireZeroDataRetention);
+
+    return {
+      ...item,
+      ...(item.taskClass === undefined && d.taskClass !== undefined
+        ? { taskClass: d.taskClass }
+        : {}),
+      ...(item.preset === undefined && d.preset !== undefined ? { preset: d.preset } : {}),
+      ...(item.weight === undefined && d.weight !== undefined ? { weight: d.weight } : {}),
+      ...(item.profile === undefined && d.profile !== undefined ? { profile: d.profile } : {}),
+      ...(item.model === undefined && d.model !== undefined ? { model: d.model } : {}),
+      ...(propagatedTrustTier !== undefined ? { trustTier: propagatedTrustTier } : {}),
+      ...(propagatedZdr !== undefined ? { requireZeroDataRetention: propagatedZdr } : {}),
+      ...(item.maxTokens === undefined && d.maxTokens !== undefined
+        ? { maxTokens: d.maxTokens }
+        : {}),
+      ...(item.systemPrompt === undefined && d.systemPrompt !== undefined
+        ? { systemPrompt: d.systemPrompt }
+        : {}),
+    };
+  });
 }
 
 /**
@@ -1485,9 +1657,9 @@ export function computePlanGroupCaps(
 
 /**
  * Resolves effective routing parameters for a single batch item by merging
- * `item`, `request.defaults`, virtual model alias, and optional `RoutingProfile`
- * with strict monotonic security (trustTier and requireZeroDataRetention can never
- * be weakened below defaults or profile requirements).
+ * `item`, `request.defaults`, virtual model alias, and optional `RoutingProfile`(s)
+ * with strict monotonic security (trustTier, requireZeroDataRetention, and
+ * provider/family exclusions from `defaults.profile` can never be weakened or dropped).
  */
 export function resolveBatchItemRoutingRequest(
   item: BatchItemInput,
@@ -1497,35 +1669,124 @@ export function resolveBatchItemRoutingRequest(
 ): BatchResolvedItemRouting {
   const defaults = request.defaults;
 
-  // Enforce monotonic defaults -> item trustTier & ZDR.
-  if (
-    defaults?.trustTier !== undefined &&
-    item.trustTier !== undefined &&
-    TRUST_TIER_RANK[item.trustTier] < TRUST_TIER_RANK[defaults.trustTier]
-  ) {
+  // Reject contradictory defaults (regulated trustTier with explicit ZDR=false).
+  if (defaults?.trustTier === "regulated" && defaults.requireZeroDataRetention === false) {
     throw new BatchValidationError(
-      `Item '${item.id}' cannot downgrade trustTier from defaults ('${defaults.trustTier}') to '${item.trustTier}'.`,
-    );
-  }
-  if (defaults?.requireZeroDataRetention === true && item.requireZeroDataRetention === false) {
-    throw new BatchValidationError(
-      `Item '${item.id}' cannot disable requireZeroDataRetention enforced by batch defaults.`,
+      "Batch defaults cannot disable requireZeroDataRetention when trustTier is 'regulated'.",
     );
   }
 
-  const profileId = item.profile ?? defaults?.profile;
-  let profile: RoutingProfile | null = null;
-  if (profileId) {
+  // ALWAYS resolve defaults.profile when present, even if item.profile is also specified.
+  let defaultProfile: RoutingProfile | null = null;
+  if (defaults?.profile) {
     if (!resolveProfile) {
       throw new BatchValidationError(
-        `Routing profile '${profileId}' requested by item '${item.id}', but no profile resolver is configured.`,
+        `Routing profile '${defaults.profile}' requested by batch defaults, but no profile resolver is configured.`,
       );
     }
-    profile = resolveProfile(profileId);
-    if (!profile) {
-      throw new BatchValidationError(`Routing profile '${profileId}' not found.`);
+    defaultProfile = resolveProfile(defaults.profile);
+    if (!defaultProfile) {
+      throw new BatchValidationError(`Routing profile '${defaults.profile}' not found.`);
+    }
+    if (
+      defaultProfile.trustTier !== undefined &&
+      defaults.trustTier !== undefined &&
+      TRUST_TIER_RANK[defaults.trustTier] < TRUST_TIER_RANK[defaultProfile.trustTier]
+    ) {
+      throw new BatchValidationError(
+        `Batch defaults cannot downgrade trustTier from profile '${defaultProfile.id}' ('${defaultProfile.trustTier}') to '${defaults.trustTier}'.`,
+      );
+    }
+    if (profileEnforcesZdr(defaultProfile) && defaults.requireZeroDataRetention === false) {
+      throw new BatchValidationError(
+        `Batch defaults cannot disable requireZeroDataRetention enforced by profile '${defaultProfile.id}'.`,
+      );
     }
   }
+
+  // Compute monotonic batch-default compliance floor combining BOTH defaults AND defaultProfile.
+  const floorTrustTier = maxTrustTier(defaults?.trustTier, defaultProfile?.trustTier);
+  const floorZdr =
+    defaults?.requireZeroDataRetention === true ||
+    defaultProfile?.requireZeroDataRetention === true ||
+    floorTrustTier === "regulated";
+  const floorExcludedProviders: ProviderKind[] = [
+    ...new Set<ProviderKind>(defaultProfile?.excludedProviders ?? []),
+  ];
+  const floorExcludedFamilies: ModelFamily[] = [
+    ...new Set<ModelFamily>(defaultProfile?.excludedFamilies ?? []),
+  ];
+
+  // Enforce monotonic batch-default floor -> item trustTier & ZDR (fail-closed, no silent downgrade).
+  if (
+    floorTrustTier !== undefined &&
+    item.trustTier !== undefined &&
+    TRUST_TIER_RANK[item.trustTier] < TRUST_TIER_RANK[floorTrustTier]
+  ) {
+    throw new BatchValidationError(
+      `Item '${item.id}' cannot downgrade trustTier from defaults ('${floorTrustTier}') to '${item.trustTier}'.`,
+    );
+  }
+  if (item.requireZeroDataRetention === false && (floorZdr || item.trustTier === "regulated")) {
+    throw new BatchValidationError(
+      `Item '${item.id}' cannot disable requireZeroDataRetention when ZDR or regulated trustTier is enforced.`,
+    );
+  }
+
+  // Resolve item.profile when specified and enforce monotonicity against BOTH floor and item fields.
+  let itemProfile: RoutingProfile | null = null;
+  if (item.profile) {
+    if (item.profile === defaults?.profile && defaultProfile) {
+      itemProfile = defaultProfile;
+    } else {
+      if (!resolveProfile) {
+        throw new BatchValidationError(
+          `Routing profile '${item.profile}' requested by item '${item.id}', but no profile resolver is configured.`,
+        );
+      }
+      itemProfile = resolveProfile(item.profile);
+      if (!itemProfile) {
+        throw new BatchValidationError(`Routing profile '${item.profile}' not found.`);
+      }
+
+      const effectiveItemProfileTrust: TrustTier = itemProfile.trustTier ?? "private";
+      if (
+        floorTrustTier !== undefined &&
+        TRUST_TIER_RANK[effectiveItemProfileTrust] < TRUST_TIER_RANK[floorTrustTier]
+      ) {
+        throw new BatchValidationError(
+          `Item '${item.id}' profile '${itemProfile.id}' cannot downgrade trustTier below batch defaults ('${floorTrustTier}').`,
+        );
+      }
+      if (floorZdr && itemProfile.requireZeroDataRetention === false) {
+        throw new BatchValidationError(
+          `Item '${item.id}' profile '${itemProfile.id}' cannot disable requireZeroDataRetention enforced by batch defaults.`,
+        );
+      }
+      if (profileEnforcesZdr(defaultProfile) && !profileEnforcesZdr(itemProfile)) {
+        throw new BatchValidationError(
+          `Item '${item.id}' cannot switch from ZDR profile '${defaultProfile?.id}' to non-ZDR profile '${itemProfile.id}'.`,
+        );
+      }
+    }
+
+    if (
+      itemProfile.trustTier !== undefined &&
+      item.trustTier !== undefined &&
+      TRUST_TIER_RANK[item.trustTier] < TRUST_TIER_RANK[itemProfile.trustTier]
+    ) {
+      throw new BatchValidationError(
+        `Item '${item.id}' cannot downgrade trustTier from profile '${itemProfile.id}' ('${itemProfile.trustTier}') to '${item.trustTier}'.`,
+      );
+    }
+    if (profileEnforcesZdr(itemProfile) && item.requireZeroDataRetention === false) {
+      throw new BatchValidationError(
+        `Item '${item.id}' cannot disable requireZeroDataRetention enforced by profile '${itemProfile.id}'.`,
+      );
+    }
+  }
+
+  const profileId = item.profile ?? defaults?.profile;
 
   const requestedModel = item.model ?? defaults?.model;
   let parsedModel: ReturnType<typeof parseVirtualModelAlias> = { isVirtual: true };
@@ -1540,74 +1801,170 @@ export function resolveBatchItemRoutingRequest(
     }
   }
 
-  const explicitTaskClass = item.taskClass !== undefined || defaults?.taskClass !== undefined;
-  const explicitPreset = item.preset !== undefined || defaults?.preset !== undefined;
-  const explicitWeight = item.weight !== undefined || defaults?.weight !== undefined;
-  const explicitTrust = item.trustTier !== undefined || defaults?.trustTier !== undefined;
-  const explicitZdr =
-    item.requireZeroDataRetention !== undefined || defaults?.requireZeroDataRetention !== undefined;
+  const hasDistinctItemProfile = Boolean(itemProfile && itemProfile !== defaultProfile);
+  const itemSetModel = item.model !== undefined;
+  const mergedTrustBase = maxTrustTier(
+    floorTrustTier,
+    maxTrustTier(item.trustTier, itemProfile?.trustTier),
+  );
+  const mergedZdrBase: boolean | undefined =
+    floorZdr ||
+    item.requireZeroDataRetention === true ||
+    profileEnforcesZdr(itemProfile) ||
+    mergedTrustBase === "regulated"
+      ? true
+      : (item.requireZeroDataRetention ?? defaults?.requireZeroDataRetention);
 
-  const baseTaskClass: TaskClass =
-    item.taskClass ?? defaults?.taskClass ?? parsedModel.taskClass ?? "backend_implementation";
-  const basePreset: RoutingPreset | undefined =
-    item.preset ?? defaults?.preset ?? parsedModel.preset;
-  const baseWeight: TaskWeight | undefined = item.weight ?? defaults?.weight;
-  const baseTrustTier: TrustTier | undefined = item.trustTier ?? defaults?.trustTier;
-  const baseZdr: boolean | undefined =
-    item.requireZeroDataRetention ?? defaults?.requireZeroDataRetention;
+  const applyProfileSafe = (
+    req: RoutingRequest,
+    profileToApply: RoutingProfile,
+    explicitFlags: Parameters<typeof applyProfileToRoutingRequest>[2],
+  ): RoutingRequest => {
+    try {
+      return applyProfileToRoutingRequest(req, profileToApply, explicitFlags);
+    } catch (err) {
+      if (err instanceof ProfileValidationError || err instanceof Error) {
+        throw new BatchValidationError(
+          scrubBatchText(err.message, homeDir) ||
+            `Profile '${profileToApply.id}' policy violation on item '${item.id}'.`,
+        );
+      }
+      throw err;
+    }
+  };
 
   let routingRequest: RoutingRequest = {
     taskId: item.id,
     // Never leak raw user prompt text into routing explanations/telemetry.
     promptSummary: `batch:${item.id}`,
-    taskClass: baseTaskClass,
-    ...(basePreset !== undefined ? { preset: basePreset } : {}),
-    ...(baseWeight !== undefined ? { weight: baseWeight } : {}),
-    ...(baseTrustTier !== undefined ? { trustTier: baseTrustTier } : {}),
-    ...(baseZdr !== undefined ? { requireZeroDataRetention: baseZdr } : {}),
+    taskClass:
+      item.taskClass ?? defaults?.taskClass ?? parsedModel.taskClass ?? "backend_implementation",
+    ...(item.preset !== undefined ||
+    defaults?.preset !== undefined ||
+    parsedModel.preset !== undefined
+      ? { preset: item.preset ?? defaults?.preset ?? parsedModel.preset }
+      : {}),
+    ...(item.weight !== undefined || defaults?.weight !== undefined
+      ? { weight: item.weight ?? defaults?.weight }
+      : {}),
+    ...(mergedTrustBase !== undefined ? { trustTier: mergedTrustBase } : {}),
+    ...(mergedZdrBase !== undefined ? { requireZeroDataRetention: mergedZdrBase } : {}),
     ...(parsedModel.concreteModel
       ? { preferredModel: parsedModel.concreteModel, requireModel: true }
       : {}),
+    ...(floorExcludedProviders.length > 0 ? { excludedProviders: floorExcludedProviders } : {}),
+    ...(floorExcludedFamilies.length > 0 ? { excludeFamilies: floorExcludedFamilies } : {}),
     trafficClass: request.trafficClass,
   };
 
-  if (profile) {
-    try {
-      routingRequest = applyProfileToRoutingRequest(routingRequest, profile, {
-        taskClass: explicitTaskClass || parsedModel.taskClass !== undefined,
-        preset: explicitPreset || parsedModel.preset !== undefined,
+  if (defaultProfile && hasDistinctItemProfile && itemProfile) {
+    // Two-stage application: apply defaultProfile first (defaults-level base), then apply
+    // itemProfile (item-level override) while monotonically preserving compliance & exclusions.
+    const defaultsStageReq: RoutingRequest = {
+      ...routingRequest,
+      taskClass:
+        defaults?.taskClass ??
+        (!itemSetModel ? parsedModel.taskClass : undefined) ??
+        "backend_implementation",
+      ...(defaults?.preset !== undefined || (!itemSetModel && parsedModel.preset !== undefined)
+        ? { preset: defaults?.preset ?? parsedModel.preset }
+        : { preset: undefined }),
+      ...(defaults?.weight !== undefined ? { weight: defaults.weight } : { weight: undefined }),
+    };
+    routingRequest = applyProfileSafe(defaultsStageReq, defaultProfile, {
+      taskClass:
+        defaults?.taskClass !== undefined || (!itemSetModel && parsedModel.taskClass !== undefined),
+      preset: defaults?.preset !== undefined || (!itemSetModel && parsedModel.preset !== undefined),
+      weight: defaults?.weight !== undefined,
+      trustTier: mergedTrustBase !== undefined,
+      requireZeroDataRetention: mergedZdrBase !== undefined,
+      trafficClass: true,
+    });
+
+    const itemStageReq: RoutingRequest = {
+      ...routingRequest,
+      taskClass:
+        item.taskClass ??
+        (itemSetModel ? parsedModel.taskClass : undefined) ??
+        routingRequest.taskClass,
+      ...(item.preset !== undefined || (itemSetModel && parsedModel.preset !== undefined)
+        ? { preset: item.preset ?? parsedModel.preset }
+        : {}),
+      ...(item.weight !== undefined ? { weight: item.weight } : {}),
+      ...(mergedTrustBase !== undefined ? { trustTier: mergedTrustBase } : {}),
+      ...(mergedZdrBase !== undefined ? { requireZeroDataRetention: mergedZdrBase } : {}),
+    };
+    routingRequest = applyProfileSafe(itemStageReq, itemProfile, {
+      taskClass:
+        item.taskClass !== undefined || (itemSetModel && parsedModel.taskClass !== undefined),
+      preset: item.preset !== undefined || (itemSetModel && parsedModel.preset !== undefined),
+      weight: item.weight !== undefined,
+      trustTier: mergedTrustBase !== undefined,
+      requireZeroDataRetention: mergedZdrBase !== undefined,
+      preferredProviders: !itemProfile.preferredProviders?.length,
+      trafficClass: true,
+    });
+  } else {
+    const singleProfile = itemProfile ?? defaultProfile;
+    if (singleProfile) {
+      const explicitTaskClass =
+        item.taskClass !== undefined ||
+        defaults?.taskClass !== undefined ||
+        parsedModel.taskClass !== undefined;
+      const explicitPreset =
+        item.preset !== undefined ||
+        defaults?.preset !== undefined ||
+        parsedModel.preset !== undefined;
+      const explicitWeight = item.weight !== undefined || defaults?.weight !== undefined;
+      routingRequest = applyProfileSafe(routingRequest, singleProfile, {
+        taskClass: explicitTaskClass,
+        preset: explicitPreset,
         weight: explicitWeight,
-        trustTier: explicitTrust,
-        requireZeroDataRetention: explicitZdr,
+        trustTier: mergedTrustBase !== undefined,
+        requireZeroDataRetention: mergedZdrBase !== undefined,
         // Batch traffic always stays background/swarm so interactive reserve floors hold.
         trafficClass: true,
       });
-    } catch (err) {
-      if (err instanceof ProfileValidationError || err instanceof Error) {
-        throw new BatchValidationError(
-          scrubBatchText(err.message, homeDir) ||
-            `Profile '${profile.id}' policy violation on item '${item.id}'.`,
-        );
-      }
-      throw err;
     }
   }
 
-  // Normalize final defaults after profile application.
+  // Union batch-default profile exclusions as defense-in-depth and strip excluded providers from preferredProviders.
+  const finalExcludedProviders = [
+    ...new Set<ProviderKind>([
+      ...floorExcludedProviders,
+      ...(routingRequest.excludedProviders ?? []),
+    ]),
+  ];
+  const finalExcludedFamilies = [
+    ...new Set<ModelFamily>([...floorExcludedFamilies, ...(routingRequest.excludeFamilies ?? [])]),
+  ];
+  const excludedProviderSet = new Set<ProviderKind>(finalExcludedProviders);
+  const filteredPreferredProviders = routingRequest.preferredProviders?.filter(
+    (p) => !excludedProviderSet.has(p),
+  );
+
+  // Normalize final defaults after profile application with strict monotonic floor.
   const finalTaskClass: TaskClass = routingRequest.taskClass;
   const finalPreset: RoutingPreset = routingRequest.preset ?? "balanced";
   const finalWeight: TaskWeight = routingRequest.weight ?? "medium";
-  const finalTrustTier: TrustTier = routingRequest.trustTier ?? "private";
+  const finalTrustTier: TrustTier =
+    maxTrustTier(floorTrustTier, routingRequest.trustTier) ?? "private";
   const finalZdr: boolean =
-    routingRequest.requireZeroDataRetention === true || finalTrustTier === "regulated";
+    floorZdr || routingRequest.requireZeroDataRetention === true || finalTrustTier === "regulated";
 
+  const { preferredProviders: _prevPreferred, ...baseFinalRouting } = routingRequest;
   routingRequest = {
-    ...routingRequest,
+    ...baseFinalRouting,
     taskClass: finalTaskClass,
     preset: finalPreset,
     weight: finalWeight,
     trustTier: finalTrustTier,
     requireZeroDataRetention: finalZdr,
+    ...(finalExcludedProviders.length > 0 ? { excludedProviders: finalExcludedProviders } : {}),
+    ...(finalExcludedFamilies.length > 0 ? { excludeFamilies: finalExcludedFamilies } : {}),
+    ...(filteredPreferredProviders && filteredPreferredProviders.length > 0
+      ? { preferredProviders: filteredPreferredProviders }
+      : {}),
     trafficClass: request.trafficClass,
   };
 

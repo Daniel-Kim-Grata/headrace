@@ -111,6 +111,9 @@ describe("v2.0.0 Pillar 2 — Core Persistent Notifications & SSRF Defenses", ()
       "https://printer.local/hook",
       "https://localhost.evil.com/hook",
       "https://hooks.slack.com./services/a/b/c",
+      "https://intranet/hook",
+      "https://redis/hook",
+      "https://metadata/hook",
       "file:///etc/passwd",
     ]) {
       expect(() =>
@@ -121,6 +124,9 @@ describe("v2.0.0 Pillar 2 — Core Persistent Notifications & SSRF Defenses", ()
           "printer.local",
           "localhost.evil.com",
           "93.184.216.34",
+          "intranet",
+          "redis",
+          "metadata",
         ]),
       ).toThrow(NotificationsValidationError);
     }

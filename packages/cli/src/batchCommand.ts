@@ -7,6 +7,7 @@ import {
   AuthBroker,
   BATCH_MAX_TOKENS_MAX,
   BATCH_MAX_TOKENS_MIN,
+  BUILTIN_ROUTING_PROFILES,
   type BatchHeadroomSignal,
   type BatchItemDefaults,
   type BatchItemResult,
@@ -25,6 +26,7 @@ import {
   MAX_ITEM_TIMEOUT_SEC,
   QuotaTrajectoryTracker,
   type RoutingPreset,
+  type RoutingProfile,
   type TaskClass,
   type TaskWeight,
   type TrustTier,
@@ -37,7 +39,7 @@ import {
   formatBatchPlanTable,
   formatBatchResultJsonlLine,
   loadGuardrailsConfig,
-  parseBatchInputContent,
+  parseBatchInputDocument,
   planBatchExecution,
   projectSafeBatchItemResult,
   projectSafeBatchPlan,
@@ -78,7 +80,179 @@ export interface RunBatchCommandParams {
 const MAX_GATEWAY_RESPONSE_BYTES = 16 * 1024 * 1024;
 const GATEWAY_PLAN_TIMEOUT_MS = 15_000;
 const GATEWAY_RUN_TIMEOUT_BUFFER_MS = 30_000;
+const GATEWAY_RUN_MAX_TIMEOUT_MS = 600_000;
 const STRICT_INT_REGEX = /^\d+$/;
+
+const TRUST_TIER_RANK: Record<TrustTier, number> = {
+  public: 0,
+  private: 1,
+  regulated: 2,
+};
+
+function maxTrustTier(a?: TrustTier, b?: TrustTier): TrustTier | undefined {
+  if (a === undefined) return b;
+  if (b === undefined) return a;
+  return TRUST_TIER_RANK[a] >= TRUST_TIER_RANK[b] ? a : b;
+}
+
+function profileEnforcesZdr(profile: RoutingProfile | null | undefined): boolean {
+  return profile?.requireZeroDataRetention === true || profile?.trustTier === "regulated";
+}
+
+function mergeBatchDefaultsMonotonic(
+  fileDefaults: BatchItemDefaults | undefined,
+  cliDefaults: BatchItemDefaults,
+  resolveProfileFn: (id: string) => RoutingProfile | null,
+): BatchItemDefaults | undefined {
+  const fileDef = fileDefaults ?? {};
+  if (fileDef.trustTier === "regulated" && fileDef.requireZeroDataRetention === false) {
+    throw new BatchValidationError(
+      "Batch input file defaults cannot disable requireZeroDataRetention when trustTier is 'regulated'.",
+    );
+  }
+
+  const fileProfile = fileDef.profile ? resolveProfileFn(fileDef.profile) : null;
+  if (fileProfile) {
+    if (
+      fileProfile.trustTier !== undefined &&
+      fileDef.trustTier !== undefined &&
+      TRUST_TIER_RANK[fileDef.trustTier] < TRUST_TIER_RANK[fileProfile.trustTier]
+    ) {
+      throw new BatchValidationError(
+        `Batch input file defaults cannot downgrade trustTier from profile '${fileProfile.id}' ('${fileProfile.trustTier}') to '${fileDef.trustTier}'.`,
+      );
+    }
+    if (profileEnforcesZdr(fileProfile) && fileDef.requireZeroDataRetention === false) {
+      throw new BatchValidationError(
+        `Batch input file defaults cannot disable requireZeroDataRetention enforced by profile '${fileProfile.id}'.`,
+      );
+    }
+  }
+
+  const fileFloorTrust = maxTrustTier(fileDef.trustTier, fileProfile?.trustTier);
+  const fileFloorZdr =
+    fileDef.requireZeroDataRetention === true ||
+    profileEnforcesZdr(fileProfile) ||
+    fileFloorTrust === "regulated";
+
+  if (
+    cliDefaults.trustTier !== undefined &&
+    fileFloorTrust !== undefined &&
+    TRUST_TIER_RANK[cliDefaults.trustTier] < TRUST_TIER_RANK[fileFloorTrust]
+  ) {
+    throw new BatchValidationError(
+      `CLI '--trust ${cliDefaults.trustTier}' cannot weaken batch input file trustTier ('${fileFloorTrust}').`,
+    );
+  }
+
+  const cliProfile = cliDefaults.profile ? resolveProfileFn(cliDefaults.profile) : null;
+  if (cliDefaults.profile) {
+    if (fileDef.profile && cliDefaults.profile !== fileDef.profile) {
+      if (!fileProfile) {
+        throw new BatchValidationError(
+          `CLI '--profile ${cliDefaults.profile}' cannot override unverified file profile '${fileDef.profile}'.`,
+        );
+      }
+      if (!cliProfile) {
+        throw new BatchValidationError(
+          `CLI '--profile ${cliDefaults.profile}' cannot override file profile '${fileDef.profile}' because '${cliDefaults.profile}' could not be verified locally.`,
+        );
+      }
+      const effectiveCliProfileTrust: TrustTier = cliProfile.trustTier ?? "private";
+      if (
+        fileFloorTrust !== undefined &&
+        TRUST_TIER_RANK[effectiveCliProfileTrust] < TRUST_TIER_RANK[fileFloorTrust]
+      ) {
+        throw new BatchValidationError(
+          `CLI '--profile ${cliProfile.id}' cannot weaken batch input file trustTier ('${fileFloorTrust}').`,
+        );
+      }
+      if (fileFloorZdr && cliProfile.requireZeroDataRetention === false) {
+        throw new BatchValidationError(
+          `CLI '--profile ${cliProfile.id}' cannot disable requireZeroDataRetention enforced by batch input file.`,
+        );
+      }
+      if (profileEnforcesZdr(fileProfile) && !profileEnforcesZdr(cliProfile)) {
+        throw new BatchValidationError(
+          `CLI '--profile ${cliProfile.id}' cannot replace ZDR file profile '${fileProfile.id}'.`,
+        );
+      }
+      const cliExclProviders = new Set(cliProfile.excludedProviders ?? []);
+      if ((fileProfile.excludedProviders ?? []).some((p) => !cliExclProviders.has(p))) {
+        throw new BatchValidationError(
+          `CLI '--profile ${cliProfile.id}' cannot drop excludedProviders enforced by file profile '${fileProfile.id}'.`,
+        );
+      }
+      const cliExclFamilies = new Set(cliProfile.excludedFamilies ?? []);
+      if ((fileProfile.excludedFamilies ?? []).some((f) => !cliExclFamilies.has(f))) {
+        throw new BatchValidationError(
+          `CLI '--profile ${cliProfile.id}' cannot drop excludedFamilies enforced by file profile '${fileProfile.id}'.`,
+        );
+      }
+    } else if (!fileDef.profile && cliProfile) {
+      const effectiveCliProfileTrust: TrustTier = cliProfile.trustTier ?? "private";
+      if (
+        fileFloorTrust !== undefined &&
+        TRUST_TIER_RANK[effectiveCliProfileTrust] < TRUST_TIER_RANK[fileFloorTrust]
+      ) {
+        throw new BatchValidationError(
+          `CLI '--profile ${cliProfile.id}' cannot weaken batch input file trustTier ('${fileFloorTrust}').`,
+        );
+      }
+      if (fileFloorZdr && cliProfile.requireZeroDataRetention === false) {
+        throw new BatchValidationError(
+          `CLI '--profile ${cliProfile.id}' cannot disable requireZeroDataRetention enforced by batch input file.`,
+        );
+      }
+    }
+    if (
+      cliProfile?.trustTier !== undefined &&
+      cliDefaults.trustTier !== undefined &&
+      TRUST_TIER_RANK[cliDefaults.trustTier] < TRUST_TIER_RANK[cliProfile.trustTier]
+    ) {
+      throw new BatchValidationError(
+        `CLI '--trust ${cliDefaults.trustTier}' cannot downgrade profile '${cliProfile.id}' ('${cliProfile.trustTier}').`,
+      );
+    }
+  }
+
+  const explicitTrust = maxTrustTier(fileDef.trustTier, cliDefaults.trustTier);
+  const mergedTrustTier =
+    explicitTrust !== undefined ? maxTrustTier(explicitTrust, cliProfile?.trustTier) : undefined;
+  const mergedZdr =
+    cliDefaults.requireZeroDataRetention === true ||
+    fileDef.requireZeroDataRetention === true ||
+    (fileDef.requireZeroDataRetention !== undefined && profileEnforcesZdr(cliProfile)) ||
+    mergedTrustTier === "regulated"
+      ? true
+      : fileDef.requireZeroDataRetention;
+
+  const merged: BatchItemDefaults = {
+    ...((cliDefaults.taskClass ?? fileDef.taskClass)
+      ? { taskClass: cliDefaults.taskClass ?? fileDef.taskClass }
+      : {}),
+    ...((cliDefaults.preset ?? fileDef.preset)
+      ? { preset: cliDefaults.preset ?? fileDef.preset }
+      : {}),
+    ...((cliDefaults.weight ?? fileDef.weight)
+      ? { weight: cliDefaults.weight ?? fileDef.weight }
+      : {}),
+    ...((cliDefaults.profile ?? fileDef.profile)
+      ? { profile: cliDefaults.profile ?? fileDef.profile }
+      : {}),
+    ...((cliDefaults.model ?? fileDef.model) ? { model: cliDefaults.model ?? fileDef.model } : {}),
+    ...(mergedTrustTier !== undefined ? { trustTier: mergedTrustTier } : {}),
+    ...(mergedZdr !== undefined ? { requireZeroDataRetention: mergedZdr } : {}),
+    ...(cliDefaults.maxTokens !== undefined || fileDef.maxTokens !== undefined
+      ? { maxTokens: cliDefaults.maxTokens ?? fileDef.maxTokens }
+      : {}),
+    ...((cliDefaults.systemPrompt ?? fileDef.systemPrompt)
+      ? { systemPrompt: cliDefaults.systemPrompt ?? fileDef.systemPrompt }
+      : {}),
+  };
+
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
 
 const VALID_SUBCOMMANDS = new Set(["plan", "run"]);
 
@@ -226,7 +400,9 @@ function readBoundedSymlinkSafeFile(filePath: string, maxBytes: number): string 
 
   let fd: number;
   try {
-    fd = fs.openSync(resolved, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    const openFlags =
+      fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+    fd = fs.openSync(resolved, openFlags);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === "ELOOP") {
@@ -582,9 +758,9 @@ export async function runBatchCommand(params: RunBatchCommandParams): Promise<nu
   }
 
   const asJson = flags.json === true;
-  const dryRun = flags["dry-run"] === true;
-  const failFast = flags["fail-fast"] === true;
-  const stream = flags.stream === true;
+  const cliDryRun = flags["dry-run"] !== undefined ? flags["dry-run"] === true : undefined;
+  const cliFailFast = flags["fail-fast"] !== undefined ? flags["fail-fast"] === true : undefined;
+  const cliStream = flags.stream !== undefined ? flags.stream === true : undefined;
   const zdr = flags.zdr === true || flags["zero-retention"] === true;
 
   if (flags.input === undefined) {
@@ -605,7 +781,7 @@ export async function runBatchCommand(params: RunBatchCommandParams): Promise<nu
   }
 
   // Parse and validate optional flags.
-  let maxConcurrency = DEFAULT_BATCH_CONCURRENCY;
+  let cliMaxConcurrency: number | undefined;
   if (flags.concurrency !== undefined) {
     const res = parseStrictInt(
       flags.concurrency as string,
@@ -617,20 +793,20 @@ export async function runBatchCommand(params: RunBatchCommandParams): Promise<nu
       io.stderr(offlineScrub(res.error));
       return 1;
     }
-    maxConcurrency = res.value;
+    cliMaxConcurrency = res.value;
   }
 
-  let timeoutSec = DEFAULT_ITEM_TIMEOUT_SEC;
+  let cliTimeoutSec: number | undefined;
   if (flags.timeout !== undefined) {
     const res = parseStrictInt(flags.timeout as string, "timeout", 1, MAX_ITEM_TIMEOUT_SEC);
     if (!res.ok) {
       io.stderr(offlineScrub(res.error));
       return 1;
     }
-    timeoutSec = res.value;
+    cliTimeoutSec = res.value;
   }
 
-  let trafficClass: BatchTrafficClass = "background";
+  let cliTrafficClass: BatchTrafficClass | undefined;
   if (flags.traffic !== undefined) {
     const rawTraffic = (flags.traffic as string).trim();
     if (!VALID_BATCH_TRAFFIC_CLASSES.has(rawTraffic as BatchTrafficClass)) {
@@ -639,17 +815,17 @@ export async function runBatchCommand(params: RunBatchCommandParams): Promise<nu
       );
       return 1;
     }
-    trafficClass = rawTraffic as BatchTrafficClass;
+    cliTrafficClass = rawTraffic as BatchTrafficClass;
   }
 
-  const defaults: BatchItemDefaults = {};
+  const cliDefaults: BatchItemDefaults = {};
   if (flags.class !== undefined) {
     const val = (flags.class as string).trim();
     if (!VALID_TASK_CLASSES.has(val as TaskClass)) {
       io.stderr(`Invalid '--class' value. Allowed: ${CANONICAL_TASK_CLASSES.join(", ")}.`);
       return 1;
     }
-    defaults.taskClass = val as TaskClass;
+    cliDefaults.taskClass = val as TaskClass;
   }
   if (flags.preset !== undefined) {
     const val = (flags.preset as string).trim();
@@ -657,7 +833,7 @@ export async function runBatchCommand(params: RunBatchCommandParams): Promise<nu
       io.stderr(`Invalid '--preset' value. Allowed: ${[...VALID_PRESETS].join(", ")}.`);
       return 1;
     }
-    defaults.preset = val as RoutingPreset;
+    cliDefaults.preset = val as RoutingPreset;
   }
   if (flags.weight !== undefined) {
     const val = (flags.weight as string).trim();
@@ -665,7 +841,7 @@ export async function runBatchCommand(params: RunBatchCommandParams): Promise<nu
       io.stderr(`Invalid '--weight' value. Allowed: ${[...VALID_WEIGHTS].join(", ")}.`);
       return 1;
     }
-    defaults.weight = val as TaskWeight;
+    cliDefaults.weight = val as TaskWeight;
   }
   if (flags.trust !== undefined) {
     const val = (flags.trust as string).trim();
@@ -673,24 +849,24 @@ export async function runBatchCommand(params: RunBatchCommandParams): Promise<nu
       io.stderr(`Invalid '--trust' value. Allowed: ${[...VALID_TRUST_TIERS].join(", ")}.`);
       return 1;
     }
-    defaults.trustTier = val as TrustTier;
+    cliDefaults.trustTier = val as TrustTier;
   }
   if (zdr) {
-    defaults.requireZeroDataRetention = true;
+    cliDefaults.requireZeroDataRetention = true;
   }
   if (flags.profile !== undefined) {
     try {
-      defaults.profile = assertSafeProfileId((flags.profile as string).trim(), userHomeDir);
+      cliDefaults.profile = assertSafeProfileId((flags.profile as string).trim(), userHomeDir);
     } catch (err) {
       io.stderr(offlineScrub(err instanceof Error ? err.message : "Invalid '--profile' ID."));
       return 1;
     }
   }
   if (flags.model !== undefined) {
-    defaults.model = (flags.model as string).trim();
+    cliDefaults.model = (flags.model as string).trim();
   }
   if (flags.system !== undefined) {
-    defaults.systemPrompt = (flags.system as string).trim();
+    cliDefaults.systemPrompt = (flags.system as string).trim();
   }
   if (flags["max-tokens"] !== undefined) {
     const res = parseStrictInt(
@@ -703,7 +879,7 @@ export async function runBatchCommand(params: RunBatchCommandParams): Promise<nu
       io.stderr(offlineScrub(res.error));
       return 1;
     }
-    defaults.maxTokens = res.value;
+    cliDefaults.maxTokens = res.value;
   }
 
   // Read & parse batch input (bounded <= 512 KiB, symlink-safe for file paths).
@@ -719,14 +895,38 @@ export async function runBatchCommand(params: RunBatchCommandParams): Promise<nu
     return 1;
   }
 
+  const resolveLocalProfile = (id: string): RoutingProfile | null => {
+    const builtin = BUILTIN_ROUTING_PROFILES.find((p) => p.id === id);
+    if (builtin) return builtin;
+    try {
+      return resolveRoutingProfile(store, id, userHomeDir);
+    } catch {
+      return null;
+    }
+  };
+
   let validatedRequest: BatchRequest;
+  let dryRun = false;
   try {
-    const parsedItems = parseBatchInputContent(inputText, userHomeDir);
-    const rawItems = parsedItems.map(({ index: _idx, ...rest }) => rest);
+    const parsedDoc = parseBatchInputDocument(inputText, userHomeDir);
+    const mergedDefaults = mergeBatchDefaultsMonotonic(
+      parsedDoc.defaults,
+      cliDefaults,
+      resolveLocalProfile,
+    );
+    const maxConcurrency =
+      cliMaxConcurrency ?? parsedDoc.maxConcurrency ?? DEFAULT_BATCH_CONCURRENCY;
+    const timeoutSec = cliTimeoutSec ?? parsedDoc.timeoutSec ?? DEFAULT_ITEM_TIMEOUT_SEC;
+    const trafficClass = cliTrafficClass ?? parsedDoc.trafficClass ?? "background";
+    const failFast = cliFailFast ?? parsedDoc.failFast ?? false;
+    dryRun = cliDryRun ?? parsedDoc.dryRun ?? false;
+    const stream = cliStream ?? parsedDoc.stream ?? false;
+
+    const rawItems = parsedDoc.items.map(({ index: _idx, ...rest }) => rest);
     validatedRequest = validateBatchRequest(
       {
         items: rawItems,
-        ...(Object.keys(defaults).length > 0 ? { defaults } : {}),
+        ...(mergedDefaults ? { defaults: mergedDefaults } : {}),
         maxConcurrency,
         trafficClass,
         timeoutSec,
@@ -822,9 +1022,17 @@ export async function runBatchCommand(params: RunBatchCommandParams): Promise<nu
     const timeoutMs =
       subcommand === "plan"
         ? GATEWAY_PLAN_TIMEOUT_MS
-        : Math.max(
-            GATEWAY_PLAN_TIMEOUT_MS,
-            validatedRequest.timeoutSec * 1000 + GATEWAY_RUN_TIMEOUT_BUFFER_MS,
+        : Math.min(
+            GATEWAY_RUN_MAX_TIMEOUT_MS,
+            Math.max(
+              GATEWAY_RUN_TIMEOUT_BUFFER_MS,
+              Math.ceil(
+                validatedRequest.items.length / Math.max(1, validatedRequest.maxConcurrency),
+              ) *
+                validatedRequest.timeoutSec *
+                1000 +
+                GATEWAY_RUN_TIMEOUT_BUFFER_MS,
+            ),
           );
 
     const execGateway = async (signal?: AbortSignal): Promise<number> => {
@@ -948,7 +1156,8 @@ export async function runBatchCommand(params: RunBatchCommandParams): Promise<nu
           }
           return summary.status === "failed" ||
             summary.status === "blocked_headroom" ||
-            summary.status === "blocked_guardrail"
+            summary.status === "blocked_guardrail" ||
+            summary.status === "cancelled"
             ? 1
             : 0;
         }
@@ -1018,7 +1227,8 @@ export async function runBatchCommand(params: RunBatchCommandParams): Promise<nu
         }
         return safeSummary.status === "failed" ||
           safeSummary.status === "blocked_headroom" ||
-          safeSummary.status === "blocked_guardrail"
+          safeSummary.status === "blocked_guardrail" ||
+          safeSummary.status === "cancelled"
           ? 1
           : 0;
       } catch (err) {
@@ -1155,7 +1365,7 @@ export async function runBatchCommand(params: RunBatchCommandParams): Promise<nu
     } else {
       io.stdout(formatBatchRunHuman(response, userHomeDir, offlineScrub));
     }
-    return 0;
+    return plan.headroomBlocked || plan.guardrailBlocked ? 1 : 0;
   } catch (err) {
     io.stderr(offlineScrub(err instanceof Error ? err.message : String(err)));
     return 1;

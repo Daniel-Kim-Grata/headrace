@@ -32,6 +32,21 @@ function makeSyntheticToken(prefix: string, parts: string[], sep = ""): string {
   return `${prefix}${parts.join(sep)}`;
 }
 
+function makeDisabledGuardrailEval(): GuardrailEvaluationResult {
+  return {
+    evaluatedAt: new Date(NOW_MS).toISOString(),
+    enabled: false,
+    trafficClass: "background",
+    policy: "warn",
+    currentSpend: { dailyUsd: 0, monthlyUsd: 0 },
+    breaches: [],
+    protectedPools: [],
+    hardBudgetExceeded: false,
+    action: "allow",
+    recommendedActions: [],
+  };
+}
+
 function makeAccount(overrides: Partial<AccountRecord> & { id: string }): AccountRecord {
   const resetsAt = new Date(NOW_MS + 4 * 3_600_000).toISOString();
   const weeklyResetsAt = new Date(NOW_MS + 3 * 24 * 3_600_000).toISOString();
@@ -211,17 +226,7 @@ describe("v2.0.0 gateway batchService (packages/gateway/src/batchService.ts)", (
       getProfile: (id) => BUILTIN_ROUTING_PROFILES.find((p) => p.id === id) ?? null,
       getGuardrailsConfig: () => ({ schemaVersion: 1, enabled: false, onBudgetExceeded: "warn" }),
       getCurrentSpend: () => ({ dailyUsd: 0, monthlyUsd: 0 }),
-      evaluateGuardrails: () => ({
-        enabled: false,
-        policy: "warn",
-        trafficClass: "background",
-        currentSpend: { dailyUsd: 0, monthlyUsd: 0 },
-        softBudgetExceeded: false,
-        hardBudgetExceeded: false,
-        breaches: [],
-        protectedPools: [],
-        summary: "disabled",
-      }),
+      evaluateGuardrails: () => makeDisabledGuardrailEval(),
       getHostHeadroom: () => ({ admitted: true, reasons: [] }),
       homeDir: "/Users/alexsample",
       nowMs: () => NOW_MS,
@@ -396,17 +401,7 @@ describe("v2.0.0 gateway batchService (packages/gateway/src/batchService.ts)", (
       getProfile: () => null,
       getGuardrailsConfig: () => ({ schemaVersion: 1, enabled: false, onBudgetExceeded: "warn" }),
       getCurrentSpend: () => ({ dailyUsd: 0, monthlyUsd: 0 }),
-      evaluateGuardrails: () => ({
-        enabled: false,
-        policy: "warn",
-        trafficClass: "background",
-        currentSpend: { dailyUsd: 0, monthlyUsd: 0 },
-        softBudgetExceeded: false,
-        hardBudgetExceeded: false,
-        breaches: [],
-        protectedPools: [],
-        summary: "disabled",
-      }),
+      evaluateGuardrails: () => makeDisabledGuardrailEval(),
       getHostHeadroom: () => ({ admitted: true, reasons: [] }),
       onStateMutated,
       nowMs: () => NOW_MS,
@@ -564,17 +559,7 @@ describe("v2.0.0 gateway batchService (packages/gateway/src/batchService.ts)", (
       getProfile: () => null,
       getGuardrailsConfig: () => ({ schemaVersion: 1, enabled: false, onBudgetExceeded: "warn" }),
       getCurrentSpend: () => ({ dailyUsd: 0, monthlyUsd: 0 }),
-      evaluateGuardrails: () => ({
-        enabled: false,
-        policy: "warn",
-        trafficClass: "background",
-        currentSpend: { dailyUsd: 0, monthlyUsd: 0 },
-        softBudgetExceeded: false,
-        hardBudgetExceeded: false,
-        breaches: [],
-        protectedPools: [],
-        summary: "disabled",
-      }),
+      evaluateGuardrails: () => makeDisabledGuardrailEval(),
       getHostHeadroom: (): BatchHostHeadroomEvaluation => {
         headroomChecks += 1;
         if (headroomChecks >= 2) {
@@ -645,17 +630,7 @@ describe("v2.0.0 gateway batchService (packages/gateway/src/batchService.ts)", (
       getProfile: () => null,
       getGuardrailsConfig: () => ({ schemaVersion: 1, enabled: false, onBudgetExceeded: "warn" }),
       getCurrentSpend: () => ({ dailyUsd: 0, monthlyUsd: 0 }),
-      evaluateGuardrails: () => ({
-        enabled: false,
-        policy: "warn",
-        trafficClass: "background",
-        currentSpend: { dailyUsd: 0, monthlyUsd: 0 },
-        softBudgetExceeded: false,
-        hardBudgetExceeded: false,
-        breaches: [],
-        protectedPools: [],
-        summary: "disabled",
-      }),
+      evaluateGuardrails: () => makeDisabledGuardrailEval(),
       getHostHeadroom: () => ({ admitted: true, reasons: [] }),
       nowMs: () => NOW_MS,
     });
@@ -754,17 +729,7 @@ describe("v2.0.0 gateway batchService (packages/gateway/src/batchService.ts)", (
       getProfile: () => null,
       getGuardrailsConfig: () => ({ schemaVersion: 1, enabled: false, onBudgetExceeded: "warn" }),
       getCurrentSpend: () => ({ dailyUsd: 0, monthlyUsd: 0 }),
-      evaluateGuardrails: () => ({
-        enabled: false,
-        policy: "warn",
-        trafficClass: "background",
-        currentSpend: { dailyUsd: 0, monthlyUsd: 0 },
-        softBudgetExceeded: false,
-        hardBudgetExceeded: false,
-        breaches: [],
-        protectedPools: [],
-        summary: "disabled",
-      }),
+      evaluateGuardrails: () => makeDisabledGuardrailEval(),
       getHostHeadroom: () => ({ admitted: true, reasons: [] }),
       nowMs: () => NOW_MS,
     });
@@ -820,17 +785,7 @@ describe("v2.0.0 gateway batchService (packages/gateway/src/batchService.ts)", (
       getProfile: () => null,
       getGuardrailsConfig: () => ({ schemaVersion: 1, enabled: false, onBudgetExceeded: "warn" }),
       getCurrentSpend: () => ({ dailyUsd: 0, monthlyUsd: 0 }),
-      evaluateGuardrails: () => ({
-        enabled: false,
-        policy: "warn",
-        trafficClass: "background",
-        currentSpend: { dailyUsd: 0, monthlyUsd: 0 },
-        softBudgetExceeded: false,
-        hardBudgetExceeded: false,
-        breaches: [],
-        protectedPools: [],
-        summary: "disabled",
-      }),
+      evaluateGuardrails: () => makeDisabledGuardrailEval(),
       getHostHeadroom: () => ({ admitted: true, reasons: [] }),
       homeDir: "/Users/alexsample",
       nowMs: () => NOW_MS,
@@ -901,17 +856,7 @@ describe("v2.0.0 gateway batchService (packages/gateway/src/batchService.ts)", (
       getProfile: () => null,
       getGuardrailsConfig: () => ({ schemaVersion: 1, enabled: false, onBudgetExceeded: "warn" }),
       getCurrentSpend: () => ({ dailyUsd: 0, monthlyUsd: 0 }),
-      evaluateGuardrails: () => ({
-        enabled: false,
-        policy: "warn",
-        trafficClass: "background",
-        currentSpend: { dailyUsd: 0, monthlyUsd: 0 },
-        softBudgetExceeded: false,
-        hardBudgetExceeded: false,
-        breaches: [],
-        protectedPools: [],
-        summary: "disabled",
-      }),
+      evaluateGuardrails: () => makeDisabledGuardrailEval(),
       getHostHeadroom: () => ({ admitted: true, reasons: [] }),
       homeDir: "/Users/alexsample",
       nowMs: () => NOW_MS,
@@ -977,17 +922,7 @@ describe("v2.0.0 gateway batchService (packages/gateway/src/batchService.ts)", (
       getProfile: () => null,
       getGuardrailsConfig: () => ({ schemaVersion: 1, enabled: false, onBudgetExceeded: "warn" }),
       getCurrentSpend: () => ({ dailyUsd: 0, monthlyUsd: 0 }),
-      evaluateGuardrails: () => ({
-        enabled: false,
-        policy: "warn",
-        trafficClass: "background",
-        currentSpend: { dailyUsd: 0, monthlyUsd: 0 },
-        softBudgetExceeded: false,
-        hardBudgetExceeded: false,
-        breaches: [],
-        protectedPools: [],
-        summary: "disabled",
-      }),
+      evaluateGuardrails: () => makeDisabledGuardrailEval(),
       getHostHeadroom: () => ({ admitted: true, reasons: [] }),
       nowMs: () => NOW_MS,
     });
@@ -1016,5 +951,257 @@ describe("v2.0.0 gateway batchService (packages/gateway/src/batchService.ts)", (
     await dcService.close();
 
     await service.close();
+  });
+
+  it("enforces per-item timeoutSec expiration with zero leaked slots/reservations, MAX_ACTIVE_BATCHES 429, and safe NDJSON write error handling", async () => {
+    const store = createTempStore();
+
+    // 1. Per-item timeoutSec=1 expiration -> status: "timed_out" + activeTasks === 0 & reservations === 0
+    const timeoutAcc = makeAccount({ id: "acc-timeout", maxConcurrency: 1 });
+    const timeoutReservations = new QuotaReservationBook();
+    const timeoutAdapter: ProviderAdapter = {
+      name: "hang-timeout",
+      supports: () => true,
+      async complete(_acc, _req, signal) {
+        await new Promise<void>((resolve) => {
+          if (signal?.aborted) {
+            resolve();
+            return;
+          }
+          signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return {
+          ok: false,
+          error: {
+            accountId: "acc-timeout",
+            provider: "anthropic",
+            message: "aborted by timeout",
+            aborted: true,
+          },
+        };
+      },
+    };
+    const timeoutService = createBatchService({
+      accounts: [timeoutAcc],
+      getAccounts: () => [timeoutAcc],
+      store,
+      authBroker: new AuthBroker({ lockDir: store.locksDir }),
+      adapters: new AdapterRegistry([timeoutAdapter]),
+      pacer: new RequestPacer(),
+      quotaReservations: timeoutReservations,
+      trajectoryTracker: new QuotaTrajectoryTracker(),
+      getProfile: () => null,
+      getGuardrailsConfig: () => ({ schemaVersion: 1, enabled: false, onBudgetExceeded: "warn" }),
+      getCurrentSpend: () => ({ dailyUsd: 0, monthlyUsd: 0 }),
+      evaluateGuardrails: () => makeDisabledGuardrailEval(),
+      getHostHeadroom: () => ({ admitted: true, reasons: [] }),
+      nowMs: () => NOW_MS,
+    });
+
+    const timeoutRes = createMockRes();
+    const timeoutHelpers = makeHelpers({
+      body: {
+        items: [{ id: "slow-job", prompt: "Hang past 1s" }],
+        maxConcurrency: 1,
+        timeoutSec: 1,
+      },
+      adminAuthorized: true,
+    });
+    await timeoutService.handleHttpRequest(
+      createMockReq("POST", "/api/batch/run"),
+      timeoutRes.res,
+      new URL("http://127.0.0.1:7842/api/batch/run"),
+      timeoutHelpers.helpers,
+    );
+    expect(timeoutHelpers.getCapture()?.status).toBe(200);
+    const timeoutPayload = timeoutHelpers.getCapture()?.body as {
+      results: Array<{ id: string; status: string; error?: string }>;
+      summary: { timedOutCount: number; status: string };
+    };
+    expect(timeoutPayload.results[0]?.id).toBe("slow-job");
+    expect(timeoutPayload.results[0]?.status).toBe("timed_out");
+    expect(timeoutPayload.results[0]?.error).toMatch(/timed out/i);
+    expect(timeoutPayload.summary.timedOutCount).toBe(1);
+    expect(timeoutAcc.activeTasks).toBe(0);
+    expect(timeoutReservations.activeCount()).toBe(0);
+    expect(timeoutAcc.health).toBe("healthy");
+    await timeoutService.close();
+
+    // 2. MAX_ACTIVE_BATCHES (4) returns HTTP 429 on the 5th concurrent run
+    const capAcc = makeAccount({ id: "acc-cap", maxConcurrency: 8 });
+    const capReservations = new QuotaReservationBook();
+    let releaseBatches!: () => void;
+    const gate = new Promise<void>((r) => {
+      releaseBatches = r;
+    });
+    let entered = 0;
+    let allFourEntered!: () => void;
+    const fourEnteredPromise = new Promise<void>((r) => {
+      allFourEntered = r;
+    });
+
+    const gatedAdapter: ProviderAdapter = {
+      name: "gated-concurrent",
+      supports: () => true,
+      async complete(_acc, req) {
+        entered += 1;
+        if (entered === 4) {
+          allFourEntered();
+        }
+        await gate;
+        return {
+          ok: true,
+          response: {
+            id: `g-${entered}`,
+            model: req.model,
+            content: "ok",
+            finishReason: "stop",
+            usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
+          },
+        };
+      },
+    };
+    const capService = createBatchService({
+      accounts: [capAcc],
+      getAccounts: () => [capAcc],
+      store,
+      authBroker: new AuthBroker({ lockDir: store.locksDir }),
+      adapters: new AdapterRegistry([gatedAdapter]),
+      pacer: new RequestPacer(),
+      quotaReservations: capReservations,
+      trajectoryTracker: new QuotaTrajectoryTracker(),
+      getProfile: () => null,
+      getGuardrailsConfig: () => ({ schemaVersion: 1, enabled: false, onBudgetExceeded: "warn" }),
+      getCurrentSpend: () => ({ dailyUsd: 0, monthlyUsd: 0 }),
+      evaluateGuardrails: () => makeDisabledGuardrailEval(),
+      getHostHeadroom: () => ({ admitted: true, reasons: [] }),
+      nowMs: () => NOW_MS,
+    });
+
+    const activePromises: Array<Promise<boolean>> = [];
+    const activeHelpersList: Array<ReturnType<typeof makeHelpers>> = [];
+    for (let i = 0; i < 4; i += 1) {
+      const r = createMockRes();
+      const h = makeHelpers({
+        body: { items: [{ id: `b-${i}`, prompt: `batch ${i}` }], maxConcurrency: 1 },
+        adminAuthorized: true,
+      });
+      activeHelpersList.push(h);
+      activePromises.push(
+        capService.handleHttpRequest(
+          createMockReq("POST", "/api/batch/run"),
+          r.res,
+          new URL("http://127.0.0.1:7842/api/batch/run"),
+          h.helpers,
+        ),
+      );
+    }
+    await fourEnteredPromise;
+
+    // 5th concurrent batch run is immediately rejected with HTTP 429
+    const fifthRes = createMockRes();
+    const fifthHelpers = makeHelpers({
+      body: { items: [{ id: "b-5", prompt: "overflow batch" }], maxConcurrency: 1 },
+      adminAuthorized: true,
+    });
+    await capService.handleHttpRequest(
+      createMockReq("POST", "/api/batch/run"),
+      fifthRes.res,
+      new URL("http://127.0.0.1:7842/api/batch/run"),
+      fifthHelpers.helpers,
+    );
+    expect(fifthHelpers.getCapture()?.status).toBe(429);
+    expect(fifthHelpers.getCapture()?.headers["cache-control"]).toBe("no-store");
+    expect(fifthHelpers.getCapture()?.headers["x-content-type-options"]).toBe("nosniff");
+    expect(JSON.stringify(fifthHelpers.getCapture()?.body)).toMatch(
+      /Maximum concurrent batch runs/i,
+    );
+
+    releaseBatches();
+    await Promise.all(activePromises);
+    for (const h of activeHelpersList) {
+      expect(h.getCapture()?.status).toBe(200);
+    }
+    expect(capAcc.activeTasks).toBe(0);
+    expect(capReservations.activeCount()).toBe(0);
+    await capService.close();
+
+    // 3. Throwing res.write inside emitNdjson after adapter completion NEVER triggers adapter failover!
+    const writeErrAcc = makeAccount({
+      id: "acc-write-err",
+      maxConcurrency: 1,
+      reliabilityScore: 0.99,
+    });
+    const writeErrReservations = new QuotaReservationBook();
+    let writeErrAdapterCalls = 0;
+    const okOnceAdapter: ProviderAdapter = {
+      name: "ok-for-write-err",
+      supports: () => true,
+      async complete(_acc, req) {
+        writeErrAdapterCalls += 1;
+        return {
+          ok: true,
+          response: {
+            id: `w-${writeErrAdapterCalls}`,
+            model: req.model,
+            content: "completed before write error",
+            finishReason: "stop",
+            usage: { promptTokens: 12, completionTokens: 8, totalTokens: 20 },
+          },
+        };
+      },
+    };
+    const writeErrService = createBatchService({
+      accounts: [writeErrAcc],
+      getAccounts: () => [writeErrAcc],
+      store,
+      authBroker: new AuthBroker({ lockDir: store.locksDir }),
+      adapters: new AdapterRegistry([okOnceAdapter]),
+      pacer: new RequestPacer(),
+      quotaReservations: writeErrReservations,
+      trajectoryTracker: new QuotaTrajectoryTracker(),
+      getProfile: () => null,
+      getGuardrailsConfig: () => ({ schemaVersion: 1, enabled: false, onBudgetExceeded: "warn" }),
+      getCurrentSpend: () => ({ dailyUsd: 0, monthlyUsd: 0 }),
+      evaluateGuardrails: () => makeDisabledGuardrailEval(),
+      getHostHeadroom: () => ({ admitted: true, reasons: [] }),
+      nowMs: () => NOW_MS,
+    });
+
+    const throwRes = createMockRes();
+    let writeCount = 0;
+    const origWrite = throwRes.res.write.bind(throwRes.res);
+    throwRes.res.write = ((chunk: string | Buffer) => {
+      writeCount += 1;
+      if (writeCount >= 2) {
+        throw new Error("EPIPE: client socket closed");
+      }
+      return origWrite(chunk);
+    }) as typeof throwRes.res.write;
+
+    const throwHelpers = makeHelpers({
+      body: {
+        items: [
+          { id: "w1", prompt: "first" },
+          { id: "w2", prompt: "second" },
+        ],
+        maxConcurrency: 1,
+        stream: true,
+      },
+      adminAuthorized: true,
+    });
+    await writeErrService.handleHttpRequest(
+      createMockReq("POST", "/api/batch/run"),
+      throwRes.res,
+      new URL("http://127.0.0.1:7842/api/batch/run"),
+      throwHelpers.helpers,
+    );
+    // Item 1 completed cleanly before res.write threw; item 2 was aborted/cancelled; account NEVER penalized!
+    expect(writeErrAdapterCalls).toBe(1);
+    expect(writeErrAcc.health).toBe("healthy");
+    expect(writeErrAcc.reliabilityScore).toBeGreaterThanOrEqual(0.99);
+    expect(writeErrAcc.activeTasks).toBe(0);
+    expect(writeErrReservations.activeCount()).toBe(0);
+    await writeErrService.close();
   });
 });

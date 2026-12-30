@@ -395,26 +395,38 @@ export function createBatchService(deps: BatchServiceDeps): BatchService {
     const plan = buildPlan(request, startedMs);
     const safePlan = projectSafeBatchPlan(plan, homeDir);
 
+    let streamClosed = false;
+
     const emitNdjson = (
       batchAbort: AbortController,
       event: BatchStreamStartEvent | BatchItemResult | ReturnType<typeof buildBatchRunSummary>,
     ): boolean => {
-      if (res.writableEnded || res.destroyed || batchAbort.signal.aborted) {
+      if (streamClosed || res.writableEnded || res.destroyed || batchAbort.signal.aborted) {
         return false;
       }
       if (
         typeof res.writableLength === "number" &&
         res.writableLength > NDJSON_BACKPRESSURE_MAX_BYTES
       ) {
+        streamClosed = true;
         batchAbort.abort(new Error("NDJSON client backpressure exceeded."));
         return false;
       }
       const line = `${formatBatchResultJsonlLine(event, homeDir)}\n`;
-      res.write(line);
+      try {
+        res.write(line);
+      } catch {
+        streamClosed = true;
+        if (!batchAbort.signal.aborted) {
+          batchAbort.abort(new Error("NDJSON stream write failed."));
+        }
+        return false;
+      }
       if (
         typeof res.writableLength === "number" &&
         res.writableLength > NDJSON_BACKPRESSURE_MAX_BYTES
       ) {
+        streamClosed = true;
         batchAbort.abort(new Error("NDJSON client backpressure exceeded."));
         return false;
       }
@@ -423,11 +435,19 @@ export function createBatchService(deps: BatchServiceDeps): BatchService {
 
     const startStreamIfRequested = (batchAbort: AbortController): boolean => {
       if (!request.stream) return true;
-      if (res.headersSent || res.writableEnded || res.destroyed) return false;
-      res.writeHead(200, {
-        "content-type": "application/x-ndjson; charset=utf-8",
-        ...SAFE_HEADERS,
-      });
+      if (streamClosed || res.headersSent || res.writableEnded || res.destroyed) return false;
+      try {
+        res.writeHead(200, {
+          "content-type": "application/x-ndjson; charset=utf-8",
+          ...SAFE_HEADERS,
+        });
+      } catch {
+        streamClosed = true;
+        if (!batchAbort.signal.aborted) {
+          batchAbort.abort(new Error("NDJSON stream writeHead failed."));
+        }
+        return false;
+      }
       return emitNdjson(batchAbort, {
         type: "start",
         schemaVersion: 1,
@@ -463,7 +483,11 @@ export function createBatchService(deps: BatchServiceDeps): BatchService {
           }
           emitNdjson(dummyAbort, summary);
           if (!res.writableEnded && !res.destroyed) {
-            res.end();
+            try {
+              res.end();
+            } catch {
+              streamClosed = true;
+            }
           }
         }
         return;
@@ -497,6 +521,7 @@ export function createBatchService(deps: BatchServiceDeps): BatchService {
 
     const onResClose = () => {
       if (!res.writableEnded) {
+        streamClosed = true;
         batchAbort.abort(new Error("Client disconnected."));
       }
     };
@@ -1147,10 +1172,14 @@ export function createBatchService(deps: BatchServiceDeps): BatchService {
 
       if (request.stream) {
         if (!res.writableEnded && !res.destroyed) {
-          if (!batchAbort.signal.aborted) {
+          if (!streamClosed && !batchAbort.signal.aborted) {
             emitNdjson(batchAbort, summary);
           }
-          res.end();
+          try {
+            res.end();
+          } catch {
+            streamClosed = true;
+          }
         }
         return;
       }

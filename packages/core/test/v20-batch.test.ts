@@ -13,15 +13,18 @@ import {
   MAX_BATCH_SYSTEM_PROMPT_CHARS,
   MAX_ITEM_TIMEOUT_SEC,
   QuotaReservationBook,
+  type RoutingProfile,
   assertSafeBatchItemId,
   formatBatchPlanTable,
   formatBatchResultJsonlLine,
   maskBatchKeyForError,
   parseBatchInputContent,
+  parseBatchInputDocument,
   planBatchExecution,
   projectSafeBatchItemResult,
   projectSafeBatchPlan,
   projectSafeBatchSummary,
+  resolveBatchItemRoutingRequest,
   resolveHeadroomConcurrency,
   scrubBatchText,
   validateBatchRequest,
@@ -618,5 +621,266 @@ describe("v2.0.0 core batch runner (packages/core/src/batch.ts)", () => {
       os.homedir(),
     );
     expect(safeSummary.advisories[0]).not.toContain(os.homedir());
+  });
+
+  it("P1-1: never lets item.profile bypass defaults.profile compliance floor, ZDR, or exclusions", () => {
+    const corpRegulated: RoutingProfile = {
+      schemaVersion: 1,
+      id: "corp-regulated",
+      source: "user",
+      preset: "quality_first",
+      trustTier: "regulated",
+      requireZeroDataRetention: true,
+      excludedProviders: ["openai"],
+      excludedFamilies: ["google"],
+    };
+    const corpRegulatedBalanced: RoutingProfile = {
+      schemaVersion: 1,
+      id: "corp-regulated-balanced",
+      source: "user",
+      preset: "balanced",
+      trustTier: "regulated",
+      requireZeroDataRetention: true,
+      excludedProviders: ["openrouter"],
+      excludedFamilies: ["open_weights"],
+    };
+    const customPrivateZdr: RoutingProfile = {
+      schemaVersion: 1,
+      id: "private-zdr",
+      source: "user",
+      preset: "balanced",
+      trustTier: "private",
+      requireZeroDataRetention: true,
+    };
+    const customRegulatedNoZdr: RoutingProfile = {
+      schemaVersion: 1,
+      id: "bad-reg-nozdr",
+      source: "user",
+      preset: "balanced",
+      trustTier: "regulated",
+      requireZeroDataRetention: false,
+    };
+
+    const profiles = new Map<string, RoutingProfile>([
+      ...BUILTIN_ROUTING_PROFILES.map((p) => [p.id, p] as const),
+      [corpRegulated.id, corpRegulated],
+      [corpRegulatedBalanced.id, corpRegulatedBalanced],
+      [customPrivateZdr.id, customPrivateZdr],
+      [customRegulatedNoZdr.id, customRegulatedNoZdr],
+    ]);
+    const resolveProfile = (id: string) => profiles.get(id) ?? null;
+
+    const zdrAccount = makeAccount({
+      id: "zdr-claude",
+      provider: "anthropic",
+      zeroDataRetention: true,
+      allowedTrustTiers: ["public", "private", "regulated"],
+    });
+
+    // P1-1 exact exploit: defaults.profile="regulated-zdr" + item.profile="default-balanced" MUST throw!
+    expect(() =>
+      planBatchExecution({
+        accounts: [zdrAccount],
+        request: validateBatchRequest({
+          defaults: { profile: "regulated-zdr" },
+          items: [{ prompt: "phi", profile: "default-balanced" }],
+        }),
+        resolveProfile,
+        nowMs: NOW_MS,
+      }),
+    ).toThrow(BatchValidationError);
+
+    const firstItem = (req: ReturnType<typeof validateBatchRequest>) => {
+      const item = req.items[0];
+      if (!item) throw new Error("Expected at least one batch item");
+      return item;
+    };
+
+    // Unknown defaults.profile MUST throw even when item.profile is valid!
+    const unknownDefReq = validateBatchRequest({
+      defaults: { profile: "nonexistent-default-profile" },
+      items: [{ prompt: "phi", profile: "default-balanced" }],
+    });
+    expect(() =>
+      resolveBatchItemRoutingRequest(firstItem(unknownDefReq), unknownDefReq, resolveProfile),
+    ).toThrow(BatchValidationError);
+
+    // Explicit requireZeroDataRetention: false on regulated item MUST reject (fail-closed)
+    const explicitFalseItemReq = validateBatchRequest({
+      items: [{ prompt: "phi", trustTier: "regulated", requireZeroDataRetention: false }],
+    });
+    expect(() =>
+      resolveBatchItemRoutingRequest(
+        firstItem(explicitFalseItemReq),
+        explicitFalseItemReq,
+        resolveProfile,
+      ),
+    ).toThrow(BatchValidationError);
+
+    // Explicit requireZeroDataRetention: false on item when defaults.trustTier === "regulated" MUST reject
+    const explicitFalseDefaultTrustReq = validateBatchRequest({
+      defaults: { trustTier: "regulated" },
+      items: [{ prompt: "phi", requireZeroDataRetention: false }],
+    });
+    expect(() =>
+      resolveBatchItemRoutingRequest(
+        firstItem(explicitFalseDefaultTrustReq),
+        explicitFalseDefaultTrustReq,
+        resolveProfile,
+      ),
+    ).toThrow(BatchValidationError);
+
+    // Explicit requireZeroDataRetention: false on regulated defaults MUST reject
+    const badDefaultsReq = validateBatchRequest({
+      defaults: { trustTier: "regulated", requireZeroDataRetention: false },
+      items: [{ prompt: "phi" }],
+    });
+    expect(() =>
+      resolveBatchItemRoutingRequest(firstItem(badDefaultsReq), badDefaultsReq, resolveProfile),
+    ).toThrow(BatchValidationError);
+
+    // Switching from private ZDR default profile to non-ZDR item profile MUST reject
+    const dropZdrProfileReq = validateBatchRequest({
+      defaults: { profile: "private-zdr" },
+      items: [{ prompt: "sensitive", profile: "default-balanced" }],
+    });
+    expect(() =>
+      resolveBatchItemRoutingRequest(
+        firstItem(dropZdrProfileReq),
+        dropZdrProfileReq,
+        resolveProfile,
+      ),
+    ).toThrow(BatchValidationError);
+
+    // Item profile with explicit requireZeroDataRetention: false under floorZdr MUST reject
+    const explicitFalseProfileReq = validateBatchRequest({
+      defaults: { profile: "regulated-zdr" },
+      items: [{ prompt: "phi", profile: "bad-reg-nozdr" }],
+    });
+    expect(() =>
+      resolveBatchItemRoutingRequest(
+        firstItem(explicitFalseProfileReq),
+        explicitFalseProfileReq,
+        resolveProfile,
+      ),
+    ).toThrow(BatchValidationError);
+
+    // Allowed regulated item.profile unions BOTH defaults.profile and item.profile exclusions!
+    const validOverrideReq = validateBatchRequest({
+      defaults: { profile: "corp-regulated" },
+      items: [{ id: "phi-1", prompt: "phi", profile: "corp-regulated-balanced" }],
+    });
+    const resolved = resolveBatchItemRoutingRequest(
+      firstItem(validOverrideReq),
+      validOverrideReq,
+      resolveProfile,
+    );
+    expect(resolved.trustTier).toBe("regulated");
+    expect(resolved.requireZeroDataRetention).toBe(true);
+    expect(resolved.preset).toBe("balanced");
+    expect(resolved.routingRequest.excludedProviders).toEqual(
+      expect.arrayContaining(["openai", "openrouter"]),
+    );
+    expect(resolved.routingRequest.excludeFamilies).toEqual(
+      expect.arrayContaining(["google", "open_weights"]),
+    );
+
+    // Upgrading from defaults.trustTier="private" via item.profile="regulated-zdr" succeeds
+    const upgradeReq = validateBatchRequest({
+      defaults: { trustTier: "private" },
+      items: [{ id: "up-1", prompt: "phi", profile: "regulated-zdr" }],
+    });
+    const upgraded = resolveBatchItemRoutingRequest(
+      firstItem(upgradeReq),
+      upgradeReq,
+      resolveProfile,
+    );
+    expect(upgraded.trustTier).toBe("regulated");
+    expect(upgraded.requireZeroDataRetention).toBe(true);
+  });
+
+  it("P2-2: parseBatchInputDocument preserves JSON request defaults/options and parseBatchInputContent propagates defaults monotonically", () => {
+    const batchDocJson = JSON.stringify({
+      defaults: {
+        trustTier: "regulated",
+        requireZeroDataRetention: true,
+        profile: "regulated-zdr",
+        preset: "quality_first",
+        weight: "heavy",
+      },
+      maxConcurrency: 2,
+      trafficClass: "swarm",
+      timeoutSec: 45,
+      failFast: true,
+      items: [
+        { id: "phi-1", prompt: "Audit PHI log" },
+        { id: "phi-2", prompt: "Inspect PHI schema", weight: "light" },
+      ],
+    });
+
+    const parsedDoc = parseBatchInputDocument(batchDocJson);
+    expect(parsedDoc.items).toHaveLength(2);
+    expect(parsedDoc.defaults).toEqual({
+      trustTier: "regulated",
+      requireZeroDataRetention: true,
+      profile: "regulated-zdr",
+      preset: "quality_first",
+      weight: "heavy",
+    });
+    expect(parsedDoc.maxConcurrency).toBe(2);
+    expect(parsedDoc.trafficClass).toBe("swarm");
+    expect(parsedDoc.timeoutSec).toBe(45);
+    expect(parsedDoc.failFast).toBe(true);
+
+    // JSONL and JSON arrays only populate items (no defaults or run options)
+    const jsonlDoc = parseBatchInputDocument('{"id":"a","prompt":"hello"}\nplain line\n');
+    expect(jsonlDoc.items).toHaveLength(2);
+    expect(jsonlDoc.defaults).toBeUndefined();
+    expect(jsonlDoc.maxConcurrency).toBeUndefined();
+    expect(jsonlDoc.failFast).toBeUndefined();
+
+    const arrDoc = parseBatchInputDocument(JSON.stringify([{ prompt: "one" }]));
+    expect(arrDoc.items).toHaveLength(1);
+    expect(arrDoc.defaults).toBeUndefined();
+
+    // Backward-compatible parseBatchInputContent propagates file defaults monotonically onto each item
+    const propagated = parseBatchInputContent(batchDocJson);
+    expect(propagated).toHaveLength(2);
+    expect(propagated[0]?.trustTier).toBe("regulated");
+    expect(propagated[0]?.requireZeroDataRetention).toBe(true);
+    expect(propagated[0]?.profile).toBe("regulated-zdr");
+    expect(propagated[0]?.preset).toBe("quality_first");
+    expect(propagated[0]?.weight).toBe("heavy");
+    expect(propagated[1]?.weight).toBe("light");
+    expect(propagated[1]?.trustTier).toBe("regulated");
+    expect(propagated[1]?.requireZeroDataRetention).toBe(true);
+
+    // Rejects item trying to weaken trustTier or ZDR against file-level defaults
+    expect(() =>
+      parseBatchInputContent(
+        JSON.stringify({
+          defaults: { trustTier: "regulated", requireZeroDataRetention: true },
+          items: [{ prompt: "phi", trustTier: "public" }],
+        }),
+      ),
+    ).toThrow(BatchValidationError);
+
+    expect(() =>
+      parseBatchInputContent(
+        JSON.stringify({
+          defaults: { trustTier: "regulated", requireZeroDataRetention: true },
+          items: [{ prompt: "phi", requireZeroDataRetention: false }],
+        }),
+      ),
+    ).toThrow(BatchValidationError);
+
+    expect(() =>
+      parseBatchInputContent(
+        JSON.stringify({
+          defaults: { profile: "regulated-zdr" },
+          items: [{ prompt: "phi", profile: "default-balanced" }],
+        }),
+      ),
+    ).toThrow(BatchValidationError);
   });
 });

@@ -1,7 +1,12 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { type AccountRecord, HeadraceStore, MAX_BATCH_BYTES } from "@headrace/core";
+import {
+  type AccountRecord,
+  HeadraceStore,
+  MAX_BATCH_BYTES,
+  saveGuardrailsConfig,
+} from "@headrace/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runBatchCommand } from "../src/batchCommand.js";
 import { runCli } from "../src/index.js";
@@ -485,5 +490,319 @@ describe("v2.0.0 CLI batch command (packages/cli/src/batchCommand.ts + runCli)",
     });
     expect(abortCode).toBe(1);
     expect(abortFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("P1 & P2: preserves JSON batch-request defaults/options end-to-end, rejects CLI weakening, and aligns blocked/cancelled exit codes", async () => {
+    const homeDir = makeTempDir("headrace-batch-p2-home-");
+    const workDir = makeTempDir("headrace-batch-p2-work-");
+    const store = new HeadraceStore(homeDir);
+    store.initDirs();
+    store.savePool([makeAccount("claude-zdr")]);
+
+    const okDeps = {
+      nowMs: () => NOW_MS,
+      probeHostHeadroom: () => ({ admitted: true, reasons: [] }),
+    } as Parameters<typeof runCli>[2];
+
+    // 1. JSON batch-request file preserves defaults (trustTier, ZDR, profile), maxConcurrency, failFast
+    const regulatedJsonPath = path.join(workDir, "regulated-batch.json");
+    fs.writeFileSync(
+      regulatedJsonPath,
+      JSON.stringify({
+        defaults: {
+          trustTier: "regulated",
+          requireZeroDataRetention: true,
+          profile: "regulated-zdr",
+        },
+        maxConcurrency: 2,
+        failFast: true,
+        items: [
+          { id: "phi-1", prompt: "Analyze clinical note 1" },
+          { id: "phi-2", prompt: "Analyze clinical note 2" },
+        ],
+      }),
+      "utf8",
+    );
+
+    const planCap = makeIo();
+    const planCode = await runCli(
+      ["batch", "plan", "--input", regulatedJsonPath, "--home", homeDir, "--json"],
+      planCap.io,
+      okDeps,
+    );
+    expect(planCode).toBe(0);
+    const planObj = JSON.parse(planCap.stdout.join("\n")) as {
+      requestedConcurrency: number;
+      planItems: Array<{
+        id: string;
+        trustTier: string;
+        requireZeroDataRetention: boolean;
+        profile?: string;
+      }>;
+    };
+    expect(planObj.requestedConcurrency).toBe(2);
+    expect(planObj.planItems[0]?.trustTier).toBe("regulated");
+    expect(planObj.planItems[0]?.requireZeroDataRetention).toBe(true);
+    expect(planObj.planItems[0]?.profile).toBe("regulated-zdr");
+
+    // Gateway mode sends preserved defaults + maxConcurrency + failFast (and allows non-security CLI overrides)
+    const authTokenFile = path.join(workDir, "auth.token");
+    const adminTokenFile = path.join(workDir, "admin.token");
+    fs.writeFileSync(authTokenFile, makeSyntheticToken("hrgw_", ["auth", "p2tok01"]), {
+      mode: 0o600,
+    });
+    fs.writeFileSync(adminTokenFile, makeSyntheticToken("hrgw_", ["admin", "p2tok02"]), {
+      mode: 0o600,
+    });
+    const readTokenSpy = vi.fn((p: string) => fs.readFileSync(p, "utf8").trim());
+
+    let capturedPayload: Record<string, unknown> | undefined;
+    const captureFetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      capturedPayload = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          schemaVersion: 1,
+          batchId: "batch_p2_gw",
+          results: [],
+          summary: {
+            type: "summary",
+            schemaVersion: 1,
+            batchId: "batch_p2_gw",
+            status: "completed",
+            dryRun: false,
+            startedAt: new Date(NOW_MS).toISOString(),
+            completedAt: new Date(NOW_MS + 10).toISOString(),
+            durationMs: 10,
+            totalItems: 2,
+            completedCount: 2,
+            failedCount: 0,
+            timedOutCount: 0,
+            dryRunCount: 0,
+            unroutableCount: 0,
+            skippedGuardrailCount: 0,
+            skippedHeadroomCount: 0,
+            skippedFailFastCount: 0,
+            cancelledCount: 0,
+            requestedConcurrency: 2,
+            effectiveConcurrency: 2,
+            trafficClass: "background",
+            totalPromptTokens: 20,
+            totalCompletionTokens: 20,
+            totalTokens: 40,
+            totalEstimatedUsd: 0,
+            totalEstimatedAvoidedPaygUsd: 0.001,
+            advisories: [],
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    const gwCap = makeIo();
+    const gwCode = await runBatchCommand({
+      positionals: ["run"],
+      flags: {
+        input: regulatedJsonPath,
+        preset: "drain_first",
+        gateway: "http://127.0.0.1:7842",
+        "auth-token-file": authTokenFile,
+        "admin-token-file": adminTokenFile,
+        json: true,
+      },
+      store,
+      nowMs: NOW_MS,
+      io: gwCap.io,
+      helpers: { readGatewayTokenFile: readTokenSpy },
+      deps: { fetch: captureFetch as unknown as typeof fetch },
+    });
+    expect(gwCode).toBe(0);
+    expect(capturedPayload?.maxConcurrency).toBe(2);
+    expect(capturedPayload?.failFast).toBe(true);
+    expect(capturedPayload?.defaults).toEqual({
+      trustTier: "regulated",
+      requireZeroDataRetention: true,
+      profile: "regulated-zdr",
+      preset: "drain_first",
+    });
+
+    // Rejects weakening file compliance via CLI --trust public (exits 1 before calling gateway!)
+    const weakenTrustFetch = vi.fn();
+    const weakenTrustCap = makeIo();
+    const weakenTrustCode = await runBatchCommand({
+      positionals: ["run"],
+      flags: {
+        input: regulatedJsonPath,
+        trust: "public",
+        gateway: "http://127.0.0.1:7842",
+        "auth-token-file": authTokenFile,
+        "admin-token-file": adminTokenFile,
+      },
+      store,
+      nowMs: NOW_MS,
+      io: weakenTrustCap.io,
+      helpers: { readGatewayTokenFile: readTokenSpy },
+      deps: { fetch: weakenTrustFetch as unknown as typeof fetch },
+    });
+    expect(weakenTrustCode).toBe(1);
+    expect(weakenTrustCap.stderr.join("\n")).toMatch(/cannot weaken/i);
+    expect(weakenTrustFetch).not.toHaveBeenCalled();
+
+    // Rejects weakening file compliance via CLI --profile default-balanced
+    const weakenProfileCap = makeIo();
+    const weakenProfileCode = await runCli(
+      [
+        "batch",
+        "plan",
+        "--input",
+        regulatedJsonPath,
+        "--profile",
+        "default-balanced",
+        "--home",
+        homeDir,
+      ],
+      weakenProfileCap.io,
+      okDeps,
+    );
+    expect(weakenProfileCode).toBe(1);
+    expect(weakenProfileCap.stderr.join("\n")).toMatch(/cannot weaken|cannot replace/i);
+
+    // 2. P1-1 end-to-end: item.profile="default-balanced" under defaults.profile="regulated-zdr" exits 1
+    const p1BypassPath = path.join(workDir, "p1-bypass.json");
+    fs.writeFileSync(
+      p1BypassPath,
+      JSON.stringify({
+        defaults: { profile: "regulated-zdr" },
+        items: [{ prompt: "phi", profile: "default-balanced" }],
+      }),
+      "utf8",
+    );
+    const p1Cap = makeIo();
+    const p1Code = await runCli(
+      ["batch", "plan", "--input", p1BypassPath, "--home", homeDir],
+      p1Cap.io,
+      okDeps,
+    );
+    expect(p1Code).toBe(1);
+    expect(p1Cap.stderr.join("\n")).toMatch(/cannot downgrade/i);
+
+    // 3. Offline batch run --dry-run exits 1 when headroomBlocked OR guardrailBlocked
+    const blockedDryCap = makeIo();
+    const blockedDryCode = await runCli(
+      ["batch", "run", "--dry-run", "--input", regulatedJsonPath, "--home", homeDir, "--json"],
+      blockedDryCap.io,
+      {
+        nowMs: () => NOW_MS,
+        probeHostHeadroom: () => ({ admitted: false, reasons: ["Host memory critically low"] }),
+      } as Parameters<typeof runCli>[2],
+    );
+    expect(blockedDryCode).toBe(1);
+
+    const grHomeDir = makeTempDir("headrace-batch-gr-home-");
+    const grStore = new HeadraceStore(grHomeDir);
+    grStore.initDirs();
+    const lowAcc = makeAccount("claude-low");
+    const firstWindow = lowAcc.quota.windows[0];
+    if (firstWindow) firstWindow.remainingFraction = 0.1;
+    grStore.savePool([lowAcc]);
+    await saveGuardrailsConfig(grStore, {
+      enabled: true,
+      defaultReserveFloorPct: 25,
+      onBudgetExceeded: "block_non_free",
+      nowMs: NOW_MS,
+    });
+    const grDryCap = makeIo();
+    const grDryCode = await runCli(
+      ["batch", "run", "--dry-run", "--input", regulatedJsonPath, "--home", grHomeDir, "--json"],
+      grDryCap.io,
+      okDeps,
+    );
+    expect(grDryCode).toBe(1);
+
+    // 4. Gateway batch run returns exit code 1 when summary.status === "cancelled" (JSON & NDJSON)
+    const cancelledSummary = {
+      type: "summary",
+      schemaVersion: 1,
+      batchId: "batch_cancel01",
+      status: "cancelled",
+      dryRun: false,
+      startedAt: new Date(NOW_MS).toISOString(),
+      completedAt: new Date(NOW_MS + 10).toISOString(),
+      durationMs: 10,
+      totalItems: 2,
+      completedCount: 0,
+      failedCount: 0,
+      timedOutCount: 0,
+      dryRunCount: 0,
+      unroutableCount: 0,
+      skippedGuardrailCount: 0,
+      skippedHeadroomCount: 0,
+      skippedFailFastCount: 0,
+      cancelledCount: 2,
+      requestedConcurrency: 2,
+      effectiveConcurrency: 2,
+      trafficClass: "background",
+      totalPromptTokens: 0,
+      totalCompletionTokens: 0,
+      totalTokens: 0,
+      totalEstimatedUsd: 0,
+      totalEstimatedAvoidedPaygUsd: 0,
+      advisories: [],
+    };
+
+    const cancelJsonFetch = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({
+            schemaVersion: 1,
+            batchId: "batch_cancel01",
+            results: [],
+            summary: cancelledSummary,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    );
+    const cancelJsonCap = makeIo();
+    const cancelJsonCode = await runBatchCommand({
+      positionals: ["run"],
+      flags: {
+        input: regulatedJsonPath,
+        gateway: "http://127.0.0.1:7842",
+        "auth-token-file": authTokenFile,
+        "admin-token-file": adminTokenFile,
+        json: true,
+      },
+      store,
+      nowMs: NOW_MS,
+      io: cancelJsonCap.io,
+      helpers: { readGatewayTokenFile: readTokenSpy },
+      deps: { fetch: cancelJsonFetch as unknown as typeof fetch },
+    });
+    expect(cancelJsonCode).toBe(1);
+
+    const cancelNdjsonFetch = vi.fn(
+      async () =>
+        new Response(`${JSON.stringify(cancelledSummary)}\n`, {
+          status: 200,
+          headers: { "content-type": "application/x-ndjson; charset=utf-8" },
+        }),
+    );
+    const cancelNdjsonCap = makeIo();
+    const cancelNdjsonCode = await runBatchCommand({
+      positionals: ["run"],
+      flags: {
+        input: regulatedJsonPath,
+        gateway: "http://127.0.0.1:7842",
+        "auth-token-file": authTokenFile,
+        "admin-token-file": adminTokenFile,
+        stream: true,
+        json: true,
+      },
+      store,
+      nowMs: NOW_MS,
+      io: cancelNdjsonCap.io,
+      helpers: { readGatewayTokenFile: readTokenSpy },
+      deps: { fetch: cancelNdjsonFetch as unknown as typeof fetch },
+    });
+    expect(cancelNdjsonCode).toBe(1);
   });
 });

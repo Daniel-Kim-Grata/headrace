@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
-import type { IncomingMessage, ServerResponse } from "node:http";
+import type { ClientRequest, IncomingMessage, ServerResponse } from "node:http";
+import https from "node:https";
 import os from "node:os";
 import {
   type AuthHealthSupervisorReport,
@@ -53,6 +54,11 @@ export type NotificationDnsLookupLike = (
   options: { all: true; verbatim: true },
 ) => Promise<Array<{ address: string; family: number }>>;
 
+export type NotificationHttpsRequestLike = (
+  options: https.RequestOptions,
+  callback?: (res: IncomingMessage) => void,
+) => ClientRequest;
+
 export interface NotificationsServiceDeps {
   store: HeadraceStore;
   homeDir?: string;
@@ -61,6 +67,7 @@ export interface NotificationsServiceDeps {
   execFileImpl?: ExecFileLike;
   fetchImpl?: typeof fetch;
   lookupImpl?: NotificationDnsLookupLike;
+  httpsRequestImpl?: NotificationHttpsRequestLike;
   platform?: NodeJS.Platform;
 }
 
@@ -345,9 +352,11 @@ export function createNotificationsService(deps: NotificationsServiceDeps): Noti
       }));
 
   const fetchFn = deps.fetchImpl ?? fetch;
-  const usingRealFetch = deps.fetchImpl === undefined || deps.fetchImpl === fetch;
-  const lookupFn: NotificationDnsLookupLike | null =
-    deps.lookupImpl ?? (usingRealFetch ? (host, opts) => dnsLookup(host, opts) : null);
+  const hasCustomFetch = deps.fetchImpl !== undefined;
+  const defaultDnsLookup: NotificationDnsLookupLike = (host, opts) => dnsLookup(host, opts);
+  const lookupFn: NotificationDnsLookupLike = deps.lookupImpl ?? defaultDnsLookup;
+  const httpsRequestFn: NotificationHttpsRequestLike =
+    deps.httpsRequestImpl ?? ((opts, cb) => https.request(opts, cb));
 
   let closed = false;
   let closePromise: Promise<void> | null = null;
@@ -425,6 +434,124 @@ export function createNotificationsService(deps: NotificationsServiceDeps): Noti
     return true;
   };
 
+  const postPinnedHttpsJson = (params: {
+    url: URL;
+    bareHost: string;
+    pinnedAddress: string;
+    pinnedFamily: 4 | 6;
+    body: string;
+    signal: AbortSignal;
+    timeoutMs: number;
+  }): Promise<{ statusCode: number }> => {
+    const { url, bareHost, pinnedAddress, pinnedFamily, body, signal, timeoutMs } = params;
+    const bodyBuffer = Buffer.from(body, "utf8");
+    const port = url.port ? Number(url.port) : 443;
+    const reqPath = `${url.pathname}${url.search}`;
+
+    return new Promise<{ statusCode: number }>((resolve, reject) => {
+      if (signal.aborted) {
+        reject(new Error("Webhook request aborted."));
+        return;
+      }
+
+      let settled = false;
+      let req: ClientRequest | null = null;
+
+      const cleanup = (): void => {
+        signal.removeEventListener("abort", onAbort);
+      };
+
+      const finishResolve = (result: { statusCode: number }): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(result);
+      };
+
+      const finishReject = (err: unknown): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err instanceof Error ? err : new Error(String(err)));
+      };
+
+      const onAbort = (): void => {
+        const abortErr = new Error("Webhook request aborted.");
+        try {
+          req?.destroy(abortErr);
+        } catch {
+          // Ignore destroy errors.
+        }
+        finishReject(abortErr);
+      };
+
+      signal.addEventListener("abort", onAbort, { once: true });
+
+      try {
+        req = httpsRequestFn(
+          {
+            protocol: "https:",
+            hostname: bareHost,
+            port,
+            path: reqPath,
+            method: "POST",
+            servername: bareHost,
+            agent: false,
+            headers: {
+              host: url.host,
+              "content-type": "application/json",
+              "content-length": String(bodyBuffer.byteLength),
+              "user-agent": "headrace-notifications/2.0",
+              connection: "close",
+            },
+            timeout: timeoutMs,
+            signal,
+            lookup: (_host, opts, cb) => {
+              if (opts && typeof opts === "object" && opts.all) {
+                cb(null, [{ address: pinnedAddress, family: pinnedFamily }]);
+                return;
+              }
+              cb(null, pinnedAddress, pinnedFamily);
+            },
+          },
+          (res) => {
+            const statusCode = res.statusCode ?? 0;
+            res.on("error", () => {
+              // Ignore stream errors after status code is captured.
+            });
+            res.resume();
+            if (statusCode >= 300 && statusCode < 400) {
+              try {
+                res.destroy();
+              } catch {
+                // Ignore destroy errors.
+              }
+            }
+            finishResolve({ statusCode });
+          },
+        );
+
+        req.on("timeout", () => {
+          const timeoutErr = new Error(`Webhook request timed out after ${timeoutMs}ms.`);
+          try {
+            req?.destroy(timeoutErr);
+          } catch {
+            // Ignore destroy errors.
+          }
+          finishReject(timeoutErr);
+        });
+
+        req.on("error", (err) => {
+          finishReject(err);
+        });
+
+        req.end(bodyBuffer);
+      } catch (err) {
+        finishReject(err);
+      }
+    });
+  };
+
   const deliverSingleRule = async (params: {
     rule: NotificationRule;
     allowedWebhookHosts: readonly string[];
@@ -477,7 +604,8 @@ export function createNotificationsService(deps: NotificationsServiceDeps): Noti
         .replace(/^\[|\]$/g, "")
         .replace(/\.+$/, "");
 
-      if (!isLoopback && lookupFn) {
+      let pinnedTarget: { address: string; family: 4 | 6 } | null = null;
+      if (!isLoopback) {
         let resolved: Array<{ address: string; family: number }>;
         try {
           resolved = await lookupFn(bareHost, { all: true, verbatim: true });
@@ -527,6 +655,26 @@ export function createNotificationsService(deps: NotificationsServiceDeps): Noti
             );
           }
         }
+        const firstResolved = resolved[0];
+        if (!firstResolved) {
+          return projectSafeNotificationReceipt(
+            {
+              ...receiptBase,
+              outcome: "failed",
+              maskedWebhookUrl: maskedUrl,
+              reason: `Refusing webhook delivery: DNS lookup returned no addresses for '${bareHost}'.`,
+            },
+            homeDir,
+          );
+        }
+        const pinnedAddress = firstResolved.address.trim();
+        const pinnedFamily: 4 | 6 =
+          firstResolved.family === 4 || firstResolved.family === 6
+            ? firstResolved.family
+            : pinnedAddress.includes(":")
+              ? 6
+              : 4;
+        pinnedTarget = { address: pinnedAddress, family: pinnedFamily };
       }
 
       if (!canAcquireRateLimitSlot(atMs, rateLimitPerMinute, !dryRun)) {
@@ -554,6 +702,7 @@ export function createNotificationsService(deps: NotificationsServiceDeps): Noti
       }
 
       const wireBody = formatWebhookBody(payload, rule.webhookFormat ?? "headrace_v1");
+      const serializedWireBody = JSON.stringify(wireBody);
       const controller = new AbortController();
       activeAborts.add(controller);
       const timer = setTimeout(() => {
@@ -562,13 +711,58 @@ export function createNotificationsService(deps: NotificationsServiceDeps): Noti
       timer.unref();
 
       try {
+        if (!hasCustomFetch && !isLoopback && validatedUrl.protocol === "https:" && pinnedTarget) {
+          const { statusCode } = await postPinnedHttpsJson({
+            url: validatedUrl,
+            bareHost,
+            pinnedAddress: pinnedTarget.address,
+            pinnedFamily: pinnedTarget.family,
+            body: serializedWireBody,
+            signal: controller.signal,
+            timeoutMs: NOTIFICATIONS_WEBHOOK_TIMEOUT_MS,
+          });
+          if (statusCode >= 300 && statusCode < 400) {
+            return projectSafeNotificationReceipt(
+              {
+                ...receiptBase,
+                outcome: "failed",
+                maskedWebhookUrl: maskedUrl,
+                httpStatus: statusCode,
+                reason: `Refusing webhook redirect (HTTP ${statusCode}): redirects are not followed.`,
+              },
+              homeDir,
+            );
+          }
+          if (statusCode < 200 || statusCode >= 300) {
+            return projectSafeNotificationReceipt(
+              {
+                ...receiptBase,
+                outcome: "failed",
+                maskedWebhookUrl: maskedUrl,
+                httpStatus: statusCode,
+                reason: `Webhook returned HTTP ${statusCode}.`,
+              },
+              homeDir,
+            );
+          }
+          return projectSafeNotificationReceipt(
+            {
+              ...receiptBase,
+              outcome: "sent",
+              maskedWebhookUrl: maskedUrl,
+              httpStatus: statusCode,
+            },
+            homeDir,
+          );
+        }
+
         const res = await fetchFn(validatedUrl.toString(), {
           method: "POST",
           headers: {
             "content-type": "application/json",
             "user-agent": "headrace-notifications/2.0",
           },
-          body: JSON.stringify(wireBody),
+          body: serializedWireBody,
           redirect: "error",
           signal: controller.signal,
         });
@@ -934,6 +1128,28 @@ export function createNotificationsService(deps: NotificationsServiceDeps): Noti
     };
   };
 
+  const requireAdminAuthorized = (
+    req: IncomingMessage,
+    res: ServerResponse,
+    helpers: NotificationsHttpHelpers,
+  ): boolean => {
+    try {
+      helpers.assertAdminAuthorized(req);
+      return true;
+    } catch (err) {
+      const status =
+        typeof (err as { statusCode?: unknown })?.statusCode === "number"
+          ? (err as { statusCode: number }).statusCode
+          : 403;
+      const msg =
+        status < 500
+          ? safeErrorText(err, undefined, "Admin authorization required.")
+          : "Internal server error.";
+      helpers.sendJson(res, status, { error: msg }, SAFE_HEADERS);
+      return false;
+    }
+  };
+
   return {
     async onAlertTransitions(
       transitions: readonly QuotaAlertTransitionEvent[],
@@ -1174,7 +1390,9 @@ export function createNotificationsService(deps: NotificationsServiceDeps): Noti
         }
 
         // PUT /api/notifications: PRE-PARSE admin authorization BEFORE query/body parsing!
-        helpers.assertAdminAuthorized(req);
+        if (!requireAdminAuthorized(req, res, helpers)) {
+          return true;
+        }
 
         const qp = validateEmptyQueryParams(url, req.url, homeDir);
         if (!qp.ok) {
@@ -1269,7 +1487,9 @@ export function createNotificationsService(deps: NotificationsServiceDeps): Noti
         }
 
         // PRE-PARSE admin authorization BEFORE query/body parsing!
-        helpers.assertAdminAuthorized(req);
+        if (!requireAdminAuthorized(req, res, helpers)) {
+          return true;
+        }
 
         const qp = validateEmptyQueryParams(url, req.url, homeDir);
         if (!qp.ok) {

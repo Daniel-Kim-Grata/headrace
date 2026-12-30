@@ -1727,12 +1727,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         const evalNowMs = nowFn();
         const evalAccounts = activeAccountsView();
         const runway = computeAlertRunway(evalNowMs);
-        await alertService
-          .evaluateNow(runway, evalAccounts, { nowMs: evalNowMs })
-          .then((evalRes) =>
-            notificationsService.onAlertTransitions(evalRes.notifyTransitions, evalNowMs),
-          )
-          .catch(() => {});
+        await alertService.evaluateNow(runway, evalAccounts, { nowMs: evalNowMs }).catch(() => {});
       }
       return {
         probed,
@@ -2136,6 +2131,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     onStateMutated: scheduleAuthStatePersist,
   });
 
+  let notificationsServiceRef: NotificationsService | null = null;
+
   const alertService = createAlertService({
     store,
     getRunwayReport: (atMs) => computeAlertRunway(atMs ?? nowFn()),
@@ -2151,6 +2148,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     platform: options.alertPlatform,
     homeDir: options.headraceHome ?? store.homeDir,
     onNotifierError: options.onAlertNotifierError,
+    onNotifyTransitions: (transitions, atMs) =>
+      notificationsServiceRef?.onAlertTransitions(transitions, atMs),
   });
 
   const historyService = createHistoryService({
@@ -2408,9 +2407,6 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             const runway = computeAlertRunway(evalNowMs);
             await alertService
               .evaluateNow(runway, evalAccounts, { nowMs: evalNowMs })
-              .then((evalRes) =>
-                notificationsService.onAlertTransitions(evalRes.notifyTransitions, evalNowMs),
-              )
               .catch(() => {});
             await autopilotService
               .onAutoSyncTick(evalAccounts, evalNowMs)
@@ -3211,7 +3207,13 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       const runway = computeAlertRunway(atMs);
       return alertService.evaluateNow(runway, evalAccounts, { nowMs: atMs });
     },
-    runAutopilotTick: (atMs) => autopilotService.onAutoSyncTick(activeAccountsView(), atMs),
+    runAutopilotTick: async (atMs) => {
+      const tickRes = await autopilotService.onAutoSyncTick(activeAccountsView(), atMs);
+      if (notificationsServiceRef) {
+        await notificationsServiceRef.onAutopilotTick(tickRes, atMs).catch(() => {});
+      }
+      return tickRes;
+    },
     collectDiagnosticSnapshot: (atMs) => diagnosticsService.getBundle(atMs),
     runRecipe: async ({ recipeId, goal, dryRun }) => {
       const recipe = getSwarmRecipe(store, recipeId);
@@ -3264,7 +3266,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     getCurrentSpend: (atMs) => guardrailsService.getCurrentSpend(atMs),
     evaluateGuardrails: ({ trafficClass, nowMs: atMs }) =>
       guardrailsService.evaluate({ trafficClass, nowMs: atMs }),
-    getHostHeadroom: (atMs) => getCachedHostHeadroom(atMs).evaluation,
+    getHostHeadroom: (atMs) => {
+      const report = getCachedHostHeadroom(atMs);
+      return { ...report.evaluation, snapshot: report.snapshot };
+    },
     onStateMutated: scheduleAuthStatePersist,
     homeDir: profilesHomeDir,
     nowMs: nowFn,
@@ -3280,6 +3285,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     lookupImpl: options.notificationLookupImpl,
     platform: options.alertPlatform,
   });
+  notificationsServiceRef = notificationsService;
 
   const getCachedProbe = async (nowMs: number): Promise<HostCapabilities> => {
     if (cachedProbe && cachedProbe.expiresAt > nowMs) {

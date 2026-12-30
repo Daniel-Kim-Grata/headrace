@@ -146,6 +146,10 @@ export interface AlertServiceDeps {
   sseRingLimit?: number;
   homeDir?: string;
   onNotifierError?: (channel: "macos" | "webhook", message: string) => void;
+  onNotifyTransitions?: (
+    transitions: readonly QuotaAlertTransitionEvent[],
+    nowMs: number,
+  ) => Promise<void> | void;
 }
 
 export interface AlertsHttpRouteHelpers {
@@ -851,6 +855,13 @@ export function createAlertService(deps: AlertServiceDeps): AlertService {
 
       if (result.notifyTransitions.length > 0) {
         dispatchNotifiers(result.notifyTransitions, nowMs);
+        if (!closing && deps.onNotifyTransitions) {
+          try {
+            await Promise.resolve(deps.onNotifyTransitions(result.notifyTransitions, nowMs));
+          } catch {
+            // Best-effort notification bridge: never fail alert evaluation.
+          }
+        }
       }
 
       return result;

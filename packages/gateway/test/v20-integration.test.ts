@@ -119,9 +119,10 @@ afterEach(() => {
 });
 
 describe("v2.0.0 Gateway End-to-End Integration", () => {
-  it("wires /api/batch/*, /api/notifications* (with SSRF/DNS block & webhook masking), enforces pre-parse 401/403, and preserves 26-Tool MCP + pure-DOM Cockpit invariants", async () => {
+  it("wires /api/batch/*, /api/notifications* (with SSRF/DNS block & webhook masking), dynamic headroom throttling, alert forwarding, enforces pre-parse 401/403, and preserves 26-Tool MCP + pure-DOM Cockpit invariants", async () => {
     const home = makeTempHome();
-    const nowMs = Date.UTC(2026, 11, 30, 9, 0, 0);
+    let clockMs = Date.UTC(2026, 11, 30, 9, 0, 0);
+    let constrainedHeadroom = false;
     const authToken = ["hr", "v20_int_auth_111111"].join("_");
     const adminToken = ["hr", "v20_int_admin_222222"].join("_");
     const webhookSecretSegment = ["T000", "B000", "SecretHook9999"].join("/");
@@ -134,7 +135,7 @@ describe("v2.0.0 Gateway End-to-End Integration", () => {
       port: 0,
       headraceHome: home,
       setupHomeDir: "/Users/synthv20",
-      accounts: makePool(nowMs),
+      accounts: makePool(clockMs),
       adapters: createFakeAdapterRegistry(),
       authToken,
       adminToken,
@@ -143,7 +144,7 @@ describe("v2.0.0 Gateway End-to-End Integration", () => {
       radarScanRoots: [],
       antigravityBrainRoots: [],
       collectLocalTelemetryFn: async () => ({
-        capturedAt: new Date(nowMs).toISOString(),
+        capturedAt: new Date(clockMs).toISOString(),
         providers: [],
         activeSessions: [],
         stalledSessions: [],
@@ -154,20 +155,36 @@ describe("v2.0.0 Gateway End-to-End Integration", () => {
         ollamaLoadedModels: [],
         advisories: [],
       }),
-      probeHostHeadroomFn: (_diskPath, atMs = nowMs) => ({
-        capturedAt: new Date(atMs).toISOString(),
-        cpuCount: 16,
-        loadAvg1m: 1.0,
-        loadPerCpu: 0.0625,
-        totalMemoryMiB: 32768,
-        freeMemoryMiB: 16384,
-        freeMemoryFraction: 0.5,
-        swapTotalMiB: 4096,
-        swapUsedMiB: 256,
-        swapUsedFraction: 0.0625,
-        diskPath: _diskPath,
-        freeDiskGiB: 120,
-      }),
+      probeHostHeadroomFn: (diskPath, atMs = clockMs) =>
+        constrainedHeadroom
+          ? {
+              capturedAt: new Date(atMs).toISOString(),
+              platform: "darwin",
+              cpuCount: 16,
+              loadAvg1m: 1.0,
+              totalMemMb: 32768,
+              freeMemMb: 5898,
+              memoryFreePercent: 18,
+              swapTotalMb: 4096,
+              swapUsedMb: 2253,
+              swapUsedPercent: 55,
+              freeDiskGb: 120,
+              diskPath,
+            }
+          : {
+              capturedAt: new Date(atMs).toISOString(),
+              platform: "darwin",
+              cpuCount: 16,
+              loadAvg1m: 1.0,
+              totalMemMb: 32768,
+              freeMemMb: 16384,
+              memoryFreePercent: 50,
+              swapTotalMb: 4096,
+              swapUsedMb: 256,
+              swapUsedPercent: 6.25,
+              freeDiskGb: 120,
+              diskPath,
+            },
       alertPlatform: "darwin",
       alertExecFileImpl: ((file: string, args: readonly string[], _opts: unknown, cb?: unknown) => {
         osascriptCalls.push({ file, args: [...args] });
@@ -187,7 +204,7 @@ describe("v2.0.0 Gateway End-to-End Integration", () => {
         }
         return [{ address: "93.184.216.34", family: 4 }];
       },
-      nowMs: () => nowMs,
+      nowMs: () => clockMs,
     });
 
     const authHeaders = {
@@ -278,6 +295,36 @@ describe("v2.0.0 Gateway End-to-End Integration", () => {
       const summaryLine = ndjsonLines.find((l) => l.type === "summary");
       expect(summaryLine?.completedCount).toBe(2);
 
+      // 2b. Live dynamic headroom concurrency throttling on POST /api/batch/plan
+      constrainedHeadroom = true;
+      clockMs += 10_000; // Advance past HEADROOM_CACHE_TTL_MS (5s)
+      const throttledPlanRes = await fetch(`${gw.url}/api/batch/plan`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          maxConcurrency: 4,
+          items: [
+            { id: "thr-1", prompt: "Audit cache invalidation" },
+            { id: "thr-2", prompt: "Check retry policy" },
+            { id: "thr-3", prompt: "Verify rate limiter" },
+            { id: "thr-4", prompt: "Inspect log scrubbing" },
+          ],
+        }),
+      });
+      expect(throttledPlanRes.status).toBe(200);
+      const throttledPlanJson = (await throttledPlanRes.json()) as {
+        headroomBlocked: boolean;
+        headroomThrottled: boolean;
+        requestedConcurrency: number;
+        effectiveConcurrency: number;
+      };
+      expect(throttledPlanJson.headroomBlocked).toBe(false);
+      expect(throttledPlanJson.headroomThrottled).toBe(true);
+      expect(throttledPlanJson.requestedConcurrency).toBe(4);
+      expect(throttledPlanJson.effectiveConcurrency).toBeLessThanOrEqual(2);
+      constrainedHeadroom = false;
+      clockMs += 10_000;
+
       // Unknown subpath static 404 (no secret/user reflection)
       const batch404 = await fetch(`${gw.url}/api/batch/${synSecret}/synthv20`, {
         method: "POST",
@@ -301,14 +348,14 @@ describe("v2.0.0 Gateway End-to-End Integration", () => {
               id: "macos-ops",
               enabled: true,
               channel: "macos",
-              events: ["test", "quota_exhausted"],
+              events: ["test", "low_quota_critical", "quota_exhausted"],
               minSeverity: "info",
             },
             {
               id: "hook-ok",
               enabled: true,
               channel: "webhook",
-              events: ["test", "quota_exhausted"],
+              events: ["test", "low_quota_critical", "quota_exhausted"],
               minSeverity: "info",
               webhookUrl: `https://hooks.example.com/services/${webhookSecretSegment}`,
               webhookFormat: "headrace_v1",
@@ -347,6 +394,26 @@ describe("v2.0.0 Gateway End-to-End Integration", () => {
       expect(osascriptCalls.length).toBeGreaterThanOrEqual(1);
       expect(osascriptCalls[0]?.file).toBe("/usr/bin/osascript");
 
+      // Live succeeding POST /api/notifications/test on hook-ok hits hooks.example.com and masks URL
+      const testHookOkRes = await fetch(`${gw.url}/api/notifications/test`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({ ruleId: "hook-ok" }),
+      });
+      expect(testHookOkRes.status).toBe(200);
+      const testHookOkText = await testHookOkRes.text();
+      expect(testHookOkText).not.toContain(webhookSecretSegment);
+      const testHookOkJson = JSON.parse(testHookOkText) as {
+        deliveredCount: number;
+        receipt: { outcome: string; maskedWebhookUrl?: string };
+      };
+      expect(testHookOkJson.deliveredCount).toBe(1);
+      expect(testHookOkJson.receipt.outcome).toBe("sent");
+      expect(testHookOkJson.receipt.maskedWebhookUrl).toBe(
+        "https://hooks.example.com/[REDACTED_PATH]",
+      );
+      expect(fetchCalls.some((u) => u.startsWith("https://hooks.example.com/"))).toBe(true);
+
       // DNS-rebind to 169.254.169.254 is blocked before fetch
       const testRebindRes = await fetch(`${gw.url}/api/notifications/test`, {
         method: "POST",
@@ -357,6 +424,77 @@ describe("v2.0.0 Gateway End-to-End Integration", () => {
       const testRebindText = await testRebindRes.text();
       expect(testRebindText).not.toContain("secretpath");
       expect(fetchCalls.some((u) => u.includes("rebind.example.com"))).toBe(false);
+
+      // 3b. Live POST /api/alerts/evaluate with low-quota account forwards alert transitions to notificationsService
+      const lowQuotaAccount = gw.accounts.find((a) => a.id === "codex-host");
+      expect(lowQuotaAccount?.quota?.windows[0]).toBeDefined();
+      if (lowQuotaAccount?.quota?.windows[0]) {
+        lowQuotaAccount.quota.windows[0].remainingFraction = 0.03;
+      }
+      clockMs += 60_000;
+      const fetchCallsBeforeEval = fetchCalls.length;
+      const osascriptCallsBeforeEval = osascriptCalls.length;
+
+      const evalAlertsRes = await fetch(`${gw.url}/api/alerts/evaluate`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({}),
+      });
+      expect(evalAlertsRes.status).toBe(200);
+      const evalAlertsJson = (await evalAlertsRes.json()) as {
+        transitionsCount: number;
+        alerts: Array<{ kind: string; accountId: string }>;
+      };
+      expect(evalAlertsJson.transitionsCount).toBeGreaterThanOrEqual(1);
+      expect(
+        evalAlertsJson.alerts.some(
+          (a) => a.accountId === "codex-host" && a.kind === "low_quota_critical",
+        ),
+      ).toBe(true);
+      expect(fetchCalls.length).toBe(fetchCallsBeforeEval + 1);
+      expect(osascriptCalls.length).toBe(osascriptCallsBeforeEval + 1);
+
+      const postAlertNotifRes = await fetch(`${gw.url}/api/notifications`, {
+        headers: authHeaders,
+      });
+      expect(postAlertNotifRes.status).toBe(200);
+      const postAlertNotifText = await postAlertNotifRes.text();
+      expect(postAlertNotifText).not.toContain(webhookSecretSegment);
+      const postAlertNotifJson = JSON.parse(postAlertNotifText) as {
+        recentDeliveries: Array<{
+          ruleId: string;
+          eventType: string;
+          outcome: string;
+          maskedWebhookUrl?: string;
+        }>;
+      };
+      expect(
+        postAlertNotifJson.recentDeliveries.some(
+          (d) =>
+            d.ruleId === "hook-ok" &&
+            d.eventType === "low_quota_critical" &&
+            d.outcome === "sent" &&
+            d.maskedWebhookUrl === "https://hooks.example.com/[REDACTED_PATH]",
+        ),
+      ).toBe(true);
+      expect(
+        postAlertNotifJson.recentDeliveries.some(
+          (d) =>
+            d.ruleId === "macos-ops" &&
+            d.eventType === "low_quota_critical" &&
+            d.outcome === "sent",
+        ),
+      ).toBe(true);
+
+      // Re-evaluating the same episode does NOT double-notify
+      const repeatEvalRes = await fetch(`${gw.url}/api/alerts/evaluate`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({}),
+      });
+      expect(repeatEvalRes.status).toBe(200);
+      expect(fetchCalls.length).toBe(fetchCallsBeforeEval + 1);
+      expect(osascriptCalls.length).toBe(osascriptCallsBeforeEval + 1);
 
       // Unknown notification subpath static 404
       const notif404 = await fetch(`${gw.url}/api/notifications/${synSecret}/synthv20`, {

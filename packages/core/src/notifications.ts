@@ -1205,6 +1205,7 @@ export function validateNotificationWebhookUrl(
     parseStrictIpv4Octets(bareHost) !== null ||
     looksLikeNonCanonicalIpv4(rawAuthority.hostLower) ||
     bareHost.includes(":") ||
+    !bareHost.includes(".") ||
     isBlockedMetadataOrInternalHost(bareHost)
   ) {
     throw new NotificationsValidationError(
