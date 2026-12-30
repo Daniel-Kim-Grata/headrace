@@ -83,6 +83,283 @@ function extractTextFromMessageContent(raw: unknown): string {
   return chunks.join("\n");
 }
 
+function extractUserPromptTextFromMessageContent(raw: unknown): string {
+  if (typeof raw === "string") return raw;
+  if (!Array.isArray(raw)) return "";
+  const chunks: string[] = [];
+  for (const part of raw) {
+    if (!part || typeof part !== "object") continue;
+    const p = part as Record<string, unknown>;
+    // Claude Code stores tool outputs inside `role: "user"` entries as `type: "tool_result"` blocks.
+    if (typeof p.type === "string" && p.type.toLowerCase() === "tool_result") continue;
+    if (typeof p.text === "string") chunks.push(p.text);
+    else if (typeof p.content === "string") chunks.push(p.content);
+  }
+  return chunks.join("\n");
+}
+
+const CLI_WRAPPER_TAG_NAMES = [
+  "system-reminder",
+  "command-message",
+  "command-name",
+  "command-args",
+  "local-command-stdout",
+  "local-command-stderr",
+  "local-command-caveat",
+  "additional_metadata",
+] as const;
+
+const ORPHAN_WRAPPER_CLOSING_TAG_REGEX =
+  /<\/(?:system-reminder|command-message|command-name|command-args|local-command-stdout|local-command-stderr|local-command-caveat|additional_metadata)\s*>/gi;
+
+const MAX_GOAL_SANITIZE_CHARS = 65_536;
+
+function isAsciiWhitespace(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13;
+}
+
+function toAsciiLowerCase(input: string): string {
+  // Strictly 1:1 UTF-16 code-unit length-preserving ASCII lowercasing (unlike String.toLowerCase(),
+  // which expands e.g. 'İ' U+0130 into 2 code units and shifts subsequent slice offsets).
+  return input.replace(/[A-Z]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) + 32));
+}
+
+interface WrapperTagToken {
+  kind: "open" | "close";
+  tagIdx: number;
+  start: number;
+  end: number;
+  selfClosing: boolean;
+  truncatedOpen: boolean;
+}
+
+/**
+ * Guaranteed O(N) linear-time sanitizer that strips Claude Code / CLI XML wrapper metadata blocks
+ * (`<system-reminder>`, `<command-*>`, `<local-command-*>`, `<ADDITIONAL_METADATA>`, and
+ * unclosed leading/standalone wrapper blocks) before extracting a human goal.
+ */
+export function stripCliWrapperTags(raw: string): string {
+  if (typeof raw !== "string" || !raw) return "";
+  const wasTruncated = raw.length > MAX_GOAL_SANITIZE_CHARS;
+  const bounded = wasTruncated ? raw.slice(0, MAX_GOAL_SANITIZE_CHARS) : raw;
+  const lower = toAsciiLowerCase(bounded);
+  const len = lower.length;
+
+  // Phase 1: Single-pass strictly O(N) tokenization of valid open/close wrapper tags.
+  // Maintain a monotonic cached `nextGtPos` so repeated unclosed `<tag ...` never re-scans to EOF.
+  const tokens: WrapperTagToken[] = [];
+  let nextGtPos = -1;
+  let searchPos = 0;
+
+  while (searchPos < len) {
+    const lt = lower.indexOf("<", searchPos);
+    if (lt === -1) break;
+    searchPos = lt + 1;
+
+    const isClose = lt + 1 < len && lower.charCodeAt(lt + 1) === 47; // '/'
+    const nameStart = isClose ? lt + 2 : lt + 1;
+
+    let matchedTagIdx = -1;
+    let afterName = -1;
+    for (let t = 0; t < CLI_WRAPPER_TAG_NAMES.length; t += 1) {
+      const tag = CLI_WRAPPER_TAG_NAMES[t];
+      if (!tag) continue;
+      if (lower.startsWith(tag, nameStart)) {
+        const endOfName = nameStart + tag.length;
+        if (isClose) {
+          // Strict closing tag: only optional ASCII whitespace followed immediately by '>'.
+          let j = endOfName;
+          while (j < len && isAsciiWhitespace(lower.charCodeAt(j))) j += 1;
+          if (j < len && lower.charCodeAt(j) === 62) {
+            matchedTagIdx = t;
+            afterName = j + 1;
+          }
+        } else {
+          const nextCode = endOfName < len ? lower.charCodeAt(endOfName) : -1;
+          if (
+            nextCode === -1 ||
+            nextCode === 62 || // '>'
+            nextCode === 47 || // '/'
+            isAsciiWhitespace(nextCode)
+          ) {
+            matchedTagIdx = t;
+            afterName = endOfName;
+          }
+        }
+        break;
+      }
+    }
+
+    if (matchedTagIdx === -1) continue;
+
+    if (isClose) {
+      tokens.push({
+        kind: "close",
+        tagIdx: matchedTagIdx,
+        start: lt,
+        end: afterName,
+        selfClosing: false,
+        truncatedOpen: false,
+      });
+      searchPos = afterName;
+      continue;
+    }
+
+    // Open tag: find closing '>' using monotonic cached `nextGtPos` (strictly O(N) across entire string).
+    if (nextGtPos < afterName && nextGtPos !== len) {
+      const foundGt = lower.indexOf(">", afterName);
+      nextGtPos = foundGt === -1 ? len : foundGt;
+    }
+
+    if (nextGtPos < len) {
+      const openEnd = nextGtPos + 1;
+      const selfClosing = openEnd >= lt + 2 && lower.charCodeAt(openEnd - 2) === 47;
+      tokens.push({
+        kind: "open",
+        tagIdx: matchedTagIdx,
+        start: lt,
+        end: openEnd,
+        selfClosing,
+        truncatedOpen: false,
+      });
+      // Advance by 1 past '<' if another `<tag` could appear inside malformed attrs, OR past openEnd?
+      // Advancing to openEnd matches standard XML tag boundaries and guarantees monotonic O(N).
+      searchPos = openEnd;
+    } else if (CLI_WRAPPER_TAG_NAMES[matchedTagIdx] === "system-reminder") {
+      tokens.push({
+        kind: "open",
+        tagIdx: matchedTagIdx,
+        start: lt,
+        end: len,
+        selfClosing: false,
+        truncatedOpen: true,
+      });
+      break;
+    }
+  }
+
+  if (tokens.length === 0) {
+    return bounded.trim();
+  }
+
+  // Phase 2: O(K) balanced stack matching per tag + sorted close-token index for unbalanced fallback.
+  const matchedCloseEnd = new Array<number>(tokens.length).fill(-1);
+  const openStacks: number[][] = Array.from({ length: CLI_WRAPPER_TAG_NAMES.length }, () => []);
+  const closesByTag: WrapperTagToken[][] = Array.from(
+    { length: CLI_WRAPPER_TAG_NAMES.length },
+    () => [],
+  );
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (!tok) continue;
+    const stack = openStacks[tok.tagIdx];
+    const closeList = closesByTag[tok.tagIdx];
+    if (!stack || !closeList) continue;
+
+    if (tok.kind === "open") {
+      if (!tok.selfClosing && !tok.truncatedOpen) {
+        stack.push(i);
+      }
+    } else {
+      closeList.push(tok);
+      const openIdx = stack.pop();
+      if (openIdx !== undefined) {
+        matchedCloseEnd[openIdx] = tok.end;
+      }
+    }
+  }
+
+  // Phase 3: Single left-to-right emission pass (strictly O(N + K)).
+  const closePtr = new Array<number>(CLI_WRAPPER_TAG_NAMES.length).fill(0);
+  const chunks: string[] = [];
+  let hasSubstantiveText = false;
+  let pos = 0;
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (!tok || tok.start < pos) continue;
+
+    if (tok.kind === "close") {
+      // Orphan closing tag outside any wrapper block: emit preceding text and strip the orphan tag.
+      if (tok.start > pos) {
+        const before = bounded.slice(pos, tok.start);
+        chunks.push(before);
+        if (before.trim().length > 0) hasSubstantiveText = true;
+      }
+      pos = tok.end;
+      continue;
+    }
+
+    if (tok.start > pos) {
+      const before = bounded.slice(pos, tok.start);
+      chunks.push(before);
+      if (before.trim().length > 0) hasSubstantiveText = true;
+    }
+
+    if (tok.truncatedOpen) {
+      if (!hasSubstantiveText) {
+        pos = len;
+        break;
+      }
+      chunks.push(bounded.slice(tok.start, tok.end));
+      pos = tok.end;
+      continue;
+    }
+
+    if (tok.selfClosing) {
+      pos = tok.end;
+      continue;
+    }
+
+    const balancedEnd = matchedCloseEnd[i] ?? -1;
+    if (balancedEnd !== -1) {
+      pos = balancedEnd;
+      continue;
+    }
+
+    // Unbalanced open fallback: O(1) amortized lookup of the next strict closing tag after tok.end.
+    const closeList = closesByTag[tok.tagIdx];
+    let ptr = closePtr[tok.tagIdx] ?? 0;
+    if (closeList) {
+      while (ptr < closeList.length && (closeList[ptr]?.start ?? -1) < tok.end) {
+        ptr += 1;
+      }
+      closePtr[tok.tagIdx] = ptr;
+      const fallbackClose = closeList[ptr];
+      if (fallbackClose) {
+        pos = fallbackClose.end;
+        continue;
+      }
+    }
+
+    // No closing tag exists anywhere after tok.end.
+    const tag = CLI_WRAPPER_TAG_NAMES[tok.tagIdx] ?? "";
+    const atLineStart =
+      tok.start === 0 || bounded[tok.start - 1] === "\n" || bounded[tok.start - 1] === "\r";
+    const followedByLineEnd =
+      tok.end >= len || bounded[tok.end] === "\n" || bounded[tok.end] === "\r";
+
+    if (
+      (!hasSubstantiveText && (tag === "system-reminder" || wasTruncated || followedByLineEnd)) ||
+      (tag === "system-reminder" && atLineStart && followedByLineEnd)
+    ) {
+      pos = len;
+      break;
+    }
+
+    chunks.push(bounded.slice(tok.start, tok.end));
+    hasSubstantiveText = true;
+    pos = tok.end;
+  }
+
+  if (pos < len) {
+    chunks.push(bounded.slice(pos));
+  }
+
+  return chunks.join("").replace(ORPHAN_WRAPPER_CLOSING_TAG_REGEX, "").trim();
+}
+
 function stripDirectoryPrefix(candidate: string, cwd?: string): string {
   if (!cwd) return candidate;
   const prefix = `${cwd.replace(/\/+$/, "")}/`;
@@ -213,6 +490,15 @@ export function extractTranscriptDigest(
           ? String((parsed.message as { role?: unknown }).role ?? "").toLowerCase()
           : "";
 
+    const rawUserMsgContent =
+      parsed.message && typeof parsed.message === "object"
+        ? extractUserPromptTextFromMessageContent((parsed.message as { content?: unknown }).content)
+        : typeof parsed.content === "string"
+          ? parsed.content
+          : parsed.item && typeof parsed.item === "object"
+            ? String((parsed.item as { text?: unknown }).text ?? "")
+            : "";
+
     const msgContent =
       parsed.message && typeof parsed.message === "object"
         ? extractTextFromMessageContent((parsed.message as { content?: unknown }).content)
@@ -251,9 +537,25 @@ export function extractTranscriptDigest(
       }
     }
 
-    if ((role === "user" || type === "user") && safeText.length >= 8) {
-      const rawFirstLine = safeText.split("\n")[0]?.slice(0, 320) ?? "";
-      goal = scrubHostFilesystemPaths(rawFirstLine, cwd).slice(0, 260) || goal;
+    if (!goal && (role === "user" || type === "user") && rawUserMsgContent.trim().length > 0) {
+      const strippedUserText = stripCliWrapperTags(rawUserMsgContent);
+      const boundedGoalText =
+        strippedUserText.length > 8_192 ? strippedUserText.slice(0, 8_192) : strippedUserText;
+      const safeGoalText = redactPotentialSecrets(boundedGoalText).trim();
+      if (safeGoalText.length >= 8) {
+        const nonEmptyLines = safeGoalText
+          .split("\n")
+          .map((l) => l.trim())
+          .filter((l) => l.length > 0);
+        const candidateLine =
+          nonEmptyLines.find((l) => l.length >= 8) ?? nonEmptyLines.join(" ").trim();
+        const cleanedGoal = scrubHostFilesystemPaths(candidateLine.slice(0, 320), cwd)
+          .trim()
+          .slice(0, 260);
+        if (cleanedGoal.length >= 8) {
+          goal = cleanedGoal;
+        }
+      }
     }
 
     if (

@@ -9,10 +9,12 @@ import {
   HiveMemoryStore,
   computePlanGroupFailoverExclusions,
   discoverRecoverableStalledSessions,
+  extractTranscriptDigest,
   planSessionHandoff,
   projectSafeRecoverableSession,
   projectSafeSessionHandoffPlan,
   scanAntigravityStalledSessions,
+  stripCliWrapperTags,
 } from "../src/index.js";
 
 const NOW = Date.parse("2026-12-29T18:00:00.000Z");
@@ -843,5 +845,192 @@ describe("v1.2 Pillar 1 — Stalled Session Recovery & Handoff Engine (Core)", (
 
     expect(plan.capsule.recentErrors).toEqual(["Quota exhausted on 3p pool"]);
     expect(plan.capsule.recentErrors).not.toContain("Session ended normally.");
+  });
+
+  it("strips <system-reminder> and CLI wrapper XML tags before extracting Claude session goals, skipping empty wrapper turns", async () => {
+    // Direct unit checks on pure sanitizer helper
+    expect(stripCliWrapperTags("<system-reminder>\nContext block\n</system-reminder>")).toBe("");
+    expect(
+      stripCliWrapperTags(
+        "<command-name>/clear</command-name><command-message>clear</command-message><command-args></command-args><local-command-stdout>Cleared</local-command-stdout>",
+      ),
+    ).toBe("");
+    expect(
+      stripCliWrapperTags(
+        "<system-reminder>\nUnclosed giant reminder truncated before closing tag...",
+      ),
+    ).toBe("");
+    expect(
+      stripCliWrapperTags(
+        "<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-29\n</ADDITIONAL_METADATA>\n\n<system-reminder>Remember workspace rules</system-reminder>\nFix OAuth token refresh race in src/auth.ts",
+      ),
+    ).toBe("Fix OAuth token refresh race in src/auth.ts");
+    // Mid-sentence literal mention of `<system-reminder>` without closing tag is preserved
+    expect(stripCliWrapperTags("Strip <system-reminder> tags from Claude transcripts")).toBe(
+      "Strip <system-reminder> tags from Claude transcripts",
+    );
+
+    // Realistic Claude Code JSONL transcript with wrapper-only turns, unclosed leading reminder,
+    // prepended reminder before the real prompt, tool_result user block, and trailing follow-up.
+    const claudeTail = [
+      JSON.stringify({
+        type: "user",
+        message: {
+          role: "user",
+          content:
+            "<command-name>/clear</command-name>\n<command-message>clear</command-message>\n<command-args></command-args>",
+        },
+      }),
+      JSON.stringify({
+        type: "user",
+        message: {
+          role: "user",
+          content: "<local-command-stdout>Conversation cleared.</local-command-stdout>",
+        },
+      }),
+      JSON.stringify({
+        type: "user",
+        message: {
+          role: "user",
+          content: "<system-reminder>\nAs you answer the user's questions, check git status...",
+        },
+      }),
+      JSON.stringify({
+        type: "user",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: "<system-reminder>\nThe following files were modified externally.\n</system-reminder>",
+            },
+            {
+              type: "text",
+              text: "<ADDITIONAL_METADATA>ts=2026-12-29</ADDITIONAL_METADATA>\nImplement Stripe idempotency keys in src/billing.ts",
+            },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: "user",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "toolu_01",
+              content: "1->export function charge() {}",
+            },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: "user",
+        message: {
+          role: "user",
+          content:
+            "<system-reminder>\nTrailing reminder block\n</system-reminder>\nLooks great, run vitest",
+        },
+      }),
+      JSON.stringify({
+        type: "error",
+        status: 429,
+        error: { type: "rate_limit_error", message: "You hit your 5-hour usage limit" },
+      }),
+    ].join("\n");
+
+    const digest = extractTranscriptDigest("claude", "sess-wrapper-tags", claudeTail, NOW);
+    expect(digest.goal).toBe("Implement Stripe idempotency keys in src/billing.ts");
+    expect(digest.goal).not.toContain("<system-reminder>");
+    expect(digest.goal).not.toContain("<command-");
+    expect(digest.goal).not.toContain("<ADDITIONAL_METADATA>");
+
+    // End-to-end planSessionHandoff on a Claude transcript with prepended <system-reminder>
+    const tmpHome = makeTempDir("headrace-claude-goal-strip-");
+    const claudeDir = path.join(tmpHome, ".claude");
+    writeJsonl(
+      path.join(claudeDir, "projects", "demo", "sess-claude-reminder.jsonl"),
+      [
+        {
+          type: "user",
+          cwd: path.join(tmpHome, "repo"),
+          message: {
+            role: "user",
+            content:
+              "<system-reminder>\nOpened file src/index.ts\n</system-reminder>\n\nDebug memory leak in packages/core/src/store.ts",
+          },
+        },
+        {
+          type: "error",
+          status: 429,
+          error: { type: "rate_limit_error", message: "5-hour usage limit reached" },
+        },
+      ],
+      NOW - 60_000,
+    );
+
+    const pool = makePool({ claude1ConfigDir: claudeDir });
+    const plan = await planSessionHandoff({
+      pool,
+      homeDir: tmpHome,
+      scanRoots: [{ tool: "claude", dir: path.join(claudeDir, "projects") }],
+      antigravityBrainRoots: [],
+      sessionId: "sess-claude-reminder",
+      nowMs: NOW,
+    });
+    expect(plan.capsule.goal).toBe("Debug memory leak in packages/core/src/store.ts");
+    expect(plan.capsule.resumePrompt).toContain(
+      "- **Goal:** Debug memory leak in packages/core/src/store.ts",
+    );
+    expect(plan.capsule.resumePrompt).not.toContain("<system-reminder>");
+  });
+
+  it("handles nested wrapper tags, strict closing tags, Unicode U+0130 alignment, truncated large blocks, and adversarial 64 KiB unclosed tags in linear O(N) time", () => {
+    // 1. Nested same-name wrapper tags strip cleanly to the outermost close
+    const nested = [
+      "<system-reminder>",
+      "Outer context quoting <system-reminder>inner snippet</system-reminder>",
+      "Do NOT make this outer reminder tail the goal!",
+      "</system-reminder>",
+      "Refactor Stripe webhook retries in src/billing.ts",
+    ].join("\n");
+    expect(stripCliWrapperTags(nested)).toBe("Refactor Stripe webhook retries in src/billing.ts");
+
+    // 2. Strict closing-tag validation does not swallow user goals containing '>'
+    expect(
+      stripCliWrapperTags("<command-name>foo</command-name fix the billing bug where amount > 0"),
+    ).toBe("<command-name>foo</command-name fix the billing bug where amount > 0");
+    expect(
+      stripCliWrapperTags(
+        "<system-reminder>Mentioning </system-reminder when count > 0 stays inside</system-reminder>\nKeep billing invariant",
+      ),
+    ).toBe("Keep billing invariant");
+
+    // 3. Unicode U+0130 ('İ') does not shift UTF-16 slice indices
+    expect(
+      stripCliWrapperTags(
+        "Fix İstanbul checkout bug\n<system-reminder>\nIgnore\n</system-reminder>",
+      ),
+    ).toBe("Fix İstanbul checkout bug");
+    expect(
+      stripCliWrapperTags(
+        "<system-reminder>İstanbul İstanbul İstanbul</system-reminder>Fix Stripe billing bug",
+      ),
+    ).toBe("Fix Stripe billing bug");
+
+    // 4. Oversized >64 KiB non-system-reminder wrapper block strips cleanly to EOF when truncated
+    const hugeStdout = `<local-command-stdout>${"x".repeat(70_000)}</local-command-stdout>`;
+    expect(stripCliWrapperTags(hugeStdout)).toBe("");
+
+    // 5. Adversarial O(N) timing bound on 64 KiB repeated unclosed tags & malformed closers
+    const adv1 = `${"<command-args>".repeat(2200)}${"</command-args ".repeat(2200)}`;
+    const adv2 = `x ${"<system-reminder>".repeat(1800)}${"</system-reminder ".repeat(1800)}`;
+    const adv3 = `${"<command-name>".repeat(2000)}<command-args ${"a".repeat(35_000)}>`;
+    const t0 = performance.now();
+    stripCliWrapperTags(adv1);
+    stripCliWrapperTags(adv2);
+    stripCliWrapperTags(adv3);
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(250);
   });
 });

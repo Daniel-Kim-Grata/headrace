@@ -8,6 +8,13 @@ All notable changes to Headrace are documented in this file.
 - **OpenAI Responses API (`@headrace/gateway`, `@headrace/adapters`)**: `POST /v1/responses` answers the OpenAI Responses API, which Codex needs. It supports function, custom, namespaced, and client tool-search tools, images, structured output (`text.format`), virtual routing aliases, and SSE streaming. OpenAI's hosted web search and image generation are left out, and stored responses (`previous_response_id`) are not supported.
 - **Vision Fallback & Exhaustion Diagnostics (`@headrace/gateway`)**: When no eligible connected model can read images, older images and images returned by tools are replaced with a text note so one screenshot does not end a conversation (while an image in the newest user message still returns `400`). Final `503` exhaustion errors include scrubbed health messages from up to three eligible unhealthy accounts.
 
+## [1.2.1] - 2026-12-29
+
+### Fixed
+- **Subscription ROI & Multi-Profile Attribution**: Inferred Codex `promax` monthly cost at `$200/mo` (instead of `$20/mo`), tagged Claude Code local usage breakdown rows per profile (`Claude Code (Default)`, `Claude Code (Account 1)`, `Claude Code (Account 2)`) so multi-account burn attributes to the owning subscription instead of alphabetical fallback, and computed pooled subscription ROI across shared-cost dual pools (`antigravity:gemini` + `antigravity:3p`).
+- **Stalled Session Handoff Goal Extraction**: Stripped `<system-reminder>`, `<command-message>`, `<local-command-stdout>`, and `<ADDITIONAL_METADATA>` XML wrappers before picking the session goal in `extractTranscriptDigest`.
+- **Cockpit Locked Alerts Polish**: Collapsed empty `#alerts-summary-strip` via `#alerts-summary-strip:empty { display: none; }` while unauthenticated.
+
 ## [1.2.0] - 2026-12-29
 
 Session Recovery, Spend ROI Analytics & Seamless Proxy Launch release adding a `planGroup`-aware Stalled Session Handoff Engine (Claude Code, Codex CLI, and Antigravity Brain), a bounded atomic Telemetry History Ring Buffer with Subscription ROI & Reset-Waste Analytics (plus pure-DOM SVG Sparklines in the Cockpit), a zero-token One-Command Failover Proxy Launcher (`headrace wrap` & `headrace env`), 26-tool MCP, and v1.1.0 polish.

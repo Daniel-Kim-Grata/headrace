@@ -707,6 +707,8 @@ describe("v1.1.0 Pillar 2 — Gateway Alert Service, SSE, Notifiers, MCP & Cockp
     expect(combined).not.toMatch(/\beval\s*\(/);
     expect(banner).toContain('id="alerts-banner"');
     expect(card).toContain('id="alerts-card"');
+    expect(css).toMatch(/#alerts-summary-strip:empty\s*\{\s*display:\s*none;\s*\}/);
+    expect(card).toMatch(/<div\b[^>]*\bid="alerts-summary-strip"[^>]*><\/div>/);
 
     // Execute script cleanly inside minimal node:vm DOM and verify rendering + ack click
     interface MiniEl {
@@ -838,7 +840,7 @@ describe("v1.1.0 Pillar 2 — Gateway Alert Service, SSE, Notifiers, MCP & Cockp
       String,
     };
 
-    const wrapped = `${script}\nthis.__testApi = { loadAlerts, renderAlertsPayload, ackAlertById };`;
+    const wrapped = `${script}\nthis.__testApi = { loadAlerts, renderAlertsPayload, ackAlertById, clearAlertsView };`;
     const ctx = vm.createContext(sandbox);
     new vm.Script(wrapped, { filename: "v11-alerts-cockpit.js" }).runInContext(ctx);
     const api = (ctx as { __testApi: { loadAlerts: () => Promise<boolean> } }).__testApi;
@@ -900,6 +902,17 @@ describe("v1.1.0 Pillar 2 — Gateway Alert Service, SSE, Notifiers, MCP & Cockp
     expect(elements.get("alerts-banner-msg")?.textContent).not.toContain(
       "RESOLVED HISTORICAL ALERT",
     );
+
+    // Lock Session via clearAlertsView() must empty #alerts-summary-strip so :empty hides it
+    expect(elements.get("alerts-summary-strip")?.children.length).toBeGreaterThan(0);
+    (
+      ctx as {
+        __testApi: {
+          clearAlertsView: () => void;
+        };
+      }
+    ).__testApi.clearAlertsView();
+    expect(elements.get("alerts-summary-strip")?.children).toHaveLength(0);
   });
 
   it("blocks trailing-dot metadata/local hostnames, extended IPv6 transition literals, DNS-resolved private IPs, and scrubs webhook tokens from error logs", async () => {
