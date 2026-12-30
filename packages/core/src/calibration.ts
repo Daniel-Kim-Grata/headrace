@@ -745,7 +745,7 @@ export function computeCalibrationFromRecords(params: {
       }
 
       recordTimestamp(acc, workerTsMs);
-      if (completed) {
+      if (completed || totalTokens > 0) {
         recordDedupFingerprint(rawModelId, taskClass, totalTokens, workerTsMs);
       }
     }
@@ -1407,6 +1407,18 @@ function formatSignedDelta(delta: number): string {
 /**
  * Clean zero-dependency ASCII table formatter for `headrace calibrate show`.
  */
+function formatCalibrationLatencyPair(p50Ms: number | null, p95Ms: number | null): string {
+  if (p50Ms === null || p95Ms === null) return "-";
+  const maxMs = Math.max(p50Ms, p95Ms);
+  if (maxMs >= 100_000) {
+    return `${Math.round(p50Ms / 1000)}/${Math.round(p95Ms / 1000)}s`;
+  }
+  if (maxMs >= 10_000) {
+    return `${(p50Ms / 1000).toFixed(1)}/${(p95Ms / 1000).toFixed(1)}s`;
+  }
+  return `${Math.round(p50Ms)}/${Math.round(p95Ms)}ms`;
+}
+
 export function formatCalibrationTable(report: CalibrationReport): string {
   const safe = projectSafeCalibrationReport(report);
   const s = safe.summary;
@@ -1439,10 +1451,7 @@ export function formatCalibrationTable(report: CalibrationReport): string {
         : `${Math.round(e.empiricalSuccessRate * 100)}%`;
     const winPassCol = winPassStr.padStart(11);
     const failCol = `${Math.round(e.failureRate * 100)}%`.padStart(6);
-    const latencyStr =
-      e.p50LatencyMs !== null && e.p95LatencyMs !== null
-        ? `${e.p50LatencyMs}/${e.p95LatencyMs}ms`
-        : "-";
+    const latencyStr = formatCalibrationLatencyPair(e.p50LatencyMs, e.p95LatencyMs);
     const latencyCol = latencyStr.slice(0, 12).padStart(12);
     const scoreCol = `${e.priorScore.toFixed(3)}->${e.calibratedScore.toFixed(3)}`.padStart(15);
     const deltaCol = formatSignedDelta(e.qualityDelta).padStart(8);

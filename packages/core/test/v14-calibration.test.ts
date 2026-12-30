@@ -1263,4 +1263,65 @@ describe("v1.4.0 Pillar 2 — Core Empirical Model Auto-Calibration", () => {
     expect(rawAfterReset).not.toContain("../etc");
     expect(rawAfterReset).not.toContain("SECRET_POISON_PAYLOAD");
   });
+
+  it("formats >=10s p50/p95 latencies cleanly in seconds without truncating units and dedups failed token-consuming swarm workers", () => {
+    const store = makeTempStore();
+    const swarm = makeSwarmRun({
+      swarmId: "swarm-v141-lat",
+      completedAtMs: BASE_NOW - 60_000,
+      workers: [
+        {
+          workerId: "w-1",
+          role: "implementer",
+          taskClass: "backend_implementation",
+          modelId: "gpt-5.4",
+          status: "completed",
+          durationMs: 18_194,
+          totalTokens: 1200,
+        },
+        {
+          workerId: "w-2",
+          role: "implementer",
+          taskClass: "backend_implementation",
+          modelId: "gpt-5.4",
+          status: "completed",
+          durationMs: 26_999,
+          totalTokens: 1300,
+        },
+        {
+          workerId: "w-3",
+          role: "implementer",
+          taskClass: "backend_implementation",
+          modelId: "gpt-5.4",
+          status: "failed",
+          durationMs: 14_000,
+          totalTokens: 600,
+        },
+      ],
+    });
+    store.saveSwarmRun(swarm);
+    // Matching ledger entry within +-2500ms for the failed token-consuming worker must dedup!
+    store.appendLedgerEntry(
+      makeLedgerEntry({
+        timestampMs: BASE_NOW - 59_500,
+        modelId: "gpt-5.4",
+        taskClass: "backend_implementation",
+        totalTokens: 600,
+      }),
+    );
+
+    const report = computeStoreCalibration(store, { minSamples: 1, nowMs: BASE_NOW });
+    const entry = report.entries.find(
+      (e) => e.modelId === "gpt-5.4" && e.taskClass === "backend_implementation",
+    );
+    expect(entry).toBeDefined();
+    // 3 swarm samples (2 ok + 1 failed), 0 double-counted ledger samples
+    expect(entry?.sources.swarmTrials).toBe(3);
+    expect(entry?.sources.ledgerCompletions).toBe(0);
+    expect(entry?.totalSamples).toBe(3);
+
+    const table = formatCalibrationTable(report);
+    expect(table).toContain("22.6/26.6s");
+    expect(table).not.toMatch(/\d+\/\d+m(\s|$)/);
+  });
 });

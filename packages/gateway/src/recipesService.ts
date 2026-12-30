@@ -500,6 +500,9 @@ export function createRecipesService(deps: RecipesServiceDeps): RecipesService {
         let compiled: ReturnType<typeof compileSwarmRecipe>;
         try {
           parsed = parseRunRecipeBody(rawBody);
+          if (!parsed.dryRun) {
+            helpers.assertAdminAuthorized(req);
+          }
           compiled = compileSwarmRecipe(recipe, parsed.vars, parsed.overrides);
         } catch (err) {
           if (err instanceof RecipeValidationError) {

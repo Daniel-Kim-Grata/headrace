@@ -77,7 +77,7 @@ const TASK_CLASS_SHORT_LABELS: Record<string, string> = {
 };
 
 const MAX_WATCH_FETCH_BYTES = 4 * 1024 * 1024;
-const WATCH_FETCH_TIMEOUT_MS = 4_000;
+const WATCH_FETCH_TIMEOUT_MS = 15_000;
 
 export interface WatchPoolRow {
   accountId: string;
@@ -1202,17 +1202,70 @@ export async function collectWatchSnapshot(
         : [];
     const usageByModel = scrubUsageByModelForWatch(rawByModel, scrubToken);
 
-    const rawByRepo = Array.isArray(usageObj?.byRepo)
-      ? (usageObj.byRepo as RepoUsageBreakdown[])
-      : [];
-    const byRepo = rawByRepo
-      .filter((r): r is RepoUsageBreakdown => Boolean(r && typeof r === "object"))
+    const finiteNonNeg = (value: unknown): number =>
+      typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+    const rawByRepo = Array.isArray(usageObj?.byRepo) ? usageObj.byRepo : [];
+    const byRepo: RepoUsageBreakdown[] = rawByRepo
+      .filter((r): r is Record<string, unknown> =>
+        Boolean(r && typeof r === "object" && !Array.isArray(r)),
+      )
+      .slice(0, 15)
       .map((r) => ({
-        ...r,
-        repo: sanitizeSafeRepoName(r.repo),
-        topModels: Array.isArray(r.topModels) ? r.topModels.map((m) => scrubToken(String(m))) : [],
-      }))
-      .slice(0, 15);
+        repo: sanitizeSafeRepoName(typeof r.repo === "string" ? r.repo : ""),
+        inputTokens: finiteNonNeg(r.inputTokens),
+        outputTokens: finiteNonNeg(r.outputTokens),
+        ...(typeof r.thinkingTokens === "number" &&
+        Number.isFinite(r.thinkingTokens) &&
+        r.thinkingTokens >= 0
+          ? { thinkingTokens: r.thinkingTokens }
+          : {}),
+        ...(typeof r.cacheReadTokens === "number" &&
+        Number.isFinite(r.cacheReadTokens) &&
+        r.cacheReadTokens >= 0
+          ? { cacheReadTokens: r.cacheReadTokens }
+          : {}),
+        ...(typeof r.cacheCreationTokens === "number" &&
+        Number.isFinite(r.cacheCreationTokens) &&
+        r.cacheCreationTokens >= 0
+          ? { cacheCreationTokens: r.cacheCreationTokens }
+          : {}),
+        totalTokens: finiteNonNeg(r.totalTokens),
+        estimatedCostUsd: finiteNonNeg(r.estimatedCostUsd),
+        turns: finiteNonNeg(r.turns),
+        sessions: finiteNonNeg(r.sessions),
+        activeSessions: finiteNonNeg(r.activeSessions),
+        stalledSessions: finiteNonNeg(r.stalledSessions),
+        providers: Array.isArray(r.providers)
+          ? (r.providers
+              .filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+              .slice(0, 10)
+              .map((p) => scrubToken(p.trim())) as ProviderKind[])
+          : [],
+        topModels: Array.isArray(r.topModels)
+          ? r.topModels.slice(0, 8).map((m) => scrubToken(String(m)))
+          : [],
+        byProvider: Array.isArray(r.byProvider)
+          ? r.byProvider
+              .filter((bp): bp is Record<string, unknown> =>
+                Boolean(bp && typeof bp === "object" && !Array.isArray(bp)),
+              )
+              .slice(0, 10)
+              .map((bp) => ({
+                provider: scrubToken(
+                  typeof bp.provider === "string" ? bp.provider.trim() : "unknown",
+                ) as ProviderKind,
+                turns: finiteNonNeg(bp.turns),
+                totalTokens: finiteNonNeg(bp.totalTokens),
+                estimatedCostUsd: finiteNonNeg(bp.estimatedCostUsd),
+                ...(Array.isArray(bp.topModels)
+                  ? { topModels: bp.topModels.slice(0, 8).map((m) => scrubToken(String(m))) }
+                  : {}),
+              }))
+          : [],
+        ...(typeof r.windowHours === "number" && Number.isFinite(r.windowHours) && r.windowHours > 0
+          ? { windowHours: r.windowHours }
+          : {}),
+      }));
 
     const alerts = alertsRes?.ok
       ? coerceGatewayAlertsPayload(alertsRes.json, scrubToken)
@@ -2315,6 +2368,7 @@ export async function runWatchCommand(params: {
     loopAbort.abort();
   }
   let wakeSleep: (() => void) | undefined;
+  let refreshQueued = false;
   let cursorHidden = false;
   let rawModeEnabled = false;
   let stdinResumed = false;
@@ -2345,7 +2399,11 @@ export async function runWatchCommand(params: {
   };
 
   const requestRefresh = (): void => {
-    wakeSleep?.();
+    if (wakeSleep) {
+      wakeSleep();
+    } else {
+      refreshQueued = true;
+    }
   };
 
   const resolveAdminGatewayContext = () => {
@@ -2704,6 +2762,7 @@ export async function runWatchCommand(params: {
     while (!stopped) {
       tick += 1;
       currentTick = tick;
+      refreshQueued = false;
       try {
         const snapshot = await collectOnce(
           interactiveTty || tuiState.activeTab === "alerts",
@@ -2736,6 +2795,10 @@ export async function runWatchCommand(params: {
         io.stderr(scrubWatchText(err instanceof Error ? err.message : String(err), store.homeDir));
       }
       if (stopped) break;
+      if (refreshQueued) {
+        refreshQueued = false;
+        continue;
+      }
       await waitForNextTick(intervalSec * 1000);
     }
 

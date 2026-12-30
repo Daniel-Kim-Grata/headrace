@@ -2,6 +2,15 @@
 
 All notable changes to Headrace are documented in this file.
 
+## [1.4.1] - 2026-12-29
+
+Live telemetry responsiveness, TUI refresh reliability, and Wave 28C polish patch.
+
+### Fixed
+- **Live `headrace watch` Gateway Usage Timeout & Interactive Refresh Queue (`@headrace/cli`, `@headrace/gateway`)**: Raised `WATCH_FETCH_TIMEOUT_MS` from `4_000ms` to `15_000ms` and `LOCAL_TELEMETRY_CACHE_TTL_MS` from `10_000ms` to `30_000ms` (still bypassed via `?refresh=1`) so cold local telemetry probes (~6s) no longer abort `/api/usage` calls in `headrace watch --gateway`, added a `refreshQueued` flag in the interactive TTY loop so `[a]` / `[s]` / `[r]` refreshes requested mid-collection execute immediately instead of being dropped, and replaced object-spread on gateway `byRepo` entries with strict zero-PII field projection and provider/model scrubbing.
+- **Calibration Latency Formatting & Failed-Worker Deduplication (`@headrace/core`)**: Formatted `p50/p95` latencies `>= 10_000ms` cleanly in seconds (`18.2/27.0s`, or `120/145s` at `>= 100s`) so the 12-character `P50/P95` column never truncates `"ms"` to `"m"`, and recorded spillover-ledger dedup fingerprints for swarm workers whenever `completed || totalTokens > 0` so failed `verifyWorker` runs that consumed tokens aren't double-counted.
+- **Recipe Live-Run Auth Ordering & Dashboard Action Concurrency (`@headrace/gateway`)**: Enforced `assertAdminAuthorized(req)` on live `POST /api/recipes/:id/run` requests immediately after request-body parsing and before `compileSwarmRecipe()` (preventing unauthenticated template-var probing on live launches), and added `reqAction === recipesActionSeq` guards to all three `dashboardRecipes.ts` `finally` blocks so superseded mutations cannot clear `recipesBusy`.
+
 ## [1.4.0] - 2026-12-29
 
 Interactive TUI Cockpit, Empirical Model Auto-Calibration & Reusable Swarm Recipes release.

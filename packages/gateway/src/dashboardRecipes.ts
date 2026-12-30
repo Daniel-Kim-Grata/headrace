@@ -374,7 +374,10 @@ export function renderRecipesScriptJs(): string {
               ")."
           );
         } finally {
-          if (typeof sessionSeq !== "number" || reqSession === sessionSeq) {
+          if (
+            (typeof sessionSeq !== "number" || reqSession === sessionSeq) &&
+            reqAction === recipesActionSeq
+          ) {
             recipesBusy = false;
             syncAdminState();
           }
@@ -418,7 +421,10 @@ export function renderRecipesScriptJs(): string {
           }
           setRecipeStatus("Deleted user recipe '" + deletedId + "'.");
         } finally {
-          if (typeof sessionSeq !== "number" || reqSession === sessionSeq) {
+          if (
+            (typeof sessionSeq !== "number" || reqSession === sessionSeq) &&
+            reqAction === recipesActionSeq
+          ) {
             recipesBusy = false;
             syncAdminState();
           }
@@ -551,7 +557,10 @@ export function renderRecipesScriptJs(): string {
           }
           setRecipeStatus("Saved reusable recipe '" + savedId + "'.");
         } finally {
-          if (typeof sessionSeq !== "number" || reqSession === sessionSeq) {
+          if (
+            (typeof sessionSeq !== "number" || reqSession === sessionSeq) &&
+            reqAction === recipesActionSeq
+          ) {
             recipesBusy = false;
             syncAdminState();
           }

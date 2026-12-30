@@ -281,6 +281,17 @@ describe("Headrace v1.4.0 Gateway Recipes Service, MCP & Cockpit UI", () => {
       ).status,
     ).toBe(403);
 
+    // Live /run must fail closed with 403 BEFORE template compilation (even with missing required vars)
+    expect(
+      (
+        await fetch(`${gw.url}/api/recipes/pr-adversarial-review/run`, {
+          method: "POST",
+          headers: { ...bearerHeaders, "content-type": "application/json" },
+          body: JSON.stringify({ dryRun: false, vars: {} }),
+        })
+      ).status,
+    ).toBe(403);
+
     // Built-in conflict returns 409; forbidden shell key returns 400
     expect(
       (

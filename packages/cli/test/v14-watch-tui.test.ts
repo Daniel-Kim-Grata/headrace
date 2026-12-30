@@ -1934,11 +1934,11 @@ describe("v1.4.0 Pillar 1: Watch TUI key parser, reducer, 5-tab renderer, and in
       readGatewayTokenFile: () => {
         throw new Error("should not read token file");
       },
-      withSigintAbort: async (_sig, fn) => fn(new AbortController().signal),
+      withSigintAbort: async (fn, _sig) => fn(new AbortController().signal),
       loadHydratedPoolContext: () => {
         throw new Error("should not load pool");
       },
-      resolveCliHomeDir: () => home,
+      resolveCliWorkspace: () => home,
     };
 
     for (const [flagKey, badValue] of [
@@ -1958,5 +1958,161 @@ describe("v1.4.0 Pillar 1: Watch TUI key parser, reducer, 5-tab renderer, and in
       expect(code).toBe(1);
       expect(errs.join("\n")).toContain(`--${flagKey}`);
     }
+  });
+
+  it("projects gateway byRepo without spreading poisoned fields and queues mid-collection refreshes", async () => {
+    const home = makeTempDir();
+    const store = new HeadraceStore(home);
+    store.initDirs();
+
+    let usageCalls = 0;
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/health")) {
+        return new Response(
+          JSON.stringify({ service: "headrace-gateway", status: "ok", version: "1.4.1" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/usage")) {
+        usageCalls += 1;
+        return new Response(
+          JSON.stringify({
+            byModel: [],
+            byRepo: [
+              {
+                repo: "headrace",
+                inputTokens: 100,
+                outputTokens: 50,
+                totalTokens: 150,
+                estimatedCostUsd: 0.25,
+                turns: 2,
+                sessions: 1,
+                activeSessions: 1,
+                stalledSessions: 0,
+                providers: ["openai", "/Users/alice/secret"],
+                topModels: ["gpt-5.4"],
+                byProvider: [
+                  { provider: "openai", turns: 2, totalTokens: 150, estimatedCostUsd: 0.25 },
+                ],
+                poisonedField: "SHOULD_NOT_SURVIVE",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ accounts: [], windows: [], alerts: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    const stubHelpers: CliCommandHelpers = {
+      validProviders: new Set(),
+      validPresets: new Set<RoutingPreset>(["balanced"]),
+      validTrustTiers: new Set(),
+      parseStrictIntFlag: (raw, _name, min, max, fallback) => {
+        if (raw === undefined) return { ok: true, value: fallback };
+        const n = Number(raw);
+        return Number.isInteger(n) && n >= min && n <= max
+          ? { ok: true, value: n }
+          : { ok: false, error: "invalid int" };
+      },
+      validateEnumFlag: <T extends string>(
+        _raw: string | boolean | undefined,
+        _v: ReadonlySet<T>,
+        _n: string,
+        fallback: T,
+      ) => ({ ok: true, value: fallback }),
+      readGatewayTokenFile: () => {
+        throw new Error("should not read token file");
+      },
+      withSigintAbort: async (fn, _sig) => fn(new AbortController().signal),
+      loadHydratedPoolContext: () => {
+        throw new Error("should not load pool");
+      },
+      resolveCliWorkspace: () => home,
+    };
+
+    // 1. Verify --once --json strips poisonedField and scrubs host paths from providers
+    const onceOut: string[] = [];
+    const onceCode = await runWatchCommand({
+      flags: { once: true, json: true, gateway: "http://127.0.0.1:7842" },
+      store,
+      homeOverride: home,
+      io: { stdout: (line) => onceOut.push(line), stderr: () => {} },
+      helpers: stubHelpers,
+      deps: { fetch: mockFetch },
+    });
+    expect(onceCode).toBe(0);
+    const parsed = JSON.parse(onceOut.join("\n")) as { byRepo?: Array<Record<string, unknown>> };
+    expect(parsed.byRepo).toHaveLength(1);
+    expect(parsed.byRepo?.[0]?.poisonedField).toBeUndefined();
+    expect(JSON.stringify(parsed.byRepo)).not.toContain("/Users/alice");
+    expect(JSON.stringify(parsed.byRepo)).not.toContain("SHOULD_NOT_SURVIVE");
+
+    // 2. Verify interactive refresh requested during an in-flight collectOnce() queues a second tick immediately
+    usageCalls = 0;
+    let resolveStart2: (() => void) | undefined;
+    const started2 = new Promise<void>((r) => {
+      resolveStart2 = r;
+    });
+    let releaseUsage2: (() => void) | undefined;
+    const gateUsage2 = new Promise<void>((r) => {
+      releaseUsage2 = r;
+    });
+    const fakeStdin = new PassThrough() as PassThrough & {
+      isTTY?: boolean;
+      setRawMode?: (m: boolean) => void;
+    };
+    fakeStdin.isTTY = true;
+    fakeStdin.setRawMode = () => {};
+
+    let sleepCalls = 0;
+    const loopPromise = runWatchCommand({
+      flags: { interval: "60", gateway: "http://127.0.0.1:7842" },
+      store,
+      homeOverride: home,
+      io: { stdout: () => {}, stdoutRaw: () => {}, stderr: () => {} },
+      helpers: stubHelpers,
+      deps: {
+        watchStdin: fakeStdin,
+        watchStdoutIsTty: true,
+        fetch: async (input) => {
+          const url = String(input);
+          if (url.includes("/api/usage")) {
+            usageCalls += 1;
+            if (usageCalls === 1) {
+              resolveStart2?.();
+              await gateUsage2;
+            }
+          }
+          return new Response(
+            JSON.stringify({ status: "ok", version: "1.4.1", byModel: [], byRepo: [], alerts: [] }),
+            {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            },
+          );
+        },
+        sleep: async () => {
+          sleepCalls += 1;
+          // Quit on first sleep (which should happen AFTER tick 2 ran via refreshQueued!)
+          fakeStdin.write("q");
+        },
+      },
+    });
+
+    await started2;
+    // Trigger 'r' while tick 1 is still collecting!
+    fakeStdin.write("r");
+    releaseUsage2?.();
+    const loopCode = await loopPromise;
+    expect(loopCode).toBe(0);
+    // Tick 1 collected, queued refresh ran Tick 2 immediately BEFORE ever hitting sleep!
+    expect(usageCalls).toBe(2);
+    expect(sleepCalls).toBe(1);
   });
 });
