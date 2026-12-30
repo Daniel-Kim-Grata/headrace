@@ -975,7 +975,13 @@ export function buildSwarmSpec(
     const hasPreMaterializedDebateWorkers =
       Array.isArray(input.workers) &&
       input.workers.length > 0 &&
-      input.workers.some((w) => typeof w.round === "number" && w.round > 1);
+      (input.workers.some((w) => typeof w.round === "number" && w.round > 1) ||
+        input.workers.every(
+          (w) =>
+            typeof w.round === "number" &&
+            typeof w.debaterSlot === "number" &&
+            /^debate-r\d+-d\d+$/.test(w.id),
+        ));
 
     if (hasPreMaterializedDebateWorkers && input.workers) {
       workers = input.workers.map((w) => ({

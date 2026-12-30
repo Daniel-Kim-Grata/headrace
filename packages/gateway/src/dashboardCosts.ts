@@ -287,7 +287,7 @@ export function renderCostsScriptJs(): string {
               inputEl.setAttribute("type", "number");
               inputEl.setAttribute("min", "0");
               inputEl.setAttribute("max", "10000");
-              inputEl.setAttribute("step", "1");
+              inputEl.setAttribute("step", "0.01");
               inputEl.setAttribute(
                 "aria-label",
                 "Monthly USD cost for " + String(entry.accountId || "account"),

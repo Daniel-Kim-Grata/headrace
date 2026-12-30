@@ -1005,5 +1005,58 @@ describe("v1.3.0 Pillar 3 — liveTelemetry 4-provider repo attribution & zero-P
     const snapJson = JSON.stringify(snap.usageByRepo);
     expect(snapJson).not.toContain(secretUser);
     expect(snapJson).not.toContain("oversized-meta-repo");
+
+    // 5. Wave 26B security edge cases: dot-segment traversal, macOS APFS Data volume, WSL UNC homes, and in-home metadata.json O_NOFOLLOW symlink
+    expect(extractSafeRepoName("/Users/danielkim/headrace/..")).toBe("~home");
+    expect(extractSafeRepoName("/Users/danielkim/../danielkim")).toBe("~home");
+    expect(extractSafeRepoName("/System/Volumes/Data/Users/danielkim")).toBe("~home");
+    expect(extractSafeRepoName("/System/Volumes/Data/Users/danielkim/headrace")).toBe("headrace");
+    expect(extractSafeRepoName("/private/var/root")).toBe("~home");
+    expect(extractSafeRepoName("\\\\wsl$\\Ubuntu\\home\\danielkim")).toBe("~home");
+    expect(extractSafeRepoName("\\\\wsl.localhost\\Ubuntu-24.04\\home\\danielkim\\headrace")).toBe(
+      "headrace",
+    );
+    expect(extractSafeRepoNameFromClaudeProjectDir("-System-Volumes-Data-Users-danielkim")).toBe(
+      "~home",
+    );
+    expect(
+      extractSafeRepoNameFromClaudeProjectDir("-System-Volumes-Data-Users-danielkim-headrace"),
+    ).toBe("headrace");
+
+    // In-home symlink for Antigravity metadata.json MUST be rejected by O_NOFOLLOW even when target is inside homeDir
+    const inHomeTarget = path.join(fakeHome, "safe-in-home-meta.json");
+    fs.writeFileSync(
+      inHomeTarget,
+      JSON.stringify({ cwd: `/Users/${secretUser}/in-home-symlink-repo` }),
+      "utf8",
+    );
+    const symBrainDir = path.join(
+      fakeHome,
+      ".gemini",
+      "antigravity",
+      "brain",
+      "88888888-aaaa-4bbb-8ccc-dddddddddddd",
+    );
+    fs.mkdirSync(path.join(symBrainDir, ".system_generated", "logs"), { recursive: true });
+    fs.symlinkSync(inHomeTarget, path.join(symBrainDir, "metadata.json"));
+    fs.writeFileSync(
+      path.join(symBrainDir, ".system_generated", "logs", "transcript.jsonl"),
+      `${JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        timestamp: new Date(NOW - 10_000).toISOString(),
+        model: "gemini-4-neon-xhigh",
+        usage: { input_tokens: 300, output_tokens: 100 },
+      })}\n`,
+      "utf8",
+    );
+
+    const snap2 = await collectLocalTelemetry({
+      homeDir: fakeHome,
+      nowMs: NOW,
+      windowHours: 24,
+      execCommand: async () => ({ ok: false, stdout: "", stderr: "" }),
+      fetchFn: async () => new Response("{}", { status: 503 }),
+    });
+    expect(JSON.stringify(snap2.usageByRepo)).not.toContain("in-home-symlink-repo");
   });
 });

@@ -2014,7 +2014,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
   const costsService = createCostsService({
     store,
     getAccounts: activeAccountsView,
-    homeDir: options.headraceHome ?? store.homeDir,
+    homeDir: os.homedir(),
     nowMs: nowFn,
   });
 
@@ -4690,9 +4690,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           fanoutCount = body.fanoutCount;
         }
 
-        const rawRounds = body.rounds ?? body.debateRounds;
+        const hasRoundsField = body.rounds !== undefined || body.debateRounds !== undefined;
+        const rawRounds = body.rounds !== undefined ? body.rounds : body.debateRounds;
         let debateRounds: number | undefined;
-        if (rawRounds !== undefined) {
+        if (hasRoundsField) {
           if (topology !== "debate") {
             throw httpError(400, "Field 'rounds' is only supported when topology is 'debate'.");
           }

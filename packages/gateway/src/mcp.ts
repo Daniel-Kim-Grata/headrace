@@ -841,13 +841,32 @@ export function projectSafeLocalTelemetry(
   snapshot: LocalTelemetrySnapshot,
 ): LocalTelemetrySnapshot {
   const homeDir = os.homedir();
+  const scrubModelList = (models: readonly string[] | undefined): string[] =>
+    Array.isArray(models)
+      ? models
+          .map((m) => scrubSensitiveTelemetryText(m).trim())
+          .filter((m) => Boolean(m) && !/\[redacted/i.test(m) && !m.includes("@"))
+      : [];
+
   const scrubRepoRows = (rows: LocalTelemetrySnapshot["usageByRepo"]) =>
     Array.isArray(rows)
       ? rows.map((r) => ({
           ...r,
           repo: sanitizeSafeRepoName(r.repo),
-          topModels: Array.isArray(r.topModels)
-            ? r.topModels.map((m) => scrubSensitiveTelemetryText(m)).filter(Boolean)
+          topModels: scrubModelList(r.topModels),
+          byProvider: Array.isArray(r.byProvider)
+            ? r.byProvider.map((share) => {
+                const safeShareModels = Array.isArray(share.topModels)
+                  ? scrubModelList(share.topModels)
+                  : undefined;
+                const { topModels: _omitted, ...restShare } = share;
+                return {
+                  ...restShare,
+                  ...(safeShareModels && safeShareModels.length > 0
+                    ? { topModels: safeShareModels }
+                    : {}),
+                };
+              })
             : [],
         }))
       : undefined;

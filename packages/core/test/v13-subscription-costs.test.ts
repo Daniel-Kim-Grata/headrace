@@ -598,6 +598,14 @@ describe("v1.3.0 Pillar 1 — Subscription Cost Validation, Persistence & Effect
     });
     expect(afterDelete.byPlanGroup).toBeUndefined();
 
+    // Replace mode also deduplicates case-variant byPlanGroup keys cleanly
+    const afterReplaceDedup = await saveSubscriptionCostOverrides(store, {
+      mode: "replace",
+      byPlanGroup: { "anthropic:TeamA": 100, "anthropic:teama": 200 },
+    });
+    expect(Object.keys(afterReplaceDedup.byPlanGroup ?? {})).toEqual(["anthropic:teama"]);
+    expect(afterReplaceDedup.byPlanGroup?.["anthropic:teama"]).toBe(200);
+
     // Null-prototype override object is accepted cleanly
     const nullProtoMap = Object.create(null) as Record<string, number>;
     nullProtoMap["claude-a"] = 123;

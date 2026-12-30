@@ -47,7 +47,8 @@ const SYSTEM_ROOT_PATHS = new Set([
 const WINDOWS_SYSTEM_ROOT_RE =
   /^[a-z]:(?:\/(?:temp|tmp|windows|users|program files(?: \(x86\))?|programdata))?$/i;
 
-const GENERIC_HOME_DIR_RE = /^(?:\/(?:Users|home)\/[^/]+|\/root|[A-Za-z]:\/Users\/[^/]+)$/i;
+const GENERIC_HOME_DIR_RE =
+  /^(?:\/(?:Users|home)\/[^/]+|\/(?:private\/)?(?:var\/)?root|\/(?:wsl\$|wsl\.localhost)\/[^/]+\/home\/[^/]+|[A-Za-z]:\/Users\/[^/]+)$/i;
 
 const CLAUDE_CONTAINER_PREFIXES = [
   "--gemini-antigravity-cli-scratch",
@@ -93,11 +94,37 @@ function normalizePosixPath(raw: string): string {
   let s = raw.trim().replace(/\\+/g, "/");
   // Collapse multiple consecutive slashes while preserving leading slash.
   s = s.replace(/\/+/g, "/");
-  // Strip trailing slashes unless this is "/" or a Windows drive root like "C:/".
-  if (s.length > 1 && !/^[A-Za-z]:\/$/.test(s)) {
-    s = s.replace(/\/+$/, "");
+  // Strip macOS APFS Data volume prefix so `/System/Volumes/Data/Users/<user>` normalizes to `/Users/<user>`.
+  if (/^\/System\/Volumes\/Data(?:\/|$)/i.test(s)) {
+    const stripped = s.replace(/^\/System\/Volumes\/Data/i, "");
+    s = stripped || "/";
   }
-  return s;
+  const winDriveMatch = /^([A-Za-z]:)(\/.*)?$/.exec(s);
+  const isAbsPosix = !winDriveMatch && s.startsWith("/");
+  const prefix = winDriveMatch ? `${winDriveMatch[1]}/` : isAbsPosix ? "/" : "";
+  const body = winDriveMatch
+    ? (winDriveMatch[2] ?? "").replace(/^\/+/, "")
+    : isAbsPosix
+      ? s.slice(1)
+      : s;
+  const parts = body.split("/");
+  const stack: string[] = [];
+  for (const part of parts) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (stack.length > 0 && stack[stack.length - 1] !== "..") {
+        stack.pop();
+      } else if (!prefix) {
+        stack.push("..");
+      }
+      continue;
+    }
+    stack.push(part);
+  }
+  if (prefix) {
+    return stack.length > 0 ? `${prefix}${stack.join("/")}` : prefix;
+  }
+  return stack.join("/");
 }
 
 function pathsEqual(a: string, b: string): boolean {
@@ -323,6 +350,12 @@ export function extractSafeRepoNameFromClaudeProjectDir(
   }
 
   let rest = trimmed;
+  if (/^-System-Volumes-Data(?=-|$)/i.test(rest)) {
+    rest = rest.replace(/^-System-Volumes-Data/i, "");
+    if (!rest || /^-+$/.test(rest)) {
+      return UNKNOWN_REPO_NAME;
+    }
+  }
   let strippedHome = false;
 
   if (typeof homeDir === "string" && homeDir.trim()) {
@@ -350,7 +383,7 @@ export function extractSafeRepoNameFromClaudeProjectDir(
   // Always strip generic macOS/Linux/Windows home prefixes so foreign OS usernames never leak.
   if (!strippedHome) {
     const genericHomeMatch =
-      /^-(?:Users|home)-[^-]+(?=-|$)|^-(?:private-var-)?root(?=-|$)|^[A-Za-z]--Users-[^-]+(?=-|$)/i.exec(
+      /^-(?:Users|home)-[^-]+(?=-|$)|^-(?:private-)?(?:var-)?root(?=-|$)|^[A-Za-z]--Users-[^-]+(?=-|$)/i.exec(
         rest,
       );
     if (genericHomeMatch) {

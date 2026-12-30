@@ -1900,6 +1900,11 @@ export async function runSwarmCommand(params: {
               trustTier,
               requireZeroDataRetention,
               ...(maxParallel !== undefined ? { maxParallel } : {}),
+              ...((mode === "fanout" || mode === "debate") &&
+              requestedModels.length === 0 &&
+              maxParallel !== undefined
+                ? { fanoutCount: maxParallel }
+                : {}),
               ...(debateRounds !== undefined ? { rounds: debateRounds } : {}),
               ...(requestedModels.length > 0 ? { models: requestedModels } : {}),
               crossFamily,

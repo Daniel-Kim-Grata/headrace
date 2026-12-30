@@ -697,5 +697,41 @@ describe("v1.3.0 Pillar 3 — Gateway /api/usage, MCP headrace_usage, PII projec
       fn();
     }
     expect(wrap.children).toHaveLength(0);
+
+    // Verify projectSafeLocalTelemetry scrubs secrets/emails inside nested byProvider[].topModels
+    const rawWithNestedSecret = makeTelemetryFixture(NOW);
+    rawWithNestedSecret.usageByRepo = [
+      {
+        repo: "headrace",
+        inputTokens: 1000,
+        outputTokens: 500,
+        totalTokens: 1500,
+        estimatedCostUsd: 0.25,
+        turns: 2,
+        sessions: 1,
+        activeSessions: 0,
+        stalledSessions: 0,
+        providers: ["anthropic"],
+        topModels: ["claude-opus-4-6", "sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456"],
+        byProvider: [
+          {
+            provider: "anthropic",
+            turns: 2,
+            totalTokens: 1500,
+            estimatedCostUsd: 0.25,
+            topModels: [
+              "claude-opus-4-6",
+              "alice@example.com",
+              "sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456",
+            ],
+          },
+        ],
+      },
+    ];
+    const safeProjected = projectSafeLocalTelemetry(rawWithNestedSecret);
+    const safeStr = JSON.stringify(safeProjected.usageByRepo);
+    expect(safeStr).not.toContain("alice@example.com");
+    expect(safeStr).not.toContain("sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456");
+    expect(safeProjected.usageByRepo?.[0]?.byProvider[0]?.topModels).toEqual(["claude-opus-4-6"]);
   });
 });

@@ -448,7 +448,15 @@ export async function saveSubscriptionCostOverrides(
         if (typeof v === "number") defineOwnProp(nextAccount, k, v);
       }
       for (const [k, v] of Object.entries(validated.byPlanGroup)) {
-        if (typeof v === "number") defineOwnProp(nextGroup, k, v);
+        if (typeof v === "number") {
+          const lower = k.toLowerCase();
+          for (const existingKey of Object.keys(nextGroup)) {
+            if (existingKey.toLowerCase() === lower) {
+              delete nextGroup[existingKey];
+            }
+          }
+          defineOwnProp(nextGroup, k, v);
+        }
       }
       for (const [k, v] of Object.entries(validated.byProvider)) {
         if (typeof v === "number") {
@@ -721,7 +729,11 @@ export function buildEffectiveSubscriptionCostsView(params: {
     const safePlanName = account.planName
       ? sanitizeCostDisplayText(account.planName, homeDir, 64) || undefined
       : undefined;
-    const safePlanGroup = normalizePlanGroup(account.planGroup);
+    const rawNormalizedGroup = normalizePlanGroup(account.planGroup);
+    const safePlanGroup =
+      rawNormalizedGroup && redactPotentialSecrets(rawNormalizedGroup) === rawNormalizedGroup
+        ? rawNormalizedGroup
+        : undefined;
     const provider: ProviderKind = VALID_PROVIDERS.has(account.provider)
       ? account.provider
       : "custom";
