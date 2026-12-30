@@ -384,13 +384,14 @@ export function renderRecipesScriptJs(): string {
       async function deleteSelectedRecipe() {
         const selected = findSelectedRecipe();
         if (!selected || selected.source !== "user" || !recipesCanMutate() || recipesBusy) return;
+        const deletedId = selected.id;
         const reqSession = typeof sessionSeq === "number" ? sessionSeq : 0;
         const reqAction = ++recipesActionSeq;
         recipesBusy = true;
         syncAdminState();
         try {
           const res = await fetchJsonSafe(
-            "/api/recipes/" + encodeURIComponent(selected.id),
+            "/api/recipes/" + encodeURIComponent(deletedId),
             { method: "DELETE" },
             true
           );
@@ -407,8 +408,15 @@ export function renderRecipesScriptJs(): string {
             return;
           }
           selectedRecipeId = "";
-          await loadRecipes();
-          setRecipeStatus("Deleted user recipe '" + selected.id + "'.");
+          const reloaded = await loadRecipes();
+          if (
+            !reloaded ||
+            (typeof sessionSeq === "number" && reqSession !== sessionSeq) ||
+            reqAction !== recipesActionSeq
+          ) {
+            return;
+          }
+          setRecipeStatus("Deleted user recipe '" + deletedId + "'.");
         } finally {
           if (typeof sessionSeq !== "number" || reqSession === sessionSeq) {
             recipesBusy = false;
@@ -458,7 +466,7 @@ export function renderRecipesScriptJs(): string {
         const crossFamily = cfEl ? Boolean(cfEl.checked) : true;
 
         const varRe = /\\{\\{\\s*([a-zA-Z][a-zA-Z0-9_-]{0,31})\\s*\\}\\}/g;
-        const seenVars = {};
+        const seenVars = Object.create(null);
         const variables = [];
         let m = varRe.exec(goalTemplate);
         while (m !== null) {
@@ -531,9 +539,17 @@ export function renderRecipesScriptJs(): string {
           if (nameEl) nameEl.value = "";
           if (descEl) descEl.value = "";
           if (tplEl) tplEl.value = "";
-          selectedRecipeId = (res.data && res.data.recipe && res.data.recipe.id) || id;
-          await loadRecipes();
-          setRecipeStatus("Saved reusable recipe '" + selectedRecipeId + "'.");
+          const savedId = (res.data && res.data.recipe && res.data.recipe.id) || id;
+          selectedRecipeId = savedId;
+          const reloaded = await loadRecipes();
+          if (
+            !reloaded ||
+            (typeof sessionSeq === "number" && reqSession !== sessionSeq) ||
+            reqAction !== recipesActionSeq
+          ) {
+            return;
+          }
+          setRecipeStatus("Saved reusable recipe '" + savedId + "'.");
         } finally {
           if (typeof sessionSeq !== "number" || reqSession === sessionSeq) {
             recipesBusy = false;

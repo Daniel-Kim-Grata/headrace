@@ -1,6 +1,6 @@
 import type { ArenaRunRecord } from "./arena.js";
 import { computeEvalScore } from "./benchmarks.js";
-import { redactPotentialSecrets } from "./hiveMemory.js";
+import { assertSafeWorkspaceId, redactPotentialSecrets } from "./hiveMemory.js";
 import { type HeadraceStore, assertNotSymlink } from "./store.js";
 import type {
   EmpiricalObservation,
@@ -396,15 +396,22 @@ function sanitizeExistingObservations(
     if (typeof obs.successes !== "number" || !Number.isFinite(obs.successes) || obs.successes < 0) {
       continue;
     }
+    let safeWorkspaceId: string | undefined;
+    if (typeof obs.workspaceId === "string" && obs.workspaceId.trim()) {
+      try {
+        safeWorkspaceId = assertSafeWorkspaceId(obs.workspaceId);
+      } catch {
+        // Drop unsafe/host-path workspaceId values instead of re-persisting them.
+      }
+    }
+    const updatedTs = parseTimestampMs(obs.updatedAt);
     safe.push({
       modelId: obs.modelId,
       taskClass: obs.taskClass,
       trials: obs.trials,
       successes: Math.min(obs.trials, obs.successes),
-      updatedAt: typeof obs.updatedAt === "string" ? obs.updatedAt : new Date(0).toISOString(),
-      ...(typeof obs.workspaceId === "string" && obs.workspaceId.trim()
-        ? { workspaceId: obs.workspaceId.trim() }
-        : {}),
+      updatedAt: updatedTs !== null ? new Date(updatedTs).toISOString() : new Date(0).toISOString(),
+      ...(safeWorkspaceId !== undefined ? { workspaceId: safeWorkspaceId } : {}),
       ...(typeof obs.avgLatencyMs === "number" &&
       Number.isFinite(obs.avgLatencyMs) &&
       obs.avgLatencyMs > 0
@@ -418,6 +425,11 @@ function sanitizeExistingObservations(
     });
   }
   return safe;
+}
+
+function loadSafeExistingObservations(store: HeadraceStore): EmpiricalObservation[] {
+  const rawExisting: unknown = store.loadObservations();
+  return Array.isArray(rawExisting) ? sanitizeExistingObservations(rawExisting) : [];
 }
 
 function observationsMatchExactly(
@@ -1039,7 +1051,7 @@ export function computeStoreCalibration(
   const arenaRuns = store.listArenaRuns(maxArenaRuns);
   const swarmRuns = store.listSwarmRuns(maxSwarmRuns);
   const ledgerEntries = readBoundedRecentLedgerEntries(store, cutoffMs, nowMs, maxLedgerEntries);
-  const existingObservations = store.loadObservations();
+  const existingObservations = loadSafeExistingObservations(store);
   const customBenchmarkPriors =
     opts.customBenchmarkPriors ?? store.loadCustomModels().benchmarkPriors;
 
@@ -1275,7 +1287,7 @@ export async function applyStoreCalibration(
 
   if (dryRun) {
     const report = computeStoreCalibration(store, computeOpts);
-    const existing = store.loadObservations();
+    const existing = loadSafeExistingObservations(store);
     const projected = buildMergedObservations(existing, report.proposedObservations, mode);
     return {
       applied: false,
@@ -1287,15 +1299,15 @@ export async function applyStoreCalibration(
     };
   }
 
-  assertNotSymlink(store.homeDir);
+  store.initDirs();
   assertNotSymlink(store.observationsPath);
 
   return withVaultLock(store.locksDir, EVAL_OBSERVATIONS_LOCK_KEY, async () => {
-    assertNotSymlink(store.homeDir);
+    store.initDirs();
     assertNotSymlink(store.observationsPath);
 
     const preReport = computeStoreCalibration(store, computeOpts);
-    const existing = store.loadObservations();
+    const existing = loadSafeExistingObservations(store);
     const nextObservations = buildMergedObservations(
       existing,
       preReport.proposedObservations,
@@ -1347,14 +1359,14 @@ export async function resetStoreCalibration(
     typeof opts.nowMs === "number" && Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
   const resetAt = new Date(nowMs).toISOString();
 
-  assertNotSymlink(store.homeDir);
+  store.initDirs();
   assertNotSymlink(store.observationsPath);
 
   return withVaultLock(store.locksDir, EVAL_OBSERVATIONS_LOCK_KEY, async () => {
-    assertNotSymlink(store.homeDir);
+    store.initDirs();
     assertNotSymlink(store.observationsPath);
 
-    const existing = store.loadObservations();
+    const existing = loadSafeExistingObservations(store);
     const hasFilter = validated.modelId !== undefined || validated.taskClass !== undefined;
     const remaining = hasFilter
       ? existing.filter((o) => {

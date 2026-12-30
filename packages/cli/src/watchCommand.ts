@@ -36,10 +36,8 @@ import {
   projectSafeAlertsPayload,
   projectSafePoolRunwayReport,
   redactLocalPathsInTelemetryText,
-  redactPotentialSecrets,
   routeTask,
   sanitizeSafeRepoName,
-  scrubSensitiveTelemetryText,
   summarizeStoreLedger,
   syncLocalTelemetryToPool,
   withVaultLock,
@@ -48,9 +46,10 @@ import { LAUNCH_AGENT_LABEL, getDaemonStatus, parseAutoSyncStatus } from "./daem
 import { resolveLocalGatewayBridgeTarget } from "./mcpStdio.js";
 import type { CliCommandHelpers, CliCommandIo, CliRuntimeDeps } from "./v09Commands.js";
 import {
+  type WatchKeyAction,
   type WatchViewTab,
   createInitialWatchTuiState,
-  parseWatchKeyEvents,
+  createWatchKeyDecoder,
   parseWatchTabFlag,
   reduceWatchKeyEvent,
   renderWatchInlineKeybar,
@@ -345,7 +344,7 @@ function formatAutoSyncCompact(autoSync: AutoSyncStatus | undefined, palette: An
   if (!autoSync.enabled) return palette.dim("disabled");
   const sec = Math.max(1, Math.round(autoSync.intervalMs / 1000));
   if (autoSync.lastError) {
-    return palette.red(`! error (${truncateText(autoSync.lastError, 32)})`);
+    return palette.red(`! error (${truncateText(scrubWatchText(autoSync.lastError), 32)})`);
   }
   const lastOk = autoSync.lastSuccessAt ? `${autoSync.lastSuccessAt.slice(11, 19)}Z` : "pending";
   return palette.green(`✓ ${sec}s · ${autoSync.runsTotal} runs · ok ${lastOk}`);
@@ -353,13 +352,67 @@ function formatAutoSyncCompact(autoSync: AutoSyncStatus | undefined, palette: An
 
 function stripControlChars(raw: string): string {
   let out = "";
-  for (let i = 0; i < raw.length; i += 1) {
+  let i = 0;
+  while (i < raw.length) {
     const code = raw.charCodeAt(i);
+    if (code === 0x1b) {
+      const next = raw[i + 1];
+      if (next === "[") {
+        let j = i + 2;
+        while (j < raw.length) {
+          const b = raw.charCodeAt(j);
+          if (b >= 0x30 && b <= 0x3f) {
+            j += 1;
+          } else {
+            break;
+          }
+        }
+        while (j < raw.length) {
+          const b = raw.charCodeAt(j);
+          if (b >= 0x20 && b <= 0x2f) {
+            j += 1;
+          } else {
+            break;
+          }
+        }
+        if (j < raw.length && raw.charCodeAt(j) >= 0x40 && raw.charCodeAt(j) <= 0x7e) {
+          i = j + 1;
+          continue;
+        }
+      } else if (next === "]") {
+        let j = i + 2;
+        let closed = false;
+        while (j < raw.length) {
+          if (raw.charCodeAt(j) === 0x07) {
+            i = j + 1;
+            closed = true;
+            break;
+          }
+          if (raw.charCodeAt(j) === 0x1b && raw[j + 1] === "\\") {
+            i = j + 2;
+            closed = true;
+            break;
+          }
+          j += 1;
+        }
+        if (closed) continue;
+      } else if (next === "O" && i + 2 < raw.length) {
+        const b = raw.charCodeAt(i + 2);
+        if (b >= 0x40 && b <= 0x7e) {
+          i += 3;
+          continue;
+        }
+      }
+      // Unterminated or lone ESC: drop the ESC byte without eating following text.
+      i += 1;
+      continue;
+    }
     if (code === 0x09 || code === 0x0a || code === 0x0d) {
       out += " ";
-    } else if (code >= 0x20 && code !== 0x7f) {
+    } else if (code >= 0x20 && code !== 0x7f && (code < 0x80 || code > 0x9f)) {
       out += raw[i] ?? "";
     }
+    i += 1;
   }
   return out;
 }
@@ -367,6 +420,18 @@ function stripControlChars(raw: string): string {
 function scrubWatchText(raw: string, homeDir?: string): string {
   if (typeof raw !== "string" || !raw) return "";
   return redactLocalPathsInTelemetryText(stripControlChars(raw), homeDir);
+}
+
+function scrubInfraDetails(
+  details: Record<string, unknown> | undefined,
+  scrubFn: (text: string) => string,
+): Record<string, unknown> | undefined {
+  if (!details) return undefined;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(details)) {
+    out[k] = typeof v === "string" ? scrubFn(v) : v;
+  }
+  return out;
 }
 
 function formatStatusToastLine(
@@ -511,10 +576,12 @@ function expandPoolRowsFromAccount(
   account: AccountRecord,
   nowMs: number,
   ollamaSummary?: WatchPoolRow["ollama"],
+  homeDir?: string,
 ): WatchPoolRow[] {
   const safePlanGroup = normalizePlanGroup(account.planGroup);
   const shortPlanGroup = formatShortPlanGroup(safePlanGroup);
-  const safeLabel = scrubSensitiveTelemetryText(account.label) || account.id;
+  const safeLabel =
+    scrubWatchText(account.label, homeDir) || scrubWatchText(account.id, homeDir) || account.id;
 
   if (account.adapterKind === "ollama") {
     return [
@@ -551,7 +618,8 @@ function expandPoolRowsFromAccount(
       ...poolIds.filter((id) => id !== "gemini" && id !== "3p"),
     ];
     return ordered.map((poolId) => {
-      const poolLabel = account.quotaPools?.[poolId]?.label ?? poolId;
+      const poolLabel =
+        scrubWatchText(account.quotaPools?.[poolId]?.label ?? poolId, homeDir) || poolId;
       const shortPool = poolId === "gemini" ? "Gemini" : poolId === "3p" ? "3P" : poolLabel;
       const wins = account.quota.windows
         .filter((w) => w.poolId === poolId)
@@ -590,11 +658,12 @@ function expandPoolRowsFromAccount(
 function buildVirtualAccountFromTelemetry(
   p: LocalProviderTelemetry,
   capturedAt: string,
+  homeDir?: string,
 ): AccountRecord {
   const safePlanGroup = normalizePlanGroup(p.planGroup);
   return {
     id: p.accountId,
-    label: scrubSensitiveTelemetryText(p.label) || p.accountId,
+    label: scrubWatchText(p.label, homeDir) || p.accountId,
     provider: p.provider,
     planName: p.planTier ?? p.subscriptionType ?? "discovered",
     ...(safePlanGroup ? { planGroup: safePlanGroup } : {}),
@@ -621,6 +690,7 @@ function computeBestModelsMatrix(
   preset: RoutingPreset,
   nowMs: number,
   routerOptions?: Parameters<typeof routeTask>[2],
+  homeDir?: string,
 ): WatchBestModelEntry[] {
   const mutableAccounts = [...accounts];
   return WATCH_CORE_TASK_CLASSES.map((taskClass) => {
@@ -640,18 +710,18 @@ function computeBestModelsMatrix(
         accountId: null,
         accountLabel: null,
         modelId: null,
-        reason: truncateText(scrubSensitiveTelemetryText(decision.explanation), 60),
+        reason: truncateText(scrubWatchText(decision.explanation, homeDir), 60),
       };
     }
     return {
       taskClass,
       accountId: sel.accountId,
-      accountLabel: scrubSensitiveTelemetryText(sel.accountLabel) || sel.accountId,
+      accountLabel: scrubWatchText(sel.accountLabel, homeDir) || sel.accountId,
       modelId: sel.modelId,
       ...(sel.poolId ? { poolId: sel.poolId } : {}),
       provider: sel.provider,
       score: Math.round(sel.breakdown.totalScore * 100) / 100,
-      reason: sel.reasons[0] ? scrubSensitiveTelemetryText(sel.reasons[0]) : undefined,
+      reason: sel.reasons[0] ? scrubWatchText(sel.reasons[0], homeDir) : undefined,
     };
   });
 }
@@ -666,24 +736,25 @@ function buildRecentEvents(
     updatedAt?: string;
     createdAt?: string;
   }>,
+  homeDir?: string,
+  scrubFn?: (text: string) => string,
 ): WatchRecentEvent[] {
+  const scrub = scrubFn ?? ((text: string) => scrubWatchText(text, homeDir));
   const events: WatchRecentEvent[] = [];
   for (const entry of auditEntries) {
     events.push({
       timestamp: entry.timestamp,
       source: "audit",
-      kind: entry.kind,
-      summary: scrubSensitiveTelemetryText(redactPotentialSecrets(entry.summary)),
+      kind: scrub(entry.kind) || entry.kind,
+      summary: scrub(entry.summary),
     });
   }
   for (const s of swarms) {
     events.push({
       timestamp: s.updatedAt ?? s.createdAt ?? "",
       source: "swarm",
-      kind: `swarm:${s.status}`,
-      summary: scrubSensitiveTelemetryText(
-        redactPotentialSecrets(`${s.swarmId} [${s.topology}] ${s.goal}`),
-      ),
+      kind: `swarm:${scrub(s.status) || s.status}`,
+      summary: scrub(`${s.swarmId} [${s.topology}] ${s.goal}`),
     });
   }
   events.sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
@@ -722,12 +793,18 @@ function scrubActiveSessionsForWatch(
     .filter((s): s is ActiveSessionRecord => Boolean(s && typeof s === "object" && s.sessionId))
     .map((s) => {
       const safeRepo = s.cwd ? extractSafeRepoName(s.cwd, homeDir) : undefined;
+      const safeModel = typeof s.model === "string" ? scrubFn(s.model) : undefined;
       return {
-        ...s,
+        provider: s.provider,
         accountLabel: scrubFn(s.accountLabel || s.provider),
         sessionId: scrubFn(s.sessionId),
+        ...(typeof s.pid === "number" ? { pid: s.pid } : {}),
         ...(safeRepo ? { cwd: safeRepo } : {}),
-        ...(s.model ? { model: scrubFn(s.model) } : {}),
+        ...(safeModel ? { model: safeModel } : {}),
+        status: s.status,
+        ...(s.startedAt ? { startedAt: s.startedAt } : {}),
+        updatedAt: s.updatedAt,
+        source: scrubFn(s.source || ""),
       };
     });
 }
@@ -741,12 +818,23 @@ function scrubStalledSessionsForWatch(
     .filter((s): s is StalledSessionRecord => Boolean(s && typeof s === "object" && s.sessionId))
     .map((s) => {
       const safeRepo = s.cwd ? extractSafeRepoName(s.cwd, homeDir) : undefined;
+      const safeRecAccountId =
+        typeof s.recommendedAccountId === "string" ? scrubFn(s.recommendedAccountId) : undefined;
+      const safeRecModelId =
+        typeof s.recommendedModelId === "string" ? scrubFn(s.recommendedModelId) : undefined;
+      const safeHandoffCommand =
+        typeof s.handoffCommand === "string" ? scrubFn(s.handoffCommand) : undefined;
       return {
-        ...s,
         sessionId: scrubFn(s.sessionId),
+        tool: s.tool,
         ...(safeRepo ? { cwd: safeRepo } : {}),
+        lastActivityAt: s.lastActivityAt,
+        stopReason: s.stopReason,
+        ...(s.resetsAt ? { resetsAt: s.resetsAt } : {}),
         detail: scrubFn(s.detail || ""),
-        ...(s.handoffCommand ? { handoffCommand: scrubFn(s.handoffCommand) } : {}),
+        ...(safeRecAccountId ? { recommendedAccountId: safeRecAccountId } : {}),
+        ...(safeRecModelId ? { recommendedModelId: safeRecModelId } : {}),
+        ...(safeHandoffCommand ? { handoffCommand: safeHandoffCommand } : {}),
       };
     });
 }
@@ -760,17 +848,56 @@ function coerceGatewayAlertsPayload(
   if (!Array.isArray(obj.alerts) || !obj.summary || typeof obj.summary !== "object") {
     return undefined;
   }
-  const alerts = (obj.alerts as QuotaAlertRecord[])
+  const alerts: QuotaAlertRecord[] = (obj.alerts as QuotaAlertRecord[])
     .filter((a): a is QuotaAlertRecord =>
       Boolean(a && typeof a === "object" && typeof a.id === "string"),
     )
-    .map((a) => ({
-      ...a,
-      accountLabel: scrubFn(a.accountLabel || a.accountId),
-      title: scrubFn(a.title || ""),
-      message: scrubFn(a.message || ""),
-      recommendedAction: scrubFn(a.recommendedAction || ""),
-    }));
+    .map((a) => {
+      const safeAccountId = scrubFn(a.accountId || "");
+      const safeAccountLabel = scrubFn(a.accountLabel || safeAccountId) || safeAccountId;
+      const safePoolId = typeof a.poolId === "string" ? scrubFn(a.poolId) : undefined;
+      const safePoolLabel = typeof a.poolLabel === "string" ? scrubFn(a.poolLabel) : undefined;
+      const safeShiftTargets = Array.isArray(a.shiftTargets)
+        ? a.shiftTargets
+            .filter((t): t is string => typeof t === "string")
+            .map((t) => scrubFn(t))
+            .filter((t) => t.length > 0)
+        : undefined;
+      const safeSupersededById =
+        typeof a.supersededById === "string" ? scrubFn(a.supersededById) : undefined;
+      return {
+        id: scrubFn(a.id),
+        episodeKey: scrubFn(a.episodeKey || ""),
+        kind: a.kind,
+        severity: a.severity,
+        status: a.status,
+        accountId: safeAccountId,
+        accountLabel: safeAccountLabel,
+        provider: a.provider,
+        ...(safePoolId ? { poolId: safePoolId } : {}),
+        ...(safePoolLabel ? { poolLabel: safePoolLabel } : {}),
+        windowKind: a.windowKind,
+        remainingPercent: a.remainingPercent,
+        hoursUntilReset: a.hoursUntilReset,
+        projectedHoursToExhaustion: a.projectedHoursToExhaustion,
+        projectedRemainingAtResetPercent: a.projectedRemainingAtResetPercent,
+        ...(a.resetsAt ? { resetsAt: a.resetsAt } : {}),
+        paceStatus: a.paceStatus,
+        title: scrubFn(a.title || ""),
+        message: scrubFn(a.message || ""),
+        recommendedAction: scrubFn(a.recommendedAction || ""),
+        ...(safeShiftTargets && safeShiftTargets.length > 0
+          ? { shiftTargets: safeShiftTargets }
+          : {}),
+        firstTriggeredAt: a.firstTriggeredAt,
+        lastSeenAt: a.lastSeenAt,
+        ...(a.lastNotifiedAt ? { lastNotifiedAt: a.lastNotifiedAt } : {}),
+        ...(a.acknowledgedAt ? { acknowledgedAt: a.acknowledgedAt } : {}),
+        ...(a.resolvedAt ? { resolvedAt: a.resolvedAt } : {}),
+        ...(safeSupersededById ? { supersededById: safeSupersededById } : {}),
+        occurrenceCount: a.occurrenceCount,
+      };
+    });
   const sum = obj.summary as SafeAlertsPayload["summary"];
   const thresholds = (obj.thresholds as SafeAlertsPayload["thresholds"]) ?? {
     warnRemainingPercent: 20,
@@ -981,7 +1108,7 @@ export async function collectWatchSnapshot(
               })),
             }
           : undefined;
-      pools.push(...expandPoolRowsFromAccount(acc, nowMs, ollamaSummary));
+      pools.push(...expandPoolRowsFromAccount(acc, nowMs, ollamaSummary, options.store.homeDir));
     }
 
     const rawRunway =
@@ -996,7 +1123,13 @@ export async function collectWatchSnapshot(
           });
     const runway = projectSafePoolRunwayReport(rawRunway);
 
-    const bestModels = computeBestModelsMatrix(accounts, options.preset, nowMs);
+    const bestModels = computeBestModelsMatrix(
+      accounts,
+      options.preset,
+      nowMs,
+      undefined,
+      options.store.homeDir,
+    );
 
     const rawInfra =
       infraRes.ok && infraRes.json && typeof infraRes.json === "object"
@@ -1008,7 +1141,9 @@ export async function collectWatchSnapshot(
           checks: Array.isArray(rawInfra.checks)
             ? rawInfra.checks.map((c) => ({
                 ...c,
+                name: scrubToken(c.name) || c.name,
                 summary: scrubToken(c.summary),
+                ...(c.details ? { details: scrubInfraDetails(c.details, scrubToken) } : {}),
               }))
             : [],
         }
@@ -1035,6 +1170,8 @@ export async function collectWatchSnapshot(
     const recentEvents = buildRecentEvents(
       Array.isArray(auditObj?.entries) ? auditObj.entries : [],
       Array.isArray(swarmsObj?.swarms) ? swarmsObj.swarms : [],
+      options.store.homeDir,
+      scrubToken,
     );
 
     const totalsObj =
@@ -1127,6 +1264,7 @@ export async function collectWatchSnapshot(
   }
 
   // Local direct collection
+  const localScrub = (text: string): string => scrubWatchText(text, options.store.homeDir);
   const collectTelemetryFn = options.deps?.collectLocalTelemetry ?? collectLocalTelemetry;
   const collectInfraFn = options.deps?.collectHostInfraHealth ?? collectHostInfraHealth;
   const persistedPool = options.store.loadPool();
@@ -1153,7 +1291,7 @@ export async function collectWatchSnapshot(
       ? telemetryRes.value
       : (() => {
           warnings.push(
-            `Telemetry error: ${scrubSensitiveTelemetryText(
+            `Telemetry error: ${localScrub(
               telemetryRes.reason instanceof Error
                 ? telemetryRes.reason.message
                 : String(telemetryRes.reason),
@@ -1178,12 +1316,14 @@ export async function collectWatchSnapshot(
           ...infraRes.value,
           checks: infraRes.value.checks.map((c) => ({
             ...c,
-            summary: scrubSensitiveTelemetryText(c.summary),
+            name: localScrub(c.name) || c.name,
+            summary: localScrub(c.summary),
+            ...(c.details ? { details: scrubInfraDetails(c.details, localScrub) } : {}),
           })),
         }
       : (() => {
           warnings.push(
-            `Infra probe error: ${scrubSensitiveTelemetryText(
+            `Infra probe error: ${localScrub(
               infraRes.reason instanceof Error ? infraRes.reason.message : String(infraRes.reason),
             )}`,
           );
@@ -1199,7 +1339,7 @@ export async function collectWatchSnapshot(
           running: false,
           healthReachable: false,
           cockpitUrl: "http://127.0.0.1:7842/",
-          healthError: scrubSensitiveTelemetryText(
+          healthError: localScrub(
             daemonRes.reason instanceof Error ? daemonRes.reason.message : String(daemonRes.reason),
           ),
         };
@@ -1211,7 +1351,9 @@ export async function collectWatchSnapshot(
   for (const p of telemetry.providers) {
     telemetryById.set(p.accountId, p);
     if (!seenAccountIds.has(p.accountId)) {
-      combinedAccounts.push(buildVirtualAccountFromTelemetry(p, telemetry.capturedAt));
+      combinedAccounts.push(
+        buildVirtualAccountFromTelemetry(p, telemetry.capturedAt, options.store.homeDir),
+      );
       seenAccountIds.add(p.accountId);
     }
   }
@@ -1253,7 +1395,9 @@ export async function collectWatchSnapshot(
           }
         : undefined;
 
-    pools.push(...expandPoolRowsFromAccount(enrichedAcc, nowMs, ollamaSummary));
+    pools.push(
+      ...expandPoolRowsFromAccount(enrichedAcc, nowMs, ollamaSummary, options.store.homeDir),
+    );
   }
 
   const trajectories =
@@ -1268,20 +1412,24 @@ export async function collectWatchSnapshot(
     }),
   );
 
-  const bestModels = computeBestModelsMatrix(combinedAccounts, options.preset, nowMs, {
-    observations: options.store.loadObservations(),
-    customModelCatalog: customModels.models,
-    customBenchmarkPriors: customModels.benchmarkPriors,
-    trajectories,
-    providerHealthMultipliers: authBroker.getProviderHealthMultipliers(nowMs),
-  });
+  const bestModels = computeBestModelsMatrix(
+    combinedAccounts,
+    options.preset,
+    nowMs,
+    {
+      observations: options.store.loadObservations(),
+      customModelCatalog: customModels.models,
+      customBenchmarkPriors: customModels.benchmarkPriors,
+      trajectories,
+      providerHealthMultipliers: authBroker.getProviderHealthMultipliers(nowMs),
+    },
+    options.store.homeDir,
+  );
 
   const auditEntries = options.store.readRecentAudit(12);
   const swarmRuns: SwarmRunRecord[] = options.store.listSwarmRuns(8);
-  const recentEvents = buildRecentEvents(auditEntries, swarmRuns);
+  const recentEvents = buildRecentEvents(auditEntries, swarmRuns, options.store.homeDir);
   const ledgerSummary = summarizeStoreLedger(options.store, nowMs);
-
-  const localScrub = (text: string): string => scrubWatchText(text, options.store.homeDir);
 
   let alerts: SafeAlertsPayload | undefined;
   try {
@@ -1340,7 +1488,7 @@ export async function collectWatchSnapshot(
       ...("autoSync" in daemonStatus && daemonStatus.autoSync
         ? { autoSync: daemonStatus.autoSync }
         : {}),
-      ...(daemonStatus.healthError ? { error: daemonStatus.healthError } : {}),
+      ...(daemonStatus.healthError ? { error: localScrub(daemonStatus.healthError) } : {}),
     },
     pools,
     runway,
@@ -2040,19 +2188,62 @@ export async function runWatchCommand(params: {
       validateUpstreamBaseUrl(flags.gateway.trim());
       gatewayUrl = flags.gateway.trim();
     } catch (err) {
-      io.stderr(err instanceof Error ? err.message : "Invalid '--gateway' URL.");
+      io.stderr(
+        scrubWatchText(
+          err instanceof Error ? err.message : "Invalid '--gateway' URL.",
+          store.homeDir,
+        ),
+      );
       return 1;
     }
   }
 
-  const authTokenFile =
-    typeof flags["auth-token-file"] === "string" ? flags["auth-token-file"] : undefined;
-  const adminTokenFile =
-    typeof flags["admin-token-file"] === "string" ? flags["admin-token-file"] : undefined;
-  const plistDir = typeof flags["plist-dir"] === "string" ? flags["plist-dir"] : undefined;
-  const ollamaBaseUrl = typeof flags["ollama-url"] === "string" ? flags["ollama-url"] : undefined;
+  let authTokenFile: string | undefined;
+  if (flags["auth-token-file"] !== undefined) {
+    if (typeof flags["auth-token-file"] !== "string" || !flags["auth-token-file"].trim()) {
+      io.stderr("Flag '--auth-token-file' requires a non-empty file path.");
+      return 1;
+    }
+    authTokenFile = flags["auth-token-file"].trim();
+  }
+
+  let adminTokenFile: string | undefined;
+  if (flags["admin-token-file"] !== undefined) {
+    if (typeof flags["admin-token-file"] !== "string" || !flags["admin-token-file"].trim()) {
+      io.stderr("Flag '--admin-token-file' requires a non-empty file path.");
+      return 1;
+    }
+    adminTokenFile = flags["admin-token-file"].trim();
+  }
+
+  const plistDir =
+    typeof flags["plist-dir"] === "string" && flags["plist-dir"].trim()
+      ? flags["plist-dir"].trim()
+      : undefined;
+  const ollamaBaseUrl =
+    typeof flags["ollama-url"] === "string" && flags["ollama-url"].trim()
+      ? flags["ollama-url"].trim()
+      : undefined;
 
   const env = deps?.watchEnv ?? process.env;
+
+  if (gatewayUrl && (authTokenFile || adminTokenFile)) {
+    try {
+      resolveLocalGatewayBridgeTarget({
+        gatewayUrl,
+        authTokenFile,
+        adminTokenFile,
+        allowAdmin: Boolean(adminTokenFile),
+        headraceHome: homeOverride ?? store.homeDir,
+        plistDir,
+        env,
+        readTokenFile: helpers.readGatewayTokenFile,
+      });
+    } catch (err) {
+      io.stderr(scrubWatchText(err instanceof Error ? err.message : String(err), store.homeDir));
+      return 1;
+    }
+  }
   const stdoutIsTty =
     deps?.watchStdoutIsTty !== undefined ? deps.watchStdoutIsTty : Boolean(process.stdout.isTTY);
   const stdinStream = deps?.watchStdin ?? process.stdin;
@@ -2097,7 +2288,7 @@ export async function runWatchCommand(params: {
       }
       return 0;
     } catch (err) {
-      io.stderr(scrubSensitiveTelemetryText(err instanceof Error ? err.message : String(err)));
+      io.stderr(scrubWatchText(err instanceof Error ? err.message : String(err), store.homeDir));
       return 1;
     }
   }
@@ -2352,9 +2543,8 @@ export async function runWatchCommand(params: {
     }
   };
 
-  const onKeyData = (chunk: Buffer | string): void => {
+  const dispatchKeyActions = (actions: WatchKeyAction[]): void => {
     if (stopped) return;
-    const actions = parseWatchKeyEvents(chunk);
     for (const action of actions) {
       const { nextState, effect } = reduceWatchKeyEvent(tuiState, action);
       tuiState = nextState;
@@ -2382,11 +2572,21 @@ export async function runWatchCommand(params: {
     }
   };
 
+  const keyDecoder = createWatchKeyDecoder({
+    onTimeoutActions: dispatchKeyActions,
+  });
+
+  const onKeyData = (chunk: Buffer | string): void => {
+    if (stopped) return;
+    dispatchKeyActions(keyDecoder.push(chunk));
+  };
+
   const onResize = (): void => {
     renderCurrentFrame();
   };
 
   const restoreTerminal = (): void => {
+    keyDecoder.dispose();
     if (stdinListenerAttached) {
       stdinListenerAttached = false;
       stdinStream.removeListener("data", onKeyData);
@@ -2533,7 +2733,7 @@ export async function runWatchCommand(params: {
         }
       } catch (err) {
         if (stopped) break;
-        io.stderr(scrubSensitiveTelemetryText(err instanceof Error ? err.message : String(err)));
+        io.stderr(scrubWatchText(err instanceof Error ? err.message : String(err), store.homeDir));
       }
       if (stopped) break;
       await waitForNextTick(intervalSec * 1000);

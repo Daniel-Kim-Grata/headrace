@@ -1035,4 +1035,232 @@ describe("v1.4.0 Pillar 2 — Core Empirical Model Auto-Calibration", () => {
     const gptCandidate = routed.rankedCandidates.find((c) => c.modelId === "gpt-5.4");
     expect(gptCandidate?.breakdown.evalScore).toBe(report.entries[0]?.calibratedScore);
   });
+
+  it("rejects symlinked $HEADRACE_HOME/vault -> outsideDir before creating any lock outside home", async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-v14-cal-sym-home-"));
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-v14-cal-sym-out-"));
+    tempDirs.push(homeDir, outsideDir);
+
+    const store = new HeadraceStore(homeDir);
+    writeArenasFile(store, [
+      makeArenaRun({
+        arenaId: "sym-vault-arena-1",
+        taskClass: "backend_implementation",
+        completedAtMs: BASE_NOW - 2_000,
+        winnerSlotIndex: 0,
+        contestants: [
+          {
+            slotIndex: 0,
+            modelId: "gemini-2.5-pro",
+            status: "completed",
+            durationMs: 1000,
+            totalTokens: 700,
+            judgeScore: 9.5,
+          },
+        ],
+      }),
+    ]);
+    fs.symlinkSync(outsideDir, path.join(homeDir, "vault"));
+
+    await expect(applyStoreCalibration(store, { minSamples: 1, nowMs: BASE_NOW })).rejects.toThrow(
+      /symlink/i,
+    );
+    expect(fs.readdirSync(outsideDir)).toEqual([]);
+
+    await expect(resetStoreCalibration(store, { nowMs: BASE_NOW })).rejects.toThrow(/symlink/i);
+    expect(fs.readdirSync(outsideDir)).toEqual([]);
+  });
+
+  it("recovers cleanly from non-array {} eval-overrides.json on compute, apply, and reset", async () => {
+    const store = makeTempStore();
+    writeArenasFile(store, [
+      makeArenaRun({
+        arenaId: "non-array-arena-1",
+        taskClass: "backend_implementation",
+        completedAtMs: BASE_NOW - 2_000,
+        winnerSlotIndex: 0,
+        contestants: [
+          {
+            slotIndex: 0,
+            modelId: "gemini-2.5-pro",
+            status: "completed",
+            durationMs: 950,
+            totalTokens: 650,
+            judgeScore: 9.4,
+          },
+        ],
+      }),
+    ]);
+
+    fs.writeFileSync(store.observationsPath, "{}", { mode: 0o600 });
+
+    const computed = computeStoreCalibration(store, { minSamples: 1, nowMs: BASE_NOW });
+    expect(computed.entries).toHaveLength(1);
+    expect(computed.summary.appliedOverridesCount).toBe(0);
+
+    const dryApply = await applyStoreCalibration(store, {
+      dryRun: true,
+      minSamples: 1,
+      nowMs: BASE_NOW,
+    });
+    expect(dryApply.applied).toBe(false);
+    expect(dryApply.appliedCount).toBe(1);
+    expect(dryApply.totalObservationsCount).toBe(1);
+
+    const applied = await applyStoreCalibration(store, {
+      mode: "merge",
+      minSamples: 1,
+      nowMs: BASE_NOW,
+    });
+    expect(applied.applied).toBe(true);
+    expect(applied.appliedCount).toBe(1);
+    expect(applied.totalObservationsCount).toBe(1);
+    expect(Array.isArray(store.loadObservations())).toBe(true);
+    expect(store.loadObservations()).toHaveLength(1);
+
+    // Filtered reset also recovers cleanly when eval-overrides.json is {}
+    fs.writeFileSync(store.observationsPath, "{}", { mode: 0o600 });
+    const filteredReset = await resetStoreCalibration(store, {
+      modelId: "gemini-2.5-pro",
+      nowMs: BASE_NOW,
+    });
+    expect(filteredReset.removedCount).toBe(0);
+    expect(filteredReset.remainingCount).toBe(0);
+    expect(store.loadObservations()).toEqual([]);
+
+    // Global reset also recovers cleanly when eval-overrides.json is {}
+    fs.writeFileSync(store.observationsPath, "{}", { mode: 0o600 });
+    const globalReset = await resetStoreCalibration(store, { nowMs: BASE_NOW });
+    expect(globalReset.removedCount).toBe(0);
+    expect(globalReset.remainingCount).toBe(0);
+    expect(store.loadObservations()).toEqual([]);
+  });
+
+  it("sanitizes or drops poisoned eval-overrides.json entries (unsafe modelId, host-path workspaceId, extra fields) on apply and reset", async () => {
+    const store = makeTempStore();
+    writeArenasFile(store, [
+      makeArenaRun({
+        arenaId: "poison-arena-1",
+        taskClass: "backend_implementation",
+        completedAtMs: BASE_NOW - 2_000,
+        winnerSlotIndex: 0,
+        contestants: [
+          {
+            slotIndex: 0,
+            modelId: "gpt-5.4",
+            status: "completed",
+            durationMs: 1100,
+            totalTokens: 700,
+            judgeScore: 9.2,
+          },
+        ],
+      }),
+    ]);
+
+    const poisonedPayload = [
+      {
+        modelId: "claude-opus-4-6",
+        taskClass: "copy_and_scriptwriting",
+        trials: 5,
+        successes: 5,
+        updatedAt: new Date(BASE_NOW - 60_000).toISOString(),
+        workspaceId: "safe-repo-ws",
+      },
+      {
+        modelId: "/Users/alice/evil-model",
+        taskClass: "backend_implementation",
+        trials: 5,
+        successes: 5,
+        updatedAt: new Date(BASE_NOW - 60_000).toISOString(),
+      },
+      {
+        modelId: "alice@example.com",
+        taskClass: "backend_implementation",
+        trials: 5,
+        successes: 5,
+        updatedAt: new Date(BASE_NOW - 60_000).toISOString(),
+      },
+      {
+        modelId: "claude-sonnet-4-6",
+        taskClass: "fast_indexing_grep",
+        trials: 4,
+        successes: 4,
+        updatedAt: new Date(BASE_NOW - 60_000).toISOString(),
+        workspaceId: "/Users/alice/secret-repo",
+        leakedPrompt: "SECRET_POISON_PAYLOAD",
+      },
+      {
+        modelId: "gemini-2.5-pro",
+        taskClass: "architecture_planning",
+        trials: 3,
+        successes: 3,
+        updatedAt: "/Users/alice/bad-timestamp",
+        workspaceId: "../etc",
+      },
+    ];
+    fs.writeFileSync(store.observationsPath, JSON.stringify(poisonedPayload, null, 2), {
+      mode: 0o600,
+    });
+
+    const applyRes = await applyStoreCalibration(store, {
+      mode: "merge",
+      minSamples: 1,
+      nowMs: BASE_NOW,
+    });
+    expect(applyRes.applied).toBe(true);
+
+    const rawPersisted = fs.readFileSync(store.observationsPath, "utf8");
+    for (const forbidden of [
+      "/Users/alice",
+      "evil-model",
+      "alice@example.com",
+      "../etc",
+      "SECRET_POISON_PAYLOAD",
+      "leakedPrompt",
+      "bad-timestamp",
+    ]) {
+      expect(rawPersisted).not.toContain(forbidden);
+    }
+
+    const persisted = store.loadObservations();
+    // Unsafe modelId entries dropped
+    expect(persisted.find((o) => o.modelId === "/Users/alice/evil-model")).toBeUndefined();
+    expect(persisted.find((o) => o.modelId === "alice@example.com")).toBeUndefined();
+    // Valid workspace-scoped observation preserved
+    const safeWs = persisted.find(
+      (o) => o.modelId === "claude-opus-4-6" && o.taskClass === "copy_and_scriptwriting",
+    );
+    expect(safeWs?.workspaceId).toBe("safe-repo-ws");
+    // Host-path / traversal workspaceId stripped instead of re-persisted
+    const sanitizedSonnet = persisted.find(
+      (o) => o.modelId === "claude-sonnet-4-6" && o.taskClass === "fast_indexing_grep",
+    );
+    expect(sanitizedSonnet).toBeDefined();
+    expect(sanitizedSonnet?.workspaceId).toBeUndefined();
+    const sanitizedGemini = persisted.find(
+      (o) => o.modelId === "gemini-2.5-pro" && o.taskClass === "architecture_planning",
+    );
+    expect(sanitizedGemini).toBeDefined();
+    expect(sanitizedGemini?.workspaceId).toBeUndefined();
+    expect(sanitizedGemini?.updatedAt).toBe(new Date(0).toISOString());
+    // Newly calibrated entry persisted
+    expect(
+      persisted.find((o) => o.modelId === "gpt-5.4" && o.taskClass === "backend_implementation"),
+    ).toBeDefined();
+
+    // Filtered reset also sanitizes/drops poisoned entries before saving
+    fs.writeFileSync(store.observationsPath, JSON.stringify(poisonedPayload, null, 2), {
+      mode: 0o600,
+    });
+    const resetRes = await resetStoreCalibration(store, {
+      modelId: "claude-sonnet-4-6",
+      nowMs: BASE_NOW,
+    });
+    expect(resetRes.removedCount).toBe(1);
+    const rawAfterReset = fs.readFileSync(store.observationsPath, "utf8");
+    expect(rawAfterReset).not.toContain("/Users/alice");
+    expect(rawAfterReset).not.toContain("alice@example.com");
+    expect(rawAfterReset).not.toContain("../etc");
+    expect(rawAfterReset).not.toContain("SECRET_POISON_PAYLOAD");
+  });
 });

@@ -8,6 +8,8 @@ import {
   type HostInfraHealthSnapshot,
   type LocalTelemetrySnapshot,
   QuotaAlertEngine,
+  type RoutingPreset,
+  type SwarmRunRecord,
   computePoolRunwayReport,
 } from "@headrace/core";
 import { afterEach, describe, expect, it } from "vitest";
@@ -25,6 +27,13 @@ import {
   renderWatchTabBar,
   runCli,
 } from "../src/index.js";
+import type { CliCommandHelpers } from "../src/v09Commands.js";
+import { runWatchCommand } from "../src/watchCommand.js";
+import {
+  DEFAULT_WATCH_KEY_MAX_PENDING_BYTES,
+  createWatchKeyDecoder,
+  parseWatchKeyEventsWithCarry,
+} from "../src/watchTui.js";
 
 const tempDirs: string[] = [];
 
@@ -1230,6 +1239,724 @@ describe("v1.4.0 Pillar 1: Watch TUI key parser, reducer, 5-tab renderer, and in
     } finally {
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("decodes split CSI/SS3/OSC escape chunks safely across chunk boundaries, enforces maxPendingBytes cap, and expires lone ESC via timeout", async () => {
+    // Pure carry-state parser checks
+    const step1 = parseWatchKeyEventsWithCarry("\x1b", "");
+    expect(step1).toEqual({ actions: [], pending: "\x1b" });
+    expect(parseWatchKeyEventsWithCarry("[A", step1.pending)).toEqual({
+      actions: [],
+      pending: "",
+    });
+
+    const csiSplit = parseWatchKeyEventsWithCarry("\x1b[", "");
+    expect(csiSplit).toEqual({ actions: [], pending: "\x1b[" });
+    expect(parseWatchKeyEventsWithCarry("A", csiSplit.pending)).toEqual({
+      actions: [],
+      pending: "",
+    });
+    expect(parseWatchKeyEventsWithCarry("C", csiSplit.pending)).toEqual({
+      actions: [{ type: "next_tab" }],
+      pending: "",
+    });
+
+    // Stateful decoder covering all split sequences requested
+    const decoder = createWatchKeyDecoder({ escapeTimeoutMs: 0 });
+    try {
+      // 1. \x1b + [A (Up arrow) -> MUST NOT misfire ack_alerts
+      expect(decoder.push("\x1b")).toEqual([]);
+      expect(decoder.getPending()).toBe("\x1b");
+      expect(decoder.push("[A")).toEqual([]);
+      expect(decoder.getPending()).toBe("");
+
+      // 2. \x1b[ + A (Up arrow) -> MUST NOT misfire ack_alerts
+      expect(decoder.push("\x1b[")).toEqual([]);
+      expect(decoder.push("A")).toEqual([]);
+
+      // 3. \x1b[ + C (Right arrow) -> next_tab, MUST NOT misfire toggle_color
+      expect(decoder.push("\x1b[")).toEqual([]);
+      expect(decoder.push("C")).toEqual([{ type: "next_tab" }]);
+
+      // 4. 3-way split \x1b + [ + C and modified Left arrow \x1b[ + 1;5 + D
+      expect(decoder.push("\x1b")).toEqual([]);
+      expect(decoder.push("[")).toEqual([]);
+      expect(decoder.push("C")).toEqual([{ type: "next_tab" }]);
+      expect(decoder.push("\x1b[")).toEqual([]);
+      expect(decoder.push("1;5")).toEqual([]);
+      expect(decoder.push("D")).toEqual([{ type: "prev_tab" }]);
+
+      // 5. SS3 F2/F3/F4 split (\x1bO + Q/R/S) -> MUST NOT misfire quit/refresh/sync
+      expect(decoder.push("\x1bO")).toEqual([]);
+      expect(decoder.push("Q")).toEqual([]);
+      expect(decoder.push("\x1bO")).toEqual([]);
+      expect(decoder.push("R")).toEqual([]);
+      expect(decoder.push("\x1bO")).toEqual([]);
+      expect(decoder.push("S")).toEqual([]);
+      // SS3 Right split (\x1bO + C) -> next_tab
+      expect(decoder.push("\x1bO")).toEqual([]);
+      expect(decoder.push("C")).toEqual([{ type: "next_tab" }]);
+
+      // 6. CSI F5 split (\x1b[ + 15~ and \x1b[1 + 5~) -> MUST NOT misfire tab 1 or 5
+      expect(decoder.push("\x1b[")).toEqual([]);
+      expect(decoder.push("15~")).toEqual([]);
+      expect(decoder.push("\x1b[1")).toEqual([]);
+      expect(decoder.push("5~")).toEqual([]);
+
+      // 7. Split OSC with BEL and split ST (\x1b + \\) -> MUST NOT misfire a/c/q/s
+      expect(decoder.push("\x1b]0;title a c q ")).toEqual([]);
+      expect(decoder.push("s 1 5\x07")).toEqual([]);
+      expect(decoder.push("\x1b]0;split st a c q\x1b")).toEqual([]);
+      expect(decoder.push("\\r")).toEqual([{ type: "refresh" }]);
+
+      // 8. Overflow above 128-byte cap drops stale pending safely without firing its bytes
+      expect(DEFAULT_WATCH_KEY_MAX_PENDING_BYTES).toBe(128);
+      expect(decoder.push(`\x1b]0;${"acqs15".repeat(20)}`)).toEqual([]);
+      expect(decoder.getPending().length).toBeGreaterThan(0);
+      expect(decoder.push("acqs15".repeat(10))).toEqual([]);
+      expect(decoder.getPending()).toBe("");
+      // Oversized single incomplete CSI also drops safely without firing tab 1
+      expect(decoder.push(`\x1b[${"1".repeat(140)}`)).toEqual([]);
+      expect(decoder.getPending()).toBe("");
+      // Subsequent normal keystrokes still decode cleanly after overflow drop
+      expect(decoder.push("r")).toEqual([{ type: "refresh" }]);
+    } finally {
+      decoder.dispose();
+    }
+
+    // 9. Short escape timeout expires a genuine lone ESC so later keys are NOT swallowed as Alt+<key>
+    const timedDecoder = createWatchKeyDecoder({ escapeTimeoutMs: 25 });
+    try {
+      expect(timedDecoder.push("\x1b")).toEqual([]);
+      expect(timedDecoder.getPending()).toBe("\x1b");
+      await new Promise((r) => setTimeout(r, 60));
+      expect(timedDecoder.getPending()).toBe("");
+      expect(timedDecoder.push("q")).toEqual([{ type: "quit" }]);
+    } finally {
+      timedDecoder.dispose();
+    }
+  });
+
+  it("handles split CSI/SS3 escape chunks in interactive TTY mode without misfiring ack/color/quit/sync/tab switches", async () => {
+    const home = makeTempDir();
+    const plistDir = makeTempDir("headrace-v14-split-tty-plist-");
+    const nowMs = Date.parse("2026-12-29T18:00:00.000Z");
+    const store = new HeadraceStore(home);
+    const telemetry = makeRichV14Telemetry(nowMs);
+    seedActiveAlerts(store, telemetry, nowMs);
+
+    const rawModeHistory: boolean[] = [];
+    const fakeStdin = Object.assign(new PassThrough(), {
+      isTTY: true,
+      setRawMode(mode: boolean) {
+        rawModeHistory.push(mode);
+      },
+    });
+
+    let telemetryCollectCalls = 0;
+    const rawFrames: string[] = [];
+
+    const res = await execCli(
+      ["watch", "--interval", "30", "--home", home, "--plist-dir", plistDir],
+      {
+        onRaw: (chunk) => rawFrames.push(chunk),
+        deps: {
+          nowMs: () => nowMs,
+          watchStdin: fakeStdin,
+          watchStdoutIsTty: true,
+          watchEnv: { NO_COLOR: "1" },
+          collectLocalTelemetry: async () => {
+            telemetryCollectCalls += 1;
+            return telemetry;
+          },
+          collectHostInfraHealth: async () => makeRichInfra(nowMs),
+          daemon: {
+            platform: "linux",
+            execFile: async () => ({ stdout: "", stderr: "" }),
+            fetch: async () => ({ ok: false, status: 503, text: async () => "" }),
+          },
+          sleep: async (_ms, sig) => {
+            await new Promise<void>((resolve) => {
+              sig?.addEventListener("abort", () => resolve(), { once: true });
+              setImmediate(async () => {
+                // Split Up arrow (\x1b + [A) and (\x1b[ + A) -> zero ack_alerts
+                fakeStdin.write("\x1b");
+                await new Promise((r) => setImmediate(r));
+                fakeStdin.write("[A");
+                await new Promise((r) => setImmediate(r));
+                fakeStdin.write("\x1b[");
+                await new Promise((r) => setImmediate(r));
+                fakeStdin.write("A");
+                await new Promise((r) => setImmediate(r));
+
+                // Split Right arrow (\x1b[ + C) -> switches tab 1 (all) -> tab 2 (quotas), zero toggle_color!
+                fakeStdin.write("\x1b[");
+                await new Promise((r) => setImmediate(r));
+                fakeStdin.write("C");
+                await new Promise((r) => setImmediate(r));
+
+                // Split SS3 F2 (\x1bO + Q) -> MUST NOT quit; F4 (\x1bO + S) -> MUST NOT sync!
+                fakeStdin.write("\x1bO");
+                await new Promise((r) => setImmediate(r));
+                fakeStdin.write("Q");
+                await new Promise((r) => setImmediate(r));
+                fakeStdin.write("\x1bO");
+                await new Promise((r) => setImmediate(r));
+                fakeStdin.write("S");
+                await new Promise((r) => setImmediate(r));
+
+                // Split CSI F5 (\x1b[ + 15~) -> MUST NOT switch to tab 1 or tab 5!
+                fakeStdin.write("\x1b[");
+                await new Promise((r) => setImmediate(r));
+                fakeStdin.write("15~");
+                await new Promise((r) => setImmediate(r));
+
+                // Lone ESC followed by timeout (>40ms) MUST NOT swallow subsequent 'q' quit!
+                fakeStdin.write("\x1b");
+                await new Promise((r) => setTimeout(r, 70));
+                fakeStdin.write("q");
+              });
+            });
+          },
+        },
+      },
+    );
+
+    expect(res.code).toBe(0);
+    expect(rawModeHistory).toEqual([true, false]);
+    expect(telemetryCollectCalls).toBe(1); // Zero misfired sync or refresh!
+
+    // Alerts remain completely unacknowledged (zero misfired ack_alerts from split Up arrow!)
+    const alertsAfter = new QuotaAlertEngine({ store, homeDir: store.homeDir }).list({
+      status: "open",
+    });
+    expect(alertsAfter.summary.unacknowledged).toBeGreaterThanOrEqual(2);
+
+    // Split \x1b[ + C switched to Quotas tab cleanly without switching to tab 5 (Sessions) or enabling color!
+    expect(res.rawOut).toContain("QUOTAS, DUAL-POOL WINDOWS & OLLAMA VRAM (ALL WINDOWS)");
+    expect(res.rawOut).not.toContain("ACTIVE & STALLED SESSIONS");
+    expect(res.rawOut).not.toContain("Syncing local telemetry...");
+    expect(res.rawOut).not.toContain("Acknowledging active alerts...");
+    // Strip known terminal control escapes (\x1b[?25l, \x1b[?25h, \x1b[2J, \x1b[H) -> ZERO color SGR sequences!
+    const strippedTermEscapes = res.rawOut
+      .replaceAll("\x1b[?25l", "")
+      .replaceAll("\x1b[?25h", "")
+      .replaceAll("\x1b[2J", "")
+      .replaceAll("\x1b[H", "");
+    expect(strippedTermEscapes).not.toContain("\x1b");
+    expect(rawFrames.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("scrubs raw host paths and ANSI control sequences across recentEvents, local infra, stalled sessions, gateway alerts, and stderr", async () => {
+    const home = makeTempDir();
+    const plistDir = makeTempDir("headrace-v14-pii-plist-");
+    const nowMs = Date.parse("2026-12-29T18:00:00.000Z");
+    const store = new HeadraceStore(home);
+    store.initDirs();
+
+    // Seed audit entry and swarm run containing raw /Users/alice path + ANSI escape bytes
+    store.appendAudit({
+      timestamp: new Date(nowMs - 20_000).toISOString(),
+      kind: "route",
+      summary: "\x1b[31mRouted /Users/alice/work/payments-api for alice@example.com\x1b[0m",
+      payload: {},
+    });
+    const swarmRun: SwarmRunRecord = {
+      schemaVersion: 1,
+      swarmId: "swarm-pii-test-1",
+      goal: "\x1b[31mAudit auth in /Users/alice/work/payments-api\x1b[0m",
+      topology: "fanout",
+      status: "completed",
+      preset: "balanced",
+      createdAt: new Date(nowMs - 15_000).toISOString(),
+      updatedAt: new Date(nowMs - 10_000).toISOString(),
+      spec: {
+        goal: "Audit auth in /Users/alice/work/payments-api",
+        topology: "fanout",
+        workers: [{ id: "w1", role: "reviewer", title: "Review", prompt: "Audit" }],
+      },
+      results: [],
+      events: [],
+    };
+    store.saveSwarmRun(swarmRun);
+
+    const telemetry = makeRichV14Telemetry(nowMs);
+    telemetry.stalledSessions = [
+      {
+        sessionId: "\x1b[31msess-stalled-/Users/alice/work/payments-api\x1b[0m",
+        tool: "claude",
+        cwd: "/Users/alice/work/payments-api",
+        lastActivityAt: new Date(nowMs - 60_000).toISOString(),
+        stopReason: "rate_limited",
+        detail: "\x1b[31mHit cap in /Users/alice/work/payments-api\x1b[0m",
+        recommendedAccountId: "\x1b[31mcodex-/Users/alice/work/payments-api\x1b[0m",
+        recommendedModelId: "\x1b[31mgpt-5.4-/Users/alice/work/payments-api\x1b[0m",
+      },
+    ];
+
+    const dirtyInfra: HostInfraHealthSnapshot = {
+      ...makeRichInfra(nowMs),
+      checks: [
+        ...makeRichInfra(nowMs).checks,
+        {
+          name: "work-radar",
+          category: "worktrees",
+          status: "warn",
+          summary: "\x1b[31m2 dirty worktrees in /Users/alice/work/payments-api\x1b[0m",
+          details: { repoPath: "\x1b[31m/Users/alice/work/payments-api\x1b[0m" },
+        },
+      ],
+    };
+
+    const localDeps: CliRuntimeDeps = {
+      nowMs: () => nowMs,
+      collectLocalTelemetry: async () => telemetry,
+      collectHostInfraHealth: async () => dirtyInfra,
+      daemon: {
+        platform: "linux",
+        execFile: async () => ({ stdout: "", stderr: "" }),
+        fetch: async () => {
+          throw new Error("\x1b[31mDaemon failed reading /Users/alice/work/payments-api\x1b[0m");
+        },
+      },
+    };
+
+    // 1. `--once --tab sessions --no-color`
+    const sessionsRes = await execCli(
+      [
+        "watch",
+        "--once",
+        "--tab",
+        "sessions",
+        "--no-color",
+        "--home",
+        home,
+        "--plist-dir",
+        plistDir,
+      ],
+      { deps: localDeps },
+    );
+    expect(sessionsRes.code).toBe(0);
+    expect(sessionsRes.out).not.toContain("/Users/alice");
+    expect(sessionsRes.out).not.toContain("alice@example.com");
+    expect(sessionsRes.out).not.toContain("\x1b");
+    expect(sessionsRes.out).not.toContain("[31m");
+    expect(sessionsRes.out).toContain("~/work/payments-api");
+
+    // 2. `--once --json`
+    const jsonRes = await execCli(
+      ["watch", "--once", "--json", "--home", home, "--plist-dir", plistDir],
+      { deps: localDeps },
+    );
+    expect(jsonRes.code).toBe(0);
+    expect(jsonRes.out).not.toContain("/Users/alice");
+    expect(jsonRes.out).not.toContain("alice@example.com");
+    expect(jsonRes.out).not.toContain("\x1b");
+    expect(jsonRes.out).not.toContain("\\u001b");
+    expect(jsonRes.out).not.toContain("[31m");
+    const parsedSnap = JSON.parse(jsonRes.out) as WatchSnapshot;
+    expect(parsedSnap.recentEvents.some((e) => e.summary.includes("~/work/payments-api"))).toBe(
+      true,
+    );
+    expect(parsedSnap.stalledSessions?.[0]?.recommendedAccountId).not.toContain("/Users/alice");
+    expect(parsedSnap.stalledSessions?.[0]?.recommendedModelId).not.toContain("/Users/alice");
+
+    // 3. `--once --no-color` (default `all` tab)
+    const allRes = await execCli(
+      ["watch", "--once", "--no-color", "--home", home, "--plist-dir", plistDir],
+      { deps: localDeps },
+    );
+    expect(allRes.code).toBe(0);
+    expect(allRes.out).not.toContain("/Users/alice");
+    expect(allRes.out).not.toContain("\x1b");
+    expect(allRes.out).not.toContain("[31m");
+
+    // 4. Local rejection warnings (telemetry + infra throw) also scrubbed
+    const rejectRes = await execCli(
+      ["watch", "--once", "--json", "--home", home, "--plist-dir", plistDir],
+      {
+        deps: {
+          nowMs: () => nowMs,
+          collectLocalTelemetry: async () => {
+            throw new Error("\x1b[31mTelemetry fail at /Users/alice/work/payments-api\x1b[0m");
+          },
+          collectHostInfraHealth: async () => {
+            throw new Error("\x1b[31mInfra fail at /Users/alice/work/payments-api\x1b[0m");
+          },
+          daemon: {
+            platform: "linux",
+            execFile: async () => ({ stdout: "", stderr: "" }),
+            fetch: async () => ({ ok: false, status: 503, text: async () => "" }),
+          },
+        },
+      },
+    );
+    expect(rejectRes.code).toBe(0);
+    expect(rejectRes.out).not.toContain("/Users/alice");
+    expect(rejectRes.out).not.toContain("\x1b");
+    expect(rejectRes.out).not.toContain("\\u001b");
+    expect(rejectRes.out).toContain("~/work/payments-api");
+
+    // 5. Gateway alerts payload fields (poolId, poolLabel, accountId, shiftTargets) scrubbed
+    const gwAlertsRes = await execCli(
+      [
+        "watch",
+        "--once",
+        "--tab",
+        "alerts",
+        "--gateway",
+        "https://remote.headrace.example.com",
+        "--json",
+        "--home",
+        home,
+      ],
+      {
+        deps: {
+          nowMs: () => nowMs,
+          watchEnv: {},
+          fetch: async (input) => {
+            const urlStr = String(input);
+            const jsonBody = urlStr.includes("/api/alerts")
+              ? {
+                  capturedAt: new Date(nowMs).toISOString(),
+                  alerts: [
+                    {
+                      id: "alrt-1",
+                      episodeKey: "ep-1",
+                      kind: "low_quota_critical",
+                      severity: "critical",
+                      status: "active",
+                      accountId: "\x1b[31macc-/Users/alice/work/payments-api\x1b[0m",
+                      accountLabel: "Claude Max",
+                      provider: "anthropic",
+                      poolId: "\x1b[31mpool-/Users/alice/work/payments-api\x1b[0m",
+                      poolLabel: "\x1b[31mPool /Users/alice/work/payments-api\x1b[0m",
+                      windowKind: "burst_5h",
+                      remainingPercent: 3,
+                      hoursUntilReset: 1,
+                      projectedHoursToExhaustion: 0.2,
+                      projectedRemainingAtResetPercent: 0,
+                      paceStatus: "burning_fast",
+                      title: "Low quota",
+                      message: "Low quota",
+                      recommendedAction: "Shift work",
+                      shiftTargets: ["\x1b[31m/Users/alice/work/payments-api\x1b[0m"],
+                      firstTriggeredAt: new Date(nowMs - 60_000).toISOString(),
+                      lastSeenAt: new Date(nowMs).toISOString(),
+                      occurrenceCount: 1,
+                    },
+                  ],
+                  summary: {
+                    totalActive: 1,
+                    unacknowledged: 1,
+                    critical: 1,
+                    warning: 0,
+                    info: 0,
+                    acknowledged: 0,
+                    resolvedHistory: 0,
+                  },
+                }
+              : urlStr.includes("/health")
+                ? { status: "ok", version: "1.4.0" }
+                : urlStr.includes("/api/pool/status")
+                  ? { accounts: [] }
+                  : urlStr.includes("/api/usage")
+                    ? {
+                        totals: {},
+                        byModel: [],
+                        byRepo: [],
+                        activeSessions: [],
+                        stalledSessions: [],
+                      }
+                    : urlStr.includes("/api/infra")
+                      ? {
+                          capturedAt: new Date(nowMs).toISOString(),
+                          overallStatus: "ok",
+                          checks: [],
+                        }
+                      : { swarms: [], entries: [] };
+            return new Response(JSON.stringify(jsonBody), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          },
+        },
+      },
+    );
+    expect(gwAlertsRes.code).toBe(0);
+    expect(gwAlertsRes.out).not.toContain("/Users/alice");
+    expect(gwAlertsRes.out).not.toContain("\x1b");
+    expect(gwAlertsRes.out).not.toContain("\\u001b");
+    expect(gwAlertsRes.out).not.toContain("[31m");
+
+    // 6. Stderr error paths scrub `/Users/alice/...` and `\x1b[31m`
+    const missingTokenRes = await execCli([
+      "watch",
+      "--once",
+      "--gateway",
+      "http://127.0.0.1:7842",
+      "--auth-token-file",
+      "/Users/alice/missing.token",
+      "--home",
+      home,
+    ]);
+    expect(missingTokenRes.code).toBe(1);
+    expect(missingTokenRes.err).not.toContain("/Users/alice");
+    expect(missingTokenRes.err).not.toContain("\x1b");
+    expect(missingTokenRes.err).toContain("~/missing.token");
+
+    const ansiStderrRes = await execCli([
+      "watch",
+      "--once",
+      "--gateway",
+      "http://127.0.0.1:7842",
+      "--auth-token-file",
+      "/Users/alice/work/payments-api/\x1b[31mmissing.token",
+      "--home",
+      home,
+    ]);
+    expect(ansiStderrRes.code).toBe(1);
+    expect(ansiStderrRes.err).not.toContain("/Users/alice");
+    expect(ansiStderrRes.err).not.toContain("\x1b");
+    expect(ansiStderrRes.err).not.toContain("[31m");
+  });
+
+  it("enforces non-loopback --gateway vault-token isolation (suppresses auto-discovery and refuses explicit vault auth/admin token files)", async () => {
+    const tmpDir = makeTempDir();
+    const home = path.join(tmpDir, "home");
+    const vaultDir = path.join(home, "vault");
+    fs.mkdirSync(vaultDir, { recursive: true });
+    const vaultAuthPath = path.join(vaultDir, "gateway-auth.token");
+    const vaultAdminPath = path.join(vaultDir, "gateway-admin.token");
+    const vaultAuthSecret = "v".repeat(64);
+    const vaultAdminSecret = "m".repeat(64);
+    fs.writeFileSync(vaultAuthPath, `${vaultAuthSecret}\n`, { mode: 0o600 });
+    fs.writeFileSync(vaultAdminPath, `${vaultAdminSecret}\n`, { mode: 0o600 });
+
+    const remoteGw = "https://remote.headrace.example.com";
+    const nowMs = Date.parse("2026-12-29T18:00:00.000Z");
+
+    // 1. WITHOUT token flags: auto-discovery MUST be suppressed across polling, 's' sync, and 'a' ack
+    const recordedRequests: Array<{
+      method: string;
+      pathname: string;
+      authorization?: string;
+      adminToken?: string;
+    }> = [];
+    const mockRemoteFetch: typeof fetch = async (input, init) => {
+      const parsed = new URL(String(input));
+      const method = (init?.method ?? "GET").toUpperCase();
+      const hdrs = new Headers(init?.headers);
+      recordedRequests.push({
+        method,
+        pathname: parsed.pathname,
+        authorization: hdrs.get("authorization") ?? undefined,
+        adminToken: hdrs.get("x-headrace-admin-token") ?? undefined,
+      });
+
+      if (method === "POST" && parsed.pathname === "/api/telemetry/sync") {
+        return new Response(JSON.stringify({ error: "Admin token required" }), {
+          status: 403,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (method === "POST" && parsed.pathname === "/api/alerts/ack-all") {
+        return new Response(JSON.stringify({ error: "Admin token required" }), {
+          status: 403,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      const body =
+        parsed.pathname === "/health"
+          ? { status: "ok", version: "1.4.0" }
+          : parsed.pathname === "/api/pool/status"
+            ? { accounts: [] }
+            : parsed.pathname === "/api/usage"
+              ? { totals: {}, byModel: [], byRepo: [], activeSessions: [], stalledSessions: [] }
+              : parsed.pathname === "/api/infra"
+                ? { capturedAt: new Date(nowMs).toISOString(), overallStatus: "ok", checks: [] }
+                : parsed.pathname === "/api/alerts"
+                  ? {
+                      capturedAt: new Date(nowMs).toISOString(),
+                      alerts: [],
+                      summary: {
+                        totalActive: 0,
+                        unacknowledged: 0,
+                        critical: 0,
+                        warning: 0,
+                        info: 0,
+                        acknowledged: 0,
+                        resolvedHistory: 0,
+                      },
+                    }
+                  : { swarms: [], entries: [] };
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    const remoteStdin = Object.assign(new PassThrough(), {
+      isTTY: true,
+      setRawMode() {},
+    });
+    const remoteRes = await execCli(
+      ["watch", "--interval", "30", "--gateway", remoteGw, "--home", home],
+      {
+        deps: {
+          nowMs: () => nowMs,
+          fetch: mockRemoteFetch,
+          watchStdin: remoteStdin,
+          watchStdoutIsTty: true,
+          watchEnv: {},
+          sleep: async (_ms, sig) => {
+            await new Promise<void>((resolve) => {
+              sig?.addEventListener("abort", () => resolve(), { once: true });
+              setImmediate(async () => {
+                remoteStdin.write("s");
+                await new Promise((r) => setTimeout(r, 30));
+                remoteStdin.write("a");
+                await new Promise((r) => setTimeout(r, 30));
+                remoteStdin.write("q");
+              });
+            });
+          },
+        },
+      },
+    );
+    expect(remoteRes.code).toBe(0);
+    expect(recordedRequests.some((r) => r.method === "GET" && r.pathname === "/health")).toBe(true);
+    expect(recordedRequests.some((r) => r.method === "GET" && r.pathname === "/api/alerts")).toBe(
+      true,
+    );
+    expect(
+      recordedRequests.some((r) => r.method === "POST" && r.pathname === "/api/telemetry/sync"),
+    ).toBe(true);
+    expect(
+      recordedRequests.some((r) => r.method === "POST" && r.pathname === "/api/alerts/ack-all"),
+    ).toBe(true);
+    for (const req of recordedRequests) {
+      expect(req.authorization).toBeUndefined();
+      expect(req.adminToken).toBeUndefined();
+    }
+    expect(remoteRes.rawOut).not.toContain(vaultAuthSecret);
+    expect(remoteRes.rawOut).not.toContain(vaultAdminSecret);
+
+    // 2. WITH explicit local vault --auth-token-file / --admin-token-file: MUST be refused with exit 1 & ZERO fetches!
+    let blockedFetchCount = 0;
+    const countingFetch: typeof fetch = async () => {
+      blockedFetchCount += 1;
+      return new Response("{}", { status: 200 });
+    };
+
+    const explicitAuthOnce = await execCli(
+      [
+        "watch",
+        "--once",
+        "--gateway",
+        remoteGw,
+        "--auth-token-file",
+        vaultAuthPath,
+        "--home",
+        home,
+      ],
+      { deps: { fetch: countingFetch, watchEnv: {} } },
+    );
+    expect(explicitAuthOnce.code).toBe(1);
+    expect(explicitAuthOnce.err).toMatch(/refusing.*vault auth token.*non-loopback/i);
+    expect(blockedFetchCount).toBe(0);
+
+    const explicitAdminOnce = await execCli(
+      [
+        "watch",
+        "--once",
+        "--gateway",
+        remoteGw,
+        "--admin-token-file",
+        vaultAdminPath,
+        "--home",
+        home,
+      ],
+      { deps: { fetch: countingFetch, watchEnv: {} } },
+    );
+    expect(explicitAdminOnce.code).toBe(1);
+    expect(explicitAdminOnce.err).toMatch(/refusing.*vault admin token.*non-loopback/i);
+    expect(blockedFetchCount).toBe(0);
+
+    const explicitAdminInteractive = await execCli(
+      ["watch", "--gateway", remoteGw, "--admin-token-file", vaultAdminPath, "--home", home],
+      {
+        deps: {
+          fetch: countingFetch,
+          watchEnv: {},
+          watchStdoutIsTty: true,
+          watchStdin: Object.assign(new PassThrough(), { isTTY: true, setRawMode() {} }),
+        },
+      },
+    );
+    expect(explicitAdminInteractive.code).toBe(1);
+    expect(explicitAdminInteractive.err).toMatch(/refusing.*vault admin token.*non-loopback/i);
+    expect(blockedFetchCount).toBe(0);
+  });
+
+  it("fails closed with exit code 1 on blank or non-string --auth-token-file and --admin-token-file flags", async () => {
+    const home = makeTempDir();
+
+    // CLI argv blank / empty cases
+    for (const [flagName, value] of [
+      ["--auth-token-file", "   "],
+      ["--admin-token-file", "   "],
+      ["--auth-token-file", ""],
+      ["--admin-token-file", ""],
+    ] as const) {
+      const res = await execCli(["watch", "--once", flagName, value, "--home", home]);
+      expect(res.code).toBe(1);
+      expect(res.err).toContain(flagName);
+    }
+
+    // Direct runWatchCommand boolean (non-string) & blank flag cases
+    const store = new HeadraceStore(home);
+    const stubHelpers: CliCommandHelpers = {
+      validProviders: new Set(),
+      validPresets: new Set<RoutingPreset>(["balanced"]),
+      validTrustTiers: new Set(),
+      parseStrictIntFlag: (_raw, _name, min) => ({ ok: true, value: min }),
+      validateEnumFlag: <T extends string>(
+        _raw: string | boolean | undefined,
+        _v: ReadonlySet<T>,
+        _n: string,
+        fallback: T,
+      ) => ({
+        ok: true,
+        value: fallback,
+      }),
+      readGatewayTokenFile: () => {
+        throw new Error("should not read token file");
+      },
+      withSigintAbort: async (_sig, fn) => fn(new AbortController().signal),
+      loadHydratedPoolContext: () => {
+        throw new Error("should not load pool");
+      },
+      resolveCliHomeDir: () => home,
+    };
+
+    for (const [flagKey, badValue] of [
+      ["auth-token-file", true],
+      ["admin-token-file", true],
+      ["auth-token-file", "  \t  "],
+      ["admin-token-file", "  \t  "],
+    ] as const) {
+      const errs: string[] = [];
+      const code = await runWatchCommand({
+        flags: { once: true, [flagKey]: badValue },
+        store,
+        homeOverride: home,
+        io: { stdout: () => {}, stderr: (line) => errs.push(line) },
+        helpers: stubHelpers,
+      });
+      expect(code).toBe(1);
+      expect(errs.join("\n")).toContain(`--${flagKey}`);
     }
   });
 });

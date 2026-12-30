@@ -619,6 +619,10 @@ describe("v1.4.0 Pillar 2 — Gateway /api/calibration & Cockpit Panel", () => {
     const calPostCalls: Array<{ url: string; body: unknown }> = [];
     let holdNextCalGet = false;
     const heldCalGets: Array<() => void> = [];
+    let holdNextCalPost = false;
+    const heldCalPosts: Array<() => void> = [];
+    let nextCalGetStatus = 200;
+    let nextCalPostStatus = 200;
 
     let sampleReport: CalibrationReport = {
       schemaVersion: 1,
@@ -724,70 +728,128 @@ describe("v1.4.0 Pillar 2 — Gateway /api/calibration & Cockpit Panel", () => {
           }),
         };
       }
-      if (url.startsWith("/api/calibration/apply")) {
-        const parsedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-        calPostCalls.push({ url, body: parsedBody });
-        sampleReport = {
-          ...sampleReport,
-          entries: sampleReport.entries.map((e) => ({
-            ...e,
-            currentScore: e.calibratedScore,
-            deltaFromCurrent: 0,
-            alreadyApplied: true,
-          })),
-          summary: {
-            ...sampleReport.summary,
-            proposedUpdates: 0,
-            appliedOverridesCount: 1,
-          },
-        };
+      if (url === "/api/compose") {
         return {
           ok: true,
           status: 200,
           headers: new Headers(),
           json: async () => ({
-            action: "apply",
-            applied: true,
-            dryRun: false,
-            mode: "merge",
-            appliedCount: 1,
-            totalObservationsCount: 1,
-            report: sampleReport,
+            packId: "default",
+            packName: "Default",
+            inventory: { hasCrossFamilyDiversity: false },
+            nodes: [],
           }),
         };
+      }
+      if (url.startsWith("/api/calibration/apply")) {
+        const parsedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        calPostCalls.push({ url, body: parsedBody });
+        const buildApplyResp = () => {
+          if (nextCalPostStatus === 401) {
+            nextCalPostStatus = 200;
+            return {
+              ok: false,
+              status: 401,
+              headers: new Headers(),
+              json: async () => ({ error: "Unauthorized" }),
+            };
+          }
+          sampleReport = {
+            ...sampleReport,
+            entries: sampleReport.entries.map((e) => ({
+              ...e,
+              currentScore: e.calibratedScore,
+              deltaFromCurrent: 0,
+              alreadyApplied: true,
+            })),
+            summary: {
+              ...sampleReport.summary,
+              proposedUpdates: 0,
+              appliedOverridesCount: 1,
+            },
+          };
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers(),
+            json: async () => ({
+              action: "apply",
+              applied: true,
+              dryRun: false,
+              mode: "merge",
+              appliedCount: 1,
+              totalObservationsCount: 1,
+              report: sampleReport,
+            }),
+          };
+        };
+        if (holdNextCalPost) {
+          holdNextCalPost = false;
+          return new Promise((resolve) => {
+            heldCalPosts.push(() => resolve(buildApplyResp()));
+          });
+        }
+        return buildApplyResp();
       }
       if (url.startsWith("/api/calibration/reset")) {
         const parsedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
         calPostCalls.push({ url, body: parsedBody });
-        sampleReport = {
-          ...sampleReport,
-          entries: sampleReport.entries.map((e) => ({
-            ...e,
-            currentScore: e.priorScore,
-            deltaFromCurrent: e.qualityDelta,
-            alreadyApplied: false,
-          })),
-          summary: {
-            ...sampleReport.summary,
-            proposedUpdates: 1,
-            appliedOverridesCount: 0,
-          },
+        const buildResetResp = () => {
+          if (nextCalPostStatus === 401) {
+            nextCalPostStatus = 200;
+            return {
+              ok: false,
+              status: 401,
+              headers: new Headers(),
+              json: async () => ({ error: "Unauthorized" }),
+            };
+          }
+          sampleReport = {
+            ...sampleReport,
+            entries: sampleReport.entries.map((e) => ({
+              ...e,
+              currentScore: e.priorScore,
+              deltaFromCurrent: e.qualityDelta,
+              alreadyApplied: false,
+            })),
+            summary: {
+              ...sampleReport.summary,
+              proposedUpdates: 1,
+              appliedOverridesCount: 0,
+            },
+          };
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers(),
+            json: async () => ({
+              action: "reset",
+              removedCount: 1,
+              remainingCount: 0,
+              resetAt: new Date(BASE_NOW).toISOString(),
+              report: sampleReport,
+            }),
+          };
         };
-        return {
-          ok: true,
-          status: 200,
-          headers: new Headers(),
-          json: async () => ({
-            action: "reset",
-            removedCount: 1,
-            remainingCount: 0,
-            resetAt: new Date(BASE_NOW).toISOString(),
-            report: sampleReport,
-          }),
-        };
+        if (holdNextCalPost) {
+          holdNextCalPost = false;
+          return new Promise((resolve) => {
+            heldCalPosts.push(() => resolve(buildResetResp()));
+          });
+        }
+        return buildResetResp();
       }
       if (url.startsWith("/api/calibration")) {
         calGetUrls.push(url);
+        if (nextCalGetStatus === 401) {
+          nextCalGetStatus = 200;
+          return {
+            ok: false,
+            status: 401,
+            headers: new Headers(),
+            json: async () => ({ error: "Unauthorized" }),
+          };
+        }
         if (holdNextCalGet) {
           holdNextCalGet = false;
           return new Promise((resolve) => {
@@ -889,7 +951,110 @@ describe("v1.4.0 Pillar 2 — Gateway /api/calibration & Cockpit Panel", () => {
     expect(getEl("cal-kpi-overrides").textContent).toBe("0");
     expect(routeExplainCalls).toBeGreaterThan(routeBeforeReset);
 
+    // Concurrent loadCalibration() (simulating `r` refresh or filter change during in-flight POST)
+    // must NOT cancel applyCalibration() or skip triggerRouteRefresh(), and selects must stay disabled while busy
+    holdNextCalPost = true;
+    const getsBeforeConcurrentApply = calGetUrls.length;
+    const routeBeforeConcurrentApply = routeExplainCalls;
+    const inFlightApply = calUi.applyCalibration();
+    expect(getEl("cal-apply-btn").disabled).toBe(true);
+    expect(getEl("cal-reset-btn").disabled).toBe(true);
+    expect(getEl("cal-refresh-btn").disabled).toBe(true);
+    expect(getEl("cal-task-class-select").disabled).toBe(true);
+    expect(getEl("cal-min-samples-select").disabled).toBe(true);
+    expect(getEl("cal-window-days-select").disabled).toBe(true);
+
+    // Concurrent refresh during POST defers instead of firing a competing GET or cancelling the mutation
+    expect(await calUi.loadCalibration()).toBe(false);
+    expect(calGetUrls.length).toBe(getsBeforeConcurrentApply);
+
+    heldCalPosts.shift()?.();
+    expect(await inFlightApply).toBe(true);
+    expect(getEl("cal-kpi-overrides").textContent).toBe("1");
+    expect(getEl("cal-status-out").textContent).toContain("Applied empirical calibration");
+    expect(routeExplainCalls).toBeGreaterThan(routeBeforeConcurrentApply);
+    expect(getEl("cal-apply-btn").disabled).toBe(false);
+    expect(getEl("cal-reset-btn").disabled).toBe(false);
+    expect(getEl("cal-refresh-btn").disabled).toBe(false);
+    expect(getEl("cal-task-class-select").disabled).toBe(false);
+    expect(getEl("cal-min-samples-select").disabled).toBe(false);
+    expect(getEl("cal-window-days-select").disabled).toBe(false);
+
+    // Deferred reload executes after apply clears calActionBusy, preserving committed report & status
+    await new Promise((r) => setTimeout(r, 15));
+    expect(calGetUrls.length).toBe(getsBeforeConcurrentApply + 1);
+    expect(getEl("cal-kpi-overrides").textContent).toBe("1");
+    expect(getEl("cal-status-out").textContent).toContain("Applied empirical calibration");
+
+    // Same concurrency guard for resetCalibration() + concurrent loadCalibration()
+    holdNextCalPost = true;
+    const getsBeforeConcurrentReset = calGetUrls.length;
+    const routeBeforeConcurrentReset = routeExplainCalls;
+    const inFlightReset = calUi.resetCalibration();
+    expect(getEl("cal-task-class-select").disabled).toBe(true);
+    expect(await calUi.loadCalibration()).toBe(false);
+    expect(calGetUrls.length).toBe(getsBeforeConcurrentReset);
+    heldCalPosts.shift()?.();
+    expect(await inFlightReset).toBe(true);
+    expect(getEl("cal-kpi-overrides").textContent).toBe("0");
+    expect(getEl("cal-status-out").textContent).toContain("Reset calibration overrides");
+    expect(routeExplainCalls).toBeGreaterThan(routeBeforeConcurrentReset);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(calGetUrls.length).toBe(getsBeforeConcurrentReset + 1);
+    expect(getEl("cal-task-class-select").disabled).toBe(false);
+
+    // HTTP 401 on GET /api/calibration triggers handleAuthExpired and leaves #calibration-card cleared
+    nextCalGetStatus = 401;
+    expect(await calUi.loadCalibration()).toBe(false);
+    expect(getEl("auth-banner").style.display).toBe("block");
+    expect(getEl("auth-banner-msg").textContent).toContain("HTTP 401");
+    expect(getEl("cal-status-badge").textContent).toBe("locked");
+    expect(getEl("cal-kpi-scanned").textContent).toBe("—");
+    expect(getEl("cal-kpi-ready").textContent).toBe("—");
+    expect(getEl("cal-kpi-overrides").textContent).toBe("—");
+    expect(getEl("cal-kpi-max-delta").textContent).toBe("—");
+    expect(getEl("cal-table-wrap").children).toHaveLength(0);
+    expect(getEl("cal-admin-note").style.display).toBe("none");
+    expect(getEl("cal-status-out").textContent).toBe("");
+    expect(getEl("cal-status-out").style.display).toBe("none");
+    expect(getEl("cal-apply-btn").disabled).toBe(true);
+    expect(getEl("cal-reset-btn").disabled).toBe(true);
+
+    // Re-unlock into open_loopback and verify HTTP 401 on POST /api/calibration/apply calls
+    // handleAuthExpired, clears #calibration-card, re-enables selects, and skips deferred reload
+    currentAdminMode = "open_loopback";
+    getEl("auth-token-input").value = "hr_test_reunlock_token";
+    getEl("auth-unlock-btn").listeners.click?.[0]?.();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(getEl("cal-apply-btn").disabled).toBe(false);
+
+    holdNextCalPost = true;
+    nextCalPostStatus = 401;
+    const getsBefore401Apply = calGetUrls.length;
+    const apply401Promise = calUi.applyCalibration();
+    expect(await calUi.loadCalibration()).toBe(false);
+    heldCalPosts.shift()?.();
+    expect(await apply401Promise).toBe(false);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(calGetUrls.length).toBe(getsBefore401Apply);
+    expect(getEl("auth-banner").style.display).toBe("block");
+    expect(getEl("auth-banner-msg").textContent).toContain("HTTP 401");
+    expect(getEl("cal-status-badge").textContent).toBe("locked");
+    expect(getEl("cal-table-wrap").children).toHaveLength(0);
+    expect(getEl("cal-admin-note").style.display).toBe("none");
+    expect(getEl("cal-status-out").textContent).toBe("");
+    expect(getEl("cal-status-out").style.display).toBe("none");
+    expect(getEl("cal-apply-btn").disabled).toBe(true);
+    expect(getEl("cal-reset-btn").disabled).toBe(true);
+    expect(getEl("cal-task-class-select").disabled).toBe(false);
+    expect(getEl("cal-min-samples-select").disabled).toBe(false);
+    expect(getEl("cal-window-days-select").disabled).toBe(false);
+
     // Lock / clearCalibrationView wipes DOM, disables buttons, and discards stale in-flight GET
+    currentAdminMode = "open_loopback";
+    getEl("auth-token-input").value = "hr_test_reunlock_token_2";
+    getEl("auth-unlock-btn").listeners.click?.[0]?.();
+    await new Promise((r) => setTimeout(r, 30));
     holdNextCalGet = true;
     const staleReq = calUi.loadCalibration();
     calUi.clearCalibrationView();
@@ -901,14 +1066,19 @@ describe("v1.4.0 Pillar 2 — Gateway /api/calibration & Cockpit Panel", () => {
     expect(await staleReq).toBe(false);
     expect(getEl("cal-kpi-overrides").textContent).toBe("—");
 
-    // cli_only read-only gating disables Apply & Reset and shows admin note
+    // cli_only read-only gating disables Apply & Reset cleanly, shows cli_only note, and blocks POSTs
     currentAdminMode = "cli_only";
-    getEl("lock-gateway-btn").listeners.click?.[0]?.();
-    await new Promise((r) => setTimeout(r, 15));
-    expect(await calUi.loadCalibration()).toBe(true);
+    getEl("auth-token-input").value = "hr_test_cli_only_token";
+    getEl("auth-unlock-btn").listeners.click?.[0]?.();
+    await new Promise((r) => setTimeout(r, 30));
     expect(getEl("cal-admin-note").style.display).toBe("block");
-    expect(getEl("cal-admin-note").textContent).toMatch(/Read-only/i);
+    expect(getEl("cal-admin-note").textContent).toContain("cli_only");
     expect(getEl("cal-apply-btn").disabled).toBe(true);
     expect(getEl("cal-reset-btn").disabled).toBe(true);
+    const postsBeforeCliOnly = calPostCalls.length;
+    expect(await calUi.applyCalibration()).toBe(false);
+    expect(await calUi.resetCalibration()).toBe(false);
+    expect(calPostCalls.length).toBe(postsBeforeCliOnly);
+    expect(getEl("cal-status-out").textContent).toMatch(/Admin authorization required/i);
   });
 });

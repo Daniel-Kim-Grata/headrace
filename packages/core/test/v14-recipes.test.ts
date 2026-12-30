@@ -204,6 +204,80 @@ describe("Headrace v1.4.0 Core Swarm Recipes", () => {
     expect(() => compileSwarmRecipe(pr, { goal: "ok", cwd: "/tmp" })).toThrow(
       RecipeValidationError,
     );
+
+    // Conflicting vars.workspace vs overrides.workspaceId MUST be rejected
+    expect(() =>
+      compileSwarmRecipe(
+        pr,
+        { goal: "Review diff", workspace: "repo-a" },
+        { workspaceId: "repo-b" },
+      ),
+    ).toThrow(/Conflicting workspace values/i);
+
+    // Matching vars.workspace and overrides.workspaceId succeeds consistently
+    const matchingWs = compileSwarmRecipe(
+      pr,
+      { goal: "Review diff", workspace: "repo-a" },
+      { workspaceId: "repo-a" },
+    );
+    expect(matchingWs.resolvedVariables.workspace).toBe("repo-a");
+    expect(matchingWs.swarmInput.workspaceId).toBe("repo-a");
+  });
+
+  it("emits rendered swarmInput.synthesizer for recipes with synthesizerPromptTemplate and omits it when disabled or absent", () => {
+    const byId = new Map(BUILTIN_SWARM_RECIPES.map((r) => [r.id, r]));
+
+    // All three built-in recipes with synthesizerPromptTemplate emit a rendered Judge spec
+    for (const [id, expectedPhrase] of [
+      ["pr-adversarial-review", "deduplicated P0/P1/P2 severity verdict"],
+      ["architecture-debate", "battle-tested consensus decision"],
+      ["security-audit", "prioritized remediation plan"],
+    ] as const) {
+      const recipe = byId.get(id);
+      expect(recipe).toBeDefined();
+      if (!recipe) throw new Error(`expected built-in recipe ${id}`);
+
+      const compiled = compileSwarmRecipe(
+        recipe,
+        { goal: "Verify {{workspace}} auth tokens" },
+        { workspaceId: "payments-core" },
+      );
+      expect(compiled.resolvedVariables.workspace).toBe("payments-core");
+      expect(compiled.swarmInput.workspaceId).toBe("payments-core");
+      expect(compiled.swarmInput.synthesizer).toEqual({
+        title: `${recipe.name} Judge`,
+        prompt: expect.stringContaining(expectedPhrase),
+        readOnly: true,
+      });
+      // Single-pass rendering preserved inside synthesizer prompt as well!
+      expect(compiled.swarmInput.synthesizer?.prompt).toContain("payments-core");
+      expect(compiled.swarmInput.synthesizer?.prompt).toContain("Verify {{workspace}} auth tokens");
+      expect(compiled.swarmInput.synthesizer?.prompt).not.toContain(
+        "Verify payments-core auth tokens",
+      );
+    }
+
+    // Built-in recipes without synthesizerPromptTemplate omit swarmInput.synthesizer
+    for (const id of ["incident-root-cause", "doc-spec-synthesis"] as const) {
+      const recipe = byId.get(id);
+      if (!recipe) throw new Error(`expected built-in recipe ${id}`);
+      const compiled = compileSwarmRecipe(recipe, { goal: "Investigate outage" });
+      expect(compiled.swarmInput.synthesizer).toBeUndefined();
+    }
+
+    // User recipe with runSynthesizer: false omits swarmInput.synthesizer even with template
+    const noSynthUser = validateSwarmRecipeInput({
+      id: "no-synth-recipe",
+      name: "No Synth",
+      topology: "fanout",
+      runSynthesizer: false,
+      variables: [{ name: "goal", description: "Goal", required: true }],
+      goalTemplate: "Check {{goal}}",
+      synthesizerPromptTemplate: "Judge {{goal}}",
+    });
+    const compiledNoSynth = compileSwarmRecipe(noSynthUser, { goal: "token refresh" });
+    expect(compiledNoSynth.swarmInput.runSynthesizer).toBe(false);
+    expect(compiledNoSynth.swarmInput.synthesizer).toBeUndefined();
   });
 
   it("rejects forbidden shell/exec/path/prototype keys, unknown keys, dangling placeholders, limits, and worker cycles", () => {

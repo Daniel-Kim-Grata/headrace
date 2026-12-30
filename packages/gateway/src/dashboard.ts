@@ -4912,6 +4912,10 @@ export function renderDashboardHtml(): string {
             if (!data || typeof data !== "object") return;
             const reqSession = sessionSeq;
             const reqStreamSeq = ++swarmStreamSeq;
+            if (activeSwarmStreamAbort) {
+              try { activeSwarmStreamAbort.abort(); } catch {}
+              activeSwarmStreamAbort = null;
+            }
             const launchBtn = document.getElementById("swarm-launch-btn");
             const cancelBtn = document.getElementById("swarm-cancel-btn");
             liveSwarmWorkers = new Map();
@@ -4929,6 +4933,15 @@ export function renderDashboardHtml(): string {
               synthOut.style.display = "none";
             }
             if (data.dryRun) {
+              activeSwarmId = "";
+              if (launchBtn) {
+                launchBtn.disabled = false;
+                launchBtn.textContent = "Launch Swarm";
+              }
+              if (cancelBtn) {
+                cancelBtn.disabled = true;
+                cancelBtn.textContent = "Cancel Swarm";
+              }
               setSwarmStatusPill(data.swarmId + " · dry-run", "memory");
               renderSwarmRecordView(data.record, data.plan);
               return;

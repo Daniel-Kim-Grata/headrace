@@ -144,6 +144,11 @@ export interface McpSwarmStartInput {
   rounds?: number;
   tasks?: string[];
   workers?: SwarmWorkerSpec[];
+  synthesizer?: {
+    title: string;
+    prompt: string;
+    readOnly?: boolean;
+  };
   crossFamily: boolean;
   runSynthesizer: boolean;
   judgeModel?: string;
@@ -2019,20 +2024,26 @@ export async function handleMcpJsonRpcRequest(
           if (!recipe) {
             throw new McpParamError(`Swarm recipe '${safeRecipeId}' not found.`);
           }
-          const mergedVars: Record<string, string> = {
-            goal,
-            ...(workspaceId ? { workspace: workspaceId } : {}),
-          };
+          const mergedVars: Record<string, string> = Object.create(null);
+          mergedVars.goal = goal;
+          if (workspaceId) {
+            mergedVars.workspace = workspaceId;
+          }
           if (args.recipeVars !== undefined) {
+            const varsProto =
+              args.recipeVars && typeof args.recipeVars === "object"
+                ? Object.getPrototypeOf(args.recipeVars)
+                : undefined;
             if (
               !args.recipeVars ||
               typeof args.recipeVars !== "object" ||
-              Array.isArray(args.recipeVars)
+              Array.isArray(args.recipeVars) ||
+              (varsProto !== Object.prototype && varsProto !== null)
             ) {
               throw new McpParamError("MCP parameter 'recipeVars' must be a plain string map.");
             }
             const rawVars = args.recipeVars as Record<string, unknown>;
-            for (const [k, v] of Object.entries(rawVars)) {
+            for (const k of Object.getOwnPropertyNames(rawVars)) {
               if (
                 k === "__proto__" ||
                 k === "constructor" ||
@@ -2043,6 +2054,7 @@ export async function handleMcpJsonRpcRequest(
               ) {
                 throw new McpParamError(`Forbidden key '${k}' in 'recipeVars'.`);
               }
+              const v = rawVars[k];
               if (typeof v !== "string" || v.length > 8_000) {
                 throw new McpParamError(
                   `MCP parameter 'recipeVars.${k}' must be a string (<= 8000 chars).`,
@@ -2066,6 +2078,8 @@ export async function handleMcpJsonRpcRequest(
                 "MCP parameter 'rounds' is only supported when recipe topology is 'debate'.",
               );
             }
+            const effectiveRunSynthesizer =
+              args.runSynthesizer !== undefined ? runSynthesizer : si.runSynthesizer;
             startInput = {
               goal: si.goal,
               topology: si.topology,
@@ -2076,10 +2090,10 @@ export async function handleMcpJsonRpcRequest(
               ...(si.fanoutCount !== undefined ? { fanoutCount: si.fanoutCount } : {}),
               ...(si.debateRounds !== undefined ? { rounds: si.debateRounds } : {}),
               ...(si.workers ? { workers: si.workers } : {}),
+              ...(effectiveRunSynthesizer && si.synthesizer ? { synthesizer: si.synthesizer } : {}),
               ...(tasks ? { tasks } : {}),
               crossFamily: args.crossFamily !== undefined ? crossFamily : si.crossFamily,
-              runSynthesizer:
-                args.runSynthesizer !== undefined ? runSynthesizer : si.runSynthesizer,
+              runSynthesizer: effectiveRunSynthesizer,
               ...(judgeModel ? { judgeModel } : {}),
               ...(judgeAccountId ? { judgeAccountId } : {}),
               trustTier: si.trustTier,
@@ -2105,6 +2119,7 @@ export async function handleMcpJsonRpcRequest(
               ...(startInput.rounds !== undefined ? { debateRounds: startInput.rounds } : {}),
               ...(startInput.workspaceId ? { workspaceId: startInput.workspaceId } : {}),
               ...(startInput.workers ? { workers: startInput.workers } : {}),
+              ...(startInput.synthesizer ? { synthesizer: startInput.synthesizer } : {}),
               trustTier: startInput.trustTier,
               requireZeroDataRetention: startInput.requireZeroDataRetention,
             },

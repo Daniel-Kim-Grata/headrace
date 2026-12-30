@@ -31,6 +31,11 @@ export interface RecipesServiceDeps {
     fanoutCount?: number;
     debateRounds?: number;
     workers?: SwarmWorkerSpec[];
+    synthesizer?: {
+      title: string;
+      prompt: string;
+      readOnly?: boolean;
+    };
     crossFamily: boolean;
     runSynthesizer: boolean;
     trustTier: TrustTier;

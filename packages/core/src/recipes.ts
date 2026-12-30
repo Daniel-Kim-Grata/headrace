@@ -143,6 +143,11 @@ export interface CompiledSwarmRecipe {
     crossFamily: boolean;
     runSynthesizer: boolean;
     workers?: SwarmWorkerSpec[];
+    synthesizer?: {
+      title: string;
+      prompt: string;
+      readOnly?: boolean;
+    };
   };
 }
 
@@ -1413,6 +1418,11 @@ export function compileSwarmRecipe(
     const explicitWorkspace = safeVars.workspace;
     if (explicitWorkspace !== undefined && explicitWorkspace !== "") {
       safeVars.workspace = validateSafeWorkspaceValue(explicitWorkspace, "workspace");
+      if (overrideWorkspaceId !== undefined && safeVars.workspace !== overrideWorkspaceId) {
+        throw new RecipeValidationError(
+          `Conflicting workspace values: vars.workspace ('${safeVars.workspace}') does not match workspaceId override ('${overrideWorkspaceId}').`,
+        );
+      }
     }
   }
 
@@ -1468,6 +1478,15 @@ export function compileSwarmRecipe(
         }))
       : undefined;
 
+  const compiledSynthesizer =
+    recipe.synthesizerPromptTemplate && recipe.runSynthesizer !== false
+      ? {
+          title: `${recipe.name} Judge`,
+          prompt: renderRecipeTemplate(recipe.synthesizerPromptTemplate, resolvedVariables),
+          readOnly: true,
+        }
+      : undefined;
+
   const effectiveWorkspaceId =
     overrideWorkspaceId ??
     (resolvedVariables.workspace && resolvedVariables.workspace.length > 0
@@ -1499,6 +1518,7 @@ export function compileSwarmRecipe(
       crossFamily: recipe.crossFamily,
       runSynthesizer: recipe.runSynthesizer,
       ...(compiledWorkers !== undefined ? { workers: compiledWorkers } : {}),
+      ...(compiledSynthesizer !== undefined ? { synthesizer: compiledSynthesizer } : {}),
     },
   };
 }

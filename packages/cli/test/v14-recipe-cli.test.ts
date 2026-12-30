@@ -487,6 +487,7 @@ describe("Headrace v1.4.0 CLI `headrace recipe` Command", () => {
         home,
       ],
       {
+        watchEnv: {},
         fetch: (async () => {
           remoteFetchCalled = true;
           throw new Error("Should never reach remote fetch with vault token");
@@ -498,5 +499,176 @@ describe("Headrace v1.4.0 CLI `headrace recipe` Command", () => {
     expect(blockedRemote.stderr).toMatch(/non-loopback/i);
     expect(blockedRemote.stderr).not.toContain(authToken);
     expect(blockedRemote.stderr).not.toContain(adminToken);
+
+    // Non-loopback URL MUST refuse local vault --admin-token-file across save, delete, and live run
+    const remoteGatewayUrl = "https://remote.headrace.example.com";
+    const remoteAdminCmds: string[][] = [
+      [
+        "recipe",
+        "save",
+        "remote-blocked",
+        "--name",
+        "Remote Blocked",
+        "--mode",
+        "fanout",
+        "--goal",
+        "Check {{goal}}",
+        "--gateway",
+        remoteGatewayUrl,
+        "--admin-token-file",
+        adminFile,
+        "--home",
+        home,
+      ],
+      [
+        "recipe",
+        "delete",
+        "remote-blocked",
+        "--gateway",
+        remoteGatewayUrl,
+        "--admin-token-file",
+        adminFile,
+        "--home",
+        home,
+      ],
+      [
+        "recipe",
+        "run",
+        "pr-adversarial-review",
+        "--goal",
+        "Audit remote",
+        "--gateway",
+        remoteGatewayUrl,
+        "--admin-token-file",
+        adminFile,
+        "--home",
+        home,
+      ],
+    ];
+    for (const argv of remoteAdminCmds) {
+      let called = false;
+      const blockedAdmin = await execCli(argv, {
+        watchEnv: {},
+        fetch: (async () => {
+          called = true;
+          throw new Error("Should never reach remote fetch with vault admin token");
+        }) as unknown as typeof fetch,
+      });
+      expect(blockedAdmin.code).toBe(1);
+      expect(called).toBe(false);
+      expect(blockedAdmin.stderr).toMatch(/non-loopback/i);
+      expect(blockedAdmin.stderr).not.toContain(authToken);
+      expect(blockedAdmin.stderr).not.toContain(adminToken);
+    }
+
+    // Non-loopback URL with NO token flags and watchEnv: {} MUST suppress local vault auto-discovery
+    // and send ZERO Authorization or X-Headrace-Admin-Token headers!
+    const remoteHeaderLog: Array<{
+      method: string;
+      path: string;
+      hasAuth: boolean;
+      hasAdmin: boolean;
+    }> = [];
+    const mockRemoteFetch: typeof fetch = (async (input: string | URL, init?: RequestInit) => {
+      const urlObj = new URL(String(input));
+      const hdrs = new Headers(init?.headers);
+      remoteHeaderLog.push({
+        method: (init?.method ?? "GET").toUpperCase(),
+        path: urlObj.pathname,
+        hasAuth: hdrs.has("authorization"),
+        hasAdmin: hdrs.has("x-headrace-admin-token"),
+      });
+      if (urlObj.pathname === "/api/recipes" && (init?.method ?? "GET").toUpperCase() === "GET") {
+        return new Response(JSON.stringify({ recipes: [], builtinCount: 0, userCount: 0 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if ((init?.method ?? "GET").toUpperCase() === "PUT") {
+        return new Response(
+          JSON.stringify({ recipe: { id: "remote-no-auth", topology: "fanout" } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if ((init?.method ?? "GET").toUpperCase() === "DELETE") {
+        return new Response(JSON.stringify({ deleted: true, id: "remote-no-auth" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          swarmId: "swarm-remote-1",
+          dryRun: false,
+          status: "pending",
+          topology: "fanout",
+        }),
+        { status: 202, headers: { "content-type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+
+    const noFlagRemoteCmds: string[][] = [
+      ["recipe", "list", "--gateway", remoteGatewayUrl, "--home", home, "--json"],
+      [
+        "recipe",
+        "save",
+        "remote-no-auth",
+        "--name",
+        "Remote No Auth",
+        "--mode",
+        "fanout",
+        "--goal",
+        "Check {{goal}}",
+        "--gateway",
+        remoteGatewayUrl,
+        "--home",
+        home,
+        "--json",
+      ],
+      [
+        "recipe",
+        "delete",
+        "remote-no-auth",
+        "--gateway",
+        remoteGatewayUrl,
+        "--home",
+        home,
+        "--json",
+      ],
+      [
+        "recipe",
+        "run",
+        "pr-adversarial-review",
+        "--goal",
+        "Remote dry run",
+        "--dry-run",
+        "--gateway",
+        remoteGatewayUrl,
+        "--home",
+        home,
+        "--json",
+      ],
+      [
+        "recipe",
+        "run",
+        "pr-adversarial-review",
+        "--goal",
+        "Remote live run",
+        "--gateway",
+        remoteGatewayUrl,
+        "--home",
+        home,
+        "--json",
+      ],
+    ];
+    for (const argv of noFlagRemoteCmds) {
+      const res = await execCli(argv, { watchEnv: {}, fetch: mockRemoteFetch });
+      expect(res.code).toBe(0);
+    }
+    expect(remoteHeaderLog).toHaveLength(5);
+    for (const entry of remoteHeaderLog) {
+      expect(entry.hasAuth).toBe(false);
+      expect(entry.hasAdmin).toBe(false);
+    }
   });
 });

@@ -26,7 +26,6 @@ import {
   getSwarmRecipe,
   listSwarmRecipes,
   redactPotentialSecrets,
-  renderRecipeTemplate,
   saveUserSwarmRecipe,
   scrubSensitiveTelemetryText,
   validateSwarmRecipeInput,
@@ -269,11 +268,12 @@ function buildVariablesFromGoalTemplate(goalTemplate: string): SwarmRecipeVariab
 function buildGatewayTarget(params: {
   flags: Record<string, string | boolean>;
   store: HeadraceStore;
+  homeOverride?: string;
   needsAdmin: boolean;
   helpers?: Partial<CliCommandHelpers>;
   deps?: CliRuntimeDeps;
 }) {
-  const { flags, store, needsAdmin, helpers, deps } = params;
+  const { flags, store, homeOverride, needsAdmin, helpers, deps } = params;
   if (typeof flags.gateway !== "string" || !flags.gateway.trim()) {
     throw new RecipeValidationError("Flag '--gateway' requires a valid URL.");
   }
@@ -302,7 +302,7 @@ function buildGatewayTarget(params: {
     adminTokenFile,
     allowAdmin: needsAdmin,
     allowLiveSwarms: needsAdmin,
-    headraceHome: store.homeDir,
+    headraceHome: homeOverride ?? store.homeDir,
     plistDir,
     env: deps?.watchEnv,
     readTokenFile: helpers?.readGatewayTokenFile,
@@ -413,7 +413,14 @@ export async function runRecipeCommand(params: {
     if (isGatewayMode) {
       let target: ReturnType<typeof resolveLocalGatewayBridgeTarget> | undefined;
       try {
-        target = buildGatewayTarget({ flags, store, needsAdmin: false, helpers, deps });
+        target = buildGatewayTarget({
+          flags,
+          store,
+          homeOverride,
+          needsAdmin: false,
+          helpers,
+          deps,
+        });
         const res = await callGatewayJson({
           target,
           method: "GET",
@@ -477,7 +484,14 @@ export async function runRecipeCommand(params: {
     if (isGatewayMode) {
       let target: ReturnType<typeof resolveLocalGatewayBridgeTarget> | undefined;
       try {
-        target = buildGatewayTarget({ flags, store, needsAdmin: false, helpers, deps });
+        target = buildGatewayTarget({
+          flags,
+          store,
+          homeOverride,
+          needsAdmin: false,
+          helpers,
+          deps,
+        });
         const res = await callGatewayJson({
           target,
           method: "GET",
@@ -650,7 +664,14 @@ export async function runRecipeCommand(params: {
     if (isGatewayMode) {
       let target: ReturnType<typeof resolveLocalGatewayBridgeTarget> | undefined;
       try {
-        target = buildGatewayTarget({ flags, store, needsAdmin: true, helpers, deps });
+        target = buildGatewayTarget({
+          flags,
+          store,
+          homeOverride,
+          needsAdmin: true,
+          helpers,
+          deps,
+        });
         const res = await callGatewayJson({
           target,
           method: "PUT",
@@ -712,7 +733,14 @@ export async function runRecipeCommand(params: {
     if (isGatewayMode) {
       let target: ReturnType<typeof resolveLocalGatewayBridgeTarget> | undefined;
       try {
-        target = buildGatewayTarget({ flags, store, needsAdmin: true, helpers, deps });
+        target = buildGatewayTarget({
+          flags,
+          store,
+          homeOverride,
+          needsAdmin: true,
+          helpers,
+          deps,
+        });
         const res = await callGatewayJson({
           target,
           method: "DELETE",
@@ -854,7 +882,7 @@ export async function runRecipeCommand(params: {
     let target: ReturnType<typeof resolveLocalGatewayBridgeTarget> | undefined;
     try {
       const needsAdmin = !dryRun;
-      target = buildGatewayTarget({ flags, store, needsAdmin, helpers, deps });
+      target = buildGatewayTarget({ flags, store, homeOverride, needsAdmin, helpers, deps });
       const res = await callGatewayJson({
         target,
         method: "POST",
@@ -944,18 +972,7 @@ export async function runRecipeCommand(params: {
     ...(si.maxParallel !== undefined ? { maxConcurrency: si.maxParallel } : {}),
     ...(si.debateRounds !== undefined ? { debateRounds: si.debateRounds } : {}),
     ...(si.workers ? { workers: si.workers } : {}),
-    ...(recipe.synthesizerPromptTemplate
-      ? {
-          synthesizer: {
-            title: `${recipe.name} Judge`,
-            prompt: renderRecipeTemplate(
-              recipe.synthesizerPromptTemplate,
-              compiled.resolvedVariables,
-            ),
-            readOnly: true,
-          },
-        }
-      : {}),
+    ...(si.synthesizer ? { synthesizer: si.synthesizer } : {}),
   };
 
   const adapters =

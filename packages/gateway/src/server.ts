@@ -2024,7 +2024,6 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
 
   const calibrationService = createCalibrationService({
     store,
-    customModels: store.loadCustomModels(),
     nowMs: nowFn,
   });
 
@@ -2575,6 +2574,11 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     debateRounds?: number;
     tasks?: string[];
     workers?: SwarmWorkerSpec[];
+    synthesizer?: {
+      title: string;
+      prompt: string;
+      readOnly?: boolean;
+    };
     stages?: SwarmPipelineStageInput[];
     models?: string[];
     crossFamily: boolean;
@@ -2669,6 +2673,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       ...(params.timeoutSec !== undefined ? { timeoutSec: params.timeoutSec } : {}),
       ...(params.debateRounds !== undefined ? { debateRounds: params.debateRounds } : {}),
       ...(effectiveWorkers ? { workers: effectiveWorkers } : {}),
+      ...(params.synthesizer ? { synthesizer: params.synthesizer } : {}),
     };
 
     if (params.dryRun) {
@@ -5143,6 +5148,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
               ...(input.rounds !== undefined ? { debateRounds: input.rounds } : {}),
               tasks: input.tasks,
               ...(input.workers ? { workers: input.workers } : {}),
+              ...(input.synthesizer ? { synthesizer: input.synthesizer } : {}),
               crossFamily: input.crossFamily,
               runSynthesizer: input.runSynthesizer,
               judgeModel: input.judgeModel,

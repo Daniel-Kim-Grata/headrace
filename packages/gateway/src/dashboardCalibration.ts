@@ -142,8 +142,10 @@ export function renderCalibrationCardHtml(): string {
 export function renderCalibrationScriptJs(): string {
   return `
       let calLoadSeq = 0;
+      let calActionSeq = 0;
       let calSessionSeq = 0;
       let calActionBusy = false;
+      let calPendingReload = false;
       let activeCalAbort = null;
       let latestCalReport = null;
 
@@ -201,6 +203,9 @@ export function renderCalibrationScriptJs(): string {
         const applyBtn = document.getElementById("cal-apply-btn");
         const resetBtn = document.getElementById("cal-reset-btn");
         const refreshBtn = document.getElementById("cal-refresh-btn");
+        const tcSel = document.getElementById("cal-task-class-select");
+        const minSel = document.getElementById("cal-min-samples-select");
+        const daysSel = document.getElementById("cal-window-days-select");
 
         if (note) {
           if (!editable) {
@@ -224,6 +229,15 @@ export function renderCalibrationScriptJs(): string {
         }
         if (refreshBtn) {
           refreshBtn.disabled = calActionBusy;
+        }
+        if (tcSel) {
+          tcSel.disabled = calActionBusy;
+        }
+        if (minSel) {
+          minSel.disabled = calActionBusy;
+        }
+        if (daysSel) {
+          daysSel.disabled = calActionBusy;
         }
       }
 
@@ -399,7 +413,12 @@ export function renderCalibrationScriptJs(): string {
         calSyncAdminState();
       }
 
-      async function loadCalibration() {
+      async function loadCalibration(opts) {
+        if (calActionBusy) {
+          calPendingReload = true;
+          return false;
+        }
+        const preserveStatus = Boolean(opts && opts.preserveStatus);
         const reqSeq = (calLoadSeq += 1);
         const reqCalSession = calSessionSeq;
         const reqSession = typeof sessionSeq === "number" ? sessionSeq : 0;
@@ -426,6 +445,7 @@ export function renderCalibrationScriptJs(): string {
         if (activeCalAbort === controller) {
           activeCalAbort = null;
         }
+        if (calActionBusy) return false;
         if (reqSeq !== calLoadSeq || reqCalSession !== calSessionSeq) return false;
         if (typeof sessionSeq === "number" && reqSession !== sessionSeq) return false;
 
@@ -439,7 +459,9 @@ export function renderCalibrationScriptJs(): string {
           calSetStatus(res.error || "Failed to load empirical calibration report.");
           return false;
         }
-        calSetStatus("");
+        if (!preserveStatus) {
+          calSetStatus("");
+        }
         renderCalibrationReport(res.data);
         return true;
       }
@@ -454,7 +476,9 @@ export function renderCalibrationScriptJs(): string {
 
         const reqSession = typeof sessionSeq === "number" ? sessionSeq : 0;
         const reqCalSession = calSessionSeq;
-        const reqSeq = (calLoadSeq += 1);
+        const reqActionSeq = (calActionSeq += 1);
+        calLoadSeq += 1;
+        calPendingReload = false;
         if (activeCalAbort) {
           try {
             activeCalAbort.abort();
@@ -481,11 +505,11 @@ export function renderCalibrationScriptJs(): string {
             },
             true,
           );
-          if (reqCalSession !== calSessionSeq) return false;
+          if (reqCalSession !== calSessionSeq || reqActionSeq !== calActionSeq) return false;
           if (typeof sessionSeq === "number" && reqSession !== sessionSeq) return false;
-          if (reqSeq !== calLoadSeq) return false;
 
           if (res.status === 401) {
+            calPendingReload = false;
             if (typeof handleAuthExpired === "function") {
               handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
             }
@@ -521,11 +545,16 @@ export function renderCalibrationScriptJs(): string {
           return true;
         } finally {
           if (
+            reqActionSeq === calActionSeq &&
             reqCalSession === calSessionSeq &&
             (typeof sessionSeq !== "number" || reqSession === sessionSeq)
           ) {
             calActionBusy = false;
             calSyncAdminState();
+            if (calPendingReload) {
+              calPendingReload = false;
+              void loadCalibration({ preserveStatus: true });
+            }
           }
         }
       }
@@ -540,7 +569,9 @@ export function renderCalibrationScriptJs(): string {
 
         const reqSession = typeof sessionSeq === "number" ? sessionSeq : 0;
         const reqCalSession = calSessionSeq;
-        const reqSeq = (calLoadSeq += 1);
+        const reqActionSeq = (calActionSeq += 1);
+        calLoadSeq += 1;
+        calPendingReload = false;
         if (activeCalAbort) {
           try {
             activeCalAbort.abort();
@@ -566,11 +597,11 @@ export function renderCalibrationScriptJs(): string {
             },
             true,
           );
-          if (reqCalSession !== calSessionSeq) return false;
+          if (reqCalSession !== calSessionSeq || reqActionSeq !== calActionSeq) return false;
           if (typeof sessionSeq === "number" && reqSession !== sessionSeq) return false;
-          if (reqSeq !== calLoadSeq) return false;
 
           if (res.status === 401) {
+            calPendingReload = false;
             if (typeof handleAuthExpired === "function") {
               handleAuthExpired("Gateway session expired (HTTP 401). Unlock again.");
             }
@@ -604,19 +635,26 @@ export function renderCalibrationScriptJs(): string {
           return true;
         } finally {
           if (
+            reqActionSeq === calActionSeq &&
             reqCalSession === calSessionSeq &&
             (typeof sessionSeq !== "number" || reqSession === sessionSeq)
           ) {
             calActionBusy = false;
             calSyncAdminState();
+            if (calPendingReload) {
+              calPendingReload = false;
+              void loadCalibration({ preserveStatus: true });
+            }
           }
         }
       }
 
       function clearCalibrationView() {
         calLoadSeq += 1;
+        calActionSeq += 1;
         calSessionSeq += 1;
         calActionBusy = false;
+        calPendingReload = false;
         latestCalReport = null;
         if (activeCalAbort) {
           try {
@@ -663,6 +701,14 @@ export function renderCalibrationScriptJs(): string {
         if (applyBtn) applyBtn.disabled = true;
         const resetBtn = document.getElementById("cal-reset-btn");
         if (resetBtn) resetBtn.disabled = true;
+        const refreshBtn = document.getElementById("cal-refresh-btn");
+        if (refreshBtn) refreshBtn.disabled = false;
+        const tcSel = document.getElementById("cal-task-class-select");
+        if (tcSel) tcSel.disabled = false;
+        const minSel = document.getElementById("cal-min-samples-select");
+        if (minSel) minSel.disabled = false;
+        const daysSel = document.getElementById("cal-window-days-select");
+        if (daysSel) daysSel.disabled = false;
         calSetStatus("");
       }
 

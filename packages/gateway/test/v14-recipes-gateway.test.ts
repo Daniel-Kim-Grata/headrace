@@ -919,4 +919,779 @@ describe("Headrace v1.4.0 Gateway Recipes Service, MCP & Cockpit UI", () => {
     expect(getEl("recipe-save-box").style.display).toBe("none");
     expect(getEl("swarm-recipe-select").value).toBe("");
   });
+
+  it("enforces live HTTP POST /mcp auth, hostile recipeVars rejection, and renders synthesizerPromptTemplate end-to-end across HTTP /mcp and /api/recipes/:id/run", async () => {
+    const home = makeTempDir("headrace-v14-recipes-live-e2e-");
+    const authToken = "e".repeat(48);
+    const adminToken = "f".repeat(48);
+
+    const capturedPrompts: Array<{ accountId: string; model: string; promptText: string }> = [];
+    const recordingAdapter: ProviderAdapter = {
+      name: "recipes-recording-adapter",
+      supports: () => true,
+      async complete(account, request) {
+        const promptText = request.messages.map((m) => m.content).join("\n");
+        capturedPrompts.push({ accountId: account.id, model: request.model, promptText });
+        return {
+          ok: true,
+          response: {
+            id: `resp-${account.id}-${capturedPrompts.length}`,
+            model: request.model,
+            content: `Analysis from ${account.id}/${request.model}`,
+            finishReason: "stop",
+            usage: { promptTokens: 100, completionTokens: 60, totalTokens: 160 },
+          },
+        };
+      },
+    };
+
+    const gw = await startGateway({
+      host: "127.0.0.1",
+      port: 0,
+      headraceHome: home,
+      accounts: makeMultiFamilyPool(),
+      adapters: new AdapterRegistry([recordingAdapter]),
+      authToken,
+      adminToken,
+      nowMs: () => NOW,
+    });
+    openGateways.push(gw);
+
+    const bearerJsonHeaders = {
+      authorization: `Bearer ${authToken}`,
+      "content-type": "application/json",
+    };
+    const adminJsonHeaders = {
+      authorization: `Bearer ${authToken}`,
+      "x-headrace-admin-token": adminToken,
+      "content-type": "application/json",
+    };
+
+    const waitForSwarmDone = async (swarmId: string) => {
+      for (let i = 0; i < 60; i += 1) {
+        const stRes = await fetch(`${gw.url}/api/swarms/${encodeURIComponent(swarmId)}`, {
+          headers: { authorization: `Bearer ${authToken}` },
+        });
+        const stJson = (await stRes.json()) as { status: string; active: boolean };
+        if (!stJson.active && stJson.status !== "pending" && stJson.status !== "running") {
+          return stJson;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      throw new Error(`Timed out waiting for swarm ${swarmId} to finish`);
+    };
+
+    // 1. HTTP POST /api/recipes/:id/run rejects hostile vars (__proto__, cwd, traversal, host path, workspace conflict) with 400
+    const hostileHttpPayloads = [
+      '{"vars":{"__proto__":{"polluted":true},"goal":"Audit"},"dryRun":true}',
+      JSON.stringify({ vars: { goal: "Audit", cwd: "/etc" }, dryRun: true }),
+      JSON.stringify({ vars: { goal: "Audit", workspace: "../etc" }, dryRun: true }),
+      JSON.stringify({ vars: { goal: "Audit", workspace: "/Users/alice/repo" }, dryRun: true }),
+      JSON.stringify({
+        vars: { goal: "Audit", workspace: "repo-a" },
+        workspaceId: "repo-b",
+        dryRun: true,
+      }),
+    ];
+    for (const rawBody of hostileHttpPayloads) {
+      const badRes = await fetch(`${gw.url}/api/recipes/pr-adversarial-review/run`, {
+        method: "POST",
+        headers: bearerJsonHeaders,
+        body: rawBody,
+      });
+      expect(badRes.status).toBe(400);
+    }
+
+    // 2. Live HTTP POST /api/recipes/pr-adversarial-review/run forwards rendered synthesizerPromptTemplate to Judge adapter
+    capturedPrompts.length = 0;
+    const httpLiveRes = await fetch(`${gw.url}/api/recipes/pr-adversarial-review/run`, {
+      method: "POST",
+      headers: adminJsonHeaders,
+      body: JSON.stringify({
+        vars: { goal: "Check gateway token rotation", workspace: "gateway-auth" },
+        dryRun: false,
+      }),
+    });
+    expect(httpLiveRes.status).toBe(202);
+    const httpLiveJson = (await httpLiveRes.json()) as { swarmId: string };
+    const httpDone = await waitForSwarmDone(httpLiveJson.swarmId);
+    expect(httpDone.status).toBe("completed");
+    expect(capturedPrompts.length).toBeGreaterThanOrEqual(4); // 3 workers + 1 Judge
+    expect(
+      capturedPrompts.some((p) =>
+        p.promptText.includes(
+          "Synthesize the three specialist reviews for gateway-auth into a deduplicated P0/P1/P2 severity verdict with concrete remediation actions for: Check gateway token rotation",
+        ),
+      ),
+    ).toBe(true);
+
+    // 3. Real HTTP POST /mcp: live headrace_swarm_start with recipeId MUST fail closed (-32000) without admin token
+    capturedPrompts.length = 0;
+    for (const dryRunField of [{ dryRun: false }, {}]) {
+      const deniedMcp = await fetch(`${gw.url}/mcp`, {
+        method: "POST",
+        headers: bearerJsonHeaders,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 10,
+          method: "tools/call",
+          params: {
+            name: "headrace_swarm_start",
+            arguments: {
+              goal: "Audit billing webhooks",
+              workspaceId: "billing-core",
+              recipeId: "pr-adversarial-review",
+              ...dryRunField,
+            },
+          },
+        }),
+      });
+      expect(deniedMcp.status).toBe(200);
+      const deniedJson = (await deniedMcp.json()) as { error?: { code: number; message: string } };
+      expect(deniedJson.error?.code).toBe(-32000);
+    }
+    expect(capturedPrompts).toHaveLength(0);
+
+    // 4. Real HTTP POST /mcp: hostile recipeVars (__proto__, constructor, cwd, ../etc, /Users/alice/repo, conflict) rejected with -32602
+    const hostileMcpBodies = [
+      '{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"headrace_swarm_start","arguments":{"goal":"Audit","recipeId":"pr-adversarial-review","recipeVars":{"__proto__":{"polluted":true}},"dryRun":true}}}',
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 21,
+        method: "tools/call",
+        params: {
+          name: "headrace_swarm_start",
+          arguments: {
+            goal: "Audit",
+            recipeId: "pr-adversarial-review",
+            recipeVars: { constructor: "evil" },
+            dryRun: true,
+          },
+        },
+      }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 22,
+        method: "tools/call",
+        params: {
+          name: "headrace_swarm_start",
+          arguments: {
+            goal: "Audit",
+            recipeId: "pr-adversarial-review",
+            recipeVars: { cwd: "/etc" },
+            dryRun: true,
+          },
+        },
+      }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 23,
+        method: "tools/call",
+        params: {
+          name: "headrace_swarm_start",
+          arguments: {
+            goal: "Audit",
+            recipeId: "pr-adversarial-review",
+            recipeVars: { workspace: "../etc" },
+            dryRun: true,
+          },
+        },
+      }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 24,
+        method: "tools/call",
+        params: {
+          name: "headrace_swarm_start",
+          arguments: {
+            goal: "Audit",
+            recipeId: "pr-adversarial-review",
+            recipeVars: { workspace: "/Users/alice/repo" },
+            dryRun: true,
+          },
+        },
+      }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 25,
+        method: "tools/call",
+        params: {
+          name: "headrace_swarm_start",
+          arguments: {
+            goal: "Audit",
+            workspaceId: "repo-a",
+            recipeId: "pr-adversarial-review",
+            recipeVars: { workspace: "repo-b" },
+            dryRun: true,
+          },
+        },
+      }),
+    ];
+    for (const rawBody of hostileMcpBodies) {
+      const badMcp = await fetch(`${gw.url}/mcp`, {
+        method: "POST",
+        headers: bearerJsonHeaders,
+        body: rawBody,
+      });
+      expect(badMcp.status).toBe(200);
+      const badJson = (await badMcp.json()) as { error?: { code: number } };
+      expect(badJson.error?.code).toBe(-32602);
+    }
+
+    // 5. Real HTTP POST /mcp: live headrace_swarm_start WITH admin token executes recipe workers AND rendered synthesizerPromptTemplate
+    capturedPrompts.length = 0;
+    const okMcp = await fetch(`${gw.url}/mcp`, {
+      method: "POST",
+      headers: adminJsonHeaders,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 30,
+        method: "tools/call",
+        params: {
+          name: "headrace_swarm_start",
+          arguments: {
+            goal: "Audit billing webhooks",
+            workspaceId: "billing-core",
+            recipeId: "pr-adversarial-review",
+            dryRun: false,
+          },
+        },
+      }),
+    });
+    expect(okMcp.status).toBe(200);
+    const okMcpJson = (await okMcp.json()) as {
+      result?: { structuredContent?: { swarmId: string; dryRun: boolean } };
+      error?: { message: string };
+    };
+    expect(okMcpJson.error).toBeUndefined();
+    const mcpSwarmId = okMcpJson.result?.structuredContent?.swarmId ?? "";
+    expect(mcpSwarmId).toBeTruthy();
+    expect(okMcpJson.result?.structuredContent?.dryRun).toBe(false);
+
+    const mcpDone = await waitForSwarmDone(mcpSwarmId);
+    expect(mcpDone.status).toBe("completed");
+    // All 3 recipe workers reached the mock adapter
+    expect(
+      capturedPrompts.some((p) =>
+        p.promptText.includes("Audit workspace 'billing-core' changes for functional bugs"),
+      ),
+    ).toBe(true);
+    expect(
+      capturedPrompts.some((p) =>
+        p.promptText.includes(
+          "Audit workspace 'billing-core' changes for authentication/authorization bypasses",
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      capturedPrompts.some((p) =>
+        p.promptText.includes("Identify missing unit/integration tests, rollback hazards"),
+      ),
+    ).toBe(true);
+    // Rendered synthesizerPromptTemplate reached the mock Judge adapter!
+    expect(
+      capturedPrompts.some((p) =>
+        p.promptText.includes(
+          "Synthesize the three specialist reviews for billing-core into a deduplicated P0/P1/P2 severity verdict with concrete remediation actions for: Audit billing webhooks",
+        ),
+      ),
+    ).toBe(true);
+
+    // 6. Live architecture-debate recipe also forwards rendered synthesizerPromptTemplate to Debate Judge
+    capturedPrompts.length = 0;
+    const debateLiveRes = await fetch(`${gw.url}/api/recipes/architecture-debate/run`, {
+      method: "POST",
+      headers: adminJsonHeaders,
+      body: JSON.stringify({
+        vars: { goal: "Evaluate streaming protocol", workspace: "edge-proxy" },
+        rounds: 1,
+        dryRun: false,
+      }),
+    });
+    expect(debateLiveRes.status).toBe(202);
+    const debateLiveJson = (await debateLiveRes.json()) as { swarmId: string };
+    const debateDone = await waitForSwarmDone(debateLiveJson.swarmId);
+    expect(debateDone.status).toBe("completed");
+    expect(
+      capturedPrompts.some((p) =>
+        p.promptText.includes(
+          "Synthesize the multi-round blind cross-family architecture debate for edge-proxy into a battle-tested consensus decision, trade-off matrix, and explicit dissent log for: Evaluate streaming protocol",
+        ),
+      ),
+    ).toBe(true);
+  });
+
+  it("handles Lock Session & HTTP 401 during delete/save, cli_only admin gating, seenVars prototype safety, and live-to-dryRun SSE cleanup in node:vm", async () => {
+    const html = renderDashboardHtml();
+    const inlineScript = html.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? "";
+    expect(inlineScript).toBeTruthy();
+
+    interface MockEl {
+      id: string;
+      tag: string;
+      tagName: string;
+      className: string;
+      title: string;
+      placeholder: string;
+      value: string;
+      checked: boolean;
+      disabled: boolean;
+      textContent: string;
+      style: Record<string, string>;
+      attrs: Record<string, string>;
+      options: MockEl[];
+      children: MockEl[];
+      listeners: Record<string, Array<(ev?: unknown) => void>>;
+      setAttribute: (k: string, v: string) => void;
+      append: (...nodes: MockEl[]) => void;
+      replaceChildren: (...nodes: MockEl[]) => void;
+      addEventListener: (ev: string, fn: (e?: unknown) => void) => void;
+    }
+
+    const buildVmHarness = (opts: {
+      poolAdminMode?: string;
+      customFetch?: (
+        url: string,
+        method: string,
+        init?: RequestInit,
+      ) => Promise<unknown> | undefined;
+    }) => {
+      const elements = new Map<string, MockEl>();
+      const makeEl = (tag = "div", id = ""): MockEl => {
+        const node: MockEl = {
+          id,
+          tag,
+          tagName: tag.toUpperCase(),
+          className: "",
+          title: "",
+          placeholder: "",
+          value: "",
+          checked: false,
+          disabled: false,
+          textContent: "",
+          style: {},
+          attrs: {},
+          options: [],
+          children: [],
+          listeners: {},
+          setAttribute(k: string, v: string) {
+            this.attrs[k] = v;
+          },
+          append(...nodes: MockEl[]) {
+            for (const n of nodes) {
+              this.children.push(n);
+              this.options.push(n);
+              if (n.id) elements.set(n.id, n);
+            }
+          },
+          replaceChildren(...nodes: MockEl[]) {
+            this.children.length = 0;
+            this.options.length = 0;
+            this.append(...nodes);
+          },
+          addEventListener(ev: string, fn: (e?: unknown) => void) {
+            this.listeners[ev] ??= [];
+            this.listeners[ev].push(fn);
+          },
+        };
+        if (id) elements.set(id, node);
+        return node;
+      };
+      const getEl = (id: string): MockEl => elements.get(id) ?? makeEl("div", id);
+      getEl("connect-target").value = "mcp";
+      getEl("swarm-topology").value = "fanout";
+      getEl("swarm-preset").value = "balanced";
+      getEl("swarm-parallel").value = "3";
+      getEl("swarm-rounds").value = "2";
+      getEl("swarm-cross-family").checked = true;
+      getEl("swarm-dry-run").checked = false;
+
+      const recipes: Array<Record<string, unknown>> = [
+        {
+          schemaVersion: 1,
+          id: "pr-adversarial-review",
+          name: "PR Adversarial Review",
+          description: "Built-in review",
+          source: "builtin",
+          topology: "fanout",
+          preset: "quality_first",
+          maxParallel: 3,
+          crossFamily: true,
+          runSynthesizer: true,
+          variables: [{ name: "goal", description: "PR scope", required: true }],
+          goalTemplate: "Review {{goal}}",
+        },
+        {
+          schemaVersion: 1,
+          id: "secret-user-recipe",
+          name: "Secret User Recipe",
+          description: "User recipe",
+          source: "user",
+          topology: "fanout",
+          preset: "balanced",
+          maxParallel: 2,
+          crossFamily: true,
+          runSynthesizer: true,
+          variables: [{ name: "goal", description: "Goal", required: true }],
+          goalTemplate: "Run {{goal}}",
+        },
+      ];
+
+      const fetchImpl = (input: string | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method ?? "GET").toUpperCase();
+        const custom = opts.customFetch?.(url, method, init);
+        if (custom) return custom;
+
+        if (url === "/api/pool/status") {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            headers: new Headers(),
+            json: async () => ({
+              summary: {
+                totalAccounts: 1,
+                healthyAccounts: 1,
+                throttledAccounts: 0,
+                authExpiredAccounts: 0,
+                urgentDrainAccounts: [],
+              },
+              authDiagnostics: [],
+              accounts: [],
+              hive: { activeBlackboardCount: 0, activeMemoryCount: 0, workspaces: [] },
+              poolAdminMode: opts.poolAdminMode ?? "open_loopback",
+            }),
+          });
+        }
+        if (url === "/api/recipes" && method === "GET") {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            headers: new Headers(),
+            json: async () => ({
+              recipes,
+              builtinCount: recipes.filter((r) => r.source === "builtin").length,
+              userCount: recipes.filter((r) => r.source === "user").length,
+            }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: async () => ({}),
+        });
+      };
+
+      const sandbox: Record<string, unknown> = {
+        console,
+        setTimeout,
+        clearTimeout,
+        URL,
+        URLSearchParams,
+        Headers,
+        AbortController,
+        TextDecoder,
+        encodeURIComponent,
+        fetch: fetchImpl,
+        window: { location: { origin: "http://127.0.0.1:7842" } },
+        navigator: {},
+        document: {
+          getElementById: (id: string) => getEl(id),
+          createElement: (tag: string) => makeEl(tag),
+          addEventListener: () => {},
+        },
+      };
+      sandbox.globalThis = sandbox;
+      vm.runInNewContext(inlineScript, sandbox, { filename: "v14-recipes-edge-vm.js" });
+      return { getEl, recipes, sandbox };
+    };
+
+    // (a) cli_only disables Save and Delete even when a user recipe is selected
+    {
+      const { getEl } = buildVmHarness({ poolAdminMode: "cli_only" });
+      await new Promise((r) => setTimeout(r, 35));
+      const sel = getEl("swarm-recipe-select");
+      sel.value = "secret-user-recipe";
+      for (const fn of sel.listeners.change ?? []) fn();
+
+      expect(getEl("recipe-save-box").style.display).toBe("none");
+      expect(getEl("recipe-save-btn").disabled).toBe(true);
+      expect(getEl("swarm-recipe-delete-btn").style.display).toBe("none");
+      expect(getEl("swarm-recipe-delete-btn").disabled).toBe(true);
+    }
+
+    // (b) Lock Session during in-flight follow-up GET /api/recipes after DELETE leaves #swarm-recipe-status empty & hidden
+    {
+      let recipeGetCount = 0;
+      let resolveSecondGet: ((v: unknown) => void) | null = null;
+      const { getEl } = buildVmHarness({
+        customFetch(url, method) {
+          if (url === "/api/recipes" && method === "GET") {
+            recipeGetCount += 1;
+            if (recipeGetCount >= 2) {
+              return new Promise((resolve) => {
+                resolveSecondGet = resolve;
+              });
+            }
+          }
+          if (url === "/api/recipes/secret-user-recipe" && method === "DELETE") {
+            return Promise.resolve({
+              ok: true,
+              status: 200,
+              headers: new Headers(),
+              json: async () => ({ deleted: true, id: "secret-user-recipe" }),
+            });
+          }
+          return undefined;
+        },
+      });
+      await new Promise((r) => setTimeout(r, 35));
+      const sel = getEl("swarm-recipe-select");
+      sel.value = "secret-user-recipe";
+      for (const fn of sel.listeners.change ?? []) fn();
+
+      for (const fn of getEl("swarm-recipe-delete-btn").listeners.click ?? []) fn();
+      await new Promise((r) => setTimeout(r, 15));
+      // Lock Session while follow-up loadRecipes() is in flight
+      for (const fn of getEl("lock-gateway-btn").listeners.click ?? []) fn();
+      resolveSecondGet?.({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: async () => ({ recipes: [], builtinCount: 0, userCount: 0 }),
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(getEl("swarm-recipe-status").textContent).toBe("");
+      expect(getEl("swarm-recipe-status").style.display).toBe("none");
+    }
+
+    // (c) HTTP 401 on follow-up GET /api/recipes after DELETE and SAVE leaves #swarm-recipe-status empty & hidden
+    for (const mode of ["delete", "save"] as const) {
+      let recipeGetCount = 0;
+      const capturedSaveBodies: Array<Record<string, unknown>> = [];
+      const { getEl } = buildVmHarness({
+        customFetch(url, method, init) {
+          if (url === "/api/recipes" && method === "GET") {
+            recipeGetCount += 1;
+            if (recipeGetCount >= 2) {
+              return Promise.resolve({
+                ok: false,
+                status: 401,
+                headers: new Headers(),
+                json: async () => ({ error: "Unauthorized" }),
+              });
+            }
+          }
+          if (url === "/api/recipes/secret-user-recipe" && method === "DELETE") {
+            return Promise.resolve({
+              ok: true,
+              status: 200,
+              headers: new Headers(),
+              json: async () => ({ deleted: true, id: "secret-user-recipe" }),
+            });
+          }
+          if (url === "/api/recipes" && method === "POST") {
+            const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+            capturedSaveBodies.push(parsed);
+            return Promise.resolve({
+              ok: true,
+              status: 201,
+              headers: new Headers(),
+              json: async () => ({ recipe: { ...parsed, source: "user" } }),
+            });
+          }
+          return undefined;
+        },
+      });
+      await new Promise((r) => setTimeout(r, 35));
+
+      if (mode === "delete") {
+        const sel = getEl("swarm-recipe-select");
+        sel.value = "secret-user-recipe";
+        for (const fn of sel.listeners.change ?? []) fn();
+        for (const fn of getEl("swarm-recipe-delete-btn").listeners.click ?? []) fn();
+      } else {
+        getEl("recipe-save-id").value = "proto-safe-rec";
+        getEl("recipe-save-name").value = "Proto Safe Rec";
+        // Also verifies Object.create(null) seenVars extracts {{toString}} cleanly!
+        getEl("recipe-save-goal-tpl").value = "Inspect {{toString}} and {{goal}}";
+        for (const fn of getEl("recipe-save-btn").listeners.click ?? []) fn();
+      }
+      await new Promise((r) => setTimeout(r, 25));
+
+      expect(getEl("swarm-recipe-status").textContent).toBe("");
+      expect(getEl("swarm-recipe-status").style.display).toBe("none");
+      if (mode === "save") {
+        expect(capturedSaveBodies).toHaveLength(1);
+        expect(
+          (capturedSaveBodies[0]?.variables as Array<{ name: string }>)?.map((v) => v.name),
+        ).toEqual(["toString", "goal"]);
+      }
+    }
+
+    // (d) Lock Session during in-flight follow-up GET /api/recipes after SAVE leaves #swarm-recipe-status empty & hidden
+    {
+      let recipeGetCount = 0;
+      let resolveSecondGet: ((v: unknown) => void) | null = null;
+      const { getEl } = buildVmHarness({
+        customFetch(url, method, init) {
+          if (url === "/api/recipes" && method === "GET") {
+            recipeGetCount += 1;
+            if (recipeGetCount >= 2) {
+              return new Promise((resolve) => {
+                resolveSecondGet = resolve;
+              });
+            }
+          }
+          if (url === "/api/recipes" && method === "POST") {
+            const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+            return Promise.resolve({
+              ok: true,
+              status: 201,
+              headers: new Headers(),
+              json: async () => ({ recipe: { ...parsed, source: "user" } }),
+            });
+          }
+          return undefined;
+        },
+      });
+      await new Promise((r) => setTimeout(r, 35));
+      getEl("recipe-save-id").value = "lock-mid-save";
+      getEl("recipe-save-name").value = "Lock Mid Save";
+      getEl("recipe-save-goal-tpl").value = "Run {{goal}}";
+      for (const fn of getEl("recipe-save-btn").listeners.click ?? []) fn();
+      await new Promise((r) => setTimeout(r, 15));
+      for (const fn of getEl("lock-gateway-btn").listeners.click ?? []) fn();
+      resolveSecondGet?.({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: async () => ({ recipes: [], builtinCount: 0, userCount: 0 }),
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(getEl("swarm-recipe-status").textContent).toBe("");
+      expect(getEl("swarm-recipe-status").style.display).toBe("none");
+    }
+
+    // (e) Live swarm followed by dry-run recipe aborts active SSE stream, clears activeSwarmId, restores Launch & disables Cancel
+    {
+      let activeSseSignal: AbortSignal | undefined;
+      const cancelRequests: string[] = [];
+      const { getEl } = buildVmHarness({
+        customFetch(url, method, init) {
+          if (url === "/api/recipes/pr-adversarial-review/run" && method === "POST") {
+            const body = JSON.parse(String(init?.body ?? "{}")) as { dryRun?: boolean };
+            if (!body.dryRun) {
+              return Promise.resolve({
+                ok: true,
+                status: 202,
+                headers: new Headers(),
+                json: async () => ({
+                  swarmId: "swarm-live-sse-1",
+                  dryRun: false,
+                  status: "running",
+                  topology: "fanout",
+                  preset: "quality_first",
+                  record: {
+                    swarmId: "swarm-live-sse-1",
+                    goal: "Live run",
+                    topology: "fanout",
+                    status: "running",
+                    results: [],
+                  },
+                }),
+              });
+            }
+            return Promise.resolve({
+              ok: true,
+              status: 200,
+              headers: new Headers(),
+              json: async () => ({
+                swarmId: "swarm-dry-recipe-2",
+                dryRun: true,
+                status: "completed",
+                topology: "fanout",
+                preset: "quality_first",
+                record: {
+                  swarmId: "swarm-dry-recipe-2",
+                  goal: "Dry run",
+                  topology: "fanout",
+                  status: "completed",
+                  results: [],
+                },
+                plan: {
+                  topology: "fanout",
+                  preset: "quality_first",
+                  workers: [],
+                  totalEstimatedCostUsd: 0,
+                  totalEstimatedAvoidedPaygUsd: 0,
+                  modelFamilies: [],
+                  advisories: [],
+                },
+              }),
+            });
+          }
+          if (url === "/api/swarms/swarm-live-sse-1/events") {
+            activeSseSignal = init?.signal ?? undefined;
+            return new Promise((_resolve, reject) => {
+              activeSseSignal?.addEventListener(
+                "abort",
+                () => {
+                  const err = new Error("Aborted");
+                  err.name = "AbortError";
+                  reject(err);
+                },
+                { once: true },
+              );
+            });
+          }
+          if (url.endsWith("/cancel") && method === "POST") {
+            cancelRequests.push(url);
+            return Promise.resolve({
+              ok: true,
+              status: 200,
+              headers: new Headers(),
+              json: async () => ({ cancelled: true }),
+            });
+          }
+          return undefined;
+        },
+      });
+      await new Promise((r) => setTimeout(r, 35));
+
+      const sel = getEl("swarm-recipe-select");
+      sel.value = "pr-adversarial-review";
+      for (const fn of sel.listeners.change ?? []) fn();
+      getEl("swarm-goal").value = "Audit auth flow";
+
+      // 1. Launch live swarm
+      getEl("swarm-dry-run").checked = false;
+      for (const fn of getEl("swarm-recipe-run-btn").listeners.click ?? []) fn();
+      await new Promise((r) => setTimeout(r, 25));
+
+      expect(activeSseSignal).toBeDefined();
+      expect(activeSseSignal?.aborted).toBe(false);
+      expect(getEl("swarm-launch-btn").disabled).toBe(true);
+      expect(getEl("swarm-launch-btn").textContent).toBe("Running...");
+      expect(getEl("swarm-cancel-btn").disabled).toBe(false);
+
+      // 2. Run dry-run recipe while live SSE is open
+      getEl("swarm-dry-run").checked = true;
+      for (const fn of getEl("swarm-recipe-run-btn").listeners.click ?? []) fn();
+      await new Promise((r) => setTimeout(r, 25));
+
+      expect(activeSseSignal?.aborted).toBe(true);
+      expect(getEl("swarm-launch-btn").disabled).toBe(false);
+      expect(getEl("swarm-launch-btn").textContent).toBe("Launch Swarm");
+      expect(getEl("swarm-cancel-btn").disabled).toBe(true);
+      expect(getEl("swarm-cancel-btn").textContent).toBe("Cancel Swarm");
+      expect(getEl("swarm-status-pill").textContent).toContain("swarm-dry-recipe-2");
+
+      // Clicking Cancel Swarm now must be a no-op because activeSwarmId was cleared!
+      for (const fn of getEl("swarm-cancel-btn").listeners.click ?? []) fn();
+      await new Promise((r) => setTimeout(r, 15));
+      expect(cancelRequests).toHaveLength(0);
+    }
+  });
 });
