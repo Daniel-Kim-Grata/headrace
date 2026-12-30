@@ -1611,6 +1611,27 @@ async function scanClaudeActiveSessions(
   return sessions;
 }
 
+function resolveSafeClaudeProfileLabel(cand: ClaudeProfileCandidate): string {
+  const raw = typeof cand.label === "string" ? cand.label.trim() : "";
+  // Reject raw labels containing local filesystem paths, emails, opaque IDs, UUIDs, or secrets.
+  if (raw && !raw.includes("/") && !raw.includes("\\")) {
+    const cleaned = sanitizeShortLabel(raw);
+    if (cleaned) return cleaned;
+  }
+  if (cand.useHostHome || cand.id === "claude-code-primary") {
+    return "Claude Code (Default)";
+  }
+  const acctMatch = /^claude-code-account(\d+)$/i.exec(cand.id.trim());
+  if (acctMatch?.[1]) {
+    return `Claude Code (Account ${acctMatch[1]})`;
+  }
+  return sanitizeShortLabel(cand.id) ?? "Claude Code";
+}
+
+function isPrimaryClaudeProfileCandidate(cand: ClaudeProfileCandidate): boolean {
+  return cand.useHostHome === true || cand.id === "claude-code-primary";
+}
+
 async function collectClaudeCodeTelemetry(
   execFile: ExecFileFn,
   homeDir: string,
@@ -1666,6 +1687,15 @@ async function collectClaudeCodeTelemetry(
     });
   }
 
+  // Ensure primary host profile (`~/.claude` / `claude-code-primary`) is always scanned BEFORE
+  // secondary profiles so shared/symlinked `projects/` or `sessions/` directories are attributed
+  // to the owning primary profile instead of whichever secondary profile happened to be listed first.
+  const orderedCandidates = [...existingCandidates].sort((a, b) => {
+    const aPrimary = isPrimaryClaudeProfileCandidate(a) ? 0 : 1;
+    const bPrimary = isPrimaryClaudeProfileCandidate(b) ? 0 : 1;
+    return aPrimary - bPrimary;
+  });
+
   const seenProjectRealPaths = new Set<string>();
   const seenSessionRealPaths = new Set<string>();
   const results: LocalProviderTelemetry[] = [];
@@ -1675,7 +1705,7 @@ async function collectClaudeCodeTelemetry(
   // `CLAUDE_CONFIG_DIR` UNSET so Claude Code reads its un-hashed default macOS Keychain item.
   // Only set `CLAUDE_CONFIG_DIR` for explicit secondary profiles like `~/.claude-account2`.
   const authResults = await Promise.all(
-    existingCandidates.map((cand) => {
+    orderedCandidates.map((cand) => {
       const { CLAUDE_CONFIG_DIR: _omitClaudeConfigDir, ...baseEnv } = process.env;
       const env: NodeJS.ProcessEnv = cand.useHostHome
         ? baseEnv
@@ -1687,10 +1717,11 @@ async function collectClaudeCodeTelemetry(
     }),
   );
 
-  for (let i = 0; i < existingCandidates.length; i += 1) {
-    const cand = existingCandidates[i];
+  for (let i = 0; i < orderedCandidates.length; i += 1) {
+    const cand = orderedCandidates[i];
     const authRes = authResults[i];
     if (!cand || !authRes) continue;
+    const safeProfileLabel = resolveSafeClaudeProfileLabel(cand);
 
     const advisories: string[] = [];
     let installed = true;
@@ -1762,7 +1793,7 @@ async function collectClaudeCodeTelemetry(
     const realProjects = await safeRealpathAsync(projectsDir);
     if (isAllowedSubdirRealpath(realProjects) && !seenProjectRealPaths.has(realProjects)) {
       seenProjectRealPaths.add(realProjects);
-      const scanned = await scanClaudeProjects(realProjects, cand.label, nowMs, windowHours);
+      const scanned = await scanClaudeProjects(realProjects, safeProfileLabel, nowMs, windowHours);
       usage = scanned.usage;
       windows = scanned.windows;
       observedModels = scanned.observedModels;
@@ -1773,7 +1804,7 @@ async function collectClaudeCodeTelemetry(
     const realSessions = await safeRealpathAsync(sessionsDir);
     if (isAllowedSubdirRealpath(realSessions) && !seenSessionRealPaths.has(realSessions)) {
       seenSessionRealPaths.add(realSessions);
-      activeSessions = await scanClaudeActiveSessions(realSessions, cand.label, isPidAlive);
+      activeSessions = await scanClaudeActiveSessions(realSessions, safeProfileLabel, isPidAlive);
     }
 
     const defaultClaudeModels = ["claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"];
@@ -1783,7 +1814,7 @@ async function collectClaudeCodeTelemetry(
       provider: "anthropic",
       adapterKind: "claude_cli",
       accountId: cand.id,
-      label: cand.label,
+      label: safeProfileLabel,
       installed,
       authenticated,
       ...(planTier ? { planTier } : {}),

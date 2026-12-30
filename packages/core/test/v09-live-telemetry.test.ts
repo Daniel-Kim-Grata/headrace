@@ -2242,4 +2242,122 @@ describe("v0.9.0 live local telemetry extractors, PII scrubbing, pool sync, and 
     });
     expect(memWarnHealth.checks.find((c) => c.name === "host-headroom")?.status).toBe("warn");
   });
+
+  it("tags each Claude profile's local usage with its zero-PII accountLabel and preserves primary ownership even when secondary profiles are passed first", async () => {
+    const fakeHome = makeTempDir("headrace-claude-profile-attr-");
+    const makeAssistantRow = (id: string, model: string, costUsd: number) =>
+      [
+        JSON.stringify({
+          type: "assistant",
+          timestamp: new Date(NOW - 10 * 60_000).toISOString(),
+          requestId: `req_${id}`,
+          message: {
+            id: `msg_${id}`,
+            model,
+            usage: { input_tokens: 1_000, output_tokens: 500 },
+          },
+        }),
+        JSON.stringify({
+          type: "cost-state",
+          timestamp: new Date(NOW - 9 * 60_000).toISOString(),
+          sessionId: `sess_${id}`,
+          totalCostUSD: costUsd,
+          modelUsage: {
+            [model]: { inputTokens: 1_000, outputTokens: 500, costUSD: costUsd },
+          },
+        }),
+      ].join("\n");
+
+    writeFileDeep(
+      path.join(fakeHome, ".claude/projects/repo/s-primary.jsonl"),
+      `${makeAssistantRow("p", "claude-opus-4-6", 594.16)}\n`,
+    );
+    writeFileDeep(
+      path.join(fakeHome, ".claude-account1/projects/repo/s-acc1.jsonl"),
+      `${makeAssistantRow("1", "claude-sonnet-4-6", 11.25)}\n`,
+    );
+    writeFileDeep(
+      path.join(fakeHome, ".claude-account2/projects/repo/s-acc2.jsonl"),
+      `${makeAssistantRow("2", "claude-sonnet-4-6", 24.75)}\n`,
+    );
+
+    const mockClaudeExec: ExecFileFn = async (cmd, args) => {
+      if (cmd === "claude" && args[0] === "auth") {
+        return {
+          stdout: JSON.stringify({ loggedIn: true, subscriptionType: "max", planTier: "max_20x" }),
+          stderr: "",
+        };
+      }
+      const err = new Error(`ENOENT ${cmd}`) as NodeJS.ErrnoException;
+      err.code = "ENOENT";
+      throw err;
+    };
+
+    const snap = await collectLocalTelemetry({
+      homeDir: fakeHome,
+      nowMs: NOW,
+      execFile: mockClaudeExec,
+      fetch: async () => ({ ok: false, status: 503, json: async () => ({}) }),
+    });
+
+    const primaryUsage = snap.usageByModel.find(
+      (u) => u.provider === "anthropic" && u.accountLabel === "Claude Code (Default)",
+    );
+    const acc1Usage = snap.usageByModel.find(
+      (u) => u.provider === "anthropic" && u.accountLabel === "Claude Code (Account 1)",
+    );
+    const acc2Usage = snap.usageByModel.find(
+      (u) => u.provider === "anthropic" && u.accountLabel === "Claude Code (Account 2)",
+    );
+    expect(primaryUsage?.estimatedCostUsd).toBe(594.16);
+    expect(acc1Usage?.estimatedCostUsd).toBe(11.25);
+    expect(acc2Usage?.estimatedCostUsd).toBe(24.75);
+
+    // When explicit candidates list secondary BEFORE primary with a symlinked projects/ dir and PII in label,
+    // primary still owns ~/.claude/projects and zero PII/paths leak into accountLabel.
+    const symlinkHome = makeTempDir("headrace-claude-profile-order-");
+    writeFileDeep(
+      path.join(symlinkHome, ".claude/projects/repo/s-primary.jsonl"),
+      `${makeAssistantRow("sym", "claude-opus-4-6", 123.45)}\n`,
+    );
+    fs.mkdirSync(path.join(symlinkHome, ".claude-account2"), { recursive: true });
+    fs.symlinkSync(
+      path.join(symlinkHome, ".claude/projects"),
+      path.join(symlinkHome, ".claude-account2/projects"),
+    );
+
+    const orderedSnap = await collectLocalTelemetry({
+      homeDir: symlinkHome,
+      nowMs: NOW,
+      execFile: mockClaudeExec,
+      fetch: async () => ({ ok: false, status: 503, json: async () => ({}) }),
+      claudeConfigDirs: [
+        {
+          id: "claude-code-account2",
+          label: "alice@example.com /Users/alice/.claude-account2",
+          dir: path.join(symlinkHome, ".claude-account2"),
+          useHostHome: false,
+        },
+        {
+          id: "claude-code-primary",
+          label: "primary@example.com",
+          dir: path.join(symlinkHome, ".claude"),
+          useHostHome: true,
+        },
+      ],
+    });
+
+    const primaryProv = orderedSnap.providers.find((p) => p.accountId === "claude-code-primary");
+    const acc2Prov = orderedSnap.providers.find((p) => p.accountId === "claude-code-account2");
+    expect(primaryProv?.label).toBe("Claude Code (Default)");
+    expect(acc2Prov?.label).toBe("Claude Code (Account 2)");
+    expect(primaryProv?.usage).toHaveLength(1);
+    expect(primaryProv?.usage[0]?.accountLabel).toBe("Claude Code (Default)");
+    expect(primaryProv?.usage[0]?.estimatedCostUsd).toBe(123.45);
+    expect(acc2Prov?.usage).toHaveLength(0);
+    const serialized = JSON.stringify(orderedSnap);
+    expect(serialized).not.toContain("alice@example.com");
+    expect(serialized).not.toContain("primary@example.com");
+    expect(serialized).not.toContain("/Users/alice");
+  });
 });

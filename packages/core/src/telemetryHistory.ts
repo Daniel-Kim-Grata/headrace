@@ -44,6 +44,7 @@ export const DEFAULT_SUBSCRIPTION_MONTHLY_COSTS_USD: Readonly<Record<string, num
     claude_max_5x: 100,
     claude_pro: 20,
     chatgpt_pro: 200,
+    chatgpt_promax: 200,
     chatgpt_plus: 20,
     google_ai_ultra: 250,
     google_ai_pro: 20,
@@ -255,12 +256,74 @@ function nonNegInt(value: unknown): number {
   return Math.floor(value);
 }
 
+const GENERIC_PROVIDER_USAGE_LABELS: ReadonlySet<string> = new Set([
+  "",
+  "anthropic",
+  "claude",
+  "claude code",
+  "openai",
+  "codex",
+  "google",
+  "gemini",
+  "gemini cli",
+  "antigravity",
+  "agy",
+  "local",
+  "ollama",
+  "openrouter",
+  "custom",
+  "default",
+  "host",
+]);
+
 function normalizeLabelKey(value: string): string {
   return value
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, " ")
     .trim();
+}
+
+function normalizeCompactKey(value: string): string {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "");
+}
+
+function normalizeConfigDirCompare(dir: string | undefined): string | undefined {
+  if (!dir) return undefined;
+  const trimmed = dir.trim().replace(/\/+$/, "");
+  return trimmed || undefined;
+}
+
+function isPrimaryAccountCandidate(
+  account: Pick<AccountRecord, "id" | "label" | "useHostHome">,
+  matchedProvider?: Pick<LocalProviderTelemetry, "accountId" | "useHostHome">,
+): boolean {
+  const idLower = account.id.trim().toLowerCase();
+  const provIdLower = matchedProvider?.accountId.trim().toLowerCase() ?? "";
+  const labelLower = account.label.trim().toLowerCase();
+  return (
+    idLower === "claude-code-primary" ||
+    provIdLower === "claude-code-primary" ||
+    account.useHostHome === true ||
+    matchedProvider?.useHostHome === true ||
+    /(?:^|[-_])(primary|default|host)$/.test(idLower) ||
+    /\(default\)|\bprimary\b/.test(labelLower)
+  );
+}
+
+function isPrimaryPoolIdentifier(
+  pool: Pick<TelemetryHistoryPoolPoint, "accountId" | "label">,
+): boolean {
+  const idLower = pool.accountId.trim().toLowerCase();
+  const labelLower = pool.label.trim().toLowerCase();
+  return (
+    idLower === "claude-code-primary" ||
+    /(?:^|[-_])(primary|default|host)$/.test(idLower) ||
+    /\(default\)|\bprimary\b/.test(labelLower)
+  );
 }
 
 /**
@@ -403,10 +466,12 @@ function matchesProviderTelemetryToAccount(
 ): boolean {
   if (account.id === providerTelemetry.accountId) return true;
   if (account.provider !== providerTelemetry.provider) return false;
+  const accConfigDir = normalizeConfigDirCompare(account.configDir);
+  const provConfigDir = normalizeConfigDirCompare(providerTelemetry.configDir);
   if (
     account.adapterKind &&
     account.adapterKind === providerTelemetry.adapterKind &&
-    ((providerTelemetry.configDir && account.configDir === providerTelemetry.configDir) ||
+    ((provConfigDir !== undefined && accConfigDir === provConfigDir) ||
       (providerTelemetry.useHostHome === true && account.useHostHome === true))
   ) {
     return true;
@@ -573,23 +638,38 @@ export function buildTelemetryHistoryPoint(params: {
       ? telemetry.usageByModel
       : (telemetry?.providers ?? []).flatMap((p) => p.usage ?? []);
 
-  const providerCounts = new Map<ProviderKind, number>();
-  for (const acc of effectiveAccounts) {
-    providerCounts.set(acc.provider, (providerCounts.get(acc.provider) ?? 0) + 1);
+  interface PreparedAccountEntry {
+    index: number;
+    account: AccountRecord;
+    matchedProvider?: LocalProviderTelemetry;
+    mergedWindows: QuotaWindow[];
+    safeAccountId: string;
+    safeBaseLabel: string;
+    safePlanName?: string;
+    safePlanGroup?: string;
+    accIdNorm: string;
+    accLabelNorm: string;
+    accIdCompact: string;
+    accLabelCompact: string;
+    provIdNorm: string;
+    provLabelNorm: string;
+    provIdCompact: string;
+    provLabelCompact: string;
+    isPrimary: boolean;
+    targets: Array<{
+      poolId?: string;
+      burnUsd24h: number;
+      turns24h: number;
+      tokens24h: number;
+    }>;
   }
 
-  // Track attributed usage row indices so a single usage row is never double-counted across accounts.
-  const attributedUsageIdx = new Set<number>();
-
-  const pools: TelemetryHistoryPoolPoint[] = [];
-
-  for (const account of effectiveAccounts) {
+  const preparedAccounts: PreparedAccountEntry[] = effectiveAccounts.map((account, index) => {
     const matchedProvider = telemetry?.providers.find((p) =>
       matchesProviderTelemetryToAccount(account, p),
     );
     const mergedWindows: QuotaWindow[] =
       account.quota.windows.length > 0 ? account.quota.windows : (matchedProvider?.windows ?? []);
-
     const poolIds = collectPoolIdsForAccount(account, mergedWindows, matchedProvider);
     const safeAccountId = sanitizeSafeIdentifier(account.id, "account", homeDir);
     const safeBaseLabel = sanitizeHistoryLabel(account.label, homeDir, 80) || safeAccountId;
@@ -600,73 +680,161 @@ export function buildTelemetryHistoryPoint(params: {
         64,
       ) || undefined;
     const safePlanGroup = normalizePlanGroup(account.planGroup ?? matchedProvider?.planGroup);
-    const providerAccountCount = providerCounts.get(account.provider) ?? 1;
+    const targets =
+      poolIds.length > 0
+        ? poolIds.map((pid) => ({ poolId: pid, burnUsd24h: 0, turns24h: 0, tokens24h: 0 }))
+        : [{ burnUsd24h: 0, turns24h: 0, tokens24h: 0 }];
 
-    const accIdNorm = normalizeLabelKey(account.id);
-    const accLabelNorm = normalizeLabelKey(account.label);
-    const provIdNorm = matchedProvider ? normalizeLabelKey(matchedProvider.accountId) : "";
-    const provLabelNorm = matchedProvider ? normalizeLabelKey(matchedProvider.label) : "";
+    return {
+      index,
+      account,
+      matchedProvider,
+      mergedWindows,
+      safeAccountId,
+      safeBaseLabel,
+      safePlanName,
+      safePlanGroup,
+      accIdNorm: normalizeLabelKey(account.id),
+      accLabelNorm: normalizeLabelKey(account.label),
+      accIdCompact: normalizeCompactKey(account.id),
+      accLabelCompact: normalizeCompactKey(account.label),
+      provIdNorm: matchedProvider ? normalizeLabelKey(matchedProvider.accountId) : "",
+      provLabelNorm: matchedProvider ? normalizeLabelKey(matchedProvider.label) : "",
+      provIdCompact: matchedProvider ? normalizeCompactKey(matchedProvider.accountId) : "",
+      provLabelCompact: matchedProvider ? normalizeCompactKey(matchedProvider.label) : "",
+      isPrimary: isPrimaryAccountCandidate(account, matchedProvider),
+      targets,
+    };
+  });
 
-    const targets: Array<{ poolId?: string }> =
-      poolIds.length > 0 ? poolIds.map((pid) => ({ poolId: pid })) : [{}];
+  const compareAccountPreference = (a: PreparedAccountEntry, b: PreparedAccountEntry): number => {
+    const aPayg = a.account.billingKind === "api_payg" ? 1 : 0;
+    const bPayg = b.account.billingKind === "api_payg" ? 1 : 0;
+    if (aPayg !== bPayg) return aPayg - bPayg;
 
-    for (const target of targets) {
+    const aInactive =
+      a.account.health === "disabled" || a.account.health === "auth_expired" ? 1 : 0;
+    const bInactive =
+      b.account.health === "disabled" || b.account.health === "auth_expired" ? 1 : 0;
+    if (aInactive !== bInactive) return aInactive - bInactive;
+
+    const aPrimary = a.isPrimary ? 0 : 1;
+    const bPrimary = b.isPrimary ? 0 : 1;
+    if (aPrimary !== bPrimary) return aPrimary - bPrimary;
+
+    const aHealthy = a.account.health === "healthy" ? 0 : 1;
+    const bHealthy = b.account.health === "healthy" ? 0 : 1;
+    if (aHealthy !== bHealthy) return aHealthy - bHealthy;
+
+    const idCmp = a.account.id.localeCompare(b.account.id);
+    return idCmp !== 0 ? idCmp : a.index - b.index;
+  };
+
+  const accountsByProvider = new Map<ProviderKind, PreparedAccountEntry[]>();
+  for (const entry of preparedAccounts) {
+    const list = accountsByProvider.get(entry.account.provider);
+    if (list) list.push(entry);
+    else accountsByProvider.set(entry.account.provider, [entry]);
+  }
+
+  // Attribute each usage row at most once:
+  // 1. Strict exact profile/accountLabel match across all accounts for that provider.
+  // 2. Canonical host-default alias (e.g. "Claude Code (Default)" -> `claude-code-primary`).
+  // 3. Single-account provider match, OR provider-level fallback preferring primary/healthy account
+  //    ONLY when the usage row truly has no specific profile label.
+  for (let i = 0; i < usageRows.length; i += 1) {
+    const row = usageRows[i];
+    if (!row) continue;
+    const candidates = accountsByProvider.get(row.provider);
+    if (!candidates || candidates.length === 0) continue;
+
+    const rowLabelNorm = normalizeLabelKey(row.accountLabel);
+    const rowLabelCompact = normalizeCompactKey(row.accountLabel);
+
+    let chosen: PreparedAccountEntry | undefined;
+
+    if (rowLabelNorm.length > 0) {
+      const exactMatches = candidates.filter(
+        (c) =>
+          (c.accLabelNorm.length > 0 && rowLabelNorm === c.accLabelNorm) ||
+          (c.accIdNorm.length > 0 && rowLabelNorm === c.accIdNorm) ||
+          (c.provLabelNorm.length > 0 && rowLabelNorm === c.provLabelNorm) ||
+          (c.provIdNorm.length > 0 && rowLabelNorm === c.provIdNorm) ||
+          (rowLabelCompact.length >= 3 &&
+            (rowLabelCompact === c.accLabelCompact ||
+              rowLabelCompact === c.accIdCompact ||
+              rowLabelCompact === c.provLabelCompact ||
+              rowLabelCompact === c.provIdCompact)),
+      );
+      if (exactMatches.length > 0) {
+        chosen = [...exactMatches].sort(compareAccountPreference)[0];
+      } else if (row.provider === "anthropic" && rowLabelNorm === "claude code default") {
+        const primaryMatches = candidates.filter(
+          (c) =>
+            c.account.id === "claude-code-primary" ||
+            c.matchedProvider?.accountId === "claude-code-primary" ||
+            c.account.useHostHome === true ||
+            c.matchedProvider?.useHostHome === true,
+        );
+        if (primaryMatches.length > 0) {
+          chosen = [...primaryMatches].sort(compareAccountPreference)[0];
+        }
+      }
+    }
+
+    if (!chosen) {
+      if (candidates.length === 1) {
+        chosen = candidates[0];
+      } else if (GENERIC_PROVIDER_USAGE_LABELS.has(rowLabelNorm)) {
+        chosen = [...candidates].sort(compareAccountPreference)[0];
+      }
+    }
+
+    if (!chosen) continue;
+
+    let target = chosen.targets[0];
+    if (chosen.targets.length > 1 || chosen.targets[0]?.poolId !== undefined) {
+      const resolvedPool = resolveModelQuotaPool(chosen.account, row.model);
+      target = chosen.targets.find((t) => t.poolId === resolvedPool);
+    }
+    if (!target) continue;
+
+    const norm = normalizeUsageRowTo24h(row);
+    target.burnUsd24h += norm.burnUsd;
+    target.turns24h += norm.turns;
+    target.tokens24h += norm.tokens;
+  }
+
+  const pools: TelemetryHistoryPoolPoint[] = [];
+  for (const entry of preparedAccounts) {
+    for (const target of entry.targets) {
       const poolId = target.poolId;
-      const poolWindows = filterWindowsForPool(mergedWindows, poolId);
+      const poolWindows = filterWindowsForPool(entry.mergedWindows, poolId);
       const primaryWin = selectPrimaryWindow(poolWindows);
       const weeklyWin = poolWindows.find((w) => w.kind === "weekly");
       const burstWin = poolWindows.find((w) => w.kind === "burst_5h");
 
-      let burnUsd24h = 0;
-      let turns24h = 0;
-      let tokens24h = 0;
-
-      for (let i = 0; i < usageRows.length; i += 1) {
-        if (attributedUsageIdx.has(i)) continue;
-        const row = usageRows[i];
-        if (!row || row.provider !== account.provider) continue;
-
-        const rowLabelNorm = normalizeLabelKey(row.accountLabel);
-        const matchesAccount =
-          (accLabelNorm.length > 0 && rowLabelNorm === accLabelNorm) ||
-          (accIdNorm.length > 0 && rowLabelNorm === accIdNorm) ||
-          (provLabelNorm.length > 0 && rowLabelNorm === provLabelNorm) ||
-          (provIdNorm.length > 0 && rowLabelNorm === provIdNorm) ||
-          providerAccountCount === 1;
-        if (!matchesAccount) continue;
-
-        if (poolId !== undefined) {
-          const resolvedPool = resolveModelQuotaPool(account, row.model);
-          if (resolvedPool !== poolId) continue;
-        }
-
-        attributedUsageIdx.add(i);
-        const norm = normalizeUsageRowTo24h(row);
-        burnUsd24h += norm.burnUsd;
-        turns24h += norm.turns;
-        tokens24h += norm.tokens;
-      }
-
       const poolCfgLabel =
         poolId !== undefined
-          ? (account.quotaPools?.[poolId]?.label ?? matchedProvider?.quotaPools?.[poolId]?.label)
+          ? (entry.account.quotaPools?.[poolId]?.label ??
+            entry.matchedProvider?.quotaPools?.[poolId]?.label)
           : undefined;
       const label =
         poolId !== undefined
-          ? formatPoolLabel(safeBaseLabel, poolId, poolCfgLabel, homeDir)
-          : safeBaseLabel;
+          ? formatPoolLabel(entry.safeBaseLabel, poolId, poolCfgLabel, homeDir)
+          : entry.safeBaseLabel;
 
-      const key = poolId ? `${safeAccountId}:${poolId}` : safeAccountId;
+      const key = poolId ? `${entry.safeAccountId}:${poolId}` : entry.safeAccountId;
 
       pools.push({
         key,
-        accountId: safeAccountId,
+        accountId: entry.safeAccountId,
         label,
-        provider: account.provider,
-        ...(safePlanName ? { planName: safePlanName } : {}),
-        ...(safePlanGroup ? { planGroup: safePlanGroup } : {}),
+        provider: entry.account.provider,
+        ...(entry.safePlanName ? { planName: entry.safePlanName } : {}),
+        ...(entry.safePlanGroup ? { planGroup: entry.safePlanGroup } : {}),
         ...(poolId ? { poolId } : {}),
-        billingKind: account.billingKind,
+        billingKind: entry.account.billingKind,
         remainingPercent: primaryWin ? round1(clamp01(primaryWin.remainingFraction) * 100) : null,
         ...(weeklyWin
           ? { weeklyRemainingPercent: round1(clamp01(weeklyWin.remainingFraction) * 100) }
@@ -677,9 +845,9 @@ export function buildTelemetryHistoryPoint(params: {
         ...(primaryWin && sanitizeIsoTimestamp(primaryWin.resetsAt)
           ? { resetsAt: sanitizeIsoTimestamp(primaryWin.resetsAt) }
           : {}),
-        burnUsd24h: round4(burnUsd24h),
-        turns24h: nonNegInt(turns24h),
-        tokens24h: nonNegInt(tokens24h),
+        burnUsd24h: round4(target.burnUsd24h),
+        turns24h: nonNegInt(target.turns24h),
+        tokens24h: nonNegInt(target.tokens24h),
       });
     }
   }
@@ -1125,7 +1293,16 @@ export function resolveSubscriptionMonthlyCostUsd(
       };
     }
     case "openai": {
-      if (/\bpro\b|\$200/.test(plan)) {
+      if (/(?:^|[\s_-])pro[\s_-]*max(?=$|[\s_-])/.test(plan)) {
+        return {
+          monthlyUsd:
+            DEFAULT_SUBSCRIPTION_MONTHLY_COSTS_USD.chatgpt_promax ??
+            DEFAULT_SUBSCRIPTION_MONTHLY_COSTS_USD.chatgpt_pro ??
+            200,
+          costSource: "inferred",
+        };
+      }
+      if (/(?:^|[\s_-])pro(?=$|[\s_-])|\$200/.test(plan)) {
         return {
           monthlyUsd: DEFAULT_SUBSCRIPTION_MONTHLY_COSTS_USD.chatgpt_pro ?? 200,
           costSource: "inferred",
@@ -1444,42 +1621,38 @@ export function computeSubscriptionRoiAnalytics(
     return (aLatest?.poolId ?? "").localeCompare(bLatest?.poolId ?? "");
   });
 
-  const chargedAccountIds = new Set<string>();
-  const chargedPlanGroups = new Set<string>();
+  interface PreparedPoolMetrics {
+    idx: number;
+    key: string;
+    samples: PoolSampleEntry[];
+    latestSample: PoolSampleEntry;
+    latest: TelemetryHistoryPoolPoint;
+    resolvedCost: {
+      monthlyUsd: number;
+      costSource: "configured" | "inferred" | "local_free" | "api_payg";
+    };
+    planGroupScope?: string;
+    peakBurnByUtcDay: Map<string, number>;
+    estimatedApiValueRaw: number;
+    totalTurnsObserved: number;
+    poolObservedDays: number;
+    monthlySubscriptionCostUsd: number;
+    costSource: SubscriptionCostSource;
+    proratedSubscriptionCostRaw: number;
+    roiMultiple: number | null;
+    netValueSavedUsd: number;
+  }
 
-  const byAccount: AccountRoiAnalytics[] = [];
-  const allPreResetRemainingPcts: number[] = [];
-  const quotaByPoolSeries: TelemetryHistoryReport["series"]["quotaByPool"] = [];
-
+  const preparedPools: PreparedPoolMetrics[] = [];
   for (const key of sortedPoolKeys) {
     const samples = poolSamplesByKey.get(key) ?? [];
     const latestSample = samples[samples.length - 1];
     if (!latestSample) continue;
     const latest = latestSample.pool;
-
-    // Resolve and deduplicate monthly subscription cost across dual pools & shared planGroups.
     const resolvedCost = resolveSubscriptionMonthlyCostUsd(latest, options?.costOverrides);
     const normalizedGroup = normalizePlanGroup(latest.planGroup)?.toLowerCase();
     const planGroupScope =
       normalizedGroup !== undefined ? `${latest.provider}:${normalizedGroup}` : undefined;
-
-    let monthlySubscriptionCostUsd = resolvedCost.monthlyUsd;
-    let costSource: SubscriptionCostSource = resolvedCost.costSource;
-
-    if (costSource !== "local_free" && costSource !== "api_payg") {
-      if (
-        chargedAccountIds.has(latest.accountId) ||
-        (planGroupScope !== undefined && chargedPlanGroups.has(planGroupScope))
-      ) {
-        monthlySubscriptionCostUsd = 0;
-        costSource = "shared_plan_group";
-      } else {
-        chargedAccountIds.add(latest.accountId);
-        if (planGroupScope !== undefined) {
-          chargedPlanGroups.add(planGroupScope);
-        }
-      }
-    }
 
     // UTC-day de-duplicated rolling-24h burn & turns so 288 5-min samples in 1 day are never summed 288x.
     const peakBurnByUtcDay = new Map<string, number>();
@@ -1505,19 +1678,164 @@ export function computeSubscriptionRoiAnalytics(
     }
 
     const poolObservedDays = Math.min(days, Math.max(1, peakBurnByUtcDay.size));
+    const idx = preparedPools.length;
+    preparedPools.push({
+      idx,
+      key,
+      samples,
+      latestSample,
+      latest,
+      resolvedCost,
+      planGroupScope,
+      peakBurnByUtcDay,
+      estimatedApiValueRaw,
+      totalTurnsObserved,
+      poolObservedDays,
+      monthlySubscriptionCostUsd: resolvedCost.monthlyUsd,
+      costSource: resolvedCost.costSource,
+      proratedSubscriptionCostRaw: resolvedCost.monthlyUsd * (poolObservedDays / MONTH_DAYS),
+      roiMultiple: null,
+      netValueSavedUsd: 0,
+    });
+  }
+
+  // Group subscription pools that share a fixed monthly cost (either same `accountId`, e.g.
+  // dual-pool Antigravity `gemini` + `3p`, or same `(provider, planGroup)`). Charge the fixed
+  // subscription cost once to the highest-value pool (respecting explicit user overrides first)
+  // and compute its `roiMultiple` across the combined subscription API value so shared-cost
+  // sibling pools never distort subscription ROI.
+  const parent = preparedPools.map((_, i) => i);
+  const findRoot = (i: number): number => {
+    let cur = i;
+    while (parent[cur] !== cur) {
+      const next = parent[cur] ?? cur;
+      parent[cur] = parent[next] ?? next;
+      cur = parent[cur] ?? cur;
+    }
+    return cur;
+  };
+  const unionRoots = (a: number, b: number): void => {
+    const ra = findRoot(a);
+    const rb = findRoot(b);
+    if (ra !== rb) parent[rb] = ra;
+  };
+
+  const firstIdxByAccountId = new Map<string, number>();
+  const firstIdxByPlanGroupScope = new Map<string, number>();
+  for (const item of preparedPools) {
+    if (
+      item.resolvedCost.costSource === "local_free" ||
+      item.resolvedCost.costSource === "api_payg"
+    ) {
+      continue;
+    }
+    const prevByAcc = firstIdxByAccountId.get(item.latest.accountId);
+    if (prevByAcc !== undefined) {
+      unionRoots(prevByAcc, item.idx);
+    } else {
+      firstIdxByAccountId.set(item.latest.accountId, item.idx);
+    }
+    if (item.planGroupScope !== undefined) {
+      const prevByGroup = firstIdxByPlanGroupScope.get(item.planGroupScope);
+      if (prevByGroup !== undefined) {
+        unionRoots(prevByGroup, item.idx);
+      } else {
+        firstIdxByPlanGroupScope.set(item.planGroupScope, item.idx);
+      }
+    }
+  }
+
+  const subscriptionGroups = new Map<number, PreparedPoolMetrics[]>();
+  for (const item of preparedPools) {
+    if (
+      item.resolvedCost.costSource === "local_free" ||
+      item.resolvedCost.costSource === "api_payg"
+    ) {
+      item.monthlySubscriptionCostUsd = item.resolvedCost.monthlyUsd;
+      item.costSource = item.resolvedCost.costSource;
+      item.proratedSubscriptionCostRaw = 0;
+      item.roiMultiple = null;
+      item.netValueSavedUsd =
+        item.costSource === "api_payg" ? 0 : round2(item.estimatedApiValueRaw);
+      continue;
+    }
+    const root = findRoot(item.idx);
+    const list = subscriptionGroups.get(root);
+    if (list) list.push(item);
+    else subscriptionGroups.set(root, [item]);
+  }
+
+  for (const members of subscriptionGroups.values()) {
+    const sortedMembers = [...members].sort((a, b) => {
+      const aCfg = a.resolvedCost.costSource === "configured" ? 0 : 1;
+      const bCfg = b.resolvedCost.costSource === "configured" ? 0 : 1;
+      if (aCfg !== bCfg) return aCfg - bCfg;
+      if (b.estimatedApiValueRaw !== a.estimatedApiValueRaw) {
+        return b.estimatedApiValueRaw - a.estimatedApiValueRaw;
+      }
+      const aPrimary = isPrimaryPoolIdentifier(a.latest) ? 0 : 1;
+      const bPrimary = isPrimaryPoolIdentifier(b.latest) ? 0 : 1;
+      if (aPrimary !== bPrimary) return aPrimary - bPrimary;
+      return a.idx - b.idx;
+    });
+    const winner = sortedMembers[0];
+    if (!winner) continue;
+
+    const groupUtcDays = new Set<string>();
+    let groupCombinedApiValueRaw = 0;
+    for (const member of members) {
+      groupCombinedApiValueRaw += member.estimatedApiValueRaw;
+      for (const utcDay of member.peakBurnByUtcDay.keys()) {
+        groupUtcDays.add(utcDay);
+      }
+    }
+    const groupObservedDays = Math.min(days, Math.max(1, groupUtcDays.size));
+    const winnerMonthlyCost = winner.resolvedCost.monthlyUsd;
+    const winnerProratedRaw = winnerMonthlyCost * (groupObservedDays / MONTH_DAYS);
+
+    for (const member of members) {
+      if (member.idx === winner.idx) {
+        member.monthlySubscriptionCostUsd = winnerMonthlyCost;
+        member.costSource = winner.resolvedCost.costSource;
+        member.proratedSubscriptionCostRaw = winnerProratedRaw;
+        member.roiMultiple =
+          winnerProratedRaw > 0 ? round2(groupCombinedApiValueRaw / winnerProratedRaw) : null;
+        member.netValueSavedUsd = round2(member.estimatedApiValueRaw - winnerProratedRaw);
+      } else {
+        member.monthlySubscriptionCostUsd = 0;
+        member.costSource = "shared_plan_group";
+        member.proratedSubscriptionCostRaw = 0;
+        member.roiMultiple = null;
+        member.netValueSavedUsd = round2(member.estimatedApiValueRaw);
+      }
+    }
+  }
+
+  const byAccount: AccountRoiAnalytics[] = [];
+  const allPreResetRemainingPcts: number[] = [];
+  const quotaByPoolSeries: TelemetryHistoryReport["series"]["quotaByPool"] = [];
+
+  for (const item of preparedPools) {
+    const {
+      key,
+      samples,
+      latestSample,
+      latest,
+      estimatedApiValueRaw,
+      totalTurnsObserved,
+      poolObservedDays,
+      monthlySubscriptionCostUsd,
+      costSource,
+      proratedSubscriptionCostRaw,
+      roiMultiple,
+      netValueSavedUsd,
+    } = item;
+
     const estimatedApiValueUsd = round2(estimatedApiValueRaw);
     const projectedMonthlyApiValueUsd = round2(
       estimatedApiValueRaw * (MONTH_DAYS / poolObservedDays),
     );
-    const proratedSubscriptionCostRaw =
-      monthlySubscriptionCostUsd * (poolObservedDays / MONTH_DAYS);
     const proratedSubscriptionCostUsd = round2(proratedSubscriptionCostRaw);
-    const roiMultiple =
-      proratedSubscriptionCostRaw > 0
-        ? round2(estimatedApiValueRaw / proratedSubscriptionCostRaw)
-        : null;
-    const netValueSavedUsd =
-      costSource === "api_payg" ? 0 : round2(estimatedApiValueRaw - proratedSubscriptionCostRaw);
 
     // Remaining & utilization metrics + quota reset detection.
     let minRemainingPercent: number | null = null;

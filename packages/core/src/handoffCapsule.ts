@@ -83,6 +83,198 @@ function extractTextFromMessageContent(raw: unknown): string {
   return chunks.join("\n");
 }
 
+function extractUserPromptTextFromMessageContent(raw: unknown): string {
+  if (typeof raw === "string") return raw;
+  if (!Array.isArray(raw)) return "";
+  const chunks: string[] = [];
+  for (const part of raw) {
+    if (!part || typeof part !== "object") continue;
+    const p = part as Record<string, unknown>;
+    // Claude Code stores tool outputs inside `role: "user"` entries as `type: "tool_result"` blocks.
+    if (typeof p.type === "string" && p.type.toLowerCase() === "tool_result") continue;
+    if (typeof p.text === "string") chunks.push(p.text);
+    else if (typeof p.content === "string") chunks.push(p.content);
+  }
+  return chunks.join("\n");
+}
+
+const CLI_WRAPPER_TAG_NAMES = [
+  "system-reminder",
+  "command-message",
+  "command-name",
+  "command-args",
+  "local-command-stdout",
+  "local-command-stderr",
+  "local-command-caveat",
+  "additional_metadata",
+] as const;
+
+const ORPHAN_WRAPPER_CLOSING_TAG_REGEX =
+  /<\/(?:system-reminder|command-message|command-name|command-args|local-command-stdout|local-command-stderr|local-command-caveat|additional_metadata)\s*>/gi;
+
+const MAX_GOAL_SANITIZE_CHARS = 65_536;
+
+/**
+ * Pure linear-time sanitizer that strips Claude Code / CLI XML wrapper metadata blocks
+ * (`<system-reminder>`, `<command-*>`, `<local-command-*>`, `<ADDITIONAL_METADATA>`, and
+ * unclosed leading/standalone `<system-reminder>` blocks) before extracting a human goal.
+ */
+export function stripCliWrapperTags(raw: string): string {
+  if (typeof raw !== "string" || !raw) return "";
+  const bounded =
+    raw.length > MAX_GOAL_SANITIZE_CHARS ? raw.slice(0, MAX_GOAL_SANITIZE_CHARS) : raw;
+  const lower = bounded.toLowerCase();
+
+  // Cached next-index cursor per tag guarantees strictly O(N) forward scanning even on adversarial input.
+  const nextTagPos = new Array<number>(CLI_WRAPPER_TAG_NAMES.length).fill(0);
+  const chunks: string[] = [];
+  let hasSubstantiveText = false;
+  let pos = 0;
+
+  while (pos < bounded.length) {
+    let bestStart = -1;
+    let bestOpenEnd = -1;
+    let bestTag = "";
+    let bestIsTruncatedOpenTag = false;
+
+    for (let t = 0; t < CLI_WRAPPER_TAG_NAMES.length; t += 1) {
+      const tag = CLI_WRAPPER_TAG_NAMES[t];
+      if (!tag) continue;
+      let cursor = Math.max(pos, nextTagPos[t] ?? 0);
+      if (cursor >= bounded.length) continue;
+
+      const needle = `<${tag}`;
+      let foundStart = -1;
+      let foundOpenEnd = -1;
+      let truncatedOpen = false;
+
+      while (cursor < lower.length) {
+        const idx = lower.indexOf(needle, cursor);
+        if (idx === -1) {
+          nextTagPos[t] = bounded.length;
+          break;
+        }
+        const afterNameIdx = idx + needle.length;
+        const nextCh = lower[afterNameIdx];
+        if (
+          nextCh === undefined ||
+          nextCh === ">" ||
+          nextCh === " " ||
+          nextCh === "\t" ||
+          nextCh === "\n" ||
+          nextCh === "\r" ||
+          nextCh === "/"
+        ) {
+          const gtIdx = lower.indexOf(">", afterNameIdx);
+          if (gtIdx !== -1) {
+            foundStart = idx;
+            foundOpenEnd = gtIdx + 1;
+            nextTagPos[t] = idx;
+            break;
+          }
+          if (tag === "system-reminder") {
+            foundStart = idx;
+            foundOpenEnd = bounded.length;
+            truncatedOpen = true;
+            nextTagPos[t] = idx;
+            break;
+          }
+          nextTagPos[t] = bounded.length;
+          break;
+        }
+        cursor = idx + 1;
+      }
+
+      if (foundStart !== -1 && (bestStart === -1 || foundStart < bestStart)) {
+        bestStart = foundStart;
+        bestOpenEnd = foundOpenEnd;
+        bestTag = tag;
+        bestIsTruncatedOpenTag = truncatedOpen;
+        if (bestStart === pos) break;
+      }
+    }
+
+    if (bestStart === -1) {
+      const rest = bounded.slice(pos);
+      if (rest) {
+        chunks.push(rest);
+        if (rest.trim().length > 0) hasSubstantiveText = true;
+      }
+      break;
+    }
+
+    if (bestStart > pos) {
+      const before = bounded.slice(pos, bestStart);
+      chunks.push(before);
+      if (before.trim().length > 0) hasSubstantiveText = true;
+    }
+
+    if (bestIsTruncatedOpenTag) {
+      if (!hasSubstantiveText) {
+        pos = bounded.length;
+        break;
+      }
+      chunks.push(bounded.slice(bestStart, bestOpenEnd));
+      pos = bestOpenEnd;
+      continue;
+    }
+
+    // Self-closing wrapper tag (e.g. `<command-args/>`).
+    if (bounded[bestOpenEnd - 2] === "/") {
+      pos = bestOpenEnd;
+      continue;
+    }
+
+    // Search for matching closing tag `</tag>`.
+    const closeNeedle = `</${bestTag}`;
+    let closeSearch = bestOpenEnd;
+    let closeEnd = -1;
+    while (closeSearch < lower.length) {
+      const cIdx = lower.indexOf(closeNeedle, closeSearch);
+      if (cIdx === -1) break;
+      const afterClose = cIdx + closeNeedle.length;
+      const ch = lower[afterClose];
+      if (ch === ">" || ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
+        const gtIdx = lower.indexOf(">", afterClose);
+        if (gtIdx !== -1) {
+          closeEnd = gtIdx + 1;
+          break;
+        }
+      }
+      closeSearch = cIdx + 1;
+    }
+
+    if (closeEnd !== -1) {
+      pos = closeEnd;
+      continue;
+    }
+
+    // Unclosed tag handling:
+    // Strip unclosed leading `<system-reminder>` (or standalone line `<system-reminder>\n...`)
+    // to EOF so truncated reminder payloads never become the extracted goal, while preserving
+    // mid-sentence literal references like "Strip <system-reminder> tags from transcripts".
+    const atLineStart =
+      bestStart === 0 || bounded[bestStart - 1] === "\n" || bounded[bestStart - 1] === "\r";
+    const followedByLineEnd =
+      bestOpenEnd >= bounded.length ||
+      bounded[bestOpenEnd] === "\n" ||
+      bounded[bestOpenEnd] === "\r";
+    if (
+      bestTag === "system-reminder" &&
+      (!hasSubstantiveText || (atLineStart && followedByLineEnd))
+    ) {
+      pos = bounded.length;
+      break;
+    }
+
+    chunks.push(bounded.slice(bestStart, bestOpenEnd));
+    hasSubstantiveText = true;
+    pos = bestOpenEnd;
+  }
+
+  return chunks.join("").replace(ORPHAN_WRAPPER_CLOSING_TAG_REGEX, "").trim();
+}
+
 function stripDirectoryPrefix(candidate: string, cwd?: string): string {
   if (!cwd) return candidate;
   const prefix = `${cwd.replace(/\/+$/, "")}/`;
@@ -213,6 +405,15 @@ export function extractTranscriptDigest(
           ? String((parsed.message as { role?: unknown }).role ?? "").toLowerCase()
           : "";
 
+    const rawUserMsgContent =
+      parsed.message && typeof parsed.message === "object"
+        ? extractUserPromptTextFromMessageContent((parsed.message as { content?: unknown }).content)
+        : typeof parsed.content === "string"
+          ? parsed.content
+          : parsed.item && typeof parsed.item === "object"
+            ? String((parsed.item as { text?: unknown }).text ?? "")
+            : "";
+
     const msgContent =
       parsed.message && typeof parsed.message === "object"
         ? extractTextFromMessageContent((parsed.message as { content?: unknown }).content)
@@ -251,9 +452,25 @@ export function extractTranscriptDigest(
       }
     }
 
-    if ((role === "user" || type === "user") && safeText.length >= 8) {
-      const rawFirstLine = safeText.split("\n")[0]?.slice(0, 320) ?? "";
-      goal = scrubHostFilesystemPaths(rawFirstLine, cwd).slice(0, 260) || goal;
+    if (!goal && (role === "user" || type === "user") && rawUserMsgContent.trim().length > 0) {
+      const strippedUserText = stripCliWrapperTags(rawUserMsgContent);
+      const boundedGoalText =
+        strippedUserText.length > 8_192 ? strippedUserText.slice(0, 8_192) : strippedUserText;
+      const safeGoalText = redactPotentialSecrets(boundedGoalText).trim();
+      if (safeGoalText.length >= 8) {
+        const nonEmptyLines = safeGoalText
+          .split("\n")
+          .map((l) => l.trim())
+          .filter((l) => l.length > 0);
+        const candidateLine =
+          nonEmptyLines.find((l) => l.length >= 8) ?? nonEmptyLines.join(" ").trim();
+        const cleanedGoal = scrubHostFilesystemPaths(candidateLine.slice(0, 320), cwd)
+          .trim()
+          .slice(0, 260);
+        if (cleanedGoal.length >= 8) {
+          goal = cleanedGoal;
+        }
+      }
     }
 
     if (

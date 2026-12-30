@@ -88,6 +88,9 @@ export function renderAlertsStylesCss(): string {
       color: var(--muted);
       font-family: var(--mono);
     }
+    #alerts-summary-strip:empty {
+      display: none;
+    }
   `;
 }
 

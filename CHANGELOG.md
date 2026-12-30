@@ -2,6 +2,13 @@
 
 All notable changes to Headrace are documented in this file.
 
+## [1.2.1] - 2026-12-29
+
+### Fixed
+- **Subscription ROI & Multi-Profile Attribution**: Inferred Codex `promax` monthly cost at `$200/mo` (instead of `$20/mo`), tagged Claude Code local usage breakdown rows per profile (`Claude Code (Default)`, `Claude Code (Account 1)`, `Claude Code (Account 2)`) so multi-account burn attributes to the owning subscription instead of alphabetical fallback, and computed pooled subscription ROI across shared-cost dual pools (`antigravity:gemini` + `antigravity:3p`).
+- **Stalled Session Handoff Goal Extraction**: Stripped `<system-reminder>`, `<command-message>`, `<local-command-stdout>`, and `<ADDITIONAL_METADATA>` XML wrappers before picking the session goal in `extractTranscriptDigest`.
+- **Cockpit Locked Alerts Polish**: Collapsed empty `#alerts-summary-strip` via `#alerts-summary-strip:empty { display: none; }` while unauthenticated.
+
 ## [1.2.0] - 2026-12-29
 
 Session Recovery, Spend ROI Analytics & Seamless Proxy Launch release adding a `planGroup`-aware Stalled Session Handoff Engine (Claude Code, Codex CLI, and Antigravity Brain), a bounded atomic Telemetry History Ring Buffer with Subscription ROI & Reset-Waste Analytics (plus pure-DOM SVG Sparklines in the Cockpit), a zero-token One-Command Failover Proxy Launcher (`headrace wrap` & `headrace env`), 26-tool MCP, and v1.1.0 polish.

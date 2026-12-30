@@ -974,4 +974,373 @@ describe("v1.2.0 Pillar 2 — Core Telemetry History Ring Buffer & ROI Analytics
     expect(newest?.timestamp).toBe(new Date(BASE_NOW - MINUTE_MS).toISOString());
     expect(newest?.totalTurns24h).toBe(totalWriters);
   });
+
+  it("infers $200/mo for Codex promax / pro_max / pro-max / chatgpt_pro / chatgpt_promax while keeping plus / chatgpt_plus at $20/mo", () => {
+    expect(DEFAULT_SUBSCRIPTION_MONTHLY_COSTS_USD.chatgpt_promax).toBe(200);
+    expect(DEFAULT_SUBSCRIPTION_MONTHLY_COSTS_USD.chatgpt_pro).toBe(200);
+    expect(DEFAULT_SUBSCRIPTION_MONTHLY_COSTS_USD.chatgpt_plus).toBe(20);
+
+    for (const proPlan of [
+      "promax",
+      "pro_max",
+      "pro-max",
+      "pro max",
+      "chatgpt_pro",
+      "chatgpt-pro",
+      "chatgpt_promax",
+      "chatgpt-promax",
+      "codex_promax",
+      "pro",
+      "PROMAX",
+    ]) {
+      expect(
+        resolveSubscriptionMonthlyCostUsd({
+          accountId: "codex-host",
+          provider: "openai",
+          planName: proPlan,
+          billingKind: "subscription",
+        }),
+      ).toEqual({ monthlyUsd: 200, costSource: "inferred" });
+    }
+
+    for (const plusPlan of [
+      "plus",
+      "chatgpt_plus",
+      "chatgpt-plus",
+      "local-subscription",
+      "production",
+    ]) {
+      expect(
+        resolveSubscriptionMonthlyCostUsd({
+          accountId: "codex-host",
+          provider: "openai",
+          planName: plusPlan,
+          billingKind: "subscription",
+        }),
+      ).toEqual({ monthlyUsd: 20, costSource: "inferred" });
+    }
+
+    const codexPoint = makePoint({
+      timestamp: new Date(BASE_NOW).toISOString(),
+      totalBurnUsd24h: 40,
+      totalTurns24h: 30,
+      pools: [
+        {
+          key: "codex-host",
+          accountId: "codex-host",
+          label: "Codex (Host)",
+          provider: "openai",
+          planName: "promax",
+          billingKind: "subscription",
+          remainingPercent: 80,
+          burnUsd24h: 40,
+          turns24h: 30,
+        },
+      ],
+    });
+    const report = computeSubscriptionRoiAnalytics([codexPoint], { days: 7, nowMs: BASE_NOW });
+    expect(report.roi.monthlySubscriptionCostUsd).toBe(200);
+    expect(report.byAccount[0]?.monthlySubscriptionCostUsd).toBe(200);
+    expect(report.byAccount[0]?.costSource).toBe("inferred");
+  });
+
+  it("attributes per-profile Claude usage strictly by accountLabel and falls back unlabeled rows to claude-code-primary instead of alphabetically-first secondary profile", () => {
+    const makeClaudeAcc = (
+      id: string,
+      label: string,
+      configDir: string,
+      useHostHome: boolean,
+      health: AccountRecord["health"] = "healthy",
+    ): AccountRecord => ({
+      id,
+      label,
+      provider: "anthropic",
+      planName: "max_20x",
+      billingKind: "subscription",
+      adapterKind: "claude_cli",
+      configDir,
+      useHostHome,
+      models: ["claude-opus-4-6", "claude-sonnet-4-6"],
+      maxConcurrency: 2,
+      activeTasks: 0,
+      zeroDataRetention: false,
+      allowedTrustTiers: ["public", "private"],
+      health,
+      reliabilityScore: 0.99,
+      quota: {
+        capturedAt: new Date(BASE_NOW).toISOString(),
+        source: "local_telemetry",
+        windows: [
+          {
+            kind: "weekly",
+            remainingFraction: 0.65,
+            windowDurationMs: 7 * DAY_MS,
+            resetsAt: new Date(BASE_NOW + 3 * DAY_MS).toISOString(),
+          },
+        ],
+      },
+    });
+
+    // Intentionally list secondary profiles BEFORE primary (alphabetical order) to verify no order bias!
+    const accounts: AccountRecord[] = [
+      makeClaudeAcc(
+        "claude-code-account1",
+        "Claude Code (Account 1)",
+        "/tmp/home/.claude-account1",
+        false,
+      ),
+      makeClaudeAcc(
+        "claude-code-account2",
+        "Claude Code (Account 2)",
+        "/tmp/home/.claude-account2",
+        false,
+      ),
+      makeClaudeAcc("claude-code-primary", "Claude Code (Default)", "/tmp/home/.claude", true),
+    ];
+
+    // 1. Exact per-profile labels attribute strictly to each owning profile.
+    const labeledPoint = buildTelemetryHistoryPoint({
+      accounts,
+      telemetry: {
+        capturedAt: new Date(BASE_NOW).toISOString(),
+        providers: [],
+        activeSessions: [],
+        stalledSessions: [],
+        usageByModel: [
+          {
+            provider: "anthropic",
+            accountLabel: "Claude Code (Default)",
+            model: "claude-opus-4-6",
+            inputTokens: 1_000_000,
+            outputTokens: 200_000,
+            estimatedCostUsd: 594.16,
+            turns: 140,
+          },
+          {
+            provider: "anthropic",
+            accountLabel: "Claude Code (Account 2)",
+            model: "claude-sonnet-4-6",
+            inputTokens: 50_000,
+            outputTokens: 10_000,
+            estimatedCostUsd: 12.5,
+            turns: 15,
+          },
+          {
+            provider: "anthropic",
+            accountLabel: "Claude Code (Account 1)",
+            model: "claude-sonnet-4-6",
+            inputTokens: 20_000,
+            outputTokens: 5_000,
+            estimatedCostUsd: 4.25,
+            turns: 6,
+          },
+        ],
+        totalEstimatedCostUsd: 610.91,
+        ollamaModels: [],
+        ollamaLoadedModels: [],
+        advisories: [],
+      },
+      source: "cli_sync",
+      nowMs: BASE_NOW,
+    });
+
+    expect(labeledPoint.pools.find((p) => p.accountId === "claude-code-primary")?.burnUsd24h).toBe(
+      594.16,
+    );
+    expect(labeledPoint.pools.find((p) => p.accountId === "claude-code-account2")?.burnUsd24h).toBe(
+      12.5,
+    );
+    expect(labeledPoint.pools.find((p) => p.accountId === "claude-code-account1")?.burnUsd24h).toBe(
+      4.25,
+    );
+
+    // 2. Unlabeled / generic provider-level rows fall back to `claude-code-primary`, NOT `claude-code-account1`/`account2`.
+    const unlabeledPoint = buildTelemetryHistoryPoint({
+      accounts,
+      telemetry: {
+        capturedAt: new Date(BASE_NOW).toISOString(),
+        providers: [],
+        activeSessions: [],
+        stalledSessions: [],
+        usageByModel: [
+          {
+            provider: "anthropic",
+            accountLabel: "",
+            model: "claude-opus-4-6",
+            inputTokens: 500_000,
+            outputTokens: 100_000,
+            estimatedCostUsd: 300,
+            turns: 80,
+          },
+          {
+            provider: "anthropic",
+            accountLabel: "Claude Code",
+            model: "claude-sonnet-4-6",
+            inputTokens: 200_000,
+            outputTokens: 40_000,
+            estimatedCostUsd: 50,
+            turns: 20,
+          },
+        ],
+        totalEstimatedCostUsd: 350,
+        ollamaModels: [],
+        ollamaLoadedModels: [],
+        advisories: [],
+      },
+      source: "cli_sync",
+      nowMs: BASE_NOW,
+    });
+
+    expect(
+      unlabeledPoint.pools.find((p) => p.accountId === "claude-code-primary")?.burnUsd24h,
+    ).toBe(350);
+    expect(
+      unlabeledPoint.pools.find((p) => p.accountId === "claude-code-account2")?.burnUsd24h,
+    ).toBe(0);
+    expect(
+      unlabeledPoint.pools.find((p) => p.accountId === "claude-code-account1")?.burnUsd24h,
+    ).toBe(0);
+
+    // 3. Explicit label for an unconfigured 3rd profile does NOT falsely attribute to primary or account2.
+    const twoAccounts = accounts.filter((a) => a.id !== "claude-code-account1");
+    const foreignLabelPoint = buildTelemetryHistoryPoint({
+      accounts: twoAccounts,
+      telemetry: {
+        capturedAt: new Date(BASE_NOW).toISOString(),
+        providers: [],
+        activeSessions: [],
+        stalledSessions: [],
+        usageByModel: [
+          {
+            provider: "anthropic",
+            accountLabel: "Claude Code (Account 1)",
+            model: "claude-opus-4-6",
+            inputTokens: 50_000,
+            outputTokens: 10_000,
+            estimatedCostUsd: 25,
+            turns: 10,
+          },
+        ],
+        totalEstimatedCostUsd: 25,
+        ollamaModels: [],
+        ollamaLoadedModels: [],
+        advisories: [],
+      },
+      source: "cli_sync",
+      nowMs: BASE_NOW,
+    });
+    expect(
+      foreignLabelPoint.pools.find((p) => p.accountId === "claude-code-primary")?.burnUsd24h,
+    ).toBe(0);
+    expect(
+      foreignLabelPoint.pools.find((p) => p.accountId === "claude-code-account2")?.burnUsd24h,
+    ).toBe(0);
+    expect(foreignLabelPoint.totalBurnUsd24h).toBe(25);
+  });
+
+  it("charges dual-pool subscription cost to the highest-value pool with combined subscription ROI while keeping totals 100% deduplicated", () => {
+    // Mirrors live dogfood: Antigravity `3p` ($3.04) sorted alphabetically before `gemini` ($1673.08).
+    const dualPoolPoint = makePoint({
+      timestamp: new Date(BASE_NOW).toISOString(),
+      totalBurnUsd24h: 1676.12,
+      totalTurns24h: 220,
+      pools: [
+        {
+          key: "antigravity-host:3p",
+          accountId: "antigravity-host",
+          label: "Antigravity (Host) (Claude and GPT models)",
+          provider: "antigravity",
+          planName: "local-subscription",
+          poolId: "3p",
+          billingKind: "subscription",
+          remainingPercent: 95,
+          burnUsd24h: 3.04,
+          turns24h: 5,
+        },
+        {
+          key: "antigravity-host:gemini",
+          accountId: "antigravity-host",
+          label: "Antigravity (Host) (Gemini Models)",
+          provider: "antigravity",
+          planName: "local-subscription",
+          poolId: "gemini",
+          billingKind: "subscription",
+          remainingPercent: 40,
+          burnUsd24h: 1673.08,
+          turns24h: 215,
+        },
+      ],
+    });
+
+    const report = computeSubscriptionRoiAnalytics([dualPoolPoint], { days: 7, nowMs: BASE_NOW });
+
+    // Totals remain 100% deduplicated and exact: $20/mo fixed cost, $1676.12 API value!
+    expect(report.roi.monthlySubscriptionCostUsd).toBe(20);
+    expect(report.roi.estimatedApiValueUsd).toBe(1676.12);
+    const expectedCombinedRoi = Math.round((1676.12 / (20 / 30)) * 100) / 100; // 2514.18x
+    expect(report.roi.roiMultiple).toBe(expectedCombinedRoi);
+
+    const geminiRow = report.byAccount.find((a) => a.key === "antigravity-host:gemini");
+    const tpRow = report.byAccount.find((a) => a.key === "antigravity-host:3p");
+
+    // Highest-value `gemini` pool bears the $20/mo cost and shows true combined subscription ROI (not 4.6x on `3p`!).
+    expect(geminiRow?.monthlySubscriptionCostUsd).toBe(20);
+    expect(geminiRow?.costSource).toBe("inferred");
+    expect(geminiRow?.estimatedApiValueUsd).toBe(1673.08);
+    expect(geminiRow?.roiMultiple).toBe(expectedCombinedRoi);
+
+    // Sibling `3p` pool is marked shared ($0) with null ROI and preserves its own API value without double-counting.
+    expect(tpRow?.monthlySubscriptionCostUsd).toBe(0);
+    expect(tpRow?.costSource).toBe("shared_plan_group");
+    expect(tpRow?.estimatedApiValueUsd).toBe(3.04);
+    expect(tpRow?.roiMultiple).toBeNull();
+
+    // Shared planGroup with explicit byAccountId override on lower-burn sibling still honors the override & combined ROI.
+    const sharedOverridePoint = makePoint({
+      timestamp: new Date(BASE_NOW).toISOString(),
+      totalBurnUsd24h: 40,
+      totalTurns24h: 40,
+      pools: [
+        {
+          key: "claude-a",
+          accountId: "claude-a",
+          label: "Claude A",
+          provider: "anthropic",
+          planName: "max_20x",
+          planGroup: "anthropic:sub-shared-cfg",
+          billingKind: "subscription",
+          remainingPercent: 80,
+          burnUsd24h: 10,
+          turns24h: 10,
+        },
+        {
+          key: "claude-b",
+          accountId: "claude-b",
+          label: "Claude B",
+          provider: "anthropic",
+          planName: "max_20x",
+          planGroup: "anthropic:sub-shared-cfg",
+          billingKind: "subscription",
+          remainingPercent: 50,
+          burnUsd24h: 30,
+          turns24h: 30,
+        },
+      ],
+    });
+    const overrideReport = computeSubscriptionRoiAnalytics([sharedOverridePoint], {
+      days: 7,
+      nowMs: BASE_NOW,
+      costOverrides: { byAccountId: { "claude-a": 150 } },
+    });
+    expect(overrideReport.roi.monthlySubscriptionCostUsd).toBe(150);
+    const rowA = overrideReport.byAccount.find((a) => a.key === "claude-a");
+    const rowB = overrideReport.byAccount.find((a) => a.key === "claude-b");
+    expect(rowA?.monthlySubscriptionCostUsd).toBe(150);
+    expect(rowA?.costSource).toBe("configured");
+    // Combined value ($10 + $30 = $40) over prorated 1d of $150/mo ($5) => 8.0x!
+    expect(rowA?.roiMultiple).toBe(8);
+    expect(rowB?.monthlySubscriptionCostUsd).toBe(0);
+    expect(rowB?.costSource).toBe("shared_plan_group");
+    expect(rowB?.roiMultiple).toBeNull();
+  });
 });

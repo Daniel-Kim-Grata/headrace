@@ -1,6 +1,6 @@
 {
   "name": "@headrace/gateway",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Local-first OpenAI + Anthropic SSE streaming gateway, 26-tool MCP JSON-RPC endpoint, Stalled Session Handoff Recovery, Telemetry History & Subscription ROI Analytics, Cross-Model Live A/B Arena, proactive Quota Alerting & SSE, live multi-subscription telemetry & host infra API, multi-model swarm SSE orchestrator, Hive REST + SSE coordination API, persistent auth supervisor, spillover analytics/CSV export, and interactive Model & Subscription Cockpit Dashboard for Headrace.",
   "license": "Apache-2.0",
   "author": "Daniel Kim",
@@ -26,9 +26,9 @@
     }
   },
   "dependencies": {
-    "@headrace/core": "1.2.0",
-    "@headrace/adapters": "1.2.0",
-    "@headrace/sandboxes": "1.2.0"
+    "@headrace/core": "1.2.1",
+    "@headrace/adapters": "1.2.1",
+    "@headrace/sandboxes": "1.2.1"
   },
   "files": ["dist", "LICENSE", "NOTICE"]
 }
