@@ -41,6 +41,9 @@ export function renderSchedulerStylesCss(): string {
       font-family: var(--mono);
       font-size: 12px;
     }
+    .sched-readiness-strip:empty {
+      display: none;
+    }
     .sched-table {
       width: 100%;
       border-collapse: collapse;

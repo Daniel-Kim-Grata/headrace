@@ -25,3 +25,7 @@ export * from "./forecastService.js";
 export * from "./dashboardForecast.js";
 export * from "./dashboardScheduler.js";
 export * from "./workspacesService.js";
+export * from "./batchService.js";
+export * from "./notificationsService.js";
+export * from "./dashboardCatalog.js";
+export * from "./dashboardWorkspaces.js";

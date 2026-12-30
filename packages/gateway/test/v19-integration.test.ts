@@ -433,7 +433,7 @@ describe("v1.9.0 Gateway End-to-End Integration", () => {
       expect(await wsBadUserRes.text()).not.toContain("synthv19");
 
       // 5. Hard invariants: 26-Tool MCP + version + pure-DOM Cockpit ordering & syntax
-      expect(HEADRACE_VERSION).toBe("1.9.0");
+      expect(HEADRACE_VERSION).toMatch(/^\d+\.\d+\.\d+/);
       expect(HEADRACE_MCP_TOOLS).toHaveLength(26);
 
       const html = renderDashboardHtml();

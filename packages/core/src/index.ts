@@ -49,3 +49,5 @@ export * from "./ask.js";
 export * from "./forecast.js";
 export * from "./watchSummary.js";
 export * from "./workspaces.js";
+export * from "./batch.js";
+export * from "./notifications.js";

@@ -147,6 +147,7 @@ import {
 import { type ArenaService, createArenaService, handleArenaHttpRequest } from "./arenaService.js";
 import { type AuthHealthService, createAuthHealthService } from "./authHealthService.js";
 import { type AutopilotService, createAutopilotService } from "./autopilotService.js";
+import { type BatchService, createBatchService } from "./batchService.js";
 import { type CalibrationService, createCalibrationService } from "./calibrationService.js";
 import {
   AnthropicBlockWriter,
@@ -178,6 +179,11 @@ import {
   projectSafeSwarmDryRunPlan,
   projectSafeSwarmRecord,
 } from "./mcp.js";
+import {
+  type NotificationDnsLookupLike,
+  type NotificationsService,
+  createNotificationsService,
+} from "./notificationsService.js";
 import { type ProfilesService, createProfilesService } from "./profilesService.js";
 import { type RecipesService, createRecipesService } from "./recipesService.js";
 import { type ReplayService, createReplayService } from "./replayService.js";
@@ -387,6 +393,8 @@ export interface GatewayOptions {
   alertPlatform?: NodeJS.Platform;
   /** Optional error hook when macOS or webhook alert delivery fails. */
   onAlertNotifierError?: (channel: "macos" | "webhook", message: string) => void;
+  /** Optional injected DNS lookup for deterministic SSRF testing in notificationsService. */
+  notificationLookupImpl?: NotificationDnsLookupLike;
   /** Optional override for cross-harness MCP audit home directory (tests). */
   setupHomeDir?: string;
   /** Optional override for macOS LaunchAgents plist directory (tests). */
@@ -425,6 +433,8 @@ export interface RunningGateway {
   schedulerService: SchedulerService;
   forecastService: ForecastService;
   workspacesService: WorkspacesService;
+  batchService: BatchService;
+  notificationsService: NotificationsService;
   persistAuthStateNow(): Promise<void>;
   probePoolNow(): Promise<{
     probed: number;
@@ -1717,7 +1727,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         const evalNowMs = nowFn();
         const evalAccounts = activeAccountsView();
         const runway = computeAlertRunway(evalNowMs);
-        await alertService.evaluateNow(runway, evalAccounts, { nowMs: evalNowMs }).catch(() => {});
+        await alertService
+          .evaluateNow(runway, evalAccounts, { nowMs: evalNowMs })
+          .then((evalRes) =>
+            notificationsService.onAlertTransitions(evalRes.notifyTransitions, evalNowMs),
+          )
+          .catch(() => {});
       }
       return {
         probed,
@@ -2393,8 +2408,18 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             const runway = computeAlertRunway(evalNowMs);
             await alertService
               .evaluateNow(runway, evalAccounts, { nowMs: evalNowMs })
+              .then((evalRes) =>
+                notificationsService.onAlertTransitions(evalRes.notifyTransitions, evalNowMs),
+              )
               .catch(() => {});
-            await autopilotService.onAutoSyncTick(evalAccounts, evalNowMs).catch(() => {});
+            await autopilotService
+              .onAutoSyncTick(evalAccounts, evalNowMs)
+              .then((tickRes) => notificationsService.onAutopilotTick(tickRes, evalNowMs))
+              .catch(() => {});
+            await authHealthService
+              .getHealthPayload({ nowMs: evalNowMs })
+              .then((authRep) => notificationsService.onAuthHealthSnapshot(authRep, evalNowMs))
+              .catch(() => {});
           }
         }
       } catch (err) {
@@ -3223,6 +3248,37 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     radarScanRoots: options.radarScanRoots,
     antigravityBrainRoots: options.antigravityBrainRoots,
     nowMs: nowFn,
+  });
+
+  const batchService = createBatchService({
+    accounts,
+    getAccounts: activeAccountsView,
+    store,
+    authBroker,
+    adapters,
+    pacer,
+    quotaReservations,
+    trajectoryTracker,
+    getProfile: (id) => profilesService.getProfile(id),
+    getGuardrailsConfig: () => guardrailsService.getConfig(),
+    getCurrentSpend: (atMs) => guardrailsService.getCurrentSpend(atMs),
+    evaluateGuardrails: ({ trafficClass, nowMs: atMs }) =>
+      guardrailsService.evaluate({ trafficClass, nowMs: atMs }),
+    getHostHeadroom: (atMs) => getCachedHostHeadroom(atMs).evaluation,
+    onStateMutated: scheduleAuthStatePersist,
+    homeDir: profilesHomeDir,
+    nowMs: nowFn,
+  });
+
+  const notificationsService = createNotificationsService({
+    store,
+    homeDir: profilesHomeDir,
+    nowMs: nowFn,
+    legacyEnvActive: Boolean(options.enableMacOsNotifications || options.alertWebhookUrl),
+    execFileImpl: options.alertExecFileImpl,
+    fetchImpl: options.alertFetchImpl,
+    lookupImpl: options.notificationLookupImpl,
+    platform: options.alertPlatform,
   });
 
   const getCachedProbe = async (nowMs: number): Promise<HostCapabilities> => {
@@ -7034,6 +7090,26 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         return;
       }
 
+      if (
+        await batchService.handleHttpRequest(req, res, url, {
+          sendJson,
+          readJsonBody: readOptionalJsonBody,
+          assertAdminAuthorized: assertPoolAdminAuthorized,
+        })
+      ) {
+        return;
+      }
+
+      if (
+        await notificationsService.handleHttpRequest(req, res, url, {
+          sendJson,
+          readJsonBody: readOptionalJsonBody,
+          assertAdminAuthorized: assertPoolAdminAuthorized,
+        })
+      ) {
+        return;
+      }
+
       if (method === "POST" && url.pathname === "/v1/chat/completions") {
         const { includeUsageInStream, ...body } = parseOpenAiChatBody(
           await readJsonBody(req, MAX_COMPLETION_BODY_BYTES),
@@ -7162,6 +7238,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     schedulerService,
     forecastService,
     workspacesService,
+    batchService,
+    notificationsService,
     persistAuthStateNow,
     probePoolNow,
     autoSyncNow,
@@ -7174,6 +7252,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       arenaService.close();
       closePromise = (async () => {
         await schedulerService.close();
+        await batchService.close();
+        await notificationsService.close();
         if (backgroundProbeTimer) {
           clearInterval(backgroundProbeTimer);
           backgroundProbeTimer = null;

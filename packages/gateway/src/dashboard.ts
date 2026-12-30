@@ -16,6 +16,11 @@ import {
   renderCalibrationScriptJs,
   renderCalibrationStylesCss,
 } from "./dashboardCalibration.js";
+import {
+  renderCatalogScriptJs,
+  renderCatalogSectionHtml,
+  renderCatalogStylesCss,
+} from "./dashboardCatalog.js";
 import { renderCostsScriptJs, renderCostsStylesCss } from "./dashboardCosts.js";
 import {
   renderDebateControlsHtml,
@@ -79,6 +84,11 @@ import {
   renderUsageReposSectionHtml,
   renderUsageReposStylesCss,
 } from "./dashboardUsageRepos.js";
+import {
+  renderWorkspacesScriptJs,
+  renderWorkspacesSectionHtml,
+  renderWorkspacesStylesCss,
+} from "./dashboardWorkspaces.js";
 
 /**
  * Self-contained dark-mode Control Plane, Reservoir & Hive Memory Dashboard HTML.
@@ -615,6 +625,8 @@ export function renderDashboardHtml(): string {
     ${renderProfilesStylesCss()}
     ${renderForecastStylesCss()}
     ${renderSchedulerStylesCss()}
+    ${renderCatalogStylesCss()}
+    ${renderWorkspacesStylesCss()}
   </style>
 </head>
 <body>
@@ -1071,6 +1083,10 @@ export function renderDashboardHtml(): string {
     ${renderGuardrailsCardHtml()}
 
     ${renderSchedulerSectionHtml()}
+
+    ${renderCatalogSectionHtml()}
+
+    ${renderWorkspacesSectionHtml()}
   </main>
   ${renderHandoffModalHtml()}
   ${renderReplayModalHtml()}
@@ -1809,6 +1825,20 @@ export function renderDashboardHtml(): string {
           typeof globalThis.__headraceSchedulerUi.clearSchedulerView === "function"
         ) {
           globalThis.__headraceSchedulerUi.clearSchedulerView();
+        }
+        if (
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceCatalogUi &&
+          typeof globalThis.__headraceCatalogUi.clearCatalogView === "function"
+        ) {
+          globalThis.__headraceCatalogUi.clearCatalogView();
+        }
+        if (
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceWorkspacesUi &&
+          typeof globalThis.__headraceWorkspacesUi.clearWorkspacesView === "function"
+        ) {
+          globalThis.__headraceWorkspacesUi.clearWorkspacesView();
         }
         for (const lockedId of ["infra-locked-note", "telemetry-locked-note", "usage-locked-note"]) {
           const lockedEl = document.getElementById(lockedId);
@@ -3573,6 +3603,16 @@ export function renderDashboardHtml(): string {
           typeof globalThis.__headraceSchedulerUi.loadSchedulerMission === "function"
             ? globalThis.__headraceSchedulerUi.loadSchedulerMission()
             : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceCatalogUi &&
+          typeof globalThis.__headraceCatalogUi.loadCatalog === "function"
+            ? globalThis.__headraceCatalogUi.loadCatalog()
+            : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceWorkspacesUi &&
+          typeof globalThis.__headraceWorkspacesUi.loadWorkspaces === "function"
+            ? globalThis.__headraceWorkspacesUi.loadWorkspaces()
+            : Promise.resolve(),
           ]);
         } finally {
           if (reqSession === sessionSeq && reqSyncSeq === syncActionSeq) {
@@ -4844,6 +4884,16 @@ export function renderDashboardHtml(): string {
           typeof globalThis.__headraceSchedulerUi.loadSchedulerMission === "function"
             ? globalThis.__headraceSchedulerUi.loadSchedulerMission()
             : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceCatalogUi &&
+          typeof globalThis.__headraceCatalogUi.loadCatalog === "function"
+            ? globalThis.__headraceCatalogUi.loadCatalog()
+            : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceWorkspacesUi &&
+          typeof globalThis.__headraceWorkspacesUi.loadWorkspaces === "function"
+            ? globalThis.__headraceWorkspacesUi.loadWorkspaces()
+            : Promise.resolve(),
           typeof globalThis !== "undefined" && globalThis.__headraceArenaUi
             ? globalThis.__headraceArenaUi.loadRecentArenas()
             : Promise.resolve(),
@@ -4966,6 +5016,16 @@ export function renderDashboardHtml(): string {
           globalThis.__headraceSchedulerUi &&
           typeof globalThis.__headraceSchedulerUi.loadSchedulerMission === "function"
             ? globalThis.__headraceSchedulerUi.loadSchedulerMission()
+            : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceCatalogUi &&
+          typeof globalThis.__headraceCatalogUi.loadCatalog === "function"
+            ? globalThis.__headraceCatalogUi.loadCatalog()
+            : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceWorkspacesUi &&
+          typeof globalThis.__headraceWorkspacesUi.loadWorkspaces === "function"
+            ? globalThis.__headraceWorkspacesUi.loadWorkspaces()
             : Promise.resolve(),
             typeof globalThis !== "undefined" && globalThis.__headraceArenaUi
               ? globalThis.__headraceArenaUi.loadRecentArenas()
@@ -5263,6 +5323,9 @@ export function renderDashboardHtml(): string {
           triggerRouteRefresh() {
             void runRoute();
           },
+          triggerHiveRefresh() {
+            void runHiveQuery();
+          },
         };
       }
 
@@ -5282,6 +5345,8 @@ export function renderDashboardHtml(): string {
       ${renderProfilesScriptJs()}
       ${renderForecastScriptJs()}
       ${renderSchedulerScriptJs()}
+      ${renderCatalogScriptJs()}
+      ${renderWorkspacesScriptJs()}
 
       renderConnectSnippet();
       loadPool()
@@ -5327,6 +5392,16 @@ export function renderDashboardHtml(): string {
           globalThis.__headraceSchedulerUi &&
           typeof globalThis.__headraceSchedulerUi.loadSchedulerMission === "function"
             ? globalThis.__headraceSchedulerUi.loadSchedulerMission()
+            : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceCatalogUi &&
+          typeof globalThis.__headraceCatalogUi.loadCatalog === "function"
+            ? globalThis.__headraceCatalogUi.loadCatalog()
+            : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceWorkspacesUi &&
+          typeof globalThis.__headraceWorkspacesUi.loadWorkspaces === "function"
+            ? globalThis.__headraceWorkspacesUi.loadWorkspaces()
             : Promise.resolve(),
               typeof globalThis !== "undefined" && globalThis.__headraceArenaUi
                 ? globalThis.__headraceArenaUi.loadRecentArenas()
