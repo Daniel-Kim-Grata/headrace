@@ -387,7 +387,7 @@ export async function runModelsCommand(opts: ModelsCommandOptions): Promise<numb
   let safeModelId: string | undefined;
   if (isShow) {
     try {
-      safeModelId = assertSafeCatalogModelId(positionals[1] ?? "");
+      safeModelId = assertSafeCatalogModelId(positionals[1] ?? "", userHomeDir);
     } catch (err) {
       io.stderr(scrubLocal(err instanceof Error ? err.message : "Invalid model ID."));
       return 1;

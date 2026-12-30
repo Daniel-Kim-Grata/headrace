@@ -1652,7 +1652,7 @@ export function getModelCatalogEntry(
   modelId: string,
   opts?: BuildModelCatalogOptions,
 ): ModelCatalogEntry | null {
-  const safeModelId = assertSafeCatalogModelId(modelId);
+  const safeModelId = assertSafeCatalogModelId(modelId, opts?.homeDir);
   const matrix = buildModelCatalogMatrix(accounts, {
     ...opts,
     availableOnly: false,

@@ -3266,12 +3266,13 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         safeProfileId = assertSafeProfileId(rawProfileHeader, profilesHomeDir);
         activeProfile = profilesService.getProfile(safeProfileId);
       } catch (err) {
-        throw httpError(
-          400,
-          err instanceof Error
-            ? scrubProfileText(err.message, profilesHomeDir) || "Invalid routing profile ID."
-            : "Invalid routing profile ID.",
-        );
+        if (err instanceof ProfileValidationError) {
+          throw httpError(
+            400,
+            scrubProfileText(err.message, profilesHomeDir) || "Invalid routing profile ID.",
+          );
+        }
+        throw err;
       }
       if (!activeProfile) {
         throw httpError(400, `Unknown routing profile '${safeProfileId}'.`);
@@ -5659,12 +5660,13 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             safeProfileId = assertSafeProfileId(body.profile, profilesHomeDir);
             explainProfile = profilesService.getProfile(safeProfileId);
           } catch (err) {
-            throw httpError(
-              400,
-              err instanceof Error
-                ? scrubProfileText(err.message, profilesHomeDir) || "Invalid routing profile ID."
-                : "Invalid routing profile ID.",
-            );
+            if (err instanceof ProfileValidationError) {
+              throw httpError(
+                400,
+                scrubProfileText(err.message, profilesHomeDir) || "Invalid routing profile ID.",
+              );
+            }
+            throw err;
           }
           if (!explainProfile) {
             throw httpError(400, `Unknown routing profile '${safeProfileId}'.`);

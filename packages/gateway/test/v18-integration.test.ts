@@ -627,4 +627,115 @@ describe("v1.8.0 Gateway End-to-End Integration", () => {
       await gw.close();
     }
   });
+
+  it("maps setupHomeDir invalid profile IDs to 400 and unexpected profile storage errors to 500 on /v1/* and /api/route/explain, and scrubs malformed scheduler JSON errors", async () => {
+    const nowMs = Date.UTC(2026, 11, 29, 12, 0, 0);
+    const homeDir = makeTempHome();
+    const authToken = ["hr", "v18", "err", "auth", "99999"].join("_");
+    const adminToken = ["hr", "v18", "err", "admin", "99999"].join("_");
+    const gw = await startGateway({
+      host: "127.0.0.1",
+      port: 0,
+      headraceHome: homeDir,
+      setupHomeDir: "/Users/synthdev",
+      authToken,
+      adminToken,
+      accounts: makePool(nowMs),
+      adapters: createFakeAdapterRegistry(),
+      autoSyncIntervalMs: 0,
+      schedulerTickMs: 0,
+      nowMs: () => nowMs,
+      probeHostHeadroomFn: (_diskPath, atMs = nowMs) => ({
+        capturedAt: new Date(atMs).toISOString(),
+        cpuCount: 16,
+        loadAvg1m: 1.0,
+        loadPerCpu: 0.0625,
+        totalMemoryMiB: 32768,
+        freeMemoryMiB: 16384,
+        freeMemoryFraction: 0.5,
+        swapTotalMiB: 4096,
+        swapUsedMiB: 512,
+        swapUsedFraction: 0.125,
+        diskPath: _diskPath,
+        freeDiskGiB: 100,
+      }),
+    });
+
+    const authHeaders = {
+      authorization: `Bearer ${authToken}`,
+      "content-type": "application/json",
+    };
+    const adminHeaders = {
+      ...authHeaders,
+      "x-headrace-admin-token": adminToken,
+    };
+
+    try {
+      // 1. setupHomeDir username rejected as HTTP 400 (not 500) on both /v1/* and /api/route/explain
+      const explainBadUser = await fetch(`${gw.url}/api/route/explain`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ promptSummary: "hello", profile: "synthdev" }),
+      });
+      expect(explainBadUser.status).toBe(400);
+      expect(await explainBadUser.text()).not.toContain("synthdev");
+
+      const chatBadUser = await fetch(`${gw.url}/v1/chat/completions`, {
+        method: "POST",
+        headers: { ...authHeaders, "x-headrace-profile": "synthdev" },
+        body: JSON.stringify({
+          model: "headrace:auto",
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      });
+      expect(chatBadUser.status).toBe(400);
+      expect(await chatBadUser.text()).not.toContain("synthdev");
+
+      // 2. Malformed JSON with synthetic secret on POST /api/schedules returns scrubbed 400
+      const synSecret = ["sk", "ant", "malformedJson9999"].join("-");
+      const badSchedJson = await fetch(`${gw.url}/api/schedules`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: `{${synSecret}`,
+      });
+      expect(badSchedJson.status).toBe(400);
+      expect(badSchedJson.headers.get("cache-control")).toBe("no-store");
+      expect(badSchedJson.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(await badSchedJson.text()).not.toContain(synSecret);
+
+      // 3. Symlinked profiles.json causes unexpected storage error -> HTTP 500 "Internal server error." (NOT 400)
+      const decoyTarget = path.join(homeDir, "decoy-profiles.json");
+      fs.writeFileSync(decoyTarget, "{}", "utf8");
+      const profilesPath = path.join(homeDir, "profiles.json");
+      if (fs.existsSync(profilesPath)) {
+        fs.unlinkSync(profilesPath);
+      }
+      fs.symlinkSync(decoyTarget, profilesPath);
+
+      const explainFsErr = await fetch(`${gw.url}/api/route/explain`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ promptSummary: "hello", profile: "custom-nonbuiltin" }),
+      });
+      expect(explainFsErr.status).toBe(500);
+      const explainFsText = await explainFsErr.text();
+      expect(explainFsText).toContain("Internal server error");
+      expect(explainFsText).not.toContain(homeDir);
+
+      const chatFsErr = await fetch(`${gw.url}/v1/chat/completions`, {
+        method: "POST",
+        headers: { ...authHeaders, "x-headrace-profile": "custom-nonbuiltin" },
+        body: JSON.stringify({
+          model: "headrace:auto",
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      });
+      expect(chatFsErr.status).toBe(500);
+      const chatFsText = await chatFsErr.text();
+      expect(chatFsText).toContain("Internal server error");
+      expect(chatFsText).not.toContain(homeDir);
+    } finally {
+      await gw.close();
+    }
+  });
 });
