@@ -4,10 +4,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  AuthBroker,
   type ExecutiveReport,
   type ExecutiveReportDrillSummary,
   HeadraceStore,
   type LocalTelemetrySnapshot,
+  QuotaTrajectoryTracker,
   appendTelemetryHistoryPoint,
   buildExecutiveReport,
   buildTelemetryHistoryPoint,
@@ -18,6 +20,7 @@ import {
   upsertNotificationRule,
 } from "@headrace/core";
 import { afterEach, describe, expect, it } from "vitest";
+import { runCli } from "../src/index.js";
 import {
   type OfflineReportDrillContext,
   type ReportCommandIo,
@@ -688,6 +691,12 @@ describe("v2.1.0 Pillar 3 CLI — headrace report", () => {
     expect(() => writeReportOutputAtomic(path.join(outDir, "bad\u007f.md"), "data")).toThrow(
       /control characters/i,
     );
+    expect(() => writeReportOutputAtomic(path.join(outDir, "bad\u0085.md"), "data")).toThrow(
+      /control characters/i,
+    );
+    expect(() => writeReportOutputAtomic(path.join(outDir, "bad\u009b.md"), "data")).toThrow(
+      /control characters/i,
+    );
 
     // 2. Atomic write via --output creates 0600 file and replaces existing 0644 file with 0600
     const mdOut = path.join(outDir, "exec-report.md");
@@ -1218,5 +1227,133 @@ describe("v2.1.0 Pillar 3 CLI — headrace report", () => {
     expect(jsonScrubbed).not.toContain("SecretHookValue99");
     expect(jsonScrubbed).not.toContain(userHome);
     expect(jsonScrubbed).not.toContain("bobowner");
+  });
+
+  it("offline synthesis on an empty store reports 0 billing units and $0 subscription cost even when helpers.loadHydratedPoolContext is provided", async () => {
+    const tmpRoot = makeTempDir("headrace-v21-rpt-empty-offline-");
+    const emptyHome = path.join(tmpRoot, "empty-headrace-home");
+    const userHome = path.join(tmpRoot, "user-home");
+    const emptyStore = new HeadraceStore(emptyHome);
+    const cap = createCapturingIo();
+
+    let loadHydratedCalled = false;
+    const code = await runReportCommand({
+      positionals: [],
+      flags: { json: true },
+      store: emptyStore,
+      homeOverride: emptyHome,
+      nowMs: NOW,
+      io: cap.io,
+      helpers: {
+        loadHydratedPoolContext: (s, ts) => {
+          loadHydratedCalled = true;
+          const pool = createDemoPool(ts);
+          const authBroker = new AuthBroker({ lockDir: s.locksDir });
+          const trajectoryTracker = new QuotaTrajectoryTracker();
+          trajectoryTracker.recordPool(pool, ts);
+          return { pool, authBroker, trajectoryTracker, customModels: {} };
+        },
+      },
+      deps: {
+        nowMs: () => NOW,
+        watchEnv: { HOME: userHome },
+        collectLocalTelemetry: async () => ({
+          capturedAt: iso(NOW),
+          providers: [],
+          activeSessions: [],
+          stalledSessions: [],
+          usageByModel: [],
+          usageByRepo: [],
+          totalEstimatedCostUsd: 0,
+          ollamaModels: [],
+          ollamaLoadedModels: [],
+          advisories: [],
+        }),
+      },
+    });
+
+    expect(code).toBe(0);
+    expect(loadHydratedCalled).toBe(false);
+    const report = JSON.parse(cap.out.join("\n")) as ExecutiveReport;
+    expect(report.executiveSummary.totalBillingUnits).toBe(0);
+    expect(report.executiveSummary.monthlySubscriptionCostUsd).toBe(0);
+    expect(report.subscriptions.totals.billingUnitCount).toBe(0);
+    expect(report.subscriptions.totals.monthlySubscriptionCostUsd).toBe(0);
+    expect(report.subscriptions.units).toEqual([]);
+    expect(fs.existsSync(emptyHome)).toBe(false);
+  });
+
+  it("runCli offline report wires host headroom, profiles, and buildExecutiveDrillSummary parity", async () => {
+    const tmpRoot = makeTempDir("headrace-v21-rpt-cli-drill-parity-");
+    const home = path.join(tmpRoot, "headrace-home");
+    const userHome = path.join(tmpRoot, "user-home");
+    fs.mkdirSync(userHome, { recursive: true });
+    const store = new HeadraceStore(home);
+    store.initDirs();
+    store.savePool(createDemoPool(NOW));
+
+    let headroomProbed = false;
+    const cap = createCapturingIo();
+    const code = await runCli(
+      [
+        "report",
+        "--format",
+        "json",
+        "--home",
+        home,
+        "--gateway",
+        "http://127.0.0.1:17842",
+        "--plist-dir",
+        path.join(tmpRoot, "plists"),
+      ],
+      cap.io,
+      {
+        nowMs: () => NOW,
+        watchEnv: { HOME: userHome },
+        fetch: (async () => {
+          const err = new Error("fetch failed") as Error & { cause?: { code?: string } };
+          err.cause = { code: "ECONNREFUSED" };
+          throw err;
+        }) as typeof fetch,
+        probeHostHeadroom: () => {
+          headroomProbed = true;
+          return {
+            admitted: false,
+            reasons: ["Host memory pressure high (free 4%)"],
+            snapshot: {
+              cpuCount: 8,
+              loadAvg1m: 7.5,
+              totalMemMb: 16384,
+              freeMemMb: 655,
+              memoryFreePercent: 4,
+              swapTotalMb: 8192,
+              swapUsedMb: 7900,
+              swapUsedPercent: 96,
+              freeDiskGb: 12,
+            },
+          };
+        },
+        collectLocalTelemetry: async () => ({
+          capturedAt: iso(NOW),
+          providers: [],
+          activeSessions: [],
+          stalledSessions: [],
+          usageByModel: [],
+          usageByRepo: [],
+          totalEstimatedCostUsd: 0,
+          ollamaModels: [],
+          ollamaLoadedModels: [],
+          advisories: [],
+        }),
+      },
+    );
+
+    expect(code).toBe(0);
+    expect(headroomProbed).toBe(true);
+    const report = JSON.parse(cap.out.join("\n")) as ExecutiveReport;
+    expect(report.dataSources.hasDrill).toBe(true);
+    expect(report.resilience.available).toBe(true);
+    expect(report.resilience.scenarioCount).toBeGreaterThanOrEqual(6);
+    expect(report.resilience.topFindings.length).toBeGreaterThan(0);
   });
 });

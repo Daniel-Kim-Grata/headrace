@@ -6,6 +6,7 @@ import {
   type DrillHeadroomSignal,
   DrillValidationError,
   type ResilienceDrillReport,
+  buildExecutiveDrillSummary,
   formatDrillReportText,
   listDrillScenarios,
   projectSafeDrillReport,
@@ -1186,5 +1187,181 @@ describe("v2.1.0 Pillar 2 Core — Automated Multi-Account Failover Chaos & Read
     expect(() => runResilienceDrill({ accounts: "bad" as unknown as AccountRecord[] })).toThrow(
       DrillValidationError,
     );
+  });
+
+  it("emits real CLI hint 'headrace guardrails show' (never 'guardrails status') and handles unmatched targetProvider in account_exhausted", () => {
+    expect(ALLOWED_DRILL_COMMAND_HINTS.has("headrace guardrails show")).toBe(true);
+    expect(ALLOWED_DRILL_COMMAND_HINTS.has("headrace guardrails status")).toBe(false);
+
+    // Disabled guardrails emits 'headrace guardrails show'
+    const noGuardrailsReport = runResilienceDrill({
+      accounts: makeHardenedPool(),
+      request: { scenario: "all" },
+      nowMs: NOW_MS,
+      homeDir: FAKE_HOME,
+    });
+    expect(noGuardrailsReport.recommendedCommands).toContain("headrace guardrails show");
+    expect(noGuardrailsReport.recommendedCommands).not.toContain("headrace guardrails status");
+
+    // Poisoned legacy 'headrace guardrails status' hint is stripped by projectSafeDrillReport
+    const sanitized = projectSafeDrillReport(
+      {
+        ...noGuardrailsReport,
+        recommendedCommands: ["headrace guardrails status", "headrace guardrails show"],
+      },
+      FAKE_HOME,
+    );
+    expect(sanitized.recommendedCommands).toEqual(["headrace guardrails show"]);
+
+    // P3-1: account_exhausted on non-empty pool with unmatched targetProvider
+    const unmatchedProviderReport = runResilienceDrill({
+      accounts: makeHardenedPool(),
+      request: { scenario: "account_exhausted", targetProvider: "openrouter" },
+      nowMs: NOW_MS,
+      homeDir: FAKE_HOME,
+    });
+    const sc = unmatchedProviderReport.scenarios[0];
+    expect(sc).toBeDefined();
+    expect(sc?.id).toBe("account_exhausted");
+    expect(sc?.targetProvider).toBe("openrouter");
+    expect(sc?.affectedAccountIds).toEqual([]);
+    expect(sc?.findings).toContain("No connected accounts found for target provider 'openrouter'.");
+    expect(sc?.findings.some((f) => f.includes("Pool is empty"))).toBe(false);
+
+    // Empty pool still emits empty-pool finding
+    const emptyExhaustReport = runResilienceDrill({
+      accounts: [],
+      request: { scenario: "account_exhausted" },
+      nowMs: NOW_MS,
+      homeDir: FAKE_HOME,
+    });
+    expect(emptyExhaustReport.scenarios[0]?.findings).toContain(
+      "Pool is empty; no account available to exhaust.",
+    );
+  });
+
+  it("builds shared executive summary via buildExecutiveDrillSummary with prioritized topFindings and zero-PII scrubbing", () => {
+    const baseReport = runResilienceDrill({
+      accounts: makeHardenedPool(),
+      request: { scenario: "all" },
+      guardrailsConfig: makeEnabledGuardrails(),
+      notificationsConfig: makeFullNotificationsConfig(
+        ["https://hooks.slack.com/services", "T1122", "B3344", "secretTailToken"].join("/"),
+      ),
+      nowMs: NOW_MS,
+      homeDir: FAKE_HOME,
+    });
+
+    const summary = buildExecutiveDrillSummary(baseReport, FAKE_HOME);
+    expect(summary.resilienceScore).toBe(baseReport.overallScore);
+    expect(summary.overallScore).toBe(baseReport.overallScore);
+    expect(summary.grade).toBe(baseReport.grade);
+    expect(summary.capturedAt).toBe(baseReport.executedAt);
+    expect(summary.scenarioCount).toBe(6);
+    expect(summary.passedScenarioCount).toBe(6);
+    expect(summary.failedScenarioCount).toBe(0);
+    expect(summary.survivalRatePct).toBe(100);
+    expect(summary.coveredTaskClasses).toBe(11);
+    expect(summary.totalTaskClasses).toBe(11);
+    expect(summary.alertCoverageOk).toBe(true);
+    expect(summary.alertCoveragePct).toBe(100);
+    expect(summary.spofCount).toBe(0);
+    expect(summary.spofs).toEqual([]);
+    assertNoNaNOrNegZero(summary);
+
+    // Verify topFindings priority: failed scenario findings -> passed scenario findings -> advisories, deduped & capped at 8
+    const secretTok = makeSyntheticToken("sk-proj-", ["execSum", "9876543210"]);
+    const [sc0, sc1, sc2] = baseReport.scenarios;
+    if (!sc0 || !sc1 || !sc2) {
+      throw new Error("Expected at least 3 scenarios in baseReport");
+    }
+    const syntheticReport: ResilienceDrillReport = {
+      ...baseReport,
+      scenarios: [
+        {
+          ...sc0,
+          passed: true,
+          findings: ["Passed finding 1", "Duplicate finding"],
+        },
+        {
+          ...sc1,
+          passed: false,
+          findings: [
+            `Failed finding 1 ${FAKE_HOME}/secret ${secretTok}`,
+            "Duplicate finding",
+            "Failed finding 2",
+          ],
+        },
+        {
+          ...sc2,
+          passed: true,
+          findings: ["Passed finding 2", "Passed finding 3", "Passed finding 4"],
+        },
+      ],
+      advisories: ["Advisory 1", "Advisory 2", "Advisory 3"],
+      spofs: Array.from({ length: 15 }, (_, idx) => ({
+        id: `spof-${idx + 1}`,
+        kind: "single_provider" as const,
+        severity: "high" as const,
+        scope: "pool",
+        title: `SPOF ${idx + 1} ${FAKE_HOME}/dir`,
+        detail: "detail",
+        affectedTaskClasses: [],
+        affectedAccountIds: [],
+        recommendedCommand: "headrace drill",
+      })),
+    };
+
+    const prioritized = buildExecutiveDrillSummary(syntheticReport, FAKE_HOME);
+    expect(prioritized.failedScenarioCount).toBe(1);
+    expect(prioritized.passedScenarioCount).toBe(2);
+    expect(prioritized.spofs).toHaveLength(12);
+    expect(prioritized.topFindings).toHaveLength(8);
+    // Failed findings come first, then passed findings (with duplicate skipped), then advisories
+    expect(prioritized.topFindings[0]).toContain("Failed finding 1");
+    expect(prioritized.topFindings[1]).toBe("Duplicate finding");
+    expect(prioritized.topFindings[2]).toBe("Failed finding 2");
+    expect(prioritized.topFindings[3]).toBe("Passed finding 1");
+    expect(prioritized.topFindings[4]).toBe("Passed finding 2");
+    expect(prioritized.topFindings[5]).toBe("Passed finding 3");
+    expect(prioritized.topFindings[6]).toBe("Passed finding 4");
+    expect(prioritized.topFindings[7]).toBe("Advisory 1");
+
+    const serialized = JSON.stringify(prioritized);
+    expect(serialized).not.toContain(FAKE_HOME);
+    expect(serialized).not.toContain(secretTok);
+  });
+
+  it("scrubs adversarial ReDoS inputs in linear O(N) time (< 150ms) while preserving email and trailing-slash redaction", () => {
+    const longAlpha = "a".repeat(64_000);
+    const t0 = performance.now();
+    const out1 = scrubDrillText(longAlpha, FAKE_HOME);
+    const elapsed1 = performance.now() - t0;
+    expect(elapsed1).toBeLessThan(150);
+    expect(out1.length).toBeGreaterThan(0);
+
+    const adversarialEmail = `a@${"a.".repeat(32_000)}1`;
+    const t1 = performance.now();
+    const out2 = scrubDrillText(adversarialEmail, FAKE_HOME);
+    const elapsed2 = performance.now() - t1;
+    expect(elapsed2).toBeLessThan(150);
+    expect(out2.length).toBeGreaterThan(0);
+
+    const adversarialTrailingSlashes = `${FAKE_HOME}${"/".repeat(64_000)}`;
+    const t2 = performance.now();
+    const out3 = scrubDrillText(`${FAKE_HOME}/vault/creds.json`, adversarialTrailingSlashes);
+    const elapsed3 = performance.now() - t2;
+    expect(elapsed3).toBeLessThan(150);
+    expect(out3).not.toContain("alexsample");
+    expect(out3).toContain("<redacted-path>");
+
+    // Normal emails still redacted cleanly
+    const emailOut = scrubDrillText(
+      "Contact alice.private@example.com or mailto:ops+alert@sub.example.org for help",
+      FAKE_HOME,
+    );
+    expect(emailOut).not.toContain("alice.private@example.com");
+    expect(emailOut).not.toContain("ops+alert@sub.example.org");
+    expect(emailOut).toContain("[redacted-email]");
   });
 });

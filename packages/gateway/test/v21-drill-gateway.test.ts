@@ -13,6 +13,7 @@ import {
   HeadraceStore,
   type NotificationsConfig,
   type ResilienceDrillReport,
+  buildExecutiveDrillSummary,
   buildExecutiveReport,
   saveNotificationsConfig,
   saveUserRoutingProfile,
@@ -1047,7 +1048,9 @@ describe("v2.1.0 Pillar 2 Gateway: drillService (packages/gateway/src/drillServi
     expect(directSerialized).not.toContain("alexsample");
 
     // 2. getReadinessSummary() satisfies BOTH DrillSummaryProjection AND ExecutiveReportDrillSummary
+    //    and matches the shared core buildExecutiveDrillSummary() single source of truth
     const summary: DrillReadinessSummary = service.getReadinessSummary(NOW_MS);
+    expect(summary).toEqual(buildExecutiveDrillSummary(directReport, FAKE_HOME));
     expect(summary.overallScore).toBe(directReport.overallScore);
     expect(summary.resilienceScore).toBe(directReport.overallScore);
     expect(summary.grade).toBe(directReport.grade);

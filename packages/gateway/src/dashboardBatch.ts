@@ -96,6 +96,8 @@ export function renderBatchStylesCss(): string {
       border: 1px solid var(--border);
       border-radius: 10px;
       display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      min-width: 0;
       gap: 10px;
     }
     .batch-progress-head {
@@ -116,6 +118,8 @@ export function renderBatchStylesCss(): string {
     .batch-results-wrap {
       margin-top: 12px;
       display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      min-width: 0;
       gap: 10px;
     }
     .batch-section-title {
@@ -363,8 +367,7 @@ export function renderBatchScriptJs(): string {
       const VALID_WEIGHTS = new Set(["light", "medium", "heavy"]);
       const VALID_TRAFFIC_CLASSES = new Set(["background", "swarm"]);
       const VALID_TRUST_TIERS = new Set(["public", "private", "regulated"]);
-      const ALLOWED_DOC_KEYS = new Set([
-        "items",
+      const DOC_OPTION_KEYS = new Set([
         "defaults",
         "maxConcurrency",
         "trafficClass",
@@ -373,6 +376,8 @@ export function renderBatchScriptJs(): string {
         "dryRun",
         "stream",
       ]);
+      const DOC_OPTIONS_UNSUPPORTED_ERR =
+        "Pasted JSON objects only support the 'items' field. Document-level defaults and batch options (including trustTier, requireZeroDataRetention, profile) are not applied by pasted JSON input; run via 'headrace batch --input ...' CLI or configure per-item fields / UI controls.";
       const ALLOWED_ITEM_KEYS = new Set([
         "id",
         "prompt",
@@ -398,6 +403,7 @@ export function renderBatchScriptJs(): string {
       let latestPlan = null;
       let latestRunStart = null;
       let latestRunSummary = null;
+      let latestRunEndState = "";
       let latestRunItems = [];
       let latestRunItemMap = new Map();
 
@@ -419,6 +425,41 @@ export function renderBatchScriptJs(): string {
           lower === "constructor" ||
           lower === "prototype"
         );
+      }
+
+      function batchHasUnsafeOwnKey(obj) {
+        if (!obj || typeof obj !== "object") return false;
+        const keys = Object.getOwnPropertyNames(obj);
+        for (let k = 0; k < keys.length; k += 1) {
+          if (batchIsUnsafeKey(keys[k])) return true;
+        }
+        return false;
+      }
+
+      function batchHasUnsafeKeyDeep(root) {
+        const stack = [root];
+        const seen = new Set();
+        while (stack.length > 0) {
+          const cur = stack.pop();
+          if (!cur || typeof cur !== "object") continue;
+          if (seen.has(cur)) continue;
+          seen.add(cur);
+          if (Array.isArray(cur)) {
+            for (let i = 0; i < cur.length; i += 1) {
+              const item = cur[i];
+              if (item && typeof item === "object") stack.push(item);
+            }
+            continue;
+          }
+          const keys = Object.getOwnPropertyNames(cur);
+          for (let i = 0; i < keys.length; i += 1) {
+            const key = keys[i];
+            if (batchIsUnsafeKey(key)) return true;
+            const child = cur[key];
+            if (child && typeof child === "object") stack.push(child);
+          }
+        }
+        return false;
       }
 
       function batchPad3(num) {
@@ -578,7 +619,10 @@ export function renderBatchScriptJs(): string {
           .replace(/(?:^|[^A-Za-z0-9])((?:hr_|sk-|sk_|rk_|pk_|gh[pousr]_|hf_|acct_|account_|org_|cus_|usr_|user_|sub_|proj_|sess_|workspace_)[A-Za-z0-9._-]{3,})/gi, function (m, tok) {
             return m.slice(0, m.length - tok.length) + "[REDACTED]";
           })
-          .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/g, "[redacted-email]")
+          .replace(
+            /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\\.)+[A-Za-z]{2,}/g,
+            "[redacted-email]",
+          )
           .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, "[redacted-uuid]")
           .replace(/[0-9a-f]{32,}/gi, "[REDACTED]");
         return preserveNewlines ? out.trim() : out.replace(/\\s+/g, " ").trim();
@@ -700,6 +744,10 @@ export function renderBatchScriptJs(): string {
             note.style.display = "none";
           }
         }
+        const badge = document.getElementById("batch-status-badge");
+        if (badge && badge.textContent === "locked" && !isPlanning && !isRunning) {
+          batchSetStatusBadge("idle", "muted-badge");
+        }
         syncControlButtons();
       }
 
@@ -716,6 +764,9 @@ export function renderBatchScriptJs(): string {
         let rawEntries = null;
 
         if (Array.isArray(rawItemsOverride)) {
+          if (batchHasUnsafeKeyDeep(rawItemsOverride)) {
+            return { ok: false, error: "Forbidden prototype key in batch JSON object." };
+          }
           rawEntries = rawItemsOverride;
         } else {
           if (typeof rawText !== "string") {
@@ -749,24 +800,27 @@ export function renderBatchScriptJs(): string {
             }
 
             if (wholeOk) {
+              if (batchHasUnsafeKeyDeep(parsedWhole)) {
+                return { ok: false, error: "Forbidden prototype key in batch JSON object." };
+              }
               if (Array.isArray(parsedWhole)) {
                 rawEntries = parsedWhole;
               } else if (parsedWhole && typeof parsedWhole === "object") {
                 const topKeys = Object.getOwnPropertyNames(parsedWhole);
+                const hasItems = Object.prototype.hasOwnProperty.call(parsedWhole, "items");
+                let hasDocOptionKey = false;
                 for (let k = 0; k < topKeys.length; k += 1) {
-                  if (batchIsUnsafeKey(topKeys[k])) {
-                    return { ok: false, error: "Forbidden prototype key in batch JSON object." };
+                  if (DOC_OPTION_KEYS.has(topKeys[k])) {
+                    hasDocOptionKey = true;
+                    break;
                   }
                 }
-                if (
-                  Object.prototype.hasOwnProperty.call(parsedWhole, "items") &&
-                  !Object.prototype.hasOwnProperty.call(parsedWhole, "prompt")
-                ) {
+                if (hasItems) {
                   for (let k = 0; k < topKeys.length; k += 1) {
-                    if (!ALLOWED_DOC_KEYS.has(topKeys[k])) {
+                    if (topKeys[k] !== "items") {
                       return {
                         ok: false,
-                        error: "Unsupported top-level field in batch JSON object.",
+                        error: DOC_OPTIONS_UNSUPPORTED_ERR,
                       };
                     }
                   }
@@ -774,6 +828,11 @@ export function renderBatchScriptJs(): string {
                     return { ok: false, error: "Batch JSON 'items' field must be an array." };
                   }
                   rawEntries = parsedWhole.items;
+                } else if (hasDocOptionKey) {
+                  return {
+                    ok: false,
+                    error: DOC_OPTIONS_UNSUPPORTED_ERR,
+                  };
                 } else {
                   rawEntries = [parsedWhole];
                 }
@@ -807,6 +866,20 @@ export function renderBatchScriptJs(): string {
                     ok: false,
                     error: "Malformed JSON object on line " + String(i + 1) + ".",
                   };
+                }
+                if (batchHasUnsafeKeyDeep(parsedLine)) {
+                  return { ok: false, error: "Forbidden prototype key in batch JSON object." };
+                }
+                if (parsedLine && typeof parsedLine === "object" && !Array.isArray(parsedLine)) {
+                  const lineKeys = Object.getOwnPropertyNames(parsedLine);
+                  for (let k = 0; k < lineKeys.length; k += 1) {
+                    if (lineKeys[k] === "items" || DOC_OPTION_KEYS.has(lineKeys[k])) {
+                      return {
+                        ok: false,
+                        error: DOC_OPTIONS_UNSUPPORTED_ERR,
+                      };
+                    }
+                  }
                 }
                 rawEntries.push(parsedLine);
               } else if (line.charAt(0) === "[") {
@@ -1578,6 +1651,12 @@ export function renderBatchScriptJs(): string {
             left.append(batchEl("span", "badge " + summaryStatusTone(st), st.toUpperCase()));
           } else if (isRunning) {
             left.append(batchEl("span", "badge critical", "STREAMING"));
+          } else if (latestRunEndState === "cancelled") {
+            left.append(batchEl("span", "badge throttled", "CANCELLED"));
+          } else if (latestRunEndState === "error") {
+            left.append(batchEl("span", "badge throttled", "ERROR"));
+          } else {
+            left.append(batchEl("span", "badge critical", "INCOMPLETE"));
           }
           head.append(left);
           head.append(
@@ -1597,7 +1676,9 @@ export function renderBatchScriptJs(): string {
             else if (st === "partial" || st === "blocked_headroom" || st === "blocked_guardrail") {
               fillTone = "critical";
             }
-          } else if (failCount > 0) {
+          } else if (latestRunEndState === "cancelled" || latestRunEndState === "error") {
+            fillTone = "exhausted";
+          } else if (!isRunning || failCount > 0) {
             fillTone = "critical";
           }
           const fill = batchEl("div", "bar-fill " + fillTone);
@@ -1632,7 +1713,13 @@ export function renderBatchScriptJs(): string {
               "",
               latestRunSummary
                 ? "elapsed " + batchFmtDurationMs(latestRunSummary.durationMs)
-                : "streaming...",
+                : isRunning
+                  ? "streaming..."
+                  : latestRunEndState === "cancelled"
+                    ? "cancelled"
+                    : latestRunEndState === "error"
+                      ? "stream error"
+                      : "incomplete (no summary)",
             ],
             [
               "Cost / Avoided PAYG",
@@ -1797,10 +1884,7 @@ export function renderBatchScriptJs(): string {
 
       function ingestBatchStreamObject(obj) {
         if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
-        const ownKeys = Object.getOwnPropertyNames(obj);
-        for (let k = 0; k < ownKeys.length; k += 1) {
-          if (batchIsUnsafeKey(ownKeys[k])) return false;
-        }
+        if (batchHasUnsafeOwnKey(obj)) return false;
 
         if (obj.type === "start") {
           latestRunStart = obj;
@@ -1842,6 +1926,7 @@ export function renderBatchScriptJs(): string {
 
         if (obj.type === "summary") {
           latestRunSummary = obj;
+          latestRunEndState = "";
           const st = String(obj.status || "completed");
           batchSetStatusBadge(
             st + " (" + String(Math.floor(Number(obj.totalItems || latestRunItems.length))) + ")",
@@ -1852,18 +1937,35 @@ export function renderBatchScriptJs(): string {
         }
 
         // Graceful handling if server returns a single non-streaming BatchRunResponse JSON payload.
-        if (Array.isArray(obj.results) && obj.summary && typeof obj.summary === "object") {
-          if (obj.plan && typeof obj.plan === "object") {
+        if (
+          Array.isArray(obj.results) &&
+          obj.summary &&
+          typeof obj.summary === "object" &&
+          !Array.isArray(obj.summary)
+        ) {
+          if (
+            obj.plan &&
+            typeof obj.plan === "object" &&
+            !Array.isArray(obj.plan) &&
+            !batchHasUnsafeOwnKey(obj.plan)
+          ) {
             latestPlan = obj.plan;
             renderBatchPlan(latestPlan);
           }
           for (let i = 0; i < obj.results.length; i += 1) {
             const item = obj.results[i];
-            if (item && typeof item === "object") {
+            if (
+              item &&
+              typeof item === "object" &&
+              !Array.isArray(item) &&
+              !batchHasUnsafeOwnKey(item)
+            ) {
               ingestBatchStreamObject(Object.assign({ type: "item" }, item));
             }
           }
-          ingestBatchStreamObject(Object.assign({ type: "summary" }, obj.summary));
+          if (!batchHasUnsafeOwnKey(obj.summary)) {
+            ingestBatchStreamObject(Object.assign({ type: "summary" }, obj.summary));
+          }
           return true;
         }
 
@@ -2004,7 +2106,7 @@ export function renderBatchScriptJs(): string {
         }
 
         // Abort any pending plan request before launching a run.
-        if (activePlanAbort) {
+        if (isPlanning || activePlanAbort) {
           planSeq += 1;
           abortControllerSafe(activePlanAbort);
           activePlanAbort = null;
@@ -2025,6 +2127,7 @@ export function renderBatchScriptJs(): string {
         isRunning = true;
         latestRunStart = null;
         latestRunSummary = null;
+        latestRunEndState = "";
         latestRunItems = [];
         latestRunItemMap = new Map();
         batchSetActionOut("");
@@ -2217,10 +2320,13 @@ export function renderBatchScriptJs(): string {
           }
 
           if (!latestRunSummary) {
+            latestRunEndState = "incomplete";
+            isRunning = false;
             batchSetStatusBadge(
-              "finished (" + String(latestRunItems.length) + ")",
-              latestRunItems.length > 0 ? "healthy" : "muted-badge",
+              "incomplete (" + String(latestRunItems.length) + ")",
+              "critical",
             );
+            renderBatchProgressAndResults();
           }
 
           return {
@@ -2230,21 +2336,30 @@ export function renderBatchScriptJs(): string {
           };
         } catch (err) {
           if (!isCurrentRun()) return null;
+          isRunning = false;
           if (err && err.name === "AbortError") {
+            latestRunEndState = "cancelled";
             batchSetStatusBadge("cancelled", "throttled");
             batchSetActionOut("Batch run cancelled.");
+            renderBatchProgressAndResults();
             return null;
           }
+          latestRunEndState = "error";
           const msg = err && err.message ? err.message : String(err);
           batchSetActionOut("Batch run error: " + msg);
           batchSetStatusBadge("run error", "throttled");
+          renderBatchProgressAndResults();
           return null;
         } finally {
           if (activeRunAbort === controller) {
             activeRunAbort = null;
           }
           if (isCurrentRun()) {
+            const wasRunning = isRunning;
             isRunning = false;
+            if (wasRunning) {
+              renderBatchProgressAndResults();
+            }
             syncControlButtons();
           }
         }
@@ -2260,6 +2375,7 @@ export function renderBatchScriptJs(): string {
         activeRunAbort = null;
         activeRunReader = null;
         isRunning = false;
+        latestRunEndState = "cancelled";
         abortControllerSafe(ctrl);
         cancelReaderSafe(reader);
         batchSetStatusBadge("cancelled", "throttled");
@@ -2284,6 +2400,7 @@ export function renderBatchScriptJs(): string {
         latestPlan = null;
         latestRunStart = null;
         latestRunSummary = null;
+        latestRunEndState = "";
         latestRunItems = [];
         latestRunItemMap = new Map();
 

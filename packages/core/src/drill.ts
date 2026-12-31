@@ -93,7 +93,7 @@ export const ALLOWED_DRILL_COMMAND_HINTS: ReadonlySet<string> = new Set([
   "headrace auth guide",
   "headrace discover --apply",
   "headrace sync-local --apply",
-  "headrace guardrails status",
+  "headrace guardrails show",
   "headrace notify status",
   "headrace profiles list",
   "headrace profiles show regulated-zdr",
@@ -237,7 +237,7 @@ const PRIVATE_OR_TEMP_PATH_REGEX =
   /(?:\/private\/[^\s"'`:,;<>|()[\]{}]+|(?:\/private)?\/(?:var\/folders|tmp)\/[^\s"'`:,;<>|()[\]{}]+)/gi;
 const HTTP_URL_REGEX = /https?:\/\/[^\s"'`<>)\]}]+/gi;
 
-const EMAIL_REGEX = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+const EMAIL_REGEX = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}/g;
 const BEARER_INLINE_REGEX = /\bBearer\s+\S{3,}/gi;
 const HEADRACE_TOKEN_REGEX = /(?:(?<![A-Za-z0-9])hr_|hrgw_)[A-Za-z0-9._-]+/gi;
 const SECRET_PREFIX_TOKEN_REGEX =
@@ -587,6 +587,21 @@ export interface DrillSummaryProjection {
   recommendedCommands: string[];
 }
 
+export interface DrillExecutiveSummary extends DrillSummaryProjection {
+  resilienceScore: number;
+  capturedAt: string;
+  scenarioCount: number;
+  passedScenarioCount: number;
+  failedScenarioCount: number;
+  survivalRatePct: number;
+  spofs: string[];
+  coveredTaskClasses: number;
+  totalTaskClasses: number;
+  alertCoverageOk: boolean;
+  alertCoveragePct: number;
+  topFindings: string[];
+}
+
 const SCENARIO_CATALOG: readonly DrillScenarioDescriptor[] = Object.freeze([
   Object.freeze({
     id: "provider_outage",
@@ -697,6 +712,16 @@ function escapeRegexLiteral(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0) {
+    const code = value.charCodeAt(end - 1);
+    if (code !== 0x2f && code !== 0x5c) break;
+    end -= 1;
+  }
+  return end === value.length ? value : value.slice(0, end);
+}
+
 function safeRealpathSync(target: string | undefined): string | undefined {
   if (typeof target !== "string" || !target.trim()) return undefined;
   try {
@@ -709,7 +734,7 @@ function safeRealpathSync(target: string | undefined): string | undefined {
 function extractUsernamesFromPath(dir: string | undefined): string[] {
   if (typeof dir !== "string" || !dir.trim()) return [];
   const found: string[] = [];
-  const normalized = dir.trim().replace(/[\\/]+$/, "");
+  const normalized = stripTrailingSlashes(dir.trim());
   const posixMatch = /^(?:\/private)?\/(?:Users|home)\/([^/\\]+)(?:[\\/].*)?$/i.exec(normalized);
   if (posixMatch?.[1]) found.push(posixMatch[1].trim());
   const winMatch = /^[A-Za-z]:[\\/]Users[\\/]([^/\\]+)(?:[\\/].*)?$/i.exec(normalized);
@@ -732,7 +757,7 @@ function buildScrubContext(homeDir?: string): ScrubContext {
 
   const addVariants = (target: Set<string>, candidate: string | undefined): void => {
     if (!candidate) return;
-    const trimmed = candidate.trim().replace(/[\\/]+$/, "");
+    const trimmed = stripTrailingSlashes(candidate.trim());
     if (!trimmed || trimmed === "/" || /^[A-Za-z]:$/.test(trimmed)) return;
     const pushOne = (val: string): void => {
       if (!val || val === "/" || /^[A-Za-z]:$/.test(val)) return;
@@ -742,10 +767,11 @@ function buildScrubContext(homeDir?: string): ScrubContext {
         if (stripped.length > 1) target.add(stripped);
       }
     };
-    const resolved = path.resolve(trimmed).replace(/[\\/]+$/, "");
+    const resolved = stripTrailingSlashes(path.resolve(trimmed));
     pushOne(resolved);
     if (trimmed !== resolved) pushOne(trimmed);
-    const real = safeRealpathSync(resolved)?.replace(/[\\/]+$/, "");
+    const rawReal = safeRealpathSync(resolved);
+    const real = rawReal ? stripTrailingSlashes(rawReal) : undefined;
     if (real) pushOne(real);
   };
 
@@ -1847,6 +1873,9 @@ function executeSingleScenario(params: {
         }
       }
       affectedIds.add(target.id);
+    } else if (request.targetProvider && clonedPool.length > 0) {
+      targetProvider = request.targetProvider;
+      findings.push(`No connected accounts found for target provider '${targetProvider}'.`);
     } else {
       findings.push("Pool is empty; no account available to exhaust.");
     }
@@ -2879,7 +2908,7 @@ export function runResilienceDrill(input: DrillInput): ResilienceDrillReport {
     }
   }
   if (!clonedGuardrails?.enabled) {
-    cmdSet.add("headrace guardrails status");
+    cmdSet.add("headrace guardrails show");
   }
   if (cmdSet.size === 0) {
     cmdSet.add("headrace doctor");
@@ -3286,15 +3315,10 @@ export function projectSafeDrillReport(
   };
 }
 
-/**
- * Projects a compact, zero-PII executive summary from a `ResilienceDrillReport`
- * for inclusion in unified executive reports and overview cards.
- */
-export function summarizeDrillForReport(
-  report: ResilienceDrillReport,
-  homeDir?: string,
-): DrillSummaryProjection {
-  const safe = projectSafeDrillReport(report, homeDir);
+const MAX_EXECUTIVE_DRILL_SPOFS = 12;
+const MAX_EXECUTIVE_DRILL_FINDINGS = 8;
+
+function summarizeSafeDrillReport(safe: ResilienceDrillReport): DrillSummaryProjection {
   const scenariosRun = safe.scenarios.length;
   const scenariosPassed = safe.scenarios.filter((s) => s.passed).length;
 
@@ -3341,6 +3365,101 @@ export function summarizeDrillForReport(
       title: s.title,
     })),
     recommendedCommands: [...safe.recommendedCommands],
+  };
+}
+
+/**
+ * Projects a compact, zero-PII executive summary from a `ResilienceDrillReport`
+ * for inclusion in unified executive reports and overview cards.
+ */
+export function summarizeDrillForReport(
+  report: ResilienceDrillReport,
+  homeDir?: string,
+): DrillSummaryProjection {
+  return summarizeSafeDrillReport(projectSafeDrillReport(report, homeDir));
+}
+
+/**
+ * Builds the unified zero-PII readiness & executive-report summary shared by
+ * Gateway (`drillService.getReadinessSummary`) and CLI/report consumers.
+ * Returns a `DrillSummaryProjection & ExecutiveReportDrillSummary`-compatible object.
+ */
+export function buildExecutiveDrillSummary(
+  report: ResilienceDrillReport,
+  homeDir?: string,
+): DrillExecutiveSummary {
+  const safe = projectSafeDrillReport(report, homeDir);
+  const projection = summarizeSafeDrillReport(safe);
+  const ctx = buildScrubContext(homeDir);
+
+  const totalTaskClasses = safe.scenarios[0]?.totalTaskClasses ?? CANONICAL_TASK_CLASSES.length;
+  const coveredTaskClasses =
+    safe.scenarios.length > 0
+      ? Math.min(
+          totalTaskClasses,
+          Math.max(
+            0,
+            Math.round(
+              safe.scenarios.reduce((acc, sc) => acc + sc.survivedTaskClasses, 0) /
+                safe.scenarios.length,
+            ),
+          ),
+        )
+      : 0;
+
+  const spofs = safe.spofs
+    .slice(0, MAX_EXECUTIVE_DRILL_SPOFS)
+    .map((s) => scrubWithContext(s.title, ctx))
+    .filter((s) => s.length > 0);
+
+  const findingCandidates: string[] = [];
+  const seenFindings = new Set<string>();
+  const pushFinding = (raw: string): void => {
+    if (findingCandidates.length >= MAX_EXECUTIVE_DRILL_FINDINGS) return;
+    const scrubbed = scrubWithContext(raw, ctx);
+    if (!scrubbed || seenFindings.has(scrubbed)) return;
+    seenFindings.add(scrubbed);
+    findingCandidates.push(scrubbed);
+  };
+
+  for (const sc of safe.scenarios) {
+    if (!sc.passed) {
+      for (const f of sc.findings) pushFinding(f);
+    }
+  }
+  for (const sc of safe.scenarios) {
+    if (sc.passed) {
+      for (const f of sc.findings) pushFinding(f);
+    }
+  }
+  for (const adv of safe.advisories) {
+    pushFinding(adv);
+  }
+
+  const alertCoverageOk =
+    safe.notificationCoverage.enabled &&
+    safe.notificationCoverage.missingCriticalEvents.length === 0 &&
+    !safe.notificationCoverage.quietHoursSuppressCritical;
+
+  return {
+    ...projection,
+    resilienceScore: projection.overallScore,
+    grade: projection.grade,
+    capturedAt: projection.executedAt,
+    scenarioCount: projection.scenariosRun,
+    passedScenarioCount: projection.scenariosPassed,
+    failedScenarioCount: Math.max(0, projection.scenariosRun - projection.scenariosPassed),
+    survivalRatePct: projection.averageSurvivalPct,
+    faultDomainCount: projection.faultDomainCount,
+    providerCount: projection.providerCount,
+    spofCount: projection.spofCount,
+    spofs,
+    coveredTaskClasses,
+    totalTaskClasses,
+    alertCoverageOk,
+    alertCoveragePct: safe.notificationCoverage.coveragePct,
+    scoreBreakdown: { ...projection.scoreBreakdown },
+    topFindings: findingCandidates,
   };
 }
 

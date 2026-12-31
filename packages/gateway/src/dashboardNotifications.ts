@@ -587,7 +587,10 @@ export function renderNotificationsScriptJs(): string {
               return m.slice(0, m.length - tok.length) + "[REDACTED]";
             },
           )
-          .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/g, "[redacted-email]")
+          .replace(
+            /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\\.)+[A-Za-z]{2,}/g,
+            "[redacted-email]",
+          )
           .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, "[redacted-uuid]")
           .replace(/[0-9a-f]{32,}/gi, "[REDACTED]");
         return out.replace(/\\s+/g, " ").trim();
@@ -1695,6 +1698,12 @@ export function renderNotificationsScriptJs(): string {
           return false;
         }
         if (configMutationBusy) return false;
+        if (!hasLoadedConfig) {
+          notifSetActionOut(
+            "Load current notification settings first (click Refresh) before saving settings.",
+          );
+          return false;
+        }
 
         const globalEnEl = document.getElementById("notif-global-enabled");
         const rateEl = document.getElementById("notif-rate-limit");
@@ -1774,9 +1783,6 @@ export function renderNotificationsScriptJs(): string {
           },
           allowedWebhookHosts: validatedHosts,
         };
-        if (hasLoadedConfig) {
-          payload.rules = serializeRulesForPut(latestRules);
-        }
 
         const reqActionSeq = (actionSeq += 1);
         const reqNotifSession = notifSessionSeq;

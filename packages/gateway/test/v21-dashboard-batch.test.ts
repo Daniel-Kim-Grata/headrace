@@ -473,6 +473,12 @@ describe("v2.1.0 Pillar 1A Gateway: dashboardBatch.ts Cockpit Batch Launcher UI"
     expect(css).toContain(".batch-kpis");
     expect(css).toContain(".batch-table");
     expect(css).toMatch(
+      /\.batch-progress-wrap\s*\{[\s\S]*?grid-template-columns:\s*minmax\(0,\s*1fr\);[\s\S]*?min-width:\s*0;/,
+    );
+    expect(css).toMatch(
+      /\.batch-plan-wrap,\s*\.batch-results-wrap\s*\{[\s\S]*?grid-template-columns:\s*minmax\(0,\s*1fr\);[\s\S]*?min-width:\s*0;/,
+    );
+    expect(css).toMatch(
       /@media\s*\(max-width:\s*720px\)\s*\{[\s\S]*?#batch-prompts-input[\s\S]*?min-width:\s*0;[\s\S]*?width:\s*100%;/,
     );
     expect(js).toContain("table-scroll");
@@ -1380,5 +1386,330 @@ describe("v2.1.0 Pillar 1A Gateway: dashboardBatch.ts Cockpit Batch Launcher UI"
     expect(resText).toContain("<redacted-path>");
     expect(resText).toContain("Bearer [REDACTED]");
     expect(collectTags(resWrap)).not.toContain("img");
+  });
+
+  it("fails closed on document-level defaults/batch options and nested prototype keys in pasted JSON with ZERO fetch calls", async () => {
+    const fetchCalls: Array<{ url: string; body: string }> = [];
+    const harness = createBatchVm(async (input, init) => {
+      fetchCalls.push({ url: String(input), body: String(init?.body ?? "") });
+      return okJson(SAMPLE_PLAN_REPORT);
+    });
+
+    // 1. Wrapper object with ONLY "items" succeeds
+    harness.getEl("batch-prompts-input").value = JSON.stringify({
+      items: [{ prompt: "Safe items-only wrapper" }],
+    });
+    expect(await harness.batchUi.planBatch()).toBeTruthy();
+    expect(fetchCalls).toHaveLength(1);
+
+    // 2. Wrapper object with regulated/ZDR/profile defaults MUST fail closed on BOTH planBatch & runBatch
+    fetchCalls.length = 0;
+    const regulatedDoc = JSON.stringify({
+      defaults: {
+        trustTier: "regulated",
+        requireZeroDataRetention: true,
+        profile: "strict-zdr",
+      },
+      items: [{ prompt: "Analyze regulated data" }],
+    });
+    harness.getEl("batch-prompts-input").value = regulatedDoc;
+
+    expect(await harness.batchUi.planBatch()).toBeNull();
+    expect(fetchCalls).toHaveLength(0);
+    const planErr = harness.getEl("batch-action-out").textContent;
+    expect(planErr).toContain("defaults");
+    expect(planErr).toContain("trustTier");
+    expect(planErr).toContain("requireZeroDataRetention");
+    expect(planErr).toContain("profile");
+    expect(planErr).toContain("headrace batch --input");
+    expect(harness.getEl("batch-status-badge").textContent).toBe("invalid input");
+
+    expect(await harness.batchUi.runBatch()).toBeNull();
+    expect(fetchCalls).toHaveLength(0);
+
+    // 3. Every other document-level batch option or unknown top-level key fails closed with ZERO fetch
+    const disallowedDocPayloads = [
+      JSON.stringify({ maxConcurrency: 2, items: [{ prompt: "hi" }] }),
+      JSON.stringify({ trafficClass: "swarm", items: [{ prompt: "hi" }] }),
+      JSON.stringify({ timeoutSec: 30, items: [{ prompt: "hi" }] }),
+      JSON.stringify({ failFast: true, items: [{ prompt: "hi" }] }),
+      JSON.stringify({ dryRun: false, items: [{ prompt: "hi" }] }),
+      JSON.stringify({ stream: false, items: [{ prompt: "hi" }] }),
+      JSON.stringify({ extraField: "nope", items: [{ prompt: "hi" }] }),
+      JSON.stringify({ defaults: { trustTier: "regulated" }, prompt: "hi" }),
+    ];
+    for (const badDoc of disallowedDocPayloads) {
+      fetchCalls.length = 0;
+      harness.getEl("batch-prompts-input").value = badDoc;
+      expect(await harness.batchUi.planBatch()).toBeNull();
+      expect(fetchCalls).toHaveLength(0);
+      expect(harness.getEl("batch-action-out").textContent).toContain("headrace batch --input");
+    }
+
+    // 4. Nested prototype keys in defaults, JSON arrays, and JSONL lines fail closed with ZERO fetch
+    const protoPayloads = [
+      '{"defaults":{"__proto__":{"polluted":true}},"items":[{"prompt":"hi"}]}',
+      '[{"prompt":"hi","nested":{"constructor":{"polluted":true}}}]',
+      '{"prompt":"line 1"}\n{"prompt":"line 2","nested":{"prototype":{"polluted":true}}}',
+    ];
+    for (const payload of protoPayloads) {
+      fetchCalls.length = 0;
+      harness.getEl("batch-prompts-input").value = payload;
+      expect(await harness.batchUi.planBatch()).toBeNull();
+      expect(await harness.batchUi.runBatch()).toBeNull();
+      expect(fetchCalls).toHaveLength(0);
+      expect(harness.getEl("batch-action-out").textContent).toContain("prototype key");
+    }
+    expect((Object.prototype as Record<string, unknown>).polluted).toBeUndefined();
+  });
+
+  it("scrubs pathological email-like inputs in strictly linear O(N) time (< 100ms)", async () => {
+    const js = renderBatchScriptJs();
+    expect(js).toContain(
+      "/(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\\.)+[A-Za-z]{2,}/g",
+    );
+
+    const longAlpha = "a".repeat(32_000);
+    const longDottedDomain = `a@${"a.".repeat(16_000)}1`;
+    let currentError = "";
+
+    const harness = createBatchVm(async (input) => {
+      if (String(input) === "/api/batch/plan") {
+        return okJson({ error: currentError }, 400);
+      }
+      return okJson({}, 404);
+    });
+    harness.getEl("batch-prompts-input").value = "ReDoS timing check";
+
+    currentError = longAlpha;
+    const t0 = performance.now();
+    await harness.batchUi.planBatch();
+    const dtAlpha = performance.now() - t0;
+    expect(dtAlpha).toBeLessThan(100);
+
+    currentError = longDottedDomain;
+    const t1 = performance.now();
+    await harness.batchUi.planBatch();
+    const dtDotted = performance.now() - t1;
+    expect(dtDotted).toBeLessThan(100);
+
+    // Normal email redaction still works cleanly
+    currentError = "Notify ops.team+alerts@sub.example.com immediately";
+    await harness.batchUi.planBatch();
+    expect(harness.getEl("batch-action-out").textContent).toBe(
+      "Notify [redacted-email] immediately",
+    );
+  });
+
+  it("handles premature NDJSON EOF, mid-stream errors, syncAdminState locked->idle reset, plan-without-AbortController cancellation, and non-streaming prototype-key rejection", async () => {
+    const encoder = new TextEncoder();
+    const startLine = JSON.stringify({
+      type: "start",
+      schemaVersion: 1,
+      batchId: "batch_p3_01",
+      startedAt: "2026-12-30T14:10:00.000Z",
+      totalItems: 2,
+      requestedConcurrency: 2,
+      effectiveConcurrency: 2,
+      trafficClass: "background",
+      dryRun: false,
+    });
+    const item1Line = JSON.stringify({
+      type: "item",
+      index: 0,
+      id: "item-001",
+      status: "completed",
+      taskClass: "backend_implementation",
+      weight: "medium",
+      modelId: "claude-sonnet-4-6",
+      latencyMs: 110,
+      queueWaitMs: 0,
+      usage: { promptTokens: 10, completionTokens: 20, totalTokens: 30 },
+      estimatedUsd: 0,
+      estimatedAvoidedPaygUsd: 0.01,
+      output: "First item completed before EOF",
+    });
+
+    let runMode: "premature_eof" | "mid_stream_throw" | "non_stream_poison" = "premature_eof";
+    const harness = createBatchVm(async (input) => {
+      if (String(input) === "/api/batch/run") {
+        if (runMode === "premature_eof") {
+          let readIdx = 0;
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({ "content-type": "application/x-ndjson" }),
+            body: {
+              getReader() {
+                return {
+                  async read() {
+                    readIdx += 1;
+                    if (readIdx === 1) {
+                      return { done: false, value: encoder.encode(`${startLine}\n${item1Line}\n`) };
+                    }
+                    return { done: true, value: undefined };
+                  },
+                  async cancel() {},
+                };
+              },
+            },
+          };
+        }
+        if (runMode === "mid_stream_throw") {
+          let readIdx = 0;
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({ "content-type": "application/x-ndjson" }),
+            body: {
+              getReader() {
+                return {
+                  async read() {
+                    readIdx += 1;
+                    if (readIdx === 1) {
+                      return { done: false, value: encoder.encode(`${startLine}\n${item1Line}\n`) };
+                    }
+                    throw new Error("socket reset mid-stream");
+                  },
+                  async cancel() {},
+                };
+              },
+            },
+          };
+        }
+        // Non-streaming JSON payload with prototype-polluting keys on one item & on summary
+        const rawPoisonJson =
+          '{"results":[' +
+          '{"__proto__":{"pollutedItem":true},"index":0,"id":"poison-item","status":"completed","output":"MUST-NOT-RENDER"},' +
+          '{"index":1,"id":"clean-item","status":"completed","output":"Clean item rendered"}' +
+          '],"summary":{"__proto__":{"pollutedSummary":true},"status":"completed","totalItems":2}}';
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          text: async () => rawPoisonJson,
+        };
+      }
+      return okJson(SAMPLE_PLAN_REPORT);
+    });
+
+    // 1. Premature NDJSON EOF without summary -> warning badge "incomplete (1)", NO "STREAMING"/"streaming..." stuck
+    harness.getEl("batch-prompts-input").value = "Task 1\nTask 2";
+    runMode = "premature_eof";
+    await harness.batchUi.runBatch();
+    expect(harness.getEl("batch-status-badge").textContent).toBe("incomplete (1)");
+    expect(harness.getEl("batch-status-badge").className).toBe("badge critical");
+    const eofProgText = collectText(harness.getEl("batch-progress-wrap"));
+    expect(eofProgText).not.toContain("STREAMING");
+    expect(eofProgText).not.toContain("streaming...");
+    expect(eofProgText).toContain("INCOMPLETE");
+    expect(harness.getEl("batch-plan-btn").disabled).toBe(false);
+    expect(harness.getEl("batch-run-btn").disabled).toBe(false);
+    expect(harness.getEl("batch-cancel-btn").disabled).toBe(true);
+
+    // 2. Mid-stream throw -> isRunning=false & progress wrap re-rendered without "STREAMING"/"streaming..."
+    runMode = "mid_stream_throw";
+    await harness.batchUi.runBatch();
+    expect(harness.getEl("batch-status-badge").textContent).toBe("run error");
+    expect(harness.getEl("batch-status-badge").className).toBe("badge throttled");
+    const errProgText = collectText(harness.getEl("batch-progress-wrap"));
+    expect(errProgText).not.toContain("STREAMING");
+    expect(errProgText).not.toContain("streaming...");
+    expect(errProgText).toContain("ERROR");
+    expect(harness.getEl("batch-run-btn").disabled).toBe(false);
+    expect(harness.getEl("batch-cancel-btn").disabled).toBe(true);
+
+    // 3. Non-streaming response checks Object.getOwnPropertyNames BEFORE Object.assign
+    runMode = "non_stream_poison";
+    await harness.batchUi.runBatch();
+    const resText = collectText(harness.getEl("batch-results-wrap"));
+    expect(resText).toContain("clean-item");
+    expect(resText).toContain("Clean item rendered");
+    expect(resText).not.toContain("poison-item");
+    expect(resText).not.toContain("MUST-NOT-RENDER");
+    // Poisoned summary was rejected before Object.assign, so run finishes as incomplete (1)
+    expect(harness.getEl("batch-status-badge").textContent).toBe("incomplete (1)");
+    expect((Object.prototype as Record<string, unknown>).pollutedItem).toBeUndefined();
+    expect((Object.prototype as Record<string, unknown>).pollutedSummary).toBeUndefined();
+
+    // 4. syncAdminState() resets badge from "locked" -> "idle" (muted-badge) when idle
+    harness.batchUi.clearBatchView();
+    expect(harness.getEl("batch-status-badge").textContent).toBe("locked");
+    harness.batchUi.syncAdminState();
+    expect(harness.getEl("batch-status-badge").textContent).toBe("idle");
+    expect(harness.getEl("batch-status-badge").className).toBe("badge muted-badge");
+
+    // 5. runBatch() cancels in-flight planBatch() even when AbortController is omitted (isPlanning || activePlanAbort)
+    let resolvePendingPlan: ((v: unknown) => void) | null = null;
+    const noAbortHarness = createBatchVm(
+      async (input) => {
+        if (String(input) === "/api/batch/plan") {
+          return new Promise((resolve) => {
+            resolvePendingPlan = resolve;
+          });
+        }
+        if (String(input) === "/api/batch/run") {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({ "content-type": "application/x-ndjson" }),
+            text: async () =>
+              `${JSON.stringify({
+                type: "summary",
+                schemaVersion: 1,
+                batchId: "batch_no_abort_01",
+                status: "completed",
+                dryRun: true,
+                startedAt: "2026-12-30T14:15:00.000Z",
+                completedAt: "2026-12-30T14:15:00.100Z",
+                durationMs: 100,
+                totalItems: 1,
+                completedCount: 0,
+                failedCount: 0,
+                timedOutCount: 0,
+                dryRunCount: 1,
+                unroutableCount: 0,
+                skippedGuardrailCount: 0,
+                skippedHeadroomCount: 0,
+                skippedFailFastCount: 0,
+                cancelledCount: 0,
+                requestedConcurrency: 4,
+                effectiveConcurrency: 4,
+                trafficClass: "background",
+                totalPromptTokens: 0,
+                totalCompletionTokens: 0,
+                totalTokens: 0,
+                totalEstimatedUsd: 0,
+                totalEstimatedAvoidedPaygUsd: 0,
+                advisories: [],
+              })}\n`,
+          };
+        }
+        return okJson({}, 404);
+      },
+      { omitAbortController: true },
+    );
+
+    noAbortHarness.getEl("batch-prompts-input").value = "Single prompt";
+    const pendingPlan = noAbortHarness.batchUi.planBatch();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(noAbortHarness.getEl("batch-plan-btn").disabled).toBe(true);
+
+    // Invoke runBatch while isPlanning=true and activePlanAbort=null
+    await noAbortHarness.batchUi.runBatch();
+    expect(noAbortHarness.getEl("batch-status-badge").textContent).toBe("completed (1)");
+    expect(noAbortHarness.getEl("batch-plan-btn").disabled).toBe(false);
+
+    // Late resolution of invalidated plan MUST be ignored
+    resolvePendingPlan?.(
+      okJson({
+        ...SAMPLE_PLAN_REPORT,
+        advisories: ["STALE-PLAN-AFTER-RUN-WITHOUT-ABORT"],
+      }),
+    );
+    expect(await pendingPlan).toBeNull();
+    expect(collectText(noAbortHarness.getEl("batch-plan-wrap"))).not.toContain(
+      "STALE-PLAN-AFTER-RUN-WITHOUT-ABORT",
+    );
   });
 });

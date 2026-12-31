@@ -648,7 +648,7 @@ export function createReportService(deps: ReportServiceDeps): ReportService {
       if (deps.guardrailsService) {
         const currentSpend = deps.guardrailsService.getCurrentSpend(atMs);
         guardrailsEvaluation = deps.guardrailsService.evaluate({
-          trafficClass: "interactive",
+          trafficClass: "background",
           nowMs: atMs,
           currentSpend,
           ...(guardrailsConfig ? { configOverride: guardrailsConfig } : {}),
@@ -658,7 +658,7 @@ export function createReportService(deps: ReportServiceDeps): ReportService {
         guardrailsEvaluation = evaluateGuardrails({
           accounts,
           config: guardrailsConfig,
-          trafficClass: "interactive",
+          trafficClass: "background",
           currentSpend,
           nowMs: atMs,
         });

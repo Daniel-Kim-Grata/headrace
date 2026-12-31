@@ -119,8 +119,8 @@ const GOOGLE_KEY_REGEX = /AIza[0-9A-Za-z_-]{4,}/g;
 const AWS_KEY_REGEX = /(?:AKIA|ASIA)[0-9A-Z]{6,}/g;
 const GLPAT_TOKEN_REGEX = /glpat-[A-Za-z0-9._-]+/gi;
 const JWT_TOKEN_REGEX = /eyJ[A-Za-z0-9._-]{3,}/g;
-const EMAIL_REGEX = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
-const EMAIL_CHECK_REGEX = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
+const EMAIL_REGEX = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}/g;
+const EMAIL_CHECK_REGEX = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}/;
 const OPAQUE_ID_REGEX =
   /(?<![A-Za-z0-9])(?:acct|account|org|cus|usr|user|sub|proj|sess|workspace)_[A-Za-z0-9._-]+/gi;
 const UUID_REGEX =
@@ -321,7 +321,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 function hasControlChar(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
     const code = value.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) {
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
       return true;
     }
   }
@@ -370,10 +370,23 @@ function resolveUserHomeDir(
   return os.homedir();
 }
 
+function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0) {
+    const ch = value[end - 1];
+    if (ch === "/" || ch === "\\") {
+      end -= 1;
+    } else {
+      break;
+    }
+  }
+  return end < value.length ? value.slice(0, end) : value;
+}
+
 function extractUsernamesFromPath(dir: string | undefined): string[] {
   if (typeof dir !== "string" || !dir.trim()) return [];
   const found: string[] = [];
-  const normalized = dir.trim().replace(/[\\/]+$/, "");
+  const normalized = stripTrailingSlashes(dir.trim());
   const posixMatch = /^(?:\/private)?\/(?:Users|home)\/([^/\\]+)(?:[\\/].*)?$/i.exec(normalized);
   if (posixMatch?.[1]) found.push(posixMatch[1].trim());
   const winMatch = /^[A-Za-z]:[\\/]Users[\\/]([^/\\]+)(?:[\\/].*)?$/i.exec(normalized);
@@ -389,7 +402,7 @@ function collectScrubDirectories(homeDirs: Array<string | undefined>): {
 } {
   const normalize = (value: string | undefined): string | undefined => {
     if (typeof value !== "string") return undefined;
-    const trimmed = value.trim().replace(/[\\/]+$/, "");
+    const trimmed = stripTrailingSlashes(value.trim());
     if (trimmed.length <= 1 || trimmed === "/" || /^[A-Za-z]:$/.test(trimmed)) {
       return undefined;
     }
@@ -611,9 +624,17 @@ function scrubGatewayMarkdown(
   out = redactPotentialSecrets(out);
 
   out = out.replace(HTTP_URL_REGEX, (rawUrl) => {
-    const trailingMatch = /([.:!?]+)$/.exec(rawUrl);
-    const trailing = trailingMatch?.[1] ?? "";
-    const core = trailing ? rawUrl.slice(0, -trailing.length) : rawUrl;
+    let coreEnd = rawUrl.length;
+    while (coreEnd > 0) {
+      const ch = rawUrl[coreEnd - 1];
+      if (ch === "." || ch === ":" || ch === "!" || ch === "?") {
+        coreEnd -= 1;
+      } else {
+        break;
+      }
+    }
+    const trailing = coreEnd < rawUrl.length ? rawUrl.slice(coreEnd) : "";
+    const core = coreEnd < rawUrl.length ? rawUrl.slice(0, coreEnd) : rawUrl;
     if (WEBHOOK_URL_HINT_REGEX.test(core)) {
       return `[REDACTED_WEBHOOK_URL]${trailing}`;
     }
@@ -836,7 +857,7 @@ function assertSafeParentAndAncestors(parentDir: string): void {
 
 /**
  * Crash-safe atomic output writer for executive reports:
- * 1. Rejects empty paths and control characters (`<= 0x1f` / `0x7f`).
+ * 1. Rejects empty paths and control characters (`<= 0x1f` / `0x7f..0x9f`).
  * 2. Walks ancestors + parent with `lstatSync`, refusing any symlink/FIFO/non-directory
  *    except macOS system root symlinks (`/var`, `/tmp`, `/etc`).
  * 3. Refuses existing target symlinks, directories, FIFOs, and non-regular files.
@@ -865,8 +886,10 @@ export function writeReportOutputAtomic(rawOutPath: string, content: string): st
     (fs.constants.O_NOFOLLOW ?? 0);
 
   let fd: number | undefined;
+  let createdTmp = false;
   try {
     fd = fs.openSync(tmpPath, openFlags, 0o600);
+    createdTmp = true;
     try {
       fs.fchmodSync(fd, 0o600);
     } catch {
@@ -889,6 +912,7 @@ export function writeReportOutputAtomic(rawOutPath: string, content: string): st
     assertSafeParentAndAncestors(parentDir);
     assertSafeDestinationPath(resolvedOut);
     fs.renameSync(tmpPath, resolvedOut);
+    createdTmp = false;
     return resolvedOut;
   } catch (err) {
     if (fd !== undefined) {
@@ -898,10 +922,12 @@ export function writeReportOutputAtomic(rawOutPath: string, content: string): st
         // Ignore close cleanup failure.
       }
     }
-    try {
-      fs.unlinkSync(tmpPath);
-    } catch {
-      // Ignore cleanup error if temp file was never created.
+    if (createdTmp) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // Ignore cleanup error if temp file was already removed.
+      }
     }
     throw err;
   }
@@ -1488,34 +1514,29 @@ export async function runReportCommand(
   let trajectories: Record<string, AccountTrajectoryForecast> | undefined;
   let customModels: CustomModelCatalogConfig = {};
   try {
-    if (typeof helpers?.loadHydratedPoolContext === "function") {
-      const hydrated = helpers.loadHydratedPoolContext(store, nowMs);
-      accounts = hydrated.pool;
-      trajectories = hydrated.trajectoryTracker.forecastPool(accounts, nowMs);
-      customModels = hydrated.customModels;
-    } else {
-      accounts = store.loadPool();
-      if (accounts.length > 0) {
-        const authBroker = new AuthBroker({ lockDir: store.locksDir });
-        const trajectoryTracker = new QuotaTrajectoryTracker();
-        try {
-          authBroker.loadFromStore(store, accounts, trajectoryTracker, nowMs);
-        } catch {
-          // Ignore missing or unreadable auth-state.json in offline read paths.
-        }
-        try {
-          authBroker.reconcileClock(accounts, nowMs);
-        } catch {
-          // Keep loaded accounts snapshot if clock reconciliation fails.
-        }
-        trajectoryTracker.recordPool(accounts, nowMs);
-        trajectories = trajectoryTracker.forecastPool(accounts, nowMs);
+    // Load directly from store.loadPool() — NEVER call loadHydratedPoolContext/loadOrCreatePool
+    // which fabricates synthetic demo accounts on an empty $HEADRACE_HOME.
+    accounts = store.loadPool();
+    if (accounts.length > 0) {
+      const authBroker = new AuthBroker({ lockDir: store.locksDir });
+      const trajectoryTracker = new QuotaTrajectoryTracker();
+      try {
+        authBroker.loadFromStore(store, accounts, trajectoryTracker, nowMs);
+      } catch {
+        // Ignore missing or unreadable auth-state.json in offline read paths.
       }
       try {
-        customModels = store.loadCustomModels();
+        authBroker.reconcileClock(accounts, nowMs);
       } catch {
-        customModels = {};
+        // Keep loaded accounts snapshot if clock reconciliation fails.
       }
+      trajectoryTracker.recordPool(accounts, nowMs);
+      trajectories = trajectoryTracker.forecastPool(accounts, nowMs);
+    }
+    try {
+      customModels = store.loadCustomModels();
+    } catch {
+      customModels = {};
     }
   } catch {
     accounts = [];

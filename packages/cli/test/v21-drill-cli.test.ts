@@ -556,7 +556,7 @@ describe("v2.1.0 Pillar 2 CLI: headrace drill (packages/cli/src/drillCommand.ts)
     });
 
     expect(code).toBe(0);
-    expect(helperHydrated).toBe(true);
+    expect(helperHydrated).toBe(false);
     expect(headroomCalls).toEqual([NOW_MS]);
 
     const rawOut = cap.out.join("\n");
@@ -1135,5 +1135,89 @@ describe("v2.1.0 Pillar 2 CLI: headrace drill (packages/cli/src/drillCommand.ts)
       expect(errText).not.toContain(tmpRoot);
       expect(hasDisallowedAnsiOrControl(errText)).toBe(false);
     }
+  });
+
+  it("never calls helpers.loadHydratedPoolContext or fabricates demo accounts on an empty offline store, and reconciles expired cooldowns on non-empty pools", async () => {
+    const tmpRoot = makeTempDir();
+    const emptyHome = path.join(tmpRoot, "empty-offline-home");
+    const emptyStore = new HeadraceStore(emptyHome);
+    emptyStore.initDirs();
+
+    const demoPoolStub = vi.fn((s: HeadraceStore, atMs: number) => {
+      const demo = createDemoPool(atMs);
+      const authBroker = new AuthBroker({ lockDir: s.locksDir });
+      const trajectoryTracker = new QuotaTrajectoryTracker();
+      trajectoryTracker.recordPool(demo, atMs);
+      return {
+        pool: demo,
+        authBroker,
+        trajectoryTracker,
+        customModels: s.loadCustomModels(),
+      };
+    });
+
+    const emptyCap = makeCapturingIo();
+    const emptyCode = await runDrillCommand({
+      positionals: [],
+      flags: { json: true, home: emptyHome },
+      store: emptyStore,
+      nowMs: NOW_MS,
+      io: emptyCap.io,
+      helpers: {
+        loadHydratedPoolContext: demoPoolStub,
+      },
+      deps: {
+        nowMs: () => NOW_MS,
+        watchEnv: { HOME: tmpRoot },
+        probeHostHeadroom: () => ({ admitted: true, reasons: [] }),
+      },
+    });
+
+    expect(emptyCode).toBe(0);
+    expect(demoPoolStub).not.toHaveBeenCalled();
+    expect(fs.existsSync(emptyStore.poolPath)).toBe(false);
+
+    const emptyReport = JSON.parse(emptyCap.out.join("\n")) as ResilienceDrillReport;
+    expect(emptyReport.poolSummary.totalAccounts).toBe(0);
+    expect(emptyReport.overallScore).toBe(0);
+    expect(emptyReport.grade).toBe("F");
+    expect(emptyReport.spofs.some((s) => s.kind === "empty_pool")).toBe(true);
+
+    // Non-empty pool: offline hydration reconciles elapsed cooldowns via authBroker.reconcileClock
+    const clockHome = path.join(tmpRoot, "clock-reconcile-home");
+    const clockStore = new HeadraceStore(clockHome);
+    clockStore.initDirs();
+    const throttledPool = makeHealthyMultiProviderPool(NOW_MS).map((acc) =>
+      acc.id === "claude-primary"
+        ? {
+            ...acc,
+            health: "throttled_burst" as const,
+            cooldownUntil: new Date(NOW_MS - 60_000).toISOString(),
+          }
+        : acc,
+    );
+    clockStore.savePool(throttledPool);
+
+    const clockCap = makeCapturingIo();
+    const clockCode = await runDrillCommand({
+      positionals: ["run"],
+      flags: { scenario: "provider_outage", json: true, home: clockHome },
+      store: clockStore,
+      nowMs: NOW_MS,
+      io: clockCap.io,
+      helpers: {
+        loadHydratedPoolContext: demoPoolStub,
+      },
+      deps: {
+        nowMs: () => NOW_MS,
+        watchEnv: { HOME: tmpRoot },
+        probeHostHeadroom: () => ({ admitted: true, reasons: [] }),
+      },
+    });
+    expect(clockCode).toBe(0);
+    expect(demoPoolStub).not.toHaveBeenCalled();
+    const clockReport = JSON.parse(clockCap.out.join("\n")) as ResilienceDrillReport;
+    expect(clockReport.poolSummary.totalAccounts).toBe(4);
+    expect(clockReport.poolSummary.activeAccounts).toBe(4);
   });
 });

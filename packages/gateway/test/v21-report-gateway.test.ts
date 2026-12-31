@@ -26,6 +26,7 @@ import {
   computeForecastReport,
   computeSubscriptionRoiAnalytics,
   createSchedule,
+  evaluateGuardrails,
   saveGuardrailsConfig,
   saveNotificationsConfig,
 } from "@headrace/core";
@@ -1376,5 +1377,77 @@ describe("v2.1.0 Pillar 3 Gateway Service: createReportService (/api/report)", (
       expect(jsonRes.body, `JSON response must not leak '${leak}'`).not.toContain(leak);
       expect(mdRes.body, `Markdown response must not leak '${leak}'`).not.toContain(leak);
     }
+  });
+
+  it("evaluates guardrails with trafficClass 'background' so an account below a 25% reserve floor reports protectedPoolCount >= 1", async () => {
+    const storeDir = makeTempDir("headrace-v21-report-guardrails-floor-");
+    const store = new HeadraceStore(storeDir);
+    store.initDirs();
+
+    const accounts = makeAccounts();
+    const primary = accounts[0];
+    if (!primary || !primary.quota.windows[0]) {
+      throw new Error("Expected primary account fixture with quota window");
+    }
+    primary.quota.windows[0].remainingFraction = 0.12;
+
+    const guardrailsConfig: GuardrailsConfig = {
+      enabled: true,
+      defaultReserveFloorPct: 25,
+      providerReserveFloors: {},
+      poolReserveFloors: {},
+      softDailyUsd: 25,
+      hardDailyUsd: 60,
+      softMonthlyUsd: 500,
+      hardMonthlyUsd: 1000,
+      onBudgetExceeded: "warn",
+    };
+    await saveGuardrailsConfig(store, guardrailsConfig);
+
+    // 1. Direct fallback evaluateGuardrails(...) path
+    const fallbackService = createReportService({
+      store,
+      getAccounts: () => accounts,
+      homeDir: TEST_HOME,
+      nowMs: () => BASE_NOW,
+    });
+    const fallbackReport = await fallbackService.buildReport(30, BASE_NOW);
+    expect(fallbackReport.dataSources.hasGuardrails).toBe(true);
+    expect(fallbackReport.operationsReadiness.guardrails.enabled).toBe(true);
+    expect(fallbackReport.operationsReadiness.guardrails.protectedPoolCount).toBeGreaterThanOrEqual(
+      1,
+    );
+
+    // 2. Injected guardrailsService.evaluate(...) path passes trafficClass: "background"
+    const evalSpy = vi.fn(
+      (opts: {
+        trafficClass?: "interactive" | "background";
+        nowMs?: number;
+        currentSpend?: { dailyUsd: number; monthlyUsd: number };
+        configOverride?: GuardrailsConfig;
+      }) =>
+        evaluateGuardrails({
+          accounts,
+          config: opts.configOverride ?? guardrailsConfig,
+          trafficClass: opts.trafficClass ?? "interactive",
+          currentSpend: opts.currentSpend ?? { dailyUsd: 0, monthlyUsd: 0 },
+          nowMs: opts.nowMs ?? BASE_NOW,
+        }),
+    );
+    const wiredService = createReportService({
+      store,
+      getAccounts: () => accounts,
+      guardrailsService: {
+        getConfig: () => guardrailsConfig,
+        getCurrentSpend: () => ({ dailyUsd: 0, monthlyUsd: 0 }),
+        evaluate: evalSpy,
+      },
+      homeDir: TEST_HOME,
+      nowMs: () => BASE_NOW,
+    });
+    const wiredReport = await wiredService.buildReport(30, BASE_NOW);
+    expect(evalSpy).toHaveBeenCalledTimes(1);
+    expect(evalSpy.mock.calls[0]?.[0]?.trafficClass).toBe("background");
+    expect(wiredReport.operationsReadiness.guardrails.protectedPoolCount).toBeGreaterThanOrEqual(1);
   });
 });

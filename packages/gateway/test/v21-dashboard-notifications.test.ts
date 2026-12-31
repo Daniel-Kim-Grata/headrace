@@ -886,7 +886,11 @@ describe("v2.1.0 Pillar 1B Gateway: dashboardNotifications.ts Notification Rules
     vmHarness.getEl("notif-quiet-end").value = "6";
     vmHarness.getEl("notif-quiet-bypass-critical").checked = true;
     vmHarness.getEl("notif-save-settings-btn").listeners.click?.[0]?.({ preventDefault() {} });
-    await waitFor(() => loadNotificationsConfig(store, tmpDir).rateLimitPerMinute === 15);
+    await waitFor(
+      () =>
+        loadNotificationsConfig(store, tmpDir).rateLimitPerMinute === 15 &&
+        !vmHarness.getEl("notif-save-settings-btn").disabled,
+    );
 
     const afterSettingsDisk = loadNotificationsConfig(store, tmpDir);
     expect(afterSettingsDisk.rateLimitPerMinute).toBe(15);
@@ -928,8 +932,12 @@ describe("v2.1.0 Pillar 1B Gateway: dashboardNotifications.ts Notification Rules
         b.attrs["data-notif-rule-id"] === "macos-urgent",
     )[0];
     liveBtn?.listeners.click?.[0]?.({});
-    await waitFor(() =>
-      vmHarness.getEl("notifications-action-out").textContent.includes("Live test 'macos-urgent'"),
+    await waitFor(
+      () =>
+        vmHarness
+          .getEl("notifications-action-out")
+          .textContent.includes("Live test 'macos-urgent'") &&
+        collectText(vmHarness.getEl("notifications-deliveries-wrap")).includes("macos-urgent"),
     );
     expect(vmHarness.getEl("notifications-action-out").textContent).toContain(
       "Live test 'macos-urgent'",
@@ -1383,5 +1391,282 @@ describe("v2.1.0 Pillar 1B Gateway: dashboardNotifications.ts Notification Rules
     heldGets[0]?.(okJson(SAMPLE_GET_PAYLOAD));
     expect(await p).toBe(false);
     expect(vmHarness.getEl("notifications-kpis").children).toHaveLength(0);
+  });
+
+  it("never deletes CLI-added webhook rules or secrets when Save Settings runs from stale Cockpit state (mode: merge without rules)", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-v21-notif-p21-"));
+    tempDirs.push(tmpDir);
+    const store = new HeadraceStore(tmpDir);
+    store.initDirs();
+
+    // Start with 0 rules and empty allowedWebhookHosts on disk
+    await saveNotificationsConfig(
+      store,
+      {
+        enabled: false,
+        rateLimitPerMinute: 10,
+        defaultCooldownMinutes: 30,
+        allowedWebhookHosts: [],
+        rules: [],
+      },
+      { mode: "replace", homeDir: tmpDir },
+    );
+
+    const svc = createNotificationsService({
+      store,
+      homeDir: tmpDir,
+      platform: "darwin",
+      lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+      execFileImpl: (_file, _args, _opts, cb) => cb(null, "", ""),
+    });
+    services.push(svc);
+
+    const putRecords: Array<{ body: Record<string, unknown>; status: number }> = [];
+    const srv = http.createServer(async (req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      let capturedPutBody: Record<string, unknown> | null = null;
+      const sendJson = (
+        response: http.ServerResponse,
+        statusCode: number,
+        body: unknown,
+        extraHeaders?: Record<string, string>,
+      ) => {
+        if (capturedPutBody !== null) {
+          putRecords.push({ body: capturedPutBody, status: statusCode });
+        }
+        const serialized = JSON.stringify(body);
+        response.writeHead(statusCode, {
+          "content-type": "application/json; charset=utf-8",
+          "content-length": Buffer.byteLength(serialized),
+          ...extraHeaders,
+        });
+        response.end(serialized);
+      };
+      const readJsonBody = async (request: http.IncomingMessage) => {
+        const chunks: Buffer[] = [];
+        for await (const c of request) {
+          chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+        }
+        const txt = Buffer.concat(chunks).toString("utf8").trim();
+        const parsed = txt ? (JSON.parse(txt) as Record<string, unknown>) : {};
+        if ((request.method ?? "").toUpperCase() === "PUT") {
+          capturedPutBody = parsed;
+        }
+        return parsed;
+      };
+      const handled = await svc.handleHttpRequest(req, res, url, {
+        sendJson,
+        readJsonBody,
+        assertAdminAuthorized: () => {},
+      });
+      if (!handled) {
+        sendJson(res, 404, { error: "Not found" });
+      }
+    });
+    await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+    servers.push(srv);
+    const addr = srv.address();
+    if (!addr || typeof addr === "string") throw new Error("Failed to bind");
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const vmHarness = createNotificationsVm(
+      (input, init) => fetch(`${baseUrl}${String(input)}`, init),
+      { poolAdminMode: "open_loopback" },
+    );
+
+    const waitFor = async (predicate: () => boolean, timeoutMs = 2_000): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (predicate()) return;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    };
+
+    // 1. Cockpit loads initial state with 0 rules and 0 hosts
+    expect(await vmHarness.ui.loadNotifications()).toBe(true);
+    expect(vmHarness.getEl("notifications-status-badge").textContent).toContain("0 rules");
+
+    // 2. Simulate CLI (`headrace notify add --channel webhook --allow-host hooks.slack.com`) writing directly to disk
+    const cliSecretPath = ["T12345", "B67890", "CliWebhookSecret99"].join("/");
+    const cliWebhookUrl = `https://hooks.slack.com/services/${cliSecretPath}`;
+    await saveNotificationsConfig(
+      store,
+      {
+        enabled: true,
+        rateLimitPerMinute: 10,
+        defaultCooldownMinutes: 30,
+        allowedWebhookHosts: ["hooks.slack.com"],
+        rules: [
+          {
+            id: "cli-slack",
+            enabled: true,
+            channel: "webhook",
+            events: ["low_quota_critical", "quota_exhausted"],
+            minSeverity: "critical",
+            webhookUrl: cliWebhookUrl,
+            webhookFormat: "slack_text",
+            label: "CLI Added Slack",
+          },
+        ],
+      },
+      { mode: "replace", homeDir: tmpDir },
+    );
+
+    // 3. Cockpit clicks Save Settings while its stale draftAllowedHosts is still [] (missing hooks.slack.com):
+    //    PUT sends mode: "merge" WITHOUT rules -> backend rejects with 400 and preserves disk state!
+    vmHarness.getEl("notif-rate-limit").value = "14";
+    vmHarness.getEl("notif-save-settings-btn").listeners.click?.[0]?.({ preventDefault() {} });
+    await waitFor(
+      () => putRecords.length === 1 && !vmHarness.getEl("notif-save-settings-btn").disabled,
+    );
+
+    expect(putRecords[0]?.status).toBe(400);
+    expect(putRecords[0]?.body.mode).toBe("merge");
+    expect("rules" in (putRecords[0]?.body ?? {})).toBe(false);
+    expect(vmHarness.getEl("notifications-action-out").textContent).not.toContain(
+      "CliWebhookSecret99",
+    );
+
+    const diskAfter400 = loadNotificationsConfig(store, tmpDir);
+    expect(diskAfter400.rules).toHaveLength(1);
+    expect(diskAfter400.rules[0]?.id).toBe("cli-slack");
+    expect(diskAfter400.rules[0]?.webhookUrl).toBe(cliWebhookUrl);
+    expect(diskAfter400.allowedWebhookHosts).toEqual(["hooks.slack.com"]);
+
+    // 4. Add hooks.slack.com to Cockpit allowlist and Save Settings -> succeeds (200) and preserves CLI rule & secret!
+    vmHarness.getEl("notif-host-input").value = "hooks.slack.com";
+    vmHarness.getEl("notif-host-add-btn").listeners.click?.[0]?.({});
+    vmHarness.getEl("notif-global-enabled").checked = true;
+    vmHarness.getEl("notif-rate-limit").value = "18";
+    vmHarness.getEl("notif-save-settings-btn").listeners.click?.[0]?.({ preventDefault() {} });
+    await waitFor(
+      () =>
+        putRecords.length === 2 &&
+        !vmHarness.getEl("notif-save-settings-btn").disabled &&
+        collectText(vmHarness.getEl("notifications-rules-wrap")).includes("cli-slack"),
+    );
+
+    expect(putRecords[1]?.status).toBe(200);
+    expect(putRecords[1]?.body.mode).toBe("merge");
+    expect("rules" in (putRecords[1]?.body ?? {})).toBe(false);
+
+    const diskAfter200 = loadNotificationsConfig(store, tmpDir);
+    expect(diskAfter200.rateLimitPerMinute).toBe(18);
+    expect(diskAfter200.rules).toHaveLength(1);
+    expect(diskAfter200.rules[0]?.id).toBe("cli-slack");
+    expect(diskAfter200.rules[0]?.webhookUrl).toBe(cliWebhookUrl);
+
+    // Cockpit refreshed rules view now shows the CLI webhook masked with ZERO raw secret
+    const rulesText = collectText(vmHarness.getEl("notifications-rules-wrap"));
+    expect(rulesText).toContain("cli-slack");
+    expect(rulesText).toContain("https://hooks.slack.com/[REDACTED_PATH]");
+    expect(rulesText).not.toContain("CliWebhookSecret99");
+
+    // 5. Add a SECOND CLI webhook rule on disk for the already-allowlisted host while Cockpit doesn't know about it yet;
+    //    clicking Save Settings in Cockpit (preserving existing allowlisted host) preserves BOTH CLI webhook rules & secrets!
+    const cliSecretPath2 = ["T55555", "B44444", "SecondCliSecret88"].join("/");
+    const cliWebhookUrl2 = `https://hooks.slack.com/services/${cliSecretPath2}`;
+    await saveNotificationsConfig(
+      store,
+      {
+        rules: [
+          ...diskAfter200.rules,
+          {
+            id: "cli-slack-2",
+            enabled: true,
+            channel: "webhook",
+            events: ["auth_expired"],
+            minSeverity: "warning",
+            webhookUrl: cliWebhookUrl2,
+            webhookFormat: "slack_text",
+          },
+        ],
+      },
+      { mode: "merge", homeDir: tmpDir },
+    );
+
+    vmHarness.getEl("notif-default-cooldown").value = "25";
+    vmHarness.getEl("notif-save-settings-btn").listeners.click?.[0]?.({ preventDefault() {} });
+    await waitFor(
+      () => putRecords.length === 3 && !vmHarness.getEl("notif-save-settings-btn").disabled,
+    );
+
+    expect(putRecords[2]?.status).toBe(200);
+    expect("rules" in (putRecords[2]?.body ?? {})).toBe(false);
+    const diskAfterSecondSave = loadNotificationsConfig(store, tmpDir);
+    expect(diskAfterSecondSave.defaultCooldownMinutes).toBe(25);
+    expect(diskAfterSecondSave.rules).toHaveLength(2);
+    expect(diskAfterSecondSave.rules.find((r) => r.id === "cli-slack")?.webhookUrl).toBe(
+      cliWebhookUrl,
+    );
+    expect(diskAfterSecondSave.rules.find((r) => r.id === "cli-slack-2")?.webhookUrl).toBe(
+      cliWebhookUrl2,
+    );
+  });
+
+  it("blocks Save Settings client-side with ZERO PUT before initial loadNotifications() succeeds or after a 503", async () => {
+    const putCalls: Array<Record<string, unknown>> = [];
+    let getStatus = 200;
+    let putErrorText = "";
+
+    const vmHarness = createNotificationsVm(
+      async (input, init) => {
+        const url = String(input);
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (url === "/api/notifications" && method === "GET") {
+          if (getStatus === 503) return okJson({ error: "Service unavailable" }, 503);
+          return okJson(SAMPLE_GET_PAYLOAD);
+        }
+        if (url === "/api/notifications" && method === "PUT") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          putCalls.push(body);
+          if (putErrorText) return okJson({ error: putErrorText }, 400);
+          return okJson({
+            config: SAMPLE_GET_PAYLOAD.config,
+            summary: SAMPLE_GET_PAYLOAD.summary,
+          });
+        }
+        return okJson({ error: "Not found" }, 404);
+      },
+      { poolAdminMode: "open_loopback" },
+    );
+
+    // 1. Before initial loadNotifications() succeeds: click & form submit MUST send ZERO PUT
+    vmHarness.getEl("notif-save-settings-btn").listeners.click?.[0]?.({ preventDefault() {} });
+    vmHarness.getEl("notifications-settings-form").listeners.submit?.[0]?.({ preventDefault() {} });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(putCalls).toHaveLength(0);
+    expect(vmHarness.getEl("notifications-action-out").style.display).toBe("block");
+    expect(vmHarness.getEl("notifications-action-out").textContent).toContain(
+      "Load current notification settings first",
+    );
+
+    // 2. Load succeeds, then subsequent GET returns 503 -> hasLoadedConfig resets false -> Save Settings blocked again
+    expect(await vmHarness.ui.loadNotifications()).toBe(true);
+    getStatus = 503;
+    expect(await vmHarness.ui.loadNotifications()).toBe(false);
+
+    vmHarness.getEl("notif-save-settings-btn").listeners.click?.[0]?.({ preventDefault() {} });
+    vmHarness.getEl("notifications-settings-form").listeners.submit?.[0]?.({ preventDefault() {} });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(putCalls).toHaveLength(0);
+    expect(vmHarness.getEl("notifications-action-out").textContent).toContain(
+      "Load current notification settings first",
+    );
+
+    // 3. Recovery after GET returns 200 -> linear O(N) email regex scrubs pathological error strings in < 100ms
+    expect(renderNotificationsScriptJs()).toContain(
+      "/(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\\.)+[A-Za-z]{2,}/g",
+    );
+    getStatus = 200;
+    expect(await vmHarness.ui.loadNotifications()).toBe(true);
+
+    putErrorText = `a@${"a.".repeat(16_000)}1`;
+    const t0 = performance.now();
+    vmHarness.getEl("notif-save-settings-btn").listeners.click?.[0]?.({ preventDefault() {} });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(performance.now() - t0).toBeLessThan(100);
+    expect(putCalls).toHaveLength(1);
+    expect("rules" in (putCalls[0] ?? {})).toBe(false);
   });
 });

@@ -81,9 +81,8 @@ export const ALLOWED_REPORT_COMMAND_HINTS: ReadonlySet<string> = new Set([
   "headrace auth guide",
   "headrace auth verify",
   "headrace alerts",
-  "headrace alerts --status open",
-  "headrace guardrails status",
-  "headrace scheduler list",
+  "headrace guardrails show",
+  "headrace schedule list",
   "headrace notify status",
   "headrace efficiency",
   "headrace calibrate show",
@@ -250,8 +249,8 @@ const PRIVATE_OR_TEMP_PATH_REGEX =
   /(?:\/private\/[^\s"'`:,;<>|()[\]{}]+|(?:\/private)?\/(?:var\/folders|tmp)\/[^\s"'`:,;<>|()[\]{}]+)/gi;
 const WINDOWS_HOME_PATH_REGEX = /[A-Za-z]:[\\/]Users[\\/][^\s"'`<>|;:,)\]}!?]+/gi;
 
-const EMAIL_REGEX = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
-const EMAIL_CHECK_REGEX = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
+const EMAIL_REGEX = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}/g;
+const EMAIL_CHECK_REGEX = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}/;
 const BEARER_INLINE_REGEX = /\bBearer\s+\S{3,}/gi;
 const HEADRACE_TOKEN_REGEX = /(?:(?<![A-Za-z0-9])hr_|hrgw_)[A-Za-z0-9._-]+/gi;
 const SECRET_PREFIX_TOKEN_REGEX =
@@ -1025,10 +1024,23 @@ function safeRealpathSync(target: string | undefined): string | undefined {
   }
 }
 
+function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0) {
+    const ch = value[end - 1];
+    if (ch === "/" || ch === "\\") {
+      end -= 1;
+    } else {
+      break;
+    }
+  }
+  return end < value.length ? value.slice(0, end) : value;
+}
+
 function extractUsernamesFromHomeDir(dir: string | undefined): string[] {
   if (typeof dir !== "string" || !dir.trim()) return [];
   const found: string[] = [];
-  const normalized = dir.trim().replace(/[\\/]+$/, "");
+  const normalized = stripTrailingSlashes(dir.trim());
   const posixMatch = /^(?:\/private)?\/(?:Users|home)\/([^/\\]+)(?:[\\/].*)?$/i.exec(normalized);
   if (posixMatch?.[1]) found.push(posixMatch[1].trim());
   const winMatch = /^[A-Za-z]:[\\/]Users[\\/]([^/\\]+)(?:[\\/].*)?$/i.exec(normalized);
@@ -1047,7 +1059,7 @@ interface ReportScrubContext {
 function buildReportScrubContext(homeDir: string): ReportScrubContext {
   const normalizeDirVariant = (value: string | undefined): string | undefined => {
     if (typeof value !== "string") return undefined;
-    const trimmed = value.trim().replace(/[\\/]+$/, "");
+    const trimmed = stripTrailingSlashes(value.trim());
     if (trimmed.length <= 1 || trimmed === "/" || /^[A-Za-z]:$/.test(trimmed)) {
       return undefined;
     }
@@ -1241,9 +1253,17 @@ function scrubReportCore(text: string, ctx: ReportScrubContext, preserveNewlines
 
   // Step 3: Scrub webhook URLs and URLs carrying secret query parameters or credentials in O(n).
   out = out.replace(HTTP_URL_REGEX, (rawUrl) => {
-    const trailingMatch = /([.:!?]+)$/.exec(rawUrl);
-    const trailing = trailingMatch?.[1] ?? "";
-    const core = trailing ? rawUrl.slice(0, -trailing.length) : rawUrl;
+    let coreEnd = rawUrl.length;
+    while (coreEnd > 0) {
+      const ch = rawUrl[coreEnd - 1];
+      if (ch === "." || ch === ":" || ch === "!" || ch === "?") {
+        coreEnd -= 1;
+      } else {
+        break;
+      }
+    }
+    const trailing = coreEnd < rawUrl.length ? rawUrl.slice(coreEnd) : "";
+    const core = coreEnd < rawUrl.length ? rawUrl.slice(0, coreEnd) : rawUrl;
     if (WEBHOOK_URL_HINT_REGEX.test(core)) {
       return `[REDACTED_WEBHOOK_URL]${trailing}`;
     }
@@ -2450,7 +2470,7 @@ function buildRecommendations(params: {
       category: "operations",
       title: "Triage active critical alerts",
       message: `${operationsReadiness.alerts.critical} critical alert(s) are active (${operationsReadiness.alerts.unacknowledged} unacknowledged total).`,
-      commandHint: "headrace alerts --status open",
+      commandHint: "headrace alerts",
     });
   } else if (operationsReadiness.alerts.warning > 0) {
     pushDraft({
@@ -2459,7 +2479,7 @@ function buildRecommendations(params: {
       category: "operations",
       title: "Review active warning alerts",
       message: `${operationsReadiness.alerts.warning} warning alert(s) are active across monitored quota windows.`,
-      commandHint: "headrace alerts --status open",
+      commandHint: "headrace alerts",
     });
   }
 
@@ -2470,7 +2490,7 @@ function buildRecommendations(params: {
       category: "operations",
       title: "Hard budget guardrail breached",
       message: `Spend reached hard budget cap (policy '${operationsReadiness.guardrails.onBudgetExceeded}', action '${operationsReadiness.guardrails.action}').`,
-      commandHint: "headrace guardrails status",
+      commandHint: "headrace guardrails show",
     });
   } else if (operationsReadiness.guardrails.activeBreachCount > 0) {
     pushDraft({
@@ -2479,7 +2499,7 @@ function buildRecommendations(params: {
       category: "operations",
       title: "Soft budget guardrail threshold reached",
       message: `${operationsReadiness.guardrails.activeBreachCount} guardrail threshold breach(es) active; review daily/monthly caps or shift overflow traffic.`,
-      commandHint: "headrace guardrails status",
+      commandHint: "headrace guardrails show",
     });
   }
 
@@ -2490,7 +2510,7 @@ function buildRecommendations(params: {
       category: "operations",
       title: "Investigate scheduled task failures",
       message: `${operationsReadiness.scheduler.errorCount} scheduled task(s) last finished with an error status.`,
-      commandHint: "headrace scheduler list",
+      commandHint: "headrace schedule list",
     });
   }
 

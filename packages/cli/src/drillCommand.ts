@@ -476,30 +476,27 @@ export function formatDrillScenariosText(
   return lines.join("\n");
 }
 
-function hydrateOfflinePool(store: HeadraceStore, nowMs: number, helpers?: DrillCommandHelpers) {
-  if (typeof helpers?.loadHydratedPoolContext === "function") {
-    return helpers.loadHydratedPoolContext(store, nowMs);
-  }
-  let pool: ReturnType<HeadraceStore["loadPool"]> = [];
+function hydrateOfflinePool(store: HeadraceStore, nowMs: number) {
+  let accounts: ReturnType<HeadraceStore["loadPool"]> = [];
   try {
-    pool = store.loadPool();
+    accounts = store.loadPool();
   } catch {
-    pool = [];
+    accounts = [];
   }
   const authBroker = new AuthBroker({ lockDir: store.locksDir });
   const trajectoryTracker = new QuotaTrajectoryTracker();
-  if (pool.length > 0) {
+  if (accounts.length > 0) {
     try {
-      authBroker.loadFromStore(store, pool, trajectoryTracker, nowMs);
+      authBroker.loadFromStore(store, accounts, trajectoryTracker, nowMs);
     } catch {
       // Ignore missing or corrupt auth-state in offline read path.
     }
     try {
-      authBroker.reconcileClock(pool, nowMs);
+      authBroker.reconcileClock(accounts, nowMs);
     } catch {
       // Preserve loaded accounts if clock reconciliation fails.
     }
-    trajectoryTracker.recordPool(pool, nowMs);
+    trajectoryTracker.recordPool(accounts, nowMs);
   }
   let customModels: ReturnType<HeadraceStore["loadCustomModels"]> = {};
   try {
@@ -507,10 +504,10 @@ function hydrateOfflinePool(store: HeadraceStore, nowMs: number, helpers?: Drill
   } catch {
     customModels = {};
   }
-  return { pool, authBroker, trajectoryTracker, customModels };
+  return { pool: accounts, authBroker, trajectoryTracker, customModels };
 }
 
-function collectOfflineHeadroom(
+export function collectOfflineHeadroom(
   nowMs: number,
   deps?: RunDrillCommandParams["deps"],
 ): DrillHeadroomSignal | undefined {
@@ -793,7 +790,7 @@ export async function runDrillCommand(params: RunDrillCommandParams): Promise<nu
   const nowMs = deps?.nowMs ? deps.nowMs() : (params.nowMs ?? Date.now());
 
   try {
-    const { pool, trajectoryTracker, customModels } = hydrateOfflinePool(store, nowMs, helpers);
+    const { pool, trajectoryTracker, customModels } = hydrateOfflinePool(store, nowMs);
 
     let trajectories: ReturnType<QuotaTrajectoryTracker["forecastPool"]> | undefined;
     try {

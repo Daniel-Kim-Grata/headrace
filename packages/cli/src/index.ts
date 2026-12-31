@@ -53,6 +53,7 @@ import {
   assertSafeWorkspaceId,
   auditStoreLedger,
   buildClientConnectSnippets,
+  buildExecutiveDrillSummary,
   buildHandoffCapsule,
   buildSpilloverLedgerEntry,
   buildSpilloverTimeSeries,
@@ -66,6 +67,7 @@ import {
   ensureGatewayTokenFile,
   formatSpilloverLedgerCsvRow,
   isAccountUnavailable,
+  listRoutingProfiles,
   listVaultSecrets,
   listWorkflowPacks,
   mergeQuotaSnapshot,
@@ -78,8 +80,6 @@ import {
   runResilienceDrill,
   saveVaultSecret,
   scanStalledSessions,
-  scrubDrillText,
-  summarizeDrillForReport,
   summarizePoolSpillover,
   summarizeStoreLedger,
   upsertAccountQuotaWindow,
@@ -116,7 +116,7 @@ import { runCalibrateCommand } from "./calibrateCommand.js";
 import { runCostsCommand } from "./costsCommand.js";
 import { DEFAULT_DAEMON_AUTOSYNC_INTERVAL_MS, readGatewayTokenFile } from "./daemon.js";
 import { runDoctorCommand } from "./doctorCommand.js";
-import { runDrillCommand } from "./drillCommand.js";
+import { collectOfflineHeadroom, runDrillCommand } from "./drillCommand.js";
 import { runEfficiencyCommand } from "./efficiencyCommand.js";
 import { runForecastCommand } from "./forecastCommand.js";
 import { runGuardrailsCommand } from "./guardrailsCommand.js";
@@ -4840,6 +4840,13 @@ export async function runCli(
       helpers: {
         ...v09Helpers,
         runOfflineDrillSummary: (ctx) => {
+          let profiles: ReturnType<typeof listRoutingProfiles> | undefined;
+          try {
+            profiles = listRoutingProfiles(ctx.store, ctx.homeDir);
+          } catch {
+            profiles = undefined;
+          }
+          const headroom = collectOfflineHeadroom(ctx.nowMs, deps);
           const drillReport = runResilienceDrill({
             accounts: ctx.accounts,
             request: { scenario: "all" },
@@ -4850,48 +4857,12 @@ export async function runCli(
             guardrailsConfig: ctx.guardrailsConfig,
             currentSpend: ctx.currentSpend,
             notificationsConfig: ctx.notificationsConfig,
+            headroom,
+            profiles,
             nowMs: ctx.nowMs,
             homeDir: ctx.homeDir,
           });
-          const proj = summarizeDrillForReport(drillReport, ctx.homeDir);
-          const totalTaskClasses = drillReport.scenarios[0]?.totalTaskClasses ?? 11;
-          const coveredTaskClasses =
-            drillReport.scenarios.length > 0
-              ? Math.min(
-                  totalTaskClasses,
-                  Math.max(
-                    0,
-                    Math.round(
-                      drillReport.scenarios.reduce((acc, sc) => acc + sc.survivedTaskClasses, 0) /
-                        drillReport.scenarios.length,
-                    ),
-                  ),
-                )
-              : 0;
-          return {
-            resilienceScore: proj.overallScore,
-            grade: proj.grade,
-            capturedAt: proj.executedAt,
-            scenarioCount: proj.scenariosRun,
-            passedScenarioCount: proj.scenariosPassed,
-            failedScenarioCount: Math.max(0, proj.scenariosRun - proj.scenariosPassed),
-            survivalRatePct: proj.averageSurvivalPct,
-            faultDomainCount: proj.faultDomainCount,
-            providerCount: proj.providerCount,
-            spofCount: proj.spofCount,
-            spofs: drillReport.spofs.slice(0, 12).map((s) => scrubDrillText(s.title, ctx.homeDir)),
-            coveredTaskClasses,
-            totalTaskClasses,
-            alertCoverageOk:
-              drillReport.notificationCoverage.enabled &&
-              drillReport.notificationCoverage.missingCriticalEvents.length === 0 &&
-              !drillReport.notificationCoverage.quietHoursSuppressCritical,
-            alertCoveragePct: drillReport.notificationCoverage.coveragePct,
-            scoreBreakdown: { ...proj.scoreBreakdown },
-            topFindings: drillReport.advisories
-              .slice(0, 8)
-              .map((a) => scrubDrillText(a, ctx.homeDir)),
-          };
+          return buildExecutiveDrillSummary(drillReport, ctx.homeDir);
         },
       },
       deps,

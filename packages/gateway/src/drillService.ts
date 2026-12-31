@@ -3,7 +3,6 @@ import os from "node:os";
 import {
   type AccountRecord,
   type AccountTrajectoryForecast,
-  CANONICAL_TASK_CLASSES,
   type DrillHeadroomSignal,
   type DrillRequest,
   type DrillScenarioDescriptor,
@@ -20,6 +19,7 @@ import {
   type RoutingProfile,
   type SafeNotificationsConfig,
   type TaskClass,
+  buildExecutiveDrillSummary,
   listDrillScenarios,
   listRoutingProfiles,
   loadNotificationsConfig,
@@ -27,7 +27,6 @@ import {
   projectSafeNotificationsConfig,
   runResilienceDrill,
   scrubDrillText,
-  summarizeDrillForReport,
   validateDrillRequest,
 } from "@headrace/core";
 import { httpError } from "./httpError.js";
@@ -79,9 +78,6 @@ const SECRET_KEY_CHECK_REGEX =
 const HEX_KEY_CHECK_REGEX = /[0-9a-f]{32,}/i;
 const UUID_KEY_CHECK_REGEX =
   /(?<![A-Za-z0-9])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![A-Za-z0-9])/i;
-
-const MAX_READINESS_SPOFS = 12;
-const MAX_READINESS_FINDINGS = 8;
 
 export type DrillHeadroomSource =
   | DrillHeadroomSignal
@@ -583,77 +579,7 @@ export function createDrillService(deps: DrillServiceDeps): DrillService {
   const getReadinessSummary = (nowMs?: number): DrillReadinessSummary => {
     const atMs = typeof nowMs === "number" && Number.isFinite(nowMs) ? nowMs : nowFn();
     const report = runDrill({ scenario: "all" }, atMs);
-    const projection = summarizeDrillForReport(report, homeDir);
-
-    const totalTaskClasses = report.scenarios[0]?.totalTaskClasses ?? CANONICAL_TASK_CLASSES.length;
-    const coveredTaskClasses =
-      report.scenarios.length > 0
-        ? Math.min(
-            totalTaskClasses,
-            Math.max(
-              0,
-              Math.round(
-                report.scenarios.reduce((acc, sc) => acc + sc.survivedTaskClasses, 0) /
-                  report.scenarios.length,
-              ),
-            ),
-          )
-        : 0;
-
-    const spofs = report.spofs
-      .slice(0, MAX_READINESS_SPOFS)
-      .map((s) => scrubDrillText(s.title, homeDir))
-      .filter((s) => s.length > 0);
-
-    const findingCandidates: string[] = [];
-    const seenFindings = new Set<string>();
-    const pushFinding = (raw: string): void => {
-      if (findingCandidates.length >= MAX_READINESS_FINDINGS) return;
-      const scrubbed = scrubDrillText(raw, homeDir);
-      if (!scrubbed || seenFindings.has(scrubbed)) return;
-      seenFindings.add(scrubbed);
-      findingCandidates.push(scrubbed);
-    };
-
-    for (const sc of report.scenarios) {
-      if (!sc.passed) {
-        for (const f of sc.findings) pushFinding(f);
-      }
-    }
-    for (const sc of report.scenarios) {
-      if (sc.passed) {
-        for (const f of sc.findings) pushFinding(f);
-      }
-    }
-    for (const adv of report.advisories) {
-      pushFinding(adv);
-    }
-
-    const alertCoverageOk =
-      report.notificationCoverage.enabled &&
-      report.notificationCoverage.missingCriticalEvents.length === 0 &&
-      !report.notificationCoverage.quietHoursSuppressCritical;
-
-    return {
-      ...projection,
-      resilienceScore: projection.overallScore,
-      grade: projection.grade,
-      capturedAt: projection.executedAt,
-      scenarioCount: projection.scenariosRun,
-      passedScenarioCount: projection.scenariosPassed,
-      failedScenarioCount: Math.max(0, projection.scenariosRun - projection.scenariosPassed),
-      survivalRatePct: projection.averageSurvivalPct,
-      faultDomainCount: projection.faultDomainCount,
-      providerCount: projection.providerCount,
-      spofCount: projection.spofCount,
-      spofs,
-      coveredTaskClasses,
-      totalTaskClasses,
-      alertCoverageOk,
-      alertCoveragePct: report.notificationCoverage.coveragePct,
-      scoreBreakdown: { ...projection.scoreBreakdown },
-      topFindings: findingCandidates,
-    };
+    return buildExecutiveDrillSummary(report, homeDir);
   };
 
   const readAndValidateDrillBody = async (
