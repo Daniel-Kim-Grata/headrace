@@ -1307,25 +1307,187 @@ describe("OpenAI Responses API", () => {
       }
       expect(requests).toHaveLength(2);
 
-      // 503 exhaustion diagnostics must not leak health messages from profile-excluded providers.
+      // 503 exhaustion diagnostics must not leak health messages from profile-excluded providers or families.
       const excludedAccount = profileGw.accounts.find((a) => a.id === "openai-vision");
       if (!excludedAccount) throw new Error("missing openai-vision");
       excludedAccount.health = "auth_expired";
       excludedAccount.lastHealthMessage = "excluded-openai-only-secret-incident";
       answer = { status: 500, json: { error: { message: "local daemon error" } } };
-      const exhausted = await fetch(`${profileGw.url}/v1/responses`, {
-        method: "POST",
-        headers: { "content-type": "application/json", "x-headrace-profile": "local-only" },
-        body: JSON.stringify({ model: "auto", input: "hi" }),
-      });
-      expect(exhausted.status).toBe(503);
-      const errText = await exhausted.text();
-      expect(errText).toContain("local-text");
-      expect(errText).not.toContain("openai-vision");
-      expect(errText).not.toContain("excluded-openai-only-secret-incident");
+      for (const profileId of ["local-only", "no-openai-family"]) {
+        const exhausted = await fetch(`${profileGw.url}/v1/responses`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-headrace-profile": profileId },
+          body: JSON.stringify({ model: "auto", input: "hi" }),
+        });
+        expect(exhausted.status).toBe(503);
+        const errText = await exhausted.text();
+        expect(errText).toContain("local-text");
+        expect(errText).not.toContain("openai-vision");
+        expect(errText).not.toContain("excluded-openai-only-secret-incident");
+      }
     } finally {
       await profileGw.close();
       fs.rmSync(profileHome, { recursive: true, force: true });
+    }
+  });
+
+  it("scopes 503 exhaustion diagnostics to accounts with an eligible matching model", async () => {
+    const scopeHome = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-responses-503-scope-"));
+    const base = createDemoPool().find((a) => a.id === "enterprise-zdr-1");
+    if (!base) throw new Error("missing demo account");
+    const baseUrl = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}/v1`;
+    const scopeGw = await startGateway({
+      port: 0,
+      headraceHome: scopeHome,
+      adminToken: "scope-admin-token",
+      accounts: [
+        // Placed ahead of eligible-unhealthy so any leak also tests problems.slice(0, 3) displacement.
+        {
+          ...base,
+          id: "openrouter-openai-only",
+          label: "openrouter-openai-only",
+          provider: "openrouter",
+          billingKind: "local_free",
+          models: ["openai/gpt-5.4"],
+          health: "auth_expired",
+          lastHealthMessage: "excluded-family-openrouter-secret",
+          minPacingMs: 0,
+          baseUrl,
+        },
+        {
+          ...base,
+          id: "unsupported-all",
+          label: "unsupported-all",
+          provider: "local",
+          billingKind: "local_free",
+          models: ["qwen2.5vl:7b"],
+          unsupportedModels: ["qwen2.5vl:7b"],
+          health: "auth_expired",
+          lastHealthMessage: "unsupported-models-secret",
+          minPacingMs: 0,
+          baseUrl,
+        },
+        {
+          ...base,
+          id: "text-only-unhealthy",
+          label: "text-only-unhealthy",
+          provider: "local",
+          billingKind: "local_free",
+          models: ["qwen3-coder-local"],
+          health: "auth_expired",
+          lastHealthMessage: "no-vision-capability-secret",
+          minPacingMs: 0,
+          baseUrl,
+        },
+        {
+          ...base,
+          id: "other-vision-model",
+          label: "other-vision-model",
+          provider: "local",
+          billingKind: "local_free",
+          models: ["llava:13b"],
+          health: "auth_expired",
+          lastHealthMessage: "wrong-required-model-secret",
+          minPacingMs: 0,
+          baseUrl,
+        },
+        {
+          ...base,
+          id: "eligible-vision",
+          label: "eligible-vision",
+          provider: "local",
+          billingKind: "local_free",
+          models: ["qwen2.5vl:7b"],
+          health: "auth_expired",
+          lastHealthMessage: "eligible-vision-expired-diag",
+          minPacingMs: 0,
+          baseUrl,
+        },
+      ],
+    });
+    try {
+      const saveProfile = await fetch(`${scopeGw.url}/api/profiles/no-openai-family`, {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          "x-headrace-admin-token": "scope-admin-token",
+        },
+        body: JSON.stringify({
+          preset: "balanced",
+          description: "Exclude OpenAI model family only",
+          excludedFamilies: ["openai"],
+        }),
+      });
+      expect(saveProfile.status).toBe(200);
+
+      const visionInput = [
+        { type: "message", role: "user", content: [{ type: "input_image", image_url: PNG }] },
+      ];
+
+      // Strict model + vision + excludedFamilies: only eligible-vision matches.
+      const strictVision = await fetch(`${scopeGw.url}/v1/responses`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-headrace-profile": "no-openai-family",
+          "x-headrace-require-model": "true",
+        },
+        body: JSON.stringify({ model: "qwen2.5vl:7b", input: visionInput }),
+      });
+      expect(strictVision.status).toBe(503);
+      const strictText = await strictVision.text();
+      expect(strictText).toContain("eligible-vision");
+      expect(strictText).toContain("eligible-vision-expired-diag");
+      expect(strictText).not.toContain("openrouter-openai-only");
+      expect(strictText).not.toContain("excluded-family-openrouter-secret");
+      expect(strictText).not.toContain("unsupported-all");
+      expect(strictText).not.toContain("unsupported-models-secret");
+      expect(strictText).not.toContain("text-only-unhealthy");
+      expect(strictText).not.toContain("no-vision-capability-secret");
+      expect(strictText).not.toContain("other-vision-model");
+      expect(strictText).not.toContain("wrong-required-model-secret");
+
+      // Vision without requireModel: both vision-capable local accounts qualify; others stay excluded.
+      const anyVision = await fetch(`${scopeGw.url}/v1/responses`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-headrace-profile": "no-openai-family",
+        },
+        body: JSON.stringify({ model: "auto", input: visionInput }),
+      });
+      expect(anyVision.status).toBe(503);
+      const anyVisionText = await anyVision.text();
+      expect(anyVisionText).toContain("other-vision-model");
+      expect(anyVisionText).toContain("eligible-vision");
+      expect(anyVisionText).not.toContain("openrouter-openai-only");
+      expect(anyVisionText).not.toContain("excluded-family-openrouter-secret");
+      expect(anyVisionText).not.toContain("unsupported-all");
+      expect(anyVisionText).not.toContain("unsupported-models-secret");
+      expect(anyVisionText).not.toContain("text-only-unhealthy");
+      expect(anyVisionText).not.toContain("no-vision-capability-secret");
+
+      // Plain text under no-openai-family: text-only-unhealthy qualifies, excluded family & unsupported stay out.
+      const plainText = await fetch(`${scopeGw.url}/v1/responses`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-headrace-profile": "no-openai-family",
+        },
+        body: JSON.stringify({ model: "auto", input: "hello" }),
+      });
+      expect(plainText.status).toBe(503);
+      const plainErr = await plainText.text();
+      expect(plainErr).toContain("text-only-unhealthy");
+      expect(plainErr).toContain("other-vision-model");
+      expect(plainErr).toContain("eligible-vision");
+      expect(plainErr).not.toContain("openrouter-openai-only");
+      expect(plainErr).not.toContain("excluded-family-openrouter-secret");
+      expect(plainErr).not.toContain("unsupported-all");
+      expect(plainErr).not.toContain("unsupported-models-secret");
+    } finally {
+      await scopeGw.close();
+      fs.rmSync(scopeHome, { recursive: true, force: true });
     }
   });
 });

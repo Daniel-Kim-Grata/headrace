@@ -50,6 +50,7 @@ import {
   type LocalTelemetrySnapshot,
   type ModelCapability,
   type ModelFamily,
+  type ModelSpec,
   ProfileValidationError,
   type ProviderKind,
   type QuotaAlertThresholdOverrides,
@@ -3549,35 +3550,33 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     const accountCanCarryRequest = (a: AccountRecord): boolean =>
       adapters.supportsClientTools(a) &&
       (!body.responseFormat || adapters.supportsResponseFormat(a, body.responseFormat));
+    /** Whether an account can serve this request's policy, capabilities, and model constraints. */
+    const accountMatchesRequest = (
+      a: AccountRecord,
+      catalog: Record<string, ModelSpec> | undefined,
+    ): boolean =>
+      a.health !== "disabled" &&
+      a.allowedTrustTiers.includes(trustTier) &&
+      (!needZeroRetention || a.zeroDataRetention) &&
+      (!profileExcludedProviders || !profileExcludedProviders.includes(a.provider)) &&
+      (!needsClientTools || accountCanCarryRequest(a)) &&
+      a.models.some((m) => {
+        if (a.unsupportedModels?.includes(m) || blindModels.get(a.id)?.includes(m)) {
+          return false;
+        }
+        const { capabilities, family } = lookupModelSpec(m, catalog);
+        if (profileExcludedFamilies?.includes(family)) {
+          return false;
+        }
+        return (
+          requiredCapabilities.every((c) => capabilities.includes(c)) &&
+          !(requireModel && requestedModel && m !== requestedModel && m !== body.rawRequestedModel)
+        );
+      });
     /** Whether a connected eligible account has a model that can do all the request needs, busy or not. */
     const hasCapableModel = (): boolean => {
       const { models: catalog } = store.loadCustomModels();
-      return activeAccountsView().some(
-        (a) =>
-          a.health !== "disabled" &&
-          a.allowedTrustTiers.includes(trustTier) &&
-          (!needZeroRetention || a.zeroDataRetention) &&
-          (!profileExcludedProviders || !profileExcludedProviders.includes(a.provider)) &&
-          accountCanCarryRequest(a) &&
-          a.models.some((m) => {
-            if (a.unsupportedModels?.includes(m) || blindModels.get(a.id)?.includes(m)) {
-              return false;
-            }
-            const { capabilities, family } = lookupModelSpec(m, catalog);
-            if (profileExcludedFamilies?.includes(family)) {
-              return false;
-            }
-            return (
-              requiredCapabilities.every((c) => capabilities.includes(c)) &&
-              !(
-                requireModel &&
-                requestedModel &&
-                m !== requestedModel &&
-                m !== body.rawRequestedModel
-              )
-            );
-          }),
-      );
+      return activeAccountsView().some((a) => accountMatchesRequest(a, catalog));
     };
 
     if (initialAccounts.length === 0) {
@@ -4317,16 +4316,13 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     }
 
     // Without this a client only learns that nothing was left, not why.
+    const { models: exhaustionCatalog } = store.loadCustomModels();
     const problems = activeAccountsView().filter(
       (a) =>
         Boolean(a.lastHealthMessage) &&
         a.health !== "healthy" &&
         a.health !== "disabled" &&
-        (attemptedAccounts.includes(a.id) ||
-          (a.allowedTrustTiers.includes(trustTier) &&
-            (!needZeroRetention || a.zeroDataRetention) &&
-            (!profileExcludedProviders || !profileExcludedProviders.includes(a.provider)) &&
-            (!needsClientTools || accountCanCarryRequest(a)))),
+        (attemptedAccounts.includes(a.id) || accountMatchesRequest(a, exhaustionCatalog)),
     );
     let exhaustedMessage =
       redactLocalPathsInTelemetryText(lastErrorMessage) || "No eligible account available in pool.";
