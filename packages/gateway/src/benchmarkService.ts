@@ -461,25 +461,46 @@ function parseDeclaredContentLength(req: IncomingMessage): number | null {
   return maxLen;
 }
 
-function checkDeclaredContentType(req: IncomingMessage): boolean {
-  const rawContentType = req.headers?.["content-type"];
-  if (rawContentType === undefined) return true;
-  if (Array.isArray(rawContentType)) {
-    return rawContentType.every((ct) => {
-      const trimmed = ct.trim().toLowerCase();
-      return trimmed.length === 0 || (trimmed.split(";")[0]?.trim() ?? "") === "application/json";
-    });
+function inspectContentTypeHeader(req: IncomingMessage): {
+  hasContentType: boolean;
+  isJson: boolean;
+} {
+  const rawContentType: unknown = req.headers?.["content-type"];
+  if (rawContentType === undefined) {
+    return { hasContentType: false, isJson: false };
   }
-  const trimmed = rawContentType.trim().toLowerCase();
-  if (trimmed.length === 0) return true;
-  return (trimmed.split(";")[0]?.trim() ?? "") === "application/json";
+  if (Array.isArray(rawContentType)) {
+    const nonEmpty = rawContentType
+      .filter((ct): ct is string => typeof ct === "string")
+      .map((ct) => ct.trim().toLowerCase())
+      .filter((ct) => ct.length > 0);
+    if (nonEmpty.length === 0) {
+      return { hasContentType: false, isJson: false };
+    }
+    return {
+      hasContentType: true,
+      isJson: nonEmpty.every((ct) => (ct.split(";")[0]?.trim() ?? "") === "application/json"),
+    };
+  }
+  const trimmed = typeof rawContentType === "string" ? rawContentType.trim().toLowerCase() : "";
+  if (trimmed.length === 0) {
+    return { hasContentType: false, isJson: false };
+  }
+  return {
+    hasContentType: true,
+    isJson: (trimmed.split(";")[0]?.trim() ?? "") === "application/json",
+  };
 }
 
 /**
- * Wraps an async-iterable `IncomingMessage` so byte limits are enforced DURING streaming
- * even if an injected `readJsonBody` helper ignores `maxBytes`.
+ * Wraps an async-iterable `IncomingMessage` so byte limits and Content-Type checks are enforced
+ * DURING streaming even if an injected `readJsonBody` helper ignores `maxBytes`.
  */
-function createBoundedReqView(req: IncomingMessage, maxBytes: number): IncomingMessage {
+function createBoundedReqView(
+  req: IncomingMessage,
+  maxBytes: number,
+  requireContentTypeOnNonEmptyBody: boolean,
+): IncomingMessage {
   const iterFn = (req as unknown as Record<symbol, unknown>)[Symbol.asyncIterator];
   if (typeof iterFn !== "function") {
     return req;
@@ -498,6 +519,9 @@ function createBoundedReqView(req: IncomingMessage, maxBytes: number): IncomingM
             total += buf.byteLength;
             if (total > maxBytes) {
               throw httpError(413, `Benchmark request body exceeds ${maxBytes}-byte limit.`);
+            }
+            if (requireContentTypeOnNonEmptyBody && buf.byteLength > 0) {
+              throw httpError(415, "Content-Type must be application/json.");
             }
             yield chunk;
           }
@@ -518,16 +542,10 @@ async function readBoundedOptionalJsonBody(
     throw httpError(413, `Benchmark request body exceeds ${maxBytes}-byte limit.`);
   }
 
-  if (!checkDeclaredContentType(req)) {
+  const { hasContentType, isJson } = inspectContentTypeHeader(req);
+  if (hasContentType && !isJson) {
     throw httpError(415, "Content-Type must be application/json.");
   }
-
-  const rawContentType: unknown = req.headers?.["content-type"];
-  const hasContentType =
-    typeof rawContentType === "string"
-      ? rawContentType.trim().length > 0
-      : Array.isArray(rawContentType) &&
-        rawContentType.some((v) => typeof v === "string" && v.trim().length > 0);
 
   const iterFn = (req as unknown as Record<symbol, unknown>)[Symbol.asyncIterator];
   if (typeof iterFn !== "function") {
@@ -928,7 +946,8 @@ export function createBenchmarkService(deps: BenchmarkServiceDeps): BenchmarkSer
       return null;
     }
 
-    if (!checkDeclaredContentType(req)) {
+    const { hasContentType, isJson } = inspectContentTypeHeader(req);
+    if (hasContentType && !isJson) {
       helpers.sendJson(res, 415, { error: "Content-Type must be application/json." }, SAFE_HEADERS);
       return null;
     }
@@ -938,7 +957,7 @@ export function createBenchmarkService(deps: BenchmarkServiceDeps): BenchmarkSer
     try {
       if (helperReader) {
         rawBody = await helperReader(
-          createBoundedReqView(req, MAX_BENCHMARK_BODY_BYTES),
+          createBoundedReqView(req, MAX_BENCHMARK_BODY_BYTES, !hasContentType),
           MAX_BENCHMARK_BODY_BYTES,
         );
       } else {
@@ -1371,26 +1390,33 @@ export function createBenchmarkService(deps: BenchmarkServiceDeps): BenchmarkSer
             );
           }
 
-          // Acquire account concurrency slot and quota reservation(s) synchronously before awaiting.
+          // Acquire account concurrency slot synchronously before pacing or dispatch
+          // so account.maxConcurrency remains enforced across pacing and execution.
           account.activeTasks += 1;
           slotAccount = account;
           caseStartMs = nowFn();
           caseStartPerf = performance.now();
 
-          if (deps.quotaReservations) {
+          const reserveQuotaSync = (
+            targetAccount: AccountRecord,
+            currentAccounts: readonly AccountRecord[],
+            reserveNowMs: number,
+          ): void => {
+            if (!deps.quotaReservations) return;
             reservations.push(
               deps.quotaReservations.reserveForTaskWeight(
-                account.id,
+                targetAccount.id,
                 safePlan.weight,
                 timeoutMs + 5_000,
-                caseStartMs,
+                reserveNowMs,
                 target.poolId,
               ),
             );
-            const pg = normalizePlanGroup(account.planGroup);
+            const pg = normalizePlanGroup(targetAccount.planGroup);
             if (pg) {
-              for (const sibling of preSlotAvail.currentAccounts) {
-                if (sibling.id === account.id) continue;
+              for (const sibling of currentAccounts) {
+                if (sibling.id === targetAccount.id) continue;
+                if (sibling.provider !== targetAccount.provider) continue;
                 if (normalizePlanGroup(sibling.planGroup) !== pg) continue;
                 const siblingPool = hasPoolScopedQuota(sibling) ? target.poolId : undefined;
                 reservations.push(
@@ -1398,15 +1424,17 @@ export function createBenchmarkService(deps: BenchmarkServiceDeps): BenchmarkSer
                     sibling.id,
                     safePlan.weight,
                     timeoutMs + 5_000,
-                    caseStartMs,
+                    reserveNowMs,
                     siblingPool,
                   ),
                 );
               }
             }
-          }
+          };
+
           const invokePrompt = async (): Promise<BenchmarkPromptExecutionOutput> => {
             if (deps.executeBenchmarkPrompt) {
+              reserveQuotaSync(account, preSlotAvail.currentAccounts, caseStartMs);
               return deps.executeBenchmarkPrompt({
                 account,
                 target,
@@ -1422,6 +1450,7 @@ export function createBenchmarkService(deps: BenchmarkServiceDeps): BenchmarkSer
               });
             }
 
+            let dispatchAccounts: readonly AccountRecord[] = preSlotAvail.currentAccounts;
             if (deps.pacer) {
               await deps.pacer.waitForSlot(account, caseController.signal);
               if (closed || caseController.signal.aborted) {
@@ -1440,6 +1469,13 @@ export function createBenchmarkService(deps: BenchmarkServiceDeps): BenchmarkSer
               if (!postPaceAvail.ok) {
                 throw new BenchmarkCaseSkippedError(postPaceAvail.reason);
               }
+              if (slotAccount && postPaceAvail.account !== slotAccount) {
+                slotAccount.activeTasks = Math.max(0, slotAccount.activeTasks - 1);
+                postPaceAvail.account.activeTasks += 1;
+                slotAccount = postPaceAvail.account;
+              }
+              account = postPaceAvail.account;
+              dispatchAccounts = postPaceAvail.currentAccounts;
             }
             if (closed || caseController.signal.aborted) {
               throw new Error(
@@ -1448,6 +1484,12 @@ export function createBenchmarkService(deps: BenchmarkServiceDeps): BenchmarkSer
                   : "Benchmark run cancelled.",
               );
             }
+
+            // Synchronously acquire quota reservation(s) right before dispatching upstream
+            // (after pacing and postPaceAvail re-check, preventing self-exhaustion).
+            caseStartMs = nowFn();
+            caseStartPerf = performance.now();
+            reserveQuotaSync(account, dispatchAccounts, caseStartMs);
 
             const messages: CompletionMessage[] = [];
             if (caseSpec.systemPrompt) {

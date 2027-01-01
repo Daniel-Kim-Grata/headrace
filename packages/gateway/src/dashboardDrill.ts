@@ -822,7 +822,7 @@ export function renderDrillScriptJs(): string {
           let stopIdx = rest.length;
           for (let i = 0; i < rest.length; i += 1) {
             const ch = rest.charCodeAt(i);
-            if (ch === 0x2f || ch === 0x3f || ch === 0x23) {
+            if (ch === 0x2f || ch === 0x5c || ch === 0x3f || ch === 0x23) {
               stopIdx = i;
               break;
             }
@@ -921,6 +921,10 @@ export function renderDrillScriptJs(): string {
           .replace(/\\/private\\/[^\\s"'<>|;:,)\\]}!?]+/gi, "<redacted-path>")
           .replace(/~\\/[^\\s"'\`<>|;:,)\\]}!?]+/g, "<redacted-path>")
           .replace(/\\bBearer[ \\t]+\\S{4,}/gi, "Bearer [REDACTED]")
+          .replace(
+            /\\b((?:Proxy-)?Authorization[ \\t]*:[ \\t]*(?:Basic|Digest|Token))[ \\t]+\\S{3,}/gi,
+            "$1 [REDACTED]",
+          )
           .replace(/(?:AIza|AKIA|ASIA|eyJ)[A-Za-z0-9._-]{3,}/g, "[REDACTED]")
           .replace(/(?:hrgw_|github_pat_|glpat-|xox[baprs]-|ya29\\.|xai-|gsk_)[A-Za-z0-9._-]{3,}/gi, "[REDACTED]")
           .replace(

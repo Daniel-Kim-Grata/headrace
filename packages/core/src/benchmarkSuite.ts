@@ -229,7 +229,9 @@ const HOST_PATH_PREFIX_RE =
 // Strictly linear O(N) scrubbing regexes — zero nested/overlapping quantifiers.
 const EMAIL_REGEX = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}/g;
 const EMAIL_CHECK_REGEX = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}/;
-const HTTP_URL_REGEX = /https?:\/\/[^\s"'`<>|;,)}]+/gi;
+const HTTP_URL_REGEX = /https?:\/\/[^\s"'`<>|)}]+/gi;
+const NON_HTTP_CREDENTIALED_URI_REGEX =
+  /((?:postgres(?:ql)?|redis(?:s)?|mongodb(?:\+srv)?|mysql|amqp(?:s)?|wss?):\/\/)[^/\s@]+@/gi;
 const FILE_URI_REGEX = /file:\/\/[^\s"'`<>|;,)\]}]+/gi;
 const POSIX_HOME_PATH_REGEX = /(?:\/private)?(?:\/Users|\/home)\/[^\s"'`<>|;:,)\]}!?]+/gi;
 const WINDOWS_HOME_PATH_REGEX = /[A-Za-z]:[\\/]Users[\\/][^\s"'`<>|;:,)\]}!?]+/gi;
@@ -238,6 +240,8 @@ const PRIVATE_OR_TEMP_PATH_REGEX =
 const TILDE_PATH_REGEX = /~\/[^\s"'`<>|;:,)\]}!?]+/g;
 
 const BEARER_INLINE_REGEX = /\bBearer\s+\S{3,}/gi;
+const AUTH_SCHEME_INLINE_REGEX =
+  /\b((?:Proxy-)?Authorization[ \t]*:[ \t]*(?:Basic|Digest|Token))[ \t]+\S{3,}/gi;
 const HEADRACE_TOKEN_REGEX = /(?:(?<![A-Za-z0-9])hr_|hrgw_)[A-Za-z0-9._-]+/gi;
 const SECRET_PREFIX_TOKEN_REGEX =
   /(?:(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9._-]+|(?:sk|rk|pk)_[A-Za-z0-9._-]+|hf_[A-Za-z0-9._-]+)|xox[baprs]-[A-Za-z0-9._-]+|xai-[A-Za-z0-9._-]+|gsk_[A-Za-z0-9._-]+|ya29\.[A-Za-z0-9._-]+)/gi;
@@ -1227,6 +1231,7 @@ function scrubWithContext(raw: string, ctx: ScrubContext): string {
   let out = stripBenchmarkAnsiAndControlChars(raw);
 
   out = out.replace(HTTP_URL_REGEX, (matched) => maskUrlLinear(matched));
+  out = out.replace(NON_HTTP_CREDENTIALED_URI_REGEX, "$1[REDACTED]@");
   out = out.replace(FILE_URI_REGEX, (matched) => {
     const { trailing } = splitTrailingUrlPunctuation(matched);
     return `<redacted-path>${trailing}`;
@@ -1268,6 +1273,7 @@ function scrubWithContext(raw: string, ctx: ScrubContext): string {
 
   out = redactPotentialSecrets(out)
     .replace(BEARER_INLINE_REGEX, "Bearer [REDACTED]")
+    .replace(AUTH_SCHEME_INLINE_REGEX, "$1 [REDACTED]")
     .replace(HEADRACE_TOKEN_REGEX, "[REDACTED]")
     .replace(SECRET_PREFIX_TOKEN_REGEX, "[REDACTED]")
     .replace(GH_TOKEN_REGEX, "[REDACTED]")

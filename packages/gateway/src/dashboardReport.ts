@@ -344,7 +344,7 @@ export function renderReportScriptJs(): string {
       const REPORT_WEBHOOK_HINT_RE =
         /(?:hooks\\.|webhook|\\/services\\/|\\/api\\/webhooks\\/|\\/incoming-webhook)/i;
       const REPORT_SECRET_QUERY_RE =
-        /[?&](?:token|key|api_key|apikey|secret|auth|sig|signature|access_token|password|passwd|webhook_token)=/i;
+        /[?&#](?:(?:x[-_])?api[-_]?key|(?:access|refresh|id|auth|session|webhook|oauth)[-_]?token|(?:client|webhook)[-_]?secret|private[-_]?key|token|key|secret|auth|sig|signature|password|passwd)=/i;
       const REPORT_SECRET_CHECK_RE =
         /(?:(?<![A-Za-z0-9])(?:hr_|sk-|sk_|rk_|pk_|gh[pousr]_|hf_|acct_|account_|org_|cus_|usr_|user_|sub_|proj_|sess_|workspace_)|hrgw_|github_pat_|glpat-|AIza|AKIA|ASIA|xox[baprs]-|ya29\\.|xai-|gsk_|eyJ)/i;
       const REPORT_UUID_CHECK_RE =
@@ -657,7 +657,7 @@ export function renderReportScriptJs(): string {
 
         out = reportStripPemBlocks(out);
 
-        out = out.replace(/https?:\\/\\/[^\\s"'\`<>|;,)}]+/gi, function (rawUrl) {
+        out = out.replace(/https?:\\/\\/[^\\s"'\`<>|)}]+/gi, function (rawUrl) {
           let openBrackets = 0;
           let closeBrackets = 0;
           for (let j = 0; j < rawUrl.length; j += 1) {
@@ -676,7 +676,7 @@ export function renderReportScriptJs(): string {
               }
               break;
             }
-            if (ch === "." || ch === ":" || ch === "!" || ch === "?") {
+            if (ch === "." || ch === "," || ch === ";" || ch === ":" || ch === "!" || ch === "?") {
               coreEnd -= 1;
             } else {
               break;
@@ -712,6 +712,10 @@ export function renderReportScriptJs(): string {
           .replace(/\\/private\\/[^\\s"'\`<>|;:,)\\]}!?]+/gi, "<redacted-path>")
           .replace(/~\\/[^\\s"'\`<>|;:,)\\]}!?]+/g, "<redacted-path>")
           .replace(/\\bBearer[ \\t]+\\S{3,}/gi, "Bearer [REDACTED]")
+          .replace(
+            /\\b((?:Proxy-)?Authorization[ \\t]*:[ \\t]*(?:Basic|Digest|Token))[ \\t]+\\S{3,}/gi,
+            "$1 [REDACTED]",
+          )
           .replace(/(?:AIza|AKIA|ASIA|eyJ)[A-Za-z0-9._-]{3,}/g, "[REDACTED]")
           .replace(
             /(?:hrgw_|github_pat_|glpat-|xox[baprs]-|ya29\\.|xai-|gsk_)[A-Za-z0-9._-]{3,}/gi,

@@ -2056,4 +2056,109 @@ describe("v2.2.0 Phase 1C — Core Operational Playbooks Engine", () => {
     scrubPlaybookText(`http://[::1]${"]".repeat(30_000)}`, FAKE_HOME);
     expect(performance.now() - t0).toBeLessThan(100);
   });
+
+  it("scrubs non-HTTP credentialed URIs, comma/semicolon URLs, fragment/prefixed secret params, and Authorization Basic/Digest/Token headers in O(N) time", () => {
+    // 1. Non-HTTP credentialed URIs (redacted before EMAIL_REGEX).
+    expect(
+      scrubPlaybookText("postgres://admin:SuperSecretPass@127.0.0.1:5432/prod", FAKE_HOME),
+    ).toBe("postgres://[REDACTED]@127.0.0.1:5432/prod");
+    expect(scrubPlaybookText("postgresql://dbuser:DbSecret@db.internal:5432/app", FAKE_HOME)).toBe(
+      "postgresql://[REDACTED]@db.internal:5432/app",
+    );
+    expect(scrubPlaybookText("redis://:RedisPass99@127.0.0.1:6379/0", FAKE_HOME)).toBe(
+      "redis://[REDACTED]@127.0.0.1:6379/0",
+    );
+    expect(scrubPlaybookText("rediss://onlyTok99@cache.internal:6380/0", FAKE_HOME)).toBe(
+      "rediss://[REDACTED]@cache.internal:6380/0",
+    );
+    expect(scrubPlaybookText("mongodb+srv://dbuser:DbSecret@cluster.internal/app", FAKE_HOME)).toBe(
+      "mongodb+srv://[REDACTED]@cluster.internal/app",
+    );
+    expect(scrubPlaybookText("mysql://root:RootPw123@127.0.0.1:3306/main", FAKE_HOME)).toBe(
+      "mysql://[REDACTED]@127.0.0.1:3306/main",
+    );
+    expect(scrubPlaybookText("amqps://guest:AmqpPw@broker.internal:5671/vhost", FAKE_HOME)).toBe(
+      "amqps://[REDACTED]@broker.internal:5671/vhost",
+    );
+    expect(scrubPlaybookText("wss://streamTok@stream.internal/events", FAKE_HOME)).toBe(
+      "wss://[REDACTED]@stream.internal/events",
+    );
+    expect(scrubPlaybookText("ws://sockTok123@127.0.0.1:8080/live", FAKE_HOME)).toBe(
+      "ws://[REDACTED]@127.0.0.1:8080/live",
+    );
+
+    // 2. Comma/semicolon inside URLs must NOT truncate before secret query/path; trailing ','/';' preserved.
+    const commaUrl = scrubPlaybookText(
+      "Fetched https://api.example.com/v1/items/a,b;c?token=secretVal99, next https://docs.example.com/a,b;c;",
+      FAKE_HOME,
+    );
+    expect(commaUrl).toBe(
+      "Fetched https://api.example.com/[REDACTED_PATH], next https://docs.example.com/a,b;c;",
+    );
+    expect(commaUrl).not.toContain("secretVal99");
+
+    const semiSecret = scrubPlaybookText(
+      "Hit https://api.example.com/path;jsessionid=xyz?api_key=semiSecret42; retry",
+      FAKE_HOME,
+    );
+    expect(semiSecret).toBe("Hit https://api.example.com/[REDACTED_PATH]; retry");
+    expect(semiSecret).not.toContain("semiSecret42");
+
+    // 3. URL fragment tokens (#access_token=, #id_token=, #refresh-token=) and prefixed/hyphenated secret query params.
+    const secretUrls = [
+      "https://app.example.com/cb#access_token=fragAccessTok99",
+      "https://app.example.com/cb#id_token=fragIdTok88",
+      "https://app.example.com/cb#refresh-token=fragRefTok77",
+      "https://api.example.com/v1?x-api-key=xApiVal11",
+      "https://api.example.com/v1?x_api_key=xApiVal22",
+      "https://api.example.com/v1?api-key=apiKeyVal33",
+      "https://api.example.com/v1?foo=1&client_secret=cliSec44",
+      "https://api.example.com/v1?foo=1&client-secret=cliSec55",
+      "https://api.example.com/v1?private-key=privKey77",
+      "https://api.example.com/v1?private_key=privKey78",
+      "https://api.example.com/v1?session_token=sessTok88",
+      "https://api.example.com/v1?oauth_token=oauthTok99",
+      "https://api.example.com/v1?auth-token=authTok00",
+    ];
+    for (const u of secretUrls) {
+      const scrubbed = scrubPlaybookText(`Redirect ${u}, done`, FAKE_HOME);
+      expect(scrubbed).toMatch(
+        /^Redirect https:\/\/(?:app|api)\.example\.com\/\[REDACTED_PATH\], done$/,
+      );
+      expect(scrubbed).not.toContain("=");
+    }
+    expect(
+      scrubPlaybookText(
+        "Redirect https://api.example.com/v1?webhook-secret=whSec66, done",
+        FAKE_HOME,
+      ),
+    ).toBe("Redirect [REDACTED_WEBHOOK_URL], done");
+    // Benign URL with fragment/query remains untouched.
+    expect(
+      scrubPlaybookText("See https://docs.example.com/guide?page=2#section-overview.", FAKE_HOME),
+    ).toBe("See https://docs.example.com/guide?page=2#section-overview.");
+
+    // 4. Authorization / Proxy-Authorization Basic, Digest, Token credentials.
+    const basicCred = ["dXNl", "cjpw", "YXNz", "MTIz"].join("");
+    expect(scrubPlaybookText(`Authorization: Basic ${basicCred}`, FAKE_HOME)).toBe(
+      "Authorization: Basic [REDACTED]",
+    );
+    expect(scrubPlaybookText(`Proxy-Authorization: Basic ${basicCred}`, FAKE_HOME)).toBe(
+      "Proxy-Authorization: Basic [REDACTED]",
+    );
+    expect(scrubPlaybookText("authorization:\tDigest\tdigestSecret99", FAKE_HOME)).toBe(
+      "authorization: Digest [REDACTED]",
+    );
+    expect(scrubPlaybookText("Authorization: Token myTokenVal99", FAKE_HOME)).toBe(
+      "Authorization: Token [REDACTED]",
+    );
+
+    // 5. Linear O(N) performance on adversarial inputs.
+    const tStart = performance.now();
+    scrubPlaybookText(
+      `Authorization: Basic ${" ".repeat(20_000)} x ${"postgres://u".repeat(3_000)} https://example.com/${",".repeat(15_000)}?x-api-key=abc`,
+      FAKE_HOME,
+    );
+    expect(performance.now() - tStart).toBeLessThan(100);
+  });
 });

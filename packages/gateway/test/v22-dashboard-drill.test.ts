@@ -1228,5 +1228,36 @@ describe("v2.2.0 Phase 1A Gateway: dashboardDrill.ts Cockpit Drill Studio UI", (
     expect(scrubbedTilde).toBe("Failed loading <redacted-path> for audit");
     expect(scrubbedTilde).not.toContain("private-folder");
     expect(scrubbedTilde).not.toContain("secret.env");
+
+    // 4. Backslash stop delimiter in fallback URL authority parser when new URL() throws.
+    const malformedBackslash = "http://bad[host\\secret_path\\leak?token=abc123";
+    const scrubbedMalformed = scrub(malformedBackslash);
+    expect(scrubbedMalformed).toBe("http://bad[host/[REDACTED_PATH]");
+    expect(scrubbedMalformed).not.toContain("secret_path");
+    expect(scrubbedMalformed).not.toContain("abc123");
+
+    // Comma/semicolon inside URLs stay intact within match while trailing ','/';' are preserved.
+    const scrubbedCommaSemi = scrub(
+      "See https://api.example.com/a,b;c?x-api-key=secret99, and https://api.example.com/p;x=1;",
+    );
+    expect(scrubbedCommaSemi).toBe(
+      "See https://api.example.com/[REDACTED_PATH], and https://api.example.com/[REDACTED_PATH];",
+    );
+    expect(scrubbedCommaSemi).not.toContain("secret99");
+
+    // 5. Authorization / Proxy-Authorization Basic, Digest, Token credentials.
+    const basicCred = ["dXNl", "cjpw", "YXNz", "MTIz"].join("");
+    expect(scrub(`Authorization: Basic ${basicCred}`)).toBe("Authorization: Basic [REDACTED]");
+    expect(scrub(`Proxy-Authorization: Basic ${basicCred}`)).toBe(
+      "Proxy-Authorization: Basic [REDACTED]",
+    );
+    expect(scrub("authorization: Digest digestSecret99")).toBe("authorization: Digest [REDACTED]");
+    expect(scrub("Authorization: Token myTokenVal99")).toBe("Authorization: Token [REDACTED]");
+
+    const t0 = performance.now();
+    scrub(
+      `Proxy-Authorization: Basic ${" ".repeat(20_000)} http://bad[host\\${"a".repeat(20_000)}`,
+    );
+    expect(performance.now() - t0).toBeLessThan(100);
   });
 });

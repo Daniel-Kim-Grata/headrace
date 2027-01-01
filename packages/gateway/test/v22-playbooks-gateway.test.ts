@@ -1286,6 +1286,32 @@ describe("v2.2.0 Phase 3 — Gateway Playbooks Service", () => {
     expect(symlinkBody.error).toBe("Internal server error.");
     expect(symlinkBody.error).not.toContain(store.homeDir);
     expect(symlinkBody.error).not.toContain("decoy-target");
+
+    // Symlink fault on notifications.json on POST /api/playbooks/close_failover_spof/apply
+    // returns generic scrubbed 500 with SAFE_HEADERS, zero path leak, and untouched decoy file.
+    const notifSymStore = makeTempStore();
+    const notifDecoy = path.join(notifSymStore.homeDir, "decoy-notifications.json");
+    fs.writeFileSync(notifDecoy, '{"sentinel":"keep-notif"}', "utf8");
+    fs.symlinkSync(notifDecoy, notifSymStore.notificationsPath);
+
+    const spofSvc = createPlaybooksService({
+      store: notifSymStore,
+      getAccounts: () => makeHardenedPool(),
+      homeDir: FAKE_HOME,
+      nowMs: () => NOW_MS,
+    });
+    const spofSrv = await startPlaybooksHttpServer(spofSvc, { adminToken });
+    const notifSymRes = await fetch(`${spofSrv.url}/api/playbooks/close_failover_spof/apply`, {
+      method: "POST",
+      headers: { "x-headrace-admin-token": adminToken },
+    });
+    expect(notifSymRes.status).toBe(500);
+    assertSafeHeaders(notifSymRes.headers);
+    const notifSymBody = (await notifSymRes.json()) as { error: string };
+    expect(notifSymBody.error).toBe("Internal server error.");
+    expect(notifSymBody.error).not.toContain(notifSymStore.homeDir);
+    expect(notifSymBody.error).not.toContain("decoy-notifications");
+    expect(fs.readFileSync(notifDecoy, "utf8")).toBe('{"sentinel":"keep-notif"}');
   });
 
   it("exposes programmatic methods (listDefinitions, getOverview, preview, apply) with clean PlaybookError propagation", async () => {

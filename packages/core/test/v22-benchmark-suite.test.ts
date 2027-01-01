@@ -1970,5 +1970,71 @@ describe("v2.2.0 core multi-model prompt benchmark suite", () => {
       expect(performance.now() - t0).toBeLessThan(100);
       expect(flooded.startsWith("http://[::1]")).toBe(true);
     });
+
+    it("scrubs non-HTTP credentialed URIs, comma/semicolon URLs, and Authorization Basic/Digest/Token headers in O(N) time", () => {
+      // 1. Non-HTTP credentialed URIs (redacted before EMAIL_REGEX).
+      expect(
+        scrubBenchmarkText("postgres://admin:SuperSecretPass@127.0.0.1:5432/prod", FAKE_HOME),
+      ).toBe("postgres://[REDACTED]@127.0.0.1:5432/prod");
+      expect(
+        scrubBenchmarkText("postgresql://dbuser:DbSecret@db.internal:5432/app", FAKE_HOME),
+      ).toBe("postgresql://[REDACTED]@db.internal:5432/app");
+      expect(scrubBenchmarkText("redis://:RedisPass99@127.0.0.1:6379/0", FAKE_HOME)).toBe(
+        "redis://[REDACTED]@127.0.0.1:6379/0",
+      );
+      expect(scrubBenchmarkText("rediss://onlyTok99@cache.internal:6380/0", FAKE_HOME)).toBe(
+        "rediss://[REDACTED]@cache.internal:6380/0",
+      );
+      expect(
+        scrubBenchmarkText("mongodb+srv://dbuser:DbSecret@cluster.internal/app", FAKE_HOME),
+      ).toBe("mongodb+srv://[REDACTED]@cluster.internal/app");
+      expect(scrubBenchmarkText("mysql://root:RootPw123@127.0.0.1:3306/main", FAKE_HOME)).toBe(
+        "mysql://[REDACTED]@127.0.0.1:3306/main",
+      );
+      expect(scrubBenchmarkText("amqps://guest:AmqpPw@broker.internal:5671/vhost", FAKE_HOME)).toBe(
+        "amqps://[REDACTED]@broker.internal:5671/vhost",
+      );
+      expect(scrubBenchmarkText("wss://streamTok@stream.internal/events", FAKE_HOME)).toBe(
+        "wss://[REDACTED]@stream.internal/events",
+      );
+      expect(scrubBenchmarkText("ws://sockTok123@127.0.0.1:8080/live", FAKE_HOME)).toBe(
+        "ws://[REDACTED]@127.0.0.1:8080/live",
+      );
+
+      // 2. Comma/semicolon inside URLs must NOT truncate before secret query/path; trailing ','/';' preserved.
+      const commaUrl = scrubBenchmarkText(
+        "Called https://api.example.com/v1/items/a,b;c?token=secretVal99, then https://api.example.com/p;jsessionid=xyz?api_key=k88;",
+        FAKE_HOME,
+      );
+      expect(commaUrl).toBe(
+        "Called https://api.example.com/[redacted-url], then https://api.example.com/[redacted-url];",
+      );
+      expect(commaUrl).not.toContain("secretVal99");
+      expect(commaUrl).not.toContain("jsessionid");
+      expect(commaUrl).not.toContain("k88");
+
+      // 3. Authorization / Proxy-Authorization Basic, Digest, Token credentials.
+      const basicCred = joinChunks(["dXNl", "cjpw", "YXNz", "MTIz"]);
+      expect(scrubBenchmarkText(`Authorization: Basic ${basicCred}`, FAKE_HOME)).toBe(
+        "Authorization: Basic [REDACTED]",
+      );
+      expect(scrubBenchmarkText(`Proxy-Authorization: Basic ${basicCred}`, FAKE_HOME)).toBe(
+        "Proxy-Authorization: Basic [REDACTED]",
+      );
+      expect(scrubBenchmarkText("authorization: Digest digestSecret99", FAKE_HOME)).toBe(
+        "authorization: Digest [REDACTED]",
+      );
+      expect(scrubBenchmarkText("Authorization: Token myTokenVal99", FAKE_HOME)).toBe(
+        "Authorization: Token [REDACTED]",
+      );
+
+      // 4. Linear O(N) performance on adversarial inputs.
+      const tStart = performance.now();
+      scrubBenchmarkText(
+        `Proxy-Authorization: Basic ${" ".repeat(20_000)} ${"wss://tok".repeat(3_000)} https://example.com/${";".repeat(15_000)}?token=abc`,
+        FAKE_HOME,
+      );
+      expect(performance.now() - tStart).toBeLessThan(100);
+    });
   });
 });

@@ -1841,5 +1841,50 @@ describe("v2.2.0 Phase 3 CLI: headrace bench (packages/cli/src/benchmarkCommand.
     expect(failTextCode).toBe(1);
     expect(failTextCap.out.join("\n")).toContain("Calibration Persisted: FAILED");
     expect(failTextCap.err.join("\n")).toContain("failed to persist calibration");
+
+    // 4. Env gateway/admin tokens are merged into activeTokens and scrubbed even when
+    //    --auth-token-file supplies a distinct token.
+    const distinctFileToken = ["file", "tok", "distinct", "7711"].join("_");
+    const envOnlyGatewayToken = ["env", "gw", "distinct", "8822"].join("_");
+    const envOnlyAdminToken = ["env", "adm", "distinct", "9933"].join("_");
+    const tokenFilePath = path.join(home, "gw-token.txt");
+    fs.writeFileSync(tokenFilePath, `${distinctFileToken}\n`, { mode: 0o600 });
+
+    const envScrubCap = makeCapturingIo();
+    const envScrubCode = await runBenchmarkCommand({
+      positionals: ["plan"],
+      flags: {
+        suite: "fast_triage_latency",
+        gateway: "http://127.0.0.1:17842",
+        "auth-token-file": tokenFilePath,
+        "plist-dir": noPlistDir,
+      },
+      store,
+      homeOverride: home,
+      nowMs: NOW_MS,
+      io: envScrubCap.io,
+      deps: {
+        watchEnv: {
+          HOME: userHome,
+          HEADRACE_GATEWAY_TOKEN: envOnlyGatewayToken,
+          HEADRACE_ADMIN_TOKEN: envOnlyAdminToken,
+        },
+        fetch: (async () =>
+          new Response(
+            JSON.stringify({
+              error: `Leak ${distinctFileToken} ${envOnlyGatewayToken} ${envOnlyAdminToken}`,
+            }),
+            {
+              status: 502,
+              headers: { "content-type": "application/json" },
+            },
+          )) as typeof fetch,
+      },
+    });
+    expect(envScrubCode).toBe(1);
+    const envScrubErr = envScrubCap.err.join("\n");
+    expect(envScrubErr).not.toContain(distinctFileToken);
+    expect(envScrubErr).not.toContain(envOnlyGatewayToken);
+    expect(envScrubErr).not.toContain(envOnlyAdminToken);
   });
 });

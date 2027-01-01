@@ -1334,4 +1334,77 @@ describe("v2.2.0 Phase 1B Gateway: dashboardReport.ts Cockpit Report Studio UI",
       expect(preview).not.toContain(secret);
     }
   });
+
+  it("redacts comma/semicolon URLs, fragment tokens, prefixed/hyphenated secret query params, and Authorization Basic/Digest/Token headers in O(N) time", async () => {
+    const basicCred = ["dXNl", "cjpw", "YXNz", "MTIz"].join("");
+    const mdLines = [
+      "# Scrubber Round-2 Verification",
+      "CommaURL: https://api.example.com/v1/items/a,b;c?token=commaSecret99, trailing",
+      "SemiURL: https://api.example.com/path;jsessionid=xyz?x-api-key=semiSecret88; trailing",
+      "CleanComma: https://docs.example.com/v1/a,b;c,",
+      "FragAccess: https://app.example.com/cb#access_token=fragAccessTok99",
+      "FragId: https://app.example.com/cb#id_token=fragIdTok88",
+      "FragRefresh: https://app.example.com/cb#refresh-token=fragRefreshTok77",
+      "PrefixedQuery: https://api.example.com/v1?x_api_key=xApiKeyVal66",
+      "ClientSecret: https://api.example.com/v1?foo=1&client-secret=cliSec55",
+      "WebhookSecret: https://api.example.com/v1?webhook-secret=whSec44",
+      "PrivateKey: https://api.example.com/v1?private_key=privKey33",
+      "SessionTok: https://api.example.com/v1?session_token=sessTok22",
+      "OauthTok: https://api.example.com/v1?oauth_token=oauthTok11",
+      "BenignFrag: https://docs.example.com/guide?page=2#overview",
+      `AuthBasic: Authorization: Basic ${basicCred}`,
+      `ProxyBasic: Proxy-Authorization: Basic ${basicCred}`,
+      "AuthDigest: authorization: Digest digestSecret99",
+      "AuthToken: Authorization: Token myTokenVal99",
+      `AdvAuth: Proxy-Authorization: Basic ${" ".repeat(15_000)}ab`,
+      `AdvUrl: https://example.com/${",".repeat(10_000)}?x-api-key=advKey`,
+    ].join("\n");
+
+    const vmHarness = createReportVm(async (input) =>
+      String(input).includes("format=markdown") ? okMarkdown(mdLines) : okJson(SAMPLE_REPORT),
+    );
+    const t0 = performance.now();
+    await vmHarness.reportUi.loadReport();
+    expect(performance.now() - t0).toBeLessThan(200);
+
+    const preview = vmHarness.getEl("report-markdown-preview").textContent;
+    expect(preview).toContain("CommaURL: [REDACTED_URL], trailing");
+    expect(preview).toContain("SemiURL: [REDACTED_URL]; trailing");
+    expect(preview).toContain("CleanComma: https://docs.example.com/v1/a,b;c,");
+    expect(preview).toContain("FragAccess: [REDACTED_URL]");
+    expect(preview).toContain("FragId: [REDACTED_URL]");
+    expect(preview).toContain("FragRefresh: [REDACTED_URL]");
+    expect(preview).toContain("PrefixedQuery: [REDACTED_URL]");
+    expect(preview).toContain("ClientSecret: [REDACTED_URL]");
+    expect(preview).toContain("WebhookSecret: [REDACTED_WEBHOOK_URL]");
+    expect(preview).toContain("PrivateKey: [REDACTED_URL]");
+    expect(preview).toContain("SessionTok: [REDACTED_URL]");
+    expect(preview).toContain("OauthTok: [REDACTED_URL]");
+    expect(preview).toContain("BenignFrag: https://docs.example.com/guide?page=2#overview");
+    expect(preview).toContain("AuthBasic: Authorization: Basic [REDACTED]");
+    expect(preview).toContain("ProxyBasic: Proxy-Authorization: Basic [REDACTED]");
+    expect(preview).toContain("AuthDigest: authorization: Digest [REDACTED]");
+    expect(preview).toContain("AuthToken: Authorization: Token [REDACTED]");
+    expect(preview).toContain("AdvUrl: [REDACTED_URL]");
+
+    for (const leaked of [
+      "commaSecret99",
+      "semiSecret88",
+      "fragAccessTok99",
+      "fragIdTok88",
+      "fragRefreshTok77",
+      "xApiKeyVal66",
+      "cliSec55",
+      "whSec44",
+      "privKey33",
+      "sessTok22",
+      "oauthTok11",
+      basicCred,
+      "digestSecret99",
+      "myTokenVal99",
+      "advKey",
+    ]) {
+      expect(preview).not.toContain(leaked);
+    }
+  });
 });

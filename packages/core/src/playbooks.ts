@@ -257,11 +257,13 @@ const SAFE_KEY_DISPLAY_RE = /^[a-zA-Z0-9_.-]{1,40}$/;
 
 // Strictly linear O(N) patterns — ZERO polynomial backtracking.
 const FILE_URI_REGEX = /file:\/\/[^\s"'`<>|;:,)]+/gi;
-const HTTP_URL_REGEX = /https?:\/\/[^\s"'`<>|;,)}]+/gi;
+const HTTP_URL_REGEX = /https?:\/\/[^\s"'`<>|)}]+/gi;
+const NON_HTTP_CREDENTIALED_URI_REGEX =
+  /((?:postgres(?:ql)?|redis(?:s)?|mongodb(?:\+srv)?|mysql|amqp(?:s)?|wss?):\/\/)[^/\s@]+@/gi;
 const WEBHOOK_URL_HINT_REGEX =
   /(?:hooks\.|webhook|\/services\/|\/api\/webhooks\/|\/incoming-webhook)/i;
 const SECRET_QUERY_URL_REGEX =
-  /(?:[?&](?:token|key|api_key|apikey|secret|auth|sig|signature|access_token|password|passwd|webhook_token)=|https?:\/\/[^/\s:@]*:[^/\s@]+@)/i;
+  /[?&#](?:(?:x[-_])?api[-_]?key|(?:access|refresh|id|auth|session|webhook|oauth)[-_]?token|(?:client|webhook)[-_]?secret|private[-_]?key|token|key|secret|auth|sig|signature|password|passwd)=/i;
 const POSIX_HOME_PATH_REGEX = /(?:\/private)?(?:\/Users|\/home)\/[^\s"'`<>|;:,)\]}!?]+/gi;
 const WINDOWS_HOME_PATH_REGEX = /[A-Za-z]:[\\/]Users[\\/][^\s"'`<>|;:,)\]}!?]+/gi;
 const PRIVATE_OR_TEMP_PATH_REGEX =
@@ -271,6 +273,8 @@ const TILDE_PATH_REGEX = /~\/[^\s"'`<>|;:,)\]}!?]+/g;
 const EMAIL_REGEX = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}/g;
 const EMAIL_CHECK_REGEX = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}/;
 const BEARER_INLINE_REGEX = /\bBearer[ \t]+\S{3,}/gi;
+const AUTH_SCHEME_INLINE_REGEX =
+  /\b((?:Proxy-)?Authorization[ \t]*:[ \t]*(?:Basic|Digest|Token))[ \t]+\S{3,}/gi;
 const HEADRACE_TOKEN_REGEX = /(?:(?<![A-Za-z0-9])hr_|hrgw_)[A-Za-z0-9._-]+/gi;
 const SECRET_PREFIX_TOKEN_REGEX =
   /(?:(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9._-]+|(?:sk|rk|pk)_[A-Za-z0-9._-]+|hf_[A-Za-z0-9._-]+)|xox[baprs]-[A-Za-z0-9._-]+|xai-[A-Za-z0-9._-]+|gsk_[A-Za-z0-9._-]+|ya29\.[A-Za-z0-9._-]+)/gi;
@@ -713,8 +717,15 @@ function splitTrailingUrlPunctuation(rawUrl: string): { core: string; trailing: 
       }
       break;
     }
-    // '.', ':', '!', '?'
-    if (code === 0x2e || code === 0x3a || code === 0x21 || code === 0x3f) {
+    // '.', ',', ';', ':', '!', '?'
+    if (
+      code === 0x2e ||
+      code === 0x2c ||
+      code === 0x3b ||
+      code === 0x3a ||
+      code === 0x21 ||
+      code === 0x3f
+    ) {
       end -= 1;
     } else {
       break;
@@ -1064,6 +1075,9 @@ function scrubWithContext(raw: string, ctx: ScrubContext): string {
     return rawUrl;
   });
 
+  // Redact non-HTTP credentialed URIs (postgres, redis, mongodb, mysql, amqp, ws/wss) BEFORE EMAIL_REGEX.
+  out = out.replace(NON_HTTP_CREDENTIALED_URI_REGEX, "$1[REDACTED]@");
+
   // Redact multi-line PEM blocks, credentialed URIs, and API keys while newlines are intact.
   out = redactPotentialSecrets(out);
 
@@ -1107,6 +1121,7 @@ function scrubWithContext(raw: string, ctx: ScrubContext): string {
 
   out = redactPotentialSecrets(out)
     .replace(BEARER_INLINE_REGEX, "Bearer [REDACTED]")
+    .replace(AUTH_SCHEME_INLINE_REGEX, "$1 [REDACTED]")
     .replace(HEADRACE_TOKEN_REGEX, "[REDACTED]")
     .replace(SECRET_PREFIX_TOKEN_REGEX, "[REDACTED]")
     .replace(GH_TOKEN_REGEX, "[REDACTED]")

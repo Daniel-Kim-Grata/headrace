@@ -1828,4 +1828,302 @@ describe("v2.2.0 Gateway Benchmark Service (/api/benchmarks)", () => {
       dualBody.caseResults.filter((r) => r.modelId === "gemini-4-neon-high" && r.passed),
     ).toHaveLength(3);
   });
+
+  it("paces before acquiring quotaReservations so low burst headroom (0.08 medium / 0.15 heavy) does not self-exhaust, scopes sibling reservations by provider, enforces missing Content-Type via createBoundedReqView, and refuses symlinked eval-overrides.json", async () => {
+    // 1. Live adapters + pacer + quotaReservations at burst_5h=0.08 (medium) and 0.15 (heavy):
+    //    must NOT self-exhaust in postPaceAvail, must keep activeTasks held during pacing,
+    //    must only reserve same-provider planGroup siblings, and must rebind refreshed account objects.
+    for (const scenario of [
+      { label: "medium@0.08", weight: "medium" as const, remainingFraction: 0.08 },
+      { label: "heavy@0.15", weight: "heavy" as const, remainingFraction: 0.15 },
+    ]) {
+      const store = createTempStore();
+      const burstResetsAt = new Date(NOW_MS + 4 * 3_600_000).toISOString();
+      const makeScenarioAccounts = () => [
+        makeAccount({
+          id: "claude-low-burst",
+          provider: "anthropic",
+          planGroup: "shared-team",
+          billingKind: "subscription",
+          models: ["claude-sonnet-4-6"],
+          quota: {
+            capturedAt: new Date(NOW_MS).toISOString(),
+            source: "mock",
+            windows: [
+              {
+                kind: "burst_5h",
+                remainingFraction: scenario.remainingFraction,
+                windowDurationMs: 5 * 3_600_000,
+                resetsAt: burstResetsAt,
+              },
+            ],
+          },
+        }),
+        makeAccount({
+          id: "claude-same-provider-sibling",
+          provider: "anthropic",
+          planGroup: "shared-team",
+          billingKind: "subscription",
+          models: ["claude-opus-4-6"],
+        }),
+        makeAccount({
+          id: "openai-diff-provider-same-pg",
+          provider: "openai",
+          planGroup: "shared-team",
+          billingKind: "subscription",
+          models: ["gpt-5.2"],
+        }),
+      ];
+
+      let livePool = makeScenarioAccounts();
+      const reservations = new QuotaReservationBook();
+      const authBroker = new AuthBroker({ lockDir: store.locksDir });
+      const pacer = new RequestPacer();
+
+      let sawActiveSlotDuringPace = false;
+      let sawZeroResDuringPace = false;
+      let sawPrimaryResDuringComplete = false;
+      let sawSameProviderSiblingResDuringComplete = false;
+      let sawDiffProviderSiblingResDuringComplete = false;
+      let sawReboundAccountInComplete = false;
+      let reboundAccountRef: AccountRecord | undefined;
+
+      vi.spyOn(pacer, "waitForSlot").mockImplementation(async (acc) => {
+        if (acc.activeTasks >= 1) sawActiveSlotDuringPace = true;
+        if (reservations.activeCount(acc.id, NOW_MS) === 0) sawZeroResDuringPace = true;
+        // Replace pool array with a fresh account object to verify postPaceAvail rebinding.
+        const refreshed = makeScenarioAccounts();
+        reboundAccountRef = refreshed[0];
+        livePool = refreshed;
+      });
+
+      const mockAdapter: ProviderAdapter = {
+        name: "mock",
+        supports: () => true,
+        supportsClientTools: () => false,
+        complete: vi.fn(async (acc, req) => {
+          if (reservations.activeCount(acc.id, NOW_MS) > 0) {
+            sawPrimaryResDuringComplete = true;
+          }
+          if (reservations.activeCount("claude-same-provider-sibling", NOW_MS) > 0) {
+            sawSameProviderSiblingResDuringComplete = true;
+          }
+          if (reservations.activeCount("openai-diff-provider-same-pg", NOW_MS) > 0) {
+            sawDiffProviderSiblingResDuringComplete = true;
+          }
+          if (reboundAccountRef && acc === reboundAccountRef) {
+            sawReboundAccountInComplete = true;
+          }
+          return {
+            ok: true as const,
+            response: {
+              id: `resp_${scenario.label}`,
+              model: req.model,
+              content: JSON.stringify({
+                severity: "high",
+                category: "quota",
+                immediateAction: "Keep serving without false self-exhaustion.",
+              }),
+              finishReason: "stop" as const,
+              usage: { promptTokens: 40, completionTokens: 25, totalTokens: 65 },
+            },
+          };
+        }),
+      };
+
+      const service = createBenchmarkService({
+        getAccounts: () => livePool,
+        store,
+        authBroker,
+        adapters: new AdapterRegistry([mockAdapter]),
+        pacer,
+        quotaReservations: reservations,
+        homeDir: FAKE_HOME,
+        nowMs: () => NOW_MS,
+      });
+      activeServices.push(service);
+      const { url } = await startBenchmarkHttpServer(service);
+
+      const res = await fetch(`${url}/api/benchmarks/run`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-headrace-admin-token": ADMIN_TOKEN,
+        },
+        body: JSON.stringify({
+          suiteId: "fast_triage_latency",
+          targets: ["claude-low-burst"],
+          weight: scenario.weight,
+        }),
+      });
+      expect(res.status, scenario.label).toBe(200);
+      const body = (await res.json()) as BenchmarkRunHttpResponse;
+      expect(body.totalExecutions, scenario.label).toBe(3);
+      expect(
+        body.caseResults.every((r) => r.status === "completed" && r.passed),
+        scenario.label,
+      ).toBe(true);
+      expect(body.overallPassRate, scenario.label).toBe(1);
+      expect(sawActiveSlotDuringPace, scenario.label).toBe(true);
+      expect(sawZeroResDuringPace, scenario.label).toBe(true);
+      expect(sawPrimaryResDuringComplete, scenario.label).toBe(true);
+      expect(sawSameProviderSiblingResDuringComplete, scenario.label).toBe(true);
+      expect(sawDiffProviderSiblingResDuringComplete, scenario.label).toBe(false);
+      expect(sawReboundAccountInComplete, scenario.label).toBe(true);
+      expect(reservations.activeCount(undefined, NOW_MS), scenario.label).toBe(0);
+      expect(livePool[0]?.activeTasks, scenario.label).toBe(0);
+    }
+
+    // 2. createBoundedReqView enforces missing Content-Type on non-empty bodies even if
+    //    an injected readJsonBody helper ignores Content-Type checks.
+    const ctStore = createTempStore();
+    const ctService = createBenchmarkService({
+      getAccounts: () => makeStandardPool(),
+      store: ctStore,
+      homeDir: FAKE_HOME,
+      nowMs: () => NOW_MS,
+    });
+    activeServices.push(ctService);
+    const permissiveReadJsonBody = vi.fn(
+      async (req: IncomingMessage): Promise<Record<string, unknown>> => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        }
+        const raw = Buffer.concat(chunks).toString("utf8").trim();
+        return raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+      },
+    );
+    const ctServer = http.createServer(async (req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      await ctService.handleHttpRequest(req, res, url, {
+        sendJson: sendJsonImpl,
+        readJsonBody: permissiveReadJsonBody,
+      });
+    });
+    await new Promise<void>((resolve) => ctServer.listen(0, "127.0.0.1", () => resolve()));
+    openServers.push(ctServer);
+    const ctPort = (ctServer.address() as AddressInfo).port;
+
+    const missingCtStatus = await new Promise<{ status: number; body: string }>(
+      (resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: "127.0.0.1",
+            port: ctPort,
+            path: "/api/benchmarks/plan",
+            method: "POST",
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (c) => chunks.push(Buffer.from(c)));
+            res.on("end", () =>
+              resolve({
+                status: res.statusCode ?? 0,
+                body: Buffer.concat(chunks).toString("utf8"),
+              }),
+            );
+          },
+        );
+        req.on("error", reject);
+        req.end(JSON.stringify({ suiteId: "fast_triage_latency" }));
+      },
+    );
+    expect(missingCtStatus.status).toBe(415);
+    expect(missingCtStatus.body).toContain("Content-Type must be application/json");
+
+    // Empty body without Content-Type still succeeds through the same injected helper.
+    const emptyNoCtStatus = await new Promise<{ status: number }>((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: "127.0.0.1",
+          port: ctPort,
+          path: "/api/benchmarks/plan",
+          method: "POST",
+        },
+        (res) => {
+          res.resume();
+          res.on("end", () => resolve({ status: res.statusCode ?? 0 }));
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+    expect(emptyNoCtStatus.status).toBe(200);
+
+    // 3. Symlinked eval-overrides.json negative tests:
+    //    (a) Pre-existing symlink fails closed with generic 500 and zero host path leak.
+    const symStoreA = createTempStore();
+    const decoyA = path.join(symStoreA.homeDir, "decoy-eval-a.json");
+    fs.writeFileSync(decoyA, '[{"sentinel":"keep-a"}]', "utf8");
+    fs.symlinkSync(decoyA, symStoreA.observationsPath);
+
+    const symServiceA = createBenchmarkService({
+      getAccounts: () => [makeAccount({ id: "claude-sym-a", models: ["claude-sonnet-4-6"] })],
+      store: symStoreA,
+      executeBenchmarkPrompt: async (input) => makePassingOutputForCase(input.caseSpec.id),
+      homeDir: FAKE_HOME,
+      nowMs: () => NOW_MS,
+    });
+    activeServices.push(symServiceA);
+    const { url: symUrlA } = await startBenchmarkHttpServer(symServiceA);
+    const symResA = await fetch(`${symUrlA}/api/benchmarks/run`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-headrace-admin-token": ADMIN_TOKEN,
+      },
+      body: JSON.stringify({
+        suiteId: "fast_triage_latency",
+        targets: ["claude-sym-a"],
+        recordCalibration: true,
+      }),
+    });
+    expect(symResA.status).toBe(500);
+    expect(symResA.headers.get("x-content-type-options")).toBe("nosniff");
+    const symBodyA = (await symResA.json()) as { error: string };
+    expect(symBodyA.error).toBe("Internal server error.");
+    expect(symBodyA.error).not.toContain(symStoreA.homeDir);
+    expect(symBodyA.error).not.toContain("decoy-eval-a");
+    expect(fs.readFileSync(decoyA, "utf8")).toBe('[{"sentinel":"keep-a"}]');
+
+    //    (b) Symlinked eval-overrides.json hit on appendObservation (with cached observations reader)
+    //        refuses write, preserves decoy target, sets calibrationRecorded=false, and scrubs paths.
+    const symStoreB = createTempStore();
+    const decoyB = path.join(symStoreB.homeDir, "decoy-eval-b.json");
+    fs.writeFileSync(decoyB, '[{"sentinel":"keep-b"}]', "utf8");
+    fs.symlinkSync(decoyB, symStoreB.observationsPath);
+
+    const symServiceB = createBenchmarkService({
+      getAccounts: () => [makeAccount({ id: "claude-sym-b", models: ["claude-sonnet-4-6"] })],
+      store: symStoreB,
+      getObservations: () => [],
+      executeBenchmarkPrompt: async (input) => makePassingOutputForCase(input.caseSpec.id),
+      homeDir: FAKE_HOME,
+      nowMs: () => NOW_MS,
+    });
+    activeServices.push(symServiceB);
+    const { url: symUrlB } = await startBenchmarkHttpServer(symServiceB);
+    const symResB = await fetch(`${symUrlB}/api/benchmarks/run`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-headrace-admin-token": ADMIN_TOKEN,
+      },
+      body: JSON.stringify({
+        suiteId: "fast_triage_latency",
+        targets: ["claude-sym-b"],
+        recordCalibration: true,
+      }),
+    });
+    expect(symResB.status).toBe(200);
+    const symBodyB = (await symResB.json()) as BenchmarkRunHttpResponse;
+    expect(symBodyB.calibrationRecorded).toBe(false);
+    expect(symBodyB.observationsRecorded).toBe(0);
+    expect(symBodyB.advisories.some((a) => /Calibration persistence failed/i.test(a))).toBe(true);
+    const symBodyBJson = JSON.stringify(symBodyB);
+    expect(symBodyBJson).not.toContain(symStoreB.homeDir);
+    expect(symBodyBJson).not.toContain("decoy-eval-b");
+    expect(fs.readFileSync(decoyB, "utf8")).toBe('[{"sentinel":"keep-b"}]');
+  });
 });

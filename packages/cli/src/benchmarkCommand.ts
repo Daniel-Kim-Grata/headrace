@@ -1394,9 +1394,13 @@ export async function runBenchmarkCommand(params: RunBenchmarkCommandParams): Pr
       return 1;
     }
 
-    const activeTokens = [target.authToken, target.adminToken].filter(
-      (t): t is string => typeof t === "string" && t.length > 0,
-    );
+    const activeTokens = [
+      ...new Set(
+        [target.authToken, target.adminToken, ...envTokens].filter(
+          (t): t is string => typeof t === "string" && t.length > 0,
+        ),
+      ),
+    ];
     const scrub = makeScrubber(activeTokens, scrubHomeDirs);
 
     const headers: Record<string, string> = {
