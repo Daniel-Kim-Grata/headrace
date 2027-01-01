@@ -1607,4 +1607,239 @@ describe("v2.2.0 Phase 3 CLI: headrace bench (packages/cli/src/benchmarkCommand.
     expect(code).toBe(1);
     expect(cap.err.join("\n")).toContain("symlinked");
   });
+
+  it("renders gateway BenchmarkPlan on --dry-run, preserves scrubbed gateway run-status metadata in live --json, and fails non-zero when --record-calibration persistence fails", async () => {
+    const tmpRoot = makeTempDir();
+    const home = path.join(tmpRoot, "headrace-home");
+    const userHome = path.join(tmpRoot, "Users", "bobdev");
+    const noPlistDir = path.join(tmpRoot, "no-plists");
+    fs.mkdirSync(userHome, { recursive: true });
+    fs.mkdirSync(noPlistDir, { recursive: true });
+    const store = new HeadraceStore(home);
+    store.initDirs();
+    writeFile0600(path.join(home, "vault", "gateway-auth.token"), `${SYNTH_AUTH_TOKEN}\n`);
+    writeFile0600(path.join(home, "vault", "gateway-admin.token"), `${SYNTH_ADMIN_TOKEN}\n`);
+
+    const samplePlan = planBenchmarkRun({
+      accounts: makeMultiProviderPool(),
+      request: {
+        suiteId: "coding_correctness",
+        targets: ["ollama:qwen2.5-coder:32b", "openrouter:anthropic/claude-3.5-sonnet"],
+        trustTier: "regulated",
+        requireZeroDataRetention: true,
+        dryRun: true,
+      },
+      nowMs: NOW_MS,
+      homeDir: userHome,
+    });
+    const sampleReport = makeSampleRunReport(userHome);
+
+    // 1. `--dry-run` against real BenchmarkRunHttpResponse (has BOTH report fields AND `plan`) renders `plan` in text AND JSON modes.
+    const realDryRunGatewayPayload = {
+      ...sampleReport,
+      dryRun: true,
+      totalExecutions: 0,
+      overallPassRate: 0,
+      overallAvgQualityScore: 0,
+      totalTokens: 0,
+      totalEstimatedUsd: 0,
+      winner: null,
+      caseResults: [],
+      calibrationObservations: [],
+      runId: "bench_dryrun001",
+      plan: samplePlan,
+      calibrationRecorded: false,
+      observationsRecorded: 0,
+    };
+
+    const dryTextCap = makeCapturingIo();
+    const dryTextCode = await runBenchmarkCommand({
+      positionals: ["run"],
+      flags: {
+        suite: "coding_correctness",
+        "dry-run": true,
+        gateway: "http://127.0.0.1:17842",
+        "plist-dir": noPlistDir,
+      },
+      store,
+      homeOverride: home,
+      nowMs: NOW_MS,
+      io: dryTextCap.io,
+      deps: {
+        watchEnv: { HOME: userHome },
+        fetch: (async () =>
+          new Response(JSON.stringify(realDryRunGatewayPayload), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          })) as typeof fetch,
+      },
+    });
+    expect(dryTextCode).toBe(0);
+    const dryTextOut = dryTextCap.out.join("\n");
+    expect(dryTextOut).toContain("Headrace Benchmark Plan: coding_correctness");
+    expect(dryTextOut).toContain("Budget Estimate:");
+    expect(dryTextOut).not.toContain("Headrace Benchmark Report:");
+
+    const dryJsonCap = makeCapturingIo();
+    const dryJsonCode = await runBenchmarkCommand({
+      positionals: ["run"],
+      flags: {
+        suite: "coding_correctness",
+        "dry-run": true,
+        json: true,
+        gateway: "http://127.0.0.1:17842",
+        "plist-dir": noPlistDir,
+      },
+      store,
+      homeOverride: home,
+      nowMs: NOW_MS,
+      io: dryJsonCap.io,
+      deps: {
+        watchEnv: { HOME: userHome },
+        fetch: (async () =>
+          new Response(JSON.stringify(realDryRunGatewayPayload), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          })) as typeof fetch,
+      },
+    });
+    expect(dryJsonCode).toBe(0);
+    const dryJsonObj = JSON.parse(dryJsonCap.out.join("\n")) as BenchmarkPlan;
+    expect(dryJsonObj.plannedAt).toBe(samplePlan.plannedAt);
+    expect(dryJsonObj.targets).toHaveLength(samplePlan.targets.length);
+    expect(dryJsonObj.totalInvocations).toBe(samplePlan.totalInvocations);
+
+    // 2. Live `--record-calibration --json` preserves runId, plan, calibrationRecorded, observationsRecorded, workspaceId (and drops dirty values).
+    const liveOkPayload = {
+      ...sampleReport,
+      recordCalibration: true,
+      runId: "bench_a1b2c3d4e5f6",
+      plan: samplePlan,
+      calibrationRecorded: true,
+      observationsRecorded: 2,
+      workspaceId: "ws-prod-bench",
+    };
+    const liveOkCap = makeCapturingIo();
+    const liveOkCode = await runBenchmarkCommand({
+      positionals: ["run"],
+      flags: {
+        suite: "fast_triage_latency",
+        "record-calibration": true,
+        json: true,
+        gateway: "http://127.0.0.1:17842",
+        "plist-dir": noPlistDir,
+      },
+      store,
+      homeOverride: home,
+      nowMs: NOW_MS,
+      io: liveOkCap.io,
+      deps: {
+        watchEnv: { HOME: userHome },
+        fetch: (async () =>
+          new Response(JSON.stringify(liveOkPayload), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          })) as typeof fetch,
+      },
+    });
+    expect(liveOkCode).toBe(0);
+    const liveOkJson = JSON.parse(liveOkCap.out.join("\n")) as BenchmarkRunReport & {
+      runId?: string;
+      plan?: BenchmarkPlan;
+      calibrationRecorded?: boolean;
+      observationsRecorded?: number;
+      workspaceId?: string;
+    };
+    expect(liveOkJson.runId).toBe("bench_a1b2c3d4e5f6");
+    expect(liveOkJson.calibrationRecorded).toBe(true);
+    expect(liveOkJson.observationsRecorded).toBe(2);
+    expect(liveOkJson.workspaceId).toBe("ws-prod-bench");
+    expect(liveOkJson.plan?.suite.id).toBe(samplePlan.suite.id);
+
+    // 3. Live `--record-calibration` when gateway persistence FAILS (calibrationRecorded: false with non-empty calibrationObservations)
+    //    preserves `calibrationRecorded: false`, surfaces error, and exits non-zero (code 1)!
+    const calFailPayload = {
+      ...sampleReport,
+      recordCalibration: true,
+      calibrationObservations: [
+        {
+          modelId: "claude-sonnet-4-6",
+          taskClass: "bug_triage_debugging",
+          trials: 3,
+          successes: 3,
+          updatedAt: new Date(NOW_MS).toISOString(),
+        },
+      ],
+      runId: SYNTH_SK_PROJ, // dirty secret runId MUST be dropped!
+      plan: samplePlan,
+      calibrationRecorded: false,
+      observationsRecorded: 0,
+      workspaceId: `${userHome}/evil`, // dirty host-path workspaceId MUST be dropped!
+    };
+
+    const failJsonCap = makeCapturingIo();
+    const failJsonCode = await runBenchmarkCommand({
+      positionals: ["run"],
+      flags: {
+        suite: "fast_triage_latency",
+        "record-calibration": true,
+        json: true,
+        gateway: "http://127.0.0.1:17842",
+        "plist-dir": noPlistDir,
+      },
+      store,
+      homeOverride: home,
+      nowMs: NOW_MS,
+      io: failJsonCap.io,
+      deps: {
+        watchEnv: { HOME: userHome },
+        fetch: (async () =>
+          new Response(JSON.stringify(calFailPayload), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          })) as typeof fetch,
+      },
+    });
+    expect(failJsonCode).toBe(1);
+    const failJsonRaw = failJsonCap.out.join("\n");
+    expect(failJsonRaw).not.toContain(SYNTH_SK_PROJ);
+    expect(failJsonRaw).not.toContain("bobdev");
+    const failJsonObj = JSON.parse(failJsonRaw) as BenchmarkRunReport & {
+      runId?: string;
+      calibrationRecorded?: boolean;
+      observationsRecorded?: number;
+      workspaceId?: string;
+    };
+    expect(failJsonObj.calibrationRecorded).toBe(false);
+    expect(failJsonObj.observationsRecorded).toBe(0);
+    expect(failJsonObj.runId).toBeUndefined();
+    expect(failJsonObj.workspaceId).toBeUndefined();
+    expect(failJsonCap.err.join("\n")).toContain("failed to persist calibration");
+
+    const failTextCap = makeCapturingIo();
+    const failTextCode = await runBenchmarkCommand({
+      positionals: ["run"],
+      flags: {
+        suite: "fast_triage_latency",
+        "record-calibration": true,
+        gateway: "http://127.0.0.1:17842",
+        "plist-dir": noPlistDir,
+      },
+      store,
+      homeOverride: home,
+      nowMs: NOW_MS,
+      io: failTextCap.io,
+      deps: {
+        watchEnv: { HOME: userHome },
+        fetch: (async () =>
+          new Response(JSON.stringify(calFailPayload), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          })) as typeof fetch,
+      },
+    });
+    expect(failTextCode).toBe(1);
+    expect(failTextCap.out.join("\n")).toContain("Calibration Persisted: FAILED");
+    expect(failTextCap.err.join("\n")).toContain("failed to persist calibration");
+  });
 });

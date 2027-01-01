@@ -657,10 +657,25 @@ export function renderReportScriptJs(): string {
 
         out = reportStripPemBlocks(out);
 
-        out = out.replace(/https?:\\/\\/[^\\s"'\`<>|;,)\\]}]+/gi, function (rawUrl) {
+        out = out.replace(/https?:\\/\\/[^\\s"'\`<>|;,)}]+/gi, function (rawUrl) {
+          let openBrackets = 0;
+          let closeBrackets = 0;
+          for (let j = 0; j < rawUrl.length; j += 1) {
+            const c = rawUrl.charCodeAt(j);
+            if (c === 0x5b) openBrackets += 1;
+            else if (c === 0x5d) closeBrackets += 1;
+          }
           let coreEnd = rawUrl.length;
           while (coreEnd > 0) {
             const ch = rawUrl.charAt(coreEnd - 1);
+            if (ch === "]") {
+              if (closeBrackets > openBrackets) {
+                closeBrackets -= 1;
+                coreEnd -= 1;
+                continue;
+              }
+              break;
+            }
             if (ch === "." || ch === ":" || ch === "!" || ch === "?") {
               coreEnd -= 1;
             } else {
@@ -686,6 +701,10 @@ export function renderReportScriptJs(): string {
         });
 
         out = out
+          .replace(
+            /((?:postgres(?:ql)?|redis(?:s)?|mongodb(?:\\+srv)?|mysql|amqp(?:s)?|wss?):\\/\\/)[^/\\s@]+@/gi,
+            "$1[REDACTED]@",
+          )
           .replace(/file:\\/\\/[^\\s"'\`<>|;:,)]+/gi, "<redacted-path>")
           .replace(/(?:\\/private)?(?:\\/Users|\\/home)\\/[^\\s"'\`<>|;:,)\\]}!?]+/gi, "<redacted-path>")
           .replace(/[A-Za-z]:[\\\\/]Users[\\\\/][^\\s"'\`<>|;:,)\\]}!?]+/gi, "<redacted-path>")

@@ -27,18 +27,26 @@ import {
   type QuotaTrajectoryTracker,
   type RequestPacer,
   type ResolvedBenchmarkTarget,
+  type ResolvedBenchmarkTargetBinding,
   type TaskClass,
+  UNAVAILABLE_HEALTH_STATES,
   aggregateBenchmarkResults,
   buildCalibrationObservations,
+  computeBurstHeadroomScore,
+  effectiveHealthState,
+  findPlanLimitedProviders,
   gradeBenchmarkCaseResponse,
   hasPoolScopedQuota,
   listBuiltinBenchmarkSuites,
   mergeQuotaSnapshot,
   normalizePlanGroup,
-  planBenchmarkRun,
+  planBenchmarkRunWithBindings,
   projectSafeBenchmarkPlan,
   projectSafeBenchmarkRunReport,
   resolveBenchmarkSuite,
+  resolveModelQuotaPool,
+  resolvePlanLimitScopeKey,
+  respectPlanLimitsByDefault,
   scrubBenchmarkText,
 } from "@headrace/core";
 import { recordFailoverWithDualPoolAwareness } from "@headrace/sandboxes";
@@ -767,6 +775,13 @@ function safeScrubError(err: unknown, homeDir: string, fallback: string): string
   return scrubBenchmarkText(raw, homeDir) || fallback;
 }
 
+class BenchmarkCaseSkippedError extends Error {
+  constructor(reason: string) {
+    super(reason);
+    this.name = "BenchmarkCaseSkippedError";
+  }
+}
+
 function sendMethodNotAllowed(
   res: ServerResponse,
   helpers: BenchmarkHttpHelpers,
@@ -839,11 +854,11 @@ export function createBenchmarkService(deps: BenchmarkServiceDeps): BenchmarkSer
   const activeRunControllers = new Set<AbortController>();
   const activeRunPromises = new Set<Promise<void>>();
 
-  const buildPlan = (
+  const buildExecutionPlan = (
     planRequest: BenchmarkPlanRequest,
     accounts: readonly AccountRecord[],
     atMs: number,
-  ): BenchmarkPlan => {
+  ): { plan: BenchmarkPlan; targetBindings: ResolvedBenchmarkTargetBinding[] } => {
     const custom = deps.getCustomModels ? deps.getCustomModels() : deps.store?.loadCustomModels();
     const observations = deps.getObservations
       ? deps.getObservations()
@@ -854,7 +869,7 @@ export function createBenchmarkService(deps: BenchmarkServiceDeps): BenchmarkSer
     const guardrailsConfig = deps.getGuardrailsConfig?.();
     const currentSpend = deps.getCurrentSpend?.(atMs);
 
-    const plan = planBenchmarkRun({
+    const { plan, targetBindings } = planBenchmarkRunWithBindings({
       accounts,
       request: planRequest,
       customModelCatalog: custom?.models,
@@ -868,7 +883,21 @@ export function createBenchmarkService(deps: BenchmarkServiceDeps): BenchmarkSer
       homeDir,
     });
 
-    return projectSafeBenchmarkPlan(plan, homeDir);
+    const safePlan = projectSafeBenchmarkPlan(plan, homeDir);
+    const projectedBindings: ResolvedBenchmarkTargetBinding[] = [];
+    for (let i = 0; i < targetBindings.length && i < safePlan.targets.length; i += 1) {
+      const b = targetBindings[i];
+      const t = safePlan.targets[i];
+      if (!b || !t) continue;
+      projectedBindings.push({
+        targetIndex: i,
+        target: t,
+        rawAccountId: b.rawAccountId,
+        rawModelId: b.rawModelId,
+      });
+    }
+
+    return { plan: safePlan, targetBindings: projectedBindings };
   };
 
   const planRun = (request?: BenchmarkRunRequest, nowMs?: number): BenchmarkPlan => {
@@ -880,7 +909,7 @@ export function createBenchmarkService(deps: BenchmarkServiceDeps): BenchmarkSer
     }
     const validated = validateBenchmarkHttpPayload(rawBody, homeDir, deps.respectPlanLimits);
     const accounts = [...deps.getAccounts()];
-    return buildPlan(validated.planRequest, accounts, atMs);
+    return buildExecutionPlan(validated.planRequest, accounts, atMs).plan;
   };
 
   const readAndValidateBody = async (
@@ -994,7 +1023,11 @@ export function createBenchmarkService(deps: BenchmarkServiceDeps): BenchmarkSer
     const startedMs = nowFn();
     const runId = `bench_${randomUUID().slice(0, 12)}`;
     const liveAccounts = [...deps.getAccounts()];
-    const safePlan = buildPlan(validated.planRequest, liveAccounts, startedMs);
+    const { plan: safePlan, targetBindings } = buildExecutionPlan(
+      validated.planRequest,
+      liveAccounts,
+      startedMs,
+    );
 
     // Dry-run: strictly zero live invocations, zero quota reservations, zero store writes.
     if (validated.dryRun) {
@@ -1118,31 +1151,95 @@ export function createBenchmarkService(deps: BenchmarkServiceDeps): BenchmarkSer
         req.on("aborted", onReqAborted);
       }
 
-      const accountById = new Map<string, AccountRecord>(liveAccounts.map((a) => [a.id, a]));
-      const accountsByPlanGroup = new Map<string, AccountRecord[]>();
-      for (const acc of liveAccounts) {
-        const pg = normalizePlanGroup(acc.planGroup);
-        if (!pg) continue;
-        const list = accountsByPlanGroup.get(pg);
-        if (list) {
-          list.push(acc);
-        } else {
-          accountsByPlanGroup.set(pg, [acc]);
-        }
-      }
+      const respectPlanLimits =
+        validated.planRequest.respectPlanLimits ??
+        deps.respectPlanLimits ??
+        respectPlanLimitsByDefault();
 
-      const targets = safePlan.targets;
       const cases = validated.suite.cases;
       const timeoutSec = validated.timeoutSec;
       const timeoutMs = timeoutSec * 1000;
-      const totalSlots = targets.length * cases.length;
+      const totalSlots = targetBindings.length * cases.length;
       const caseResults = new Array<BenchmarkCaseResult>(totalSlots);
 
+      const checkLiveTargetAvailability = (
+        rawAccountId: string,
+        rawModelId: string,
+        targetPoolId: string | undefined,
+        checkNowMs: number,
+      ):
+        | { ok: true; account: AccountRecord; currentAccounts: readonly AccountRecord[] }
+        | { ok: false; reason: string } => {
+        const currentAccounts = deps.getAccounts();
+        const liveAccount = currentAccounts.find((a) => a.id === rawAccountId);
+        if (!liveAccount) {
+          return { ok: false, reason: "Target account is no longer available in pool." };
+        }
+        const healthState = effectiveHealthState(liveAccount, checkNowMs);
+        if (UNAVAILABLE_HEALTH_STATES.has(healthState)) {
+          return {
+            ok: false,
+            reason: liveAccount.cooldownUntil
+              ? `Target account became unavailable (${healthState} until ${liveAccount.cooldownUntil}); remaining cases skipped.`
+              : `Target account became unavailable (${healthState}); remaining cases skipped.`,
+          };
+        }
+        if ((liveAccount.unsupportedModels ?? []).includes(rawModelId)) {
+          return {
+            ok: false,
+            reason: "Target model became unsupported on account; remaining cases skipped.",
+          };
+        }
+        const effectivePoolId = targetPoolId ?? resolveModelQuotaPool(liveAccount, rawModelId);
+        const strictUnscoped = effectivePoolId === undefined && hasPoolScopedQuota(liveAccount);
+        const burst = computeBurstHeadroomScore(
+          liveAccount,
+          safePlan.weight,
+          checkNowMs,
+          undefined,
+          deps.quotaReservations,
+          effectivePoolId,
+          strictUnscoped,
+        );
+        if (burst.exhausted) {
+          return {
+            ok: false,
+            reason: effectivePoolId
+              ? `Target quota pool '${effectivePoolId}' is exhausted; remaining cases skipped.`
+              : "Target account quota headroom is exhausted; remaining cases skipped.",
+          };
+        }
+        if (respectPlanLimits && liveAccount.billingKind === "subscription") {
+          const planLimited = findPlanLimitedProviders(currentAccounts, checkNowMs, true);
+          const baseScope = resolvePlanLimitScopeKey(liveAccount);
+          const baseLimitedBy = planLimited.get(baseScope);
+          if (baseLimitedBy && baseLimitedBy !== liveAccount) {
+            return {
+              ok: false,
+              reason: `Shared ${liveAccount.provider} plan limit reached; remaining cases skipped.`,
+            };
+          }
+          if (effectivePoolId) {
+            const poolLimitedBy = planLimited.get(
+              resolvePlanLimitScopeKey(liveAccount, effectivePoolId),
+            );
+            if (poolLimitedBy && poolLimitedBy !== liveAccount) {
+              return {
+                ok: false,
+                reason: `Shared quota pool '${effectivePoolId}' plan limit reached; remaining cases skipped.`,
+              };
+            }
+          }
+        }
+        return { ok: true, account: liveAccount, currentAccounts };
+      };
+
       const runOneCase = async (
-        target: ResolvedBenchmarkTarget,
+        binding: ResolvedBenchmarkTargetBinding,
         caseSpec: BenchmarkCaseSpec,
         resultIndex: number,
       ): Promise<void> => {
+        const { target, rawAccountId, rawModelId } = binding;
         const caseTaskClass: TaskClass = caseSpec.taskClass ?? validated.suite.taskClass;
 
         if (closed || controller.signal.aborted) {
@@ -1165,8 +1262,13 @@ export function createBenchmarkService(deps: BenchmarkServiceDeps): BenchmarkSer
           return;
         }
 
-        const account = accountById.get(target.accountId);
-        if (!account) {
+        const initialAvail = checkLiveTargetAvailability(
+          rawAccountId,
+          rawModelId,
+          target.poolId,
+          nowFn(),
+        );
+        if (!initialAvail.ok) {
           caseResults[resultIndex] = {
             targetKey: target.targetKey,
             accountId: target.accountId,
@@ -1176,15 +1278,17 @@ export function createBenchmarkService(deps: BenchmarkServiceDeps): BenchmarkSer
             modelId: target.modelId,
             caseId: caseSpec.id,
             taskClass: caseTaskClass,
-            status: "failed",
+            status: "skipped",
             passed: false,
             qualityScore: 0,
             latencyMs: 0,
             assertionOutcomes: [],
-            error: "Target account is no longer available in pool.",
+            error: scrubBenchmarkText(initialAvail.reason, homeDir).slice(0, 240),
           };
           return;
         }
+
+        let account = initialAvail.account;
 
         const effectiveMaxTokens =
           validated.maxTokens ?? caseSpec.maxTokens ?? validated.suite.defaultMaxTokens;
@@ -1209,15 +1313,26 @@ export function createBenchmarkService(deps: BenchmarkServiceDeps): BenchmarkSer
         }, timeoutMs);
         caseTimer.unref?.();
 
-        let slotAcquired = false;
+        let slotAccount: AccountRecord | undefined;
         let caseStartMs = nowFn();
         let caseStartPerf = performance.now();
         const reservations: QuotaReservationHandle[] = [];
 
         try {
-          // Enforce account.maxConcurrency across concurrent benchmark runs and live gateway traffic.
-          const maxAccountConc = Math.max(1, Math.floor(account.maxConcurrency || 1));
-          while (account.activeTasks >= maxAccountConc) {
+          // Enforce account.maxConcurrency across concurrent benchmark runs and live gateway traffic,
+          // re-checking live pool membership and health/quota availability before slot acquisition.
+          let preSlotAvail = checkLiveTargetAvailability(
+            rawAccountId,
+            rawModelId,
+            target.poolId,
+            nowFn(),
+          );
+          if (!preSlotAvail.ok) {
+            throw new BenchmarkCaseSkippedError(preSlotAvail.reason);
+          }
+          account = preSlotAvail.account;
+
+          while (account.activeTasks >= Math.max(1, Math.floor(account.maxConcurrency || 1))) {
             if (closed || caseController.signal.aborted) {
               throw new Error(
                 timedOut
@@ -1237,6 +1352,16 @@ export function createBenchmarkService(deps: BenchmarkServiceDeps): BenchmarkSer
               waitTimer.unref?.();
               caseController.signal.addEventListener("abort", onSlotAbort, { once: true });
             });
+            preSlotAvail = checkLiveTargetAvailability(
+              rawAccountId,
+              rawModelId,
+              target.poolId,
+              nowFn(),
+            );
+            if (!preSlotAvail.ok) {
+              throw new BenchmarkCaseSkippedError(preSlotAvail.reason);
+            }
+            account = preSlotAvail.account;
           }
           if (closed || caseController.signal.aborted) {
             throw new Error(
@@ -1248,7 +1373,7 @@ export function createBenchmarkService(deps: BenchmarkServiceDeps): BenchmarkSer
 
           // Acquire account concurrency slot and quota reservation(s) synchronously before awaiting.
           account.activeTasks += 1;
-          slotAcquired = true;
+          slotAccount = account;
           caseStartMs = nowFn();
           caseStartPerf = performance.now();
 
@@ -1264,9 +1389,9 @@ export function createBenchmarkService(deps: BenchmarkServiceDeps): BenchmarkSer
             );
             const pg = normalizePlanGroup(account.planGroup);
             if (pg) {
-              const siblings = accountsByPlanGroup.get(pg) ?? [];
-              for (const sibling of siblings) {
+              for (const sibling of preSlotAvail.currentAccounts) {
                 if (sibling.id === account.id) continue;
+                if (normalizePlanGroup(sibling.planGroup) !== pg) continue;
                 const siblingPool = hasPoolScopedQuota(sibling) ? target.poolId : undefined;
                 reservations.push(
                   deps.quotaReservations.reserveForTaskWeight(
@@ -1286,7 +1411,7 @@ export function createBenchmarkService(deps: BenchmarkServiceDeps): BenchmarkSer
                 account,
                 target,
                 caseSpec,
-                modelId: target.modelId,
+                modelId: rawModelId,
                 prompt: caseSpec.prompt,
                 ...(caseSpec.systemPrompt !== undefined
                   ? { systemPrompt: caseSpec.systemPrompt }
@@ -1299,6 +1424,22 @@ export function createBenchmarkService(deps: BenchmarkServiceDeps): BenchmarkSer
 
             if (deps.pacer) {
               await deps.pacer.waitForSlot(account, caseController.signal);
+              if (closed || caseController.signal.aborted) {
+                throw new Error(
+                  timedOut
+                    ? `Benchmark case timed out after ${timeoutSec}s.`
+                    : "Benchmark run cancelled.",
+                );
+              }
+              const postPaceAvail = checkLiveTargetAvailability(
+                rawAccountId,
+                rawModelId,
+                target.poolId,
+                nowFn(),
+              );
+              if (!postPaceAvail.ok) {
+                throw new BenchmarkCaseSkippedError(postPaceAvail.reason);
+              }
             }
             if (closed || caseController.signal.aborted) {
               throw new Error(
@@ -1315,7 +1456,7 @@ export function createBenchmarkService(deps: BenchmarkServiceDeps): BenchmarkSer
             messages.push({ role: "user", content: caseSpec.prompt });
 
             const completionReq: CompletionRequest = {
-              model: target.modelId,
+              model: rawModelId,
               messages,
               maxTokens: effectiveMaxTokens,
             };
@@ -1353,8 +1494,8 @@ export function createBenchmarkService(deps: BenchmarkServiceDeps): BenchmarkSer
               recordFailoverWithDualPoolAwareness({
                 authBroker: deps.authBroker,
                 account,
-                error: { ...execRes.error, modelId: execRes.error.modelId ?? target.modelId },
-                modelId: target.modelId,
+                error: { ...execRes.error, modelId: execRes.error.modelId ?? rawModelId },
+                modelId: rawModelId,
                 weight: safePlan.weight,
                 nowMs: adapterDoneMs,
                 quotaReservations: deps.quotaReservations,
@@ -1462,69 +1603,90 @@ export function createBenchmarkService(deps: BenchmarkServiceDeps): BenchmarkSer
             assertionOutcomes: grade.assertionOutcomes,
           };
         } catch (err) {
-          const doneMs = nowFn();
-          const wallElapsed = doneMs - caseStartMs;
-          const perfElapsed = performance.now() - caseStartPerf;
-          const elapsedMs = Math.max(0, Math.round(wallElapsed > 0 ? wallElapsed : perfElapsed));
+          if (err instanceof BenchmarkCaseSkippedError) {
+            caseResults[resultIndex] = {
+              targetKey: target.targetKey,
+              accountId: target.accountId,
+              accountLabel: target.accountLabel,
+              provider: target.provider,
+              family: target.family,
+              modelId: target.modelId,
+              caseId: caseSpec.id,
+              taskClass: caseTaskClass,
+              status: "skipped",
+              passed: false,
+              qualityScore: 0,
+              latencyMs: 0,
+              assertionOutcomes: [],
+              error: scrubBenchmarkText(err.message, homeDir).slice(0, 240),
+            };
+          } else {
+            const doneMs = nowFn();
+            const wallElapsed = doneMs - caseStartMs;
+            const perfElapsed = performance.now() - caseStartPerf;
+            const elapsedMs = Math.max(0, Math.round(wallElapsed > 0 ? wallElapsed : perfElapsed));
 
-          const status: BenchmarkCaseResult["status"] = timedOut
-            ? "timed_out"
-            : controller.signal.aborted
-              ? "skipped"
-              : "failed";
-          const errorText = timedOut
-            ? `Benchmark case timed out after ${timeoutSec}s.`
-            : status === "skipped"
-              ? "Benchmark run cancelled."
-              : safeScrubError(err, homeDir, "Benchmark case execution failed.").slice(0, 240);
+            const status: BenchmarkCaseResult["status"] = timedOut
+              ? "timed_out"
+              : controller.signal.aborted
+                ? "skipped"
+                : "failed";
+            const errorText = timedOut
+              ? `Benchmark case timed out after ${timeoutSec}s.`
+              : status === "skipped"
+                ? "Benchmark run cancelled."
+                : safeScrubError(err, homeDir, "Benchmark case execution failed.").slice(0, 240);
 
-          caseResults[resultIndex] = {
-            targetKey: target.targetKey,
-            accountId: target.accountId,
-            accountLabel: target.accountLabel,
-            provider: target.provider,
-            family: target.family,
-            modelId: target.modelId,
-            caseId: caseSpec.id,
-            taskClass: caseTaskClass,
-            status,
-            passed: false,
-            qualityScore: 0,
-            latencyMs: elapsedMs,
-            assertionOutcomes: [],
-            error: errorText,
-          };
+            caseResults[resultIndex] = {
+              targetKey: target.targetKey,
+              accountId: target.accountId,
+              accountLabel: target.accountLabel,
+              provider: target.provider,
+              family: target.family,
+              modelId: target.modelId,
+              caseId: caseSpec.id,
+              taskClass: caseTaskClass,
+              status,
+              passed: false,
+              qualityScore: 0,
+              latencyMs: elapsedMs,
+              assertionOutcomes: [],
+              error: errorText,
+            };
+          }
         } finally {
           clearTimeout(caseTimer);
           controller.signal.removeEventListener("abort", onRunAbort);
           for (const resHandle of reservations) {
             deps.quotaReservations?.release(resHandle.id);
           }
-          if (slotAcquired) {
-            account.activeTasks = Math.max(0, account.activeTasks - 1);
+          if (slotAccount) {
+            slotAccount.activeTasks = Math.max(0, slotAccount.activeTasks - 1);
           }
         }
       };
 
       runPromise = (async () => {
-        // Group targets by accountId so a single run never schedules two targets on the same
-        // account concurrently (preserving maxConcurrency=1 accounts like codex_cli).
-        const accountGroups: Array<Array<{ target: ResolvedBenchmarkTarget; targetIdx: number }>> =
-          [];
-        const groupByAccountId = new Map<
+        // Group targets by rawAccountId so a single run never schedules two targets on the same
+        // underlying account concurrently (preserving maxConcurrency=1 accounts like codex_cli)
+        // while keeping distinct redacted accounts independent.
+        const accountGroups: Array<
+          Array<{ binding: ResolvedBenchmarkTargetBinding; targetIdx: number }>
+        > = [];
+        const groupByRawAccountId = new Map<
           string,
-          Array<{ target: ResolvedBenchmarkTarget; targetIdx: number }>
+          Array<{ binding: ResolvedBenchmarkTargetBinding; targetIdx: number }>
         >();
-        for (let targetIdx = 0; targetIdx < targets.length; targetIdx += 1) {
-          const target = targets[targetIdx];
-          if (!target) continue;
-          let group = groupByAccountId.get(target.accountId);
+        for (let targetIdx = 0; targetIdx < targetBindings.length; targetIdx += 1) {
+          const binding = targetBindings[targetIdx];
+          if (!binding) continue;
+          let group = groupByRawAccountId.get(binding.rawAccountId);
           if (!group) {
             group = [];
-            groupByAccountId.set(target.accountId, group);
+            groupByRawAccountId.set(binding.rawAccountId, group);
             accountGroups.push(group);
           }
-          group.push({ target, targetIdx });
+          group.push({ binding, targetIdx });
         }
 
         let nextGroupIdx = 0;
@@ -1537,11 +1699,11 @@ export function createBenchmarkService(deps: BenchmarkServiceDeps): BenchmarkSer
             if (groupIdx >= accountGroups.length) return;
             const group = accountGroups[groupIdx];
             if (!group) return;
-            for (const { target, targetIdx } of group) {
+            for (const { binding, targetIdx } of group) {
               for (let caseIdx = 0; caseIdx < cases.length; caseIdx += 1) {
                 const caseSpec = cases[caseIdx];
                 if (!caseSpec) continue;
-                await runOneCase(target, caseSpec, targetIdx * cases.length + caseIdx);
+                await runOneCase(binding, caseSpec, targetIdx * cases.length + caseIdx);
               }
             }
           }
@@ -1810,7 +1972,7 @@ export function createBenchmarkService(deps: BenchmarkServiceDeps): BenchmarkSer
       if (isPlanRoute) {
         try {
           const accounts = [...deps.getAccounts()];
-          const plan = buildPlan(validated.planRequest, accounts, nowFn());
+          const plan = buildExecutionPlan(validated.planRequest, accounts, nowFn()).plan;
           helpers.sendJson(res, 200, plan, SAFE_HEADERS);
         } catch (err) {
           if (err instanceof BenchmarkValidationError) {

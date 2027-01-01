@@ -778,28 +778,29 @@ export function renderDrillScriptJs(): string {
       }
 
       function drillMaskHttpUrl(matched) {
-        const redactedTail = "/[REDACTED_PATH]";
+        let openBrackets = 0;
+        let closeBrackets = 0;
+        for (let i = 0; i < matched.length; i += 1) {
+          const c = matched.charCodeAt(i);
+          if (c === 0x5b) openBrackets += 1;
+          else if (c === 0x5d) closeBrackets += 1;
+        }
         let end = matched.length;
         while (end > 0) {
           const code = matched.charCodeAt(end - 1);
           if (code === 0x5d) {
-            if (
-              end >= redactedTail.length &&
-              matched.startsWith(redactedTail, end - redactedTail.length)
-            ) {
-              break;
+            if (closeBrackets > openBrackets) {
+              closeBrackets -= 1;
+              end -= 1;
+              continue;
             }
-            end -= 1;
-            continue;
+            break;
           }
           if (!drillIsUrlTailPunctCode(code)) break;
           end -= 1;
         }
         const core = end === matched.length ? matched : matched.slice(0, end);
         const suffix = end === matched.length ? "" : matched.slice(end);
-        if (core.endsWith(redactedTail)) {
-          return core + suffix;
-        }
         if (typeof URL === "function") {
           try {
             const parsed = new URL(core);
@@ -909,11 +910,16 @@ export function renderDrillScriptJs(): string {
         let out = drillStripPemBlocks(drillStripAnsiAndControl(raw));
         out = out
           .replace(/https?:\\/\\/[^\\s"'\`<>\\){}]+/gi, drillMaskHttpUrl)
+          .replace(
+            /((?:postgres(?:ql)?|redis(?:s)?|mongodb(?:\\+srv)?|mysql|amqp(?:s)?|wss?):\\/\\/)[^/\\s@]+@/gi,
+            "$1[REDACTED]@",
+          )
           .replace(/file:\\/\\/[^\\s"'<>|;:,)]+/gi, "<redacted-path>")
           .replace(/(?:\\/private)?(?:\\/Users|\\/home)\\/[^\\s"'<>|;:,)\\]}!?]+/gi, "<redacted-path>")
           .replace(/[A-Za-z]:[\\\\/]Users[\\\\/][^\\s"'<>|;:,)\\]}!?]+/gi, "<redacted-path>")
           .replace(/(?:\\/private)?\\/(?:var\\/folders|tmp)\\/[^\\s"'<>|;:,)\\]}!?]+/gi, "<redacted-path>")
           .replace(/\\/private\\/[^\\s"'<>|;:,)\\]}!?]+/gi, "<redacted-path>")
+          .replace(/~\\/[^\\s"'\`<>|;:,)\\]}!?]+/g, "<redacted-path>")
           .replace(/\\bBearer[ \\t]+\\S{4,}/gi, "Bearer [REDACTED]")
           .replace(/(?:AIza|AKIA|ASIA|eyJ)[A-Za-z0-9._-]{3,}/g, "[REDACTED]")
           .replace(/(?:hrgw_|github_pat_|glpat-|xox[baprs]-|ya29\\.|xai-|gsk_)[A-Za-z0-9._-]{3,}/gi, "[REDACTED]")

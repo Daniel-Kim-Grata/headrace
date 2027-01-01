@@ -29,6 +29,7 @@ import {
   listBuiltinBenchmarkSuites,
   parseBenchmarkTarget,
   planBenchmarkRun,
+  planBenchmarkRunWithBindings,
   projectSafeBenchmarkPlan,
   projectSafeBenchmarkRunReport,
   resolveBenchmarkSuite,
@@ -1858,6 +1859,116 @@ describe("v2.2.0 core multi-model prompt benchmark suite", () => {
       const fenceElapsedMs = performance.now() - startFence;
       expect(grade.passed).toBe(false);
       expect(fenceElapsedMs).toBeLessThan(100);
+    });
+
+    it("resolves distinct redacted-ID accounts without duplicate_target collisions and returns exact internal bindings", () => {
+      const uuidAccId = joinChunks(["550e8400", "e29b", "41d4", "a716", "446655440000"], "-");
+      const hexAccId = joinChunks(["deadbeef", "cafebabe", "01234567", "89abcdef"]);
+      const redactedPool: AccountRecord[] = [
+        makeAccount({
+          id: "acct_openai_1",
+          label: "OpenAI Seat 1",
+          provider: "openai",
+          models: ["gpt-5.3-codex"],
+        }),
+        makeAccount({
+          id: "acct_openai_2",
+          label: "OpenAI Seat 2",
+          provider: "openai",
+          models: ["gpt-5.3-codex"],
+        }),
+        makeAccount({
+          id: "alexsample-claude",
+          label: "Claude Personal",
+          provider: "anthropic",
+          models: ["claude-sonnet-4-6"],
+        }),
+        makeAccount({
+          id: uuidAccId,
+          label: "Google UUID",
+          provider: "google",
+          models: ["gemini-2.5-pro"],
+        }),
+        makeAccount({
+          id: hexAccId,
+          label: "Local Hex",
+          provider: "local",
+          billingKind: "local_free",
+          adapterKind: "ollama",
+          models: ["qwen2.5-coder:32b"],
+          quota: { capturedAt: new Date(NOW_MS).toISOString(), source: "mock", windows: [] },
+        }),
+      ];
+
+      const { plan, targetBindings } = planBenchmarkRunWithBindings({
+        accounts: redactedPool,
+        request: {
+          suiteId: "fast_triage_latency",
+          maxTargets: 5,
+        },
+        nowMs: NOW_MS,
+        homeDir: FAKE_HOME,
+      });
+
+      expect(plan.targets).toHaveLength(5);
+      expect(plan.disqualified).toHaveLength(0);
+      expect(new Set(plan.targets.map((t) => t.accountId)).size).toBe(5);
+      expect(new Set(plan.targets.map((t) => t.targetKey)).size).toBe(5);
+
+      // Internal bindings preserve exact raw account IDs for gateway execution.
+      expect(targetBindings).toHaveLength(5);
+      expect(new Set(targetBindings.map((b) => b.rawAccountId))).toEqual(
+        new Set(["acct_openai_1", "acct_openai_2", "alexsample-claude", uuidAccId, hexAccId]),
+      );
+
+      // Zero raw account IDs or OS usernames leak anywhere in external plan JSON.
+      const planJson = JSON.stringify(plan);
+      for (const secret of ["acct_openai_1", "acct_openai_2", "alexsample", uuidAccId, hexAccId]) {
+        expect(planJson).not.toContain(secret);
+      }
+
+      // Genuine duplicate explicit request against the same raw account still deduplicates cleanly.
+      const dupPlan = planBenchmarkRun({
+        accounts: [redactedPool[0]],
+        request: {
+          suiteId: "fast_triage_latency",
+          targets: ["openai:gpt-5.3-codex", "openai:gpt-5.3-codex"],
+        },
+        nowMs: NOW_MS,
+        homeDir: FAKE_HOME,
+      });
+      expect(dupPlan.targets).toHaveLength(1);
+      expect(dupPlan.disqualified).toHaveLength(1);
+      expect(dupPlan.disqualified[0]?.reasonCode).toBe("duplicate_target");
+    });
+
+    it("scrubs IPv6 bracketed webhook and credentialed URLs cleanly in O(N) time without truncating at ']'", () => {
+      const ipv6Webhook =
+        "http://[::1]:7842/api/webhooks/slack-secret-123456?token=my_super_secret_val";
+      const ipv6Cred = "http://user:pass@[::1]:7842/secret?token=abc123456";
+      const wrappedIpv6 = "[http://[::1]:7842/admin?token=wrapped_secret_99]";
+      const bareIpv6 = "http://[::1]";
+
+      const sWebhook = scrubBenchmarkText(ipv6Webhook, FAKE_HOME);
+      expect(sWebhook).toBe("http://[::1]:7842/[redacted-url]");
+      expect(sWebhook).not.toContain("slack-secret-123456");
+      expect(sWebhook).not.toContain("my_super_secret_val");
+
+      const sCred = scrubBenchmarkText(ipv6Cred, FAKE_HOME);
+      expect(sCred).toBe("http://[::1]:7842/[redacted-url]");
+      expect(sCred).not.toContain("user:pass");
+      expect(sCred).not.toContain("abc123456");
+
+      const sWrapped = scrubBenchmarkText(wrappedIpv6, FAKE_HOME);
+      expect(sWrapped).toBe("[http://[::1]:7842/[redacted-url]]");
+      expect(sWrapped).not.toContain("wrapped_secret_99");
+
+      expect(scrubBenchmarkText(bareIpv6, FAKE_HOME)).toBe("http://[::1]");
+
+      const t0 = performance.now();
+      const flooded = scrubBenchmarkText(`http://[::1]${"]".repeat(30_000)}`, FAKE_HOME);
+      expect(performance.now() - t0).toBeLessThan(100);
+      expect(flooded.startsWith("http://[::1]")).toBe(true);
     });
   });
 });

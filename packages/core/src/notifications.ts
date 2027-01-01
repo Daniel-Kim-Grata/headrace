@@ -2460,6 +2460,92 @@ export async function saveNotificationsConfig(
   });
 }
 
+export interface AtomicNotificationsMutation {
+  upsertRule?: unknown;
+  enabled?: boolean;
+  quietHoursBypassCritical?: boolean;
+}
+
+/**
+ * Atomically reads persisted notifications config inside the `"notifications"` vault lock,
+ * exposes ONLY `SafeNotificationsConfig` (zero raw webhook URLs) to `compute`, and commits
+ * rule upsert + `enabled` + `quietHoursUtc.bypassCritical` in a single `writeJsonAtomic`
+ * while preserving live `quietHoursUtc` hours/enabled state and all existing webhook secrets.
+ */
+export async function mutateNotificationsConfigAtomic<T>(
+  store: HeadraceStore,
+  compute: (safeExisting: SafeNotificationsConfig) => {
+    mutation: AtomicNotificationsMutation;
+    result: T;
+  },
+  opts?: { nowMs?: number; homeDir?: string },
+): Promise<{ safeConfig: SafeNotificationsConfig; result: T }> {
+  const effectiveHome = opts?.homeDir ?? store.homeDir;
+  const nowMs =
+    typeof opts?.nowMs === "number" && Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
+
+  assertNotificationsConfigPathSafe(store);
+  store.initDirs();
+
+  return withVaultLock(store.locksDir, NOTIFICATIONS_LOCK_KEY, async () => {
+    assertNotificationsConfigPathSafe(store);
+    const existing = loadRawConfigUnchecked(store, effectiveHome);
+    const safeExisting = projectSafeNotificationsConfig(existing, effectiveHome);
+    const { mutation, result } = compute(safeExisting);
+
+    const nextRules = existing.rules.map((r) => ({ ...r, events: [...r.events] }));
+    if (mutation.upsertRule !== undefined) {
+      const ruleInput = mutation.upsertRule;
+      const candidateId =
+        isPlainObject(ruleInput) && typeof ruleInput.id === "string" ? ruleInput.id : undefined;
+      const existingIdx = candidateId ? existing.rules.findIndex((r) => r.id === candidateId) : -1;
+      const existingRule = existingIdx >= 0 ? existing.rules[existingIdx] : undefined;
+
+      const validatedRule = validateNotificationRule(ruleInput, {
+        allowedWebhookHosts: existing.allowedWebhookHosts,
+        existingRule,
+        homeDir: effectiveHome,
+      });
+
+      if (existingIdx >= 0) {
+        nextRules[existingIdx] = validatedRule;
+      } else {
+        if (nextRules.length >= MAX_NOTIFICATION_RULES) {
+          throw new NotificationsConflictError(
+            `Maximum of ${MAX_NOTIFICATION_RULES} notification rules reached.`,
+          );
+        }
+        nextRules.push(validatedRule);
+      }
+    }
+
+    const nextEnabled =
+      mutation.enabled !== undefined ? Boolean(mutation.enabled) : existing.enabled;
+
+    let nextQuietHours = existing.quietHoursUtc ? { ...existing.quietHoursUtc } : undefined;
+    if (mutation.quietHoursBypassCritical === true && nextQuietHours) {
+      nextQuietHours = {
+        ...nextQuietHours,
+        bypassCritical: true,
+      };
+    }
+
+    const nextConfig: NotificationsConfig = {
+      ...existing,
+      enabled: nextEnabled,
+      ...(nextQuietHours !== undefined ? { quietHoursUtc: nextQuietHours } : {}),
+      rules: nextRules,
+      updatedAt: new Date(nowMs).toISOString(),
+    };
+
+    writeJsonAtomic(store.notificationsPath, nextConfig);
+    return {
+      safeConfig: projectSafeNotificationsConfig(nextConfig, effectiveHome),
+      result,
+    };
+  });
+}
+
 export async function upsertNotificationRule(
   store: HeadraceStore,
   ruleInput: unknown,

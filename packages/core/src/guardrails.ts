@@ -513,16 +513,22 @@ export function loadGuardrailsConfig(store: HeadraceStore): GuardrailsConfig {
   }
 }
 
-/**
- * Atomically persists guardrails configuration to `$HEADRACE_HOME/guardrails.json`
- * (`0600`) under `withVaultLock(store.locksDir, "guardrails", ...)`.
- * Verifies symlink safety on `homeDir` and `guardrailsPath` and calls `store.initDirs()`
- * BEFORE acquiring any lock.
- */
-export async function saveGuardrailsConfig(
-  store: HeadraceStore,
-  update: GuardrailsUpdateInput,
-): Promise<GuardrailsConfig> {
+interface ParsedGuardrailsUpdate {
+  mode: "merge" | "replace" | "reset";
+  nowMs: number;
+  nowIso: string;
+  enabled?: boolean;
+  onBudgetExceeded?: GuardrailBreachPolicy;
+  parsedDefaultFloor: number | null | undefined;
+  parsedProviderFloors: Partial<Record<ProviderKind, number | null>> | undefined;
+  parsedPoolFloors: Record<string, number | null> | undefined;
+  parsedSoftDaily: number | null | undefined;
+  parsedHardDaily: number | null | undefined;
+  parsedSoftMonthly: number | null | undefined;
+  parsedHardMonthly: number | null | undefined;
+}
+
+function parseGuardrailsUpdateInput(update: GuardrailsUpdateInput): ParsedGuardrailsUpdate {
   if (!isPlainObject(update)) {
     throw new GuardrailsValidationError("Guardrails update payload must be a plain JSON object.");
   }
@@ -622,6 +628,165 @@ export async function saveGuardrailsConfig(
     MAX_MONTHLY_BUDGET_USD,
   );
 
+  return {
+    mode: mode as "merge" | "replace" | "reset",
+    nowMs,
+    nowIso,
+    enabled: update.enabled,
+    onBudgetExceeded: update.onBudgetExceeded as GuardrailBreachPolicy | undefined,
+    parsedDefaultFloor,
+    parsedProviderFloors,
+    parsedPoolFloors,
+    parsedSoftDaily,
+    parsedHardDaily,
+    parsedSoftMonthly,
+    parsedHardMonthly,
+  };
+}
+
+function applyParsedGuardrailsUpdate(
+  existing: GuardrailsConfig,
+  parsed: ParsedGuardrailsUpdate,
+): GuardrailsConfig {
+  const {
+    mode,
+    nowIso,
+    enabled,
+    onBudgetExceeded,
+    parsedDefaultFloor,
+    parsedProviderFloors,
+    parsedPoolFloors,
+    parsedSoftDaily,
+    parsedHardDaily,
+    parsedSoftMonthly,
+    parsedHardMonthly,
+  } = parsed;
+
+  if (mode === "reset") {
+    return {
+      ...DEFAULT_GUARDRAILS_CONFIG,
+      updatedAt: nowIso,
+    };
+  }
+
+  if (mode === "replace") {
+    const candidate: Record<string, unknown> = {
+      schemaVersion: 1,
+      enabled: enabled ?? false,
+      onBudgetExceeded: onBudgetExceeded ?? "warn",
+      updatedAt: nowIso,
+    };
+    if (typeof parsedDefaultFloor === "number") {
+      candidate.defaultReserveFloorPct = parsedDefaultFloor;
+    }
+    if (parsedProviderFloors) {
+      candidate.providerReserveFloors = stripNullEntries(
+        parsedProviderFloors as Record<string, number | null>,
+      );
+    }
+    if (parsedPoolFloors) {
+      candidate.poolReserveFloors = stripNullEntries(parsedPoolFloors);
+    }
+    if (typeof parsedSoftDaily === "number") candidate.softDailyUsd = parsedSoftDaily;
+    if (typeof parsedHardDaily === "number") candidate.hardDailyUsd = parsedHardDaily;
+    if (typeof parsedSoftMonthly === "number") candidate.softMonthlyUsd = parsedSoftMonthly;
+    if (typeof parsedHardMonthly === "number") candidate.hardMonthlyUsd = parsedHardMonthly;
+    return validateGuardrailsConfig(candidate);
+  }
+
+  const mergedProviderFloors: Record<string, number> = {};
+  if (existing.providerReserveFloors) {
+    for (const [k, v] of Object.entries(existing.providerReserveFloors)) {
+      if (typeof v === "number" && Number.isFinite(v)) {
+        defineOwnProp(mergedProviderFloors, k, v);
+      }
+    }
+  }
+  if (parsedProviderFloors) {
+    for (const k of Object.getOwnPropertyNames(parsedProviderFloors)) {
+      const val = (parsedProviderFloors as Record<string, number | null>)[k];
+      if (val === null) {
+        delete mergedProviderFloors[k];
+      } else if (typeof val === "number") {
+        defineOwnProp(mergedProviderFloors, k, val);
+      }
+    }
+  }
+
+  const mergedPoolFloors: Record<string, number> = {};
+  if (existing.poolReserveFloors) {
+    for (const [k, v] of Object.entries(existing.poolReserveFloors)) {
+      if (typeof v === "number" && Number.isFinite(v)) {
+        defineOwnProp(mergedPoolFloors, k, v);
+      }
+    }
+  }
+  if (parsedPoolFloors) {
+    for (const k of Object.getOwnPropertyNames(parsedPoolFloors)) {
+      const val = parsedPoolFloors[k];
+      if (val === null) {
+        delete mergedPoolFloors[k];
+      } else if (typeof val === "number") {
+        defineOwnProp(mergedPoolFloors, k, val);
+      }
+    }
+  }
+
+  if (Object.keys(mergedPoolFloors).length > MAX_POOL_RESERVE_FLOOR_ENTRIES) {
+    throw new GuardrailsValidationError(
+      `Merged 'poolReserveFloors' (${Object.keys(mergedPoolFloors).length}) exceeds maximum of ${MAX_POOL_RESERVE_FLOOR_ENTRIES} entries.`,
+    );
+  }
+
+  const resolveScalar = <T>(
+    incoming: T | null | undefined,
+    current: T | null | undefined,
+  ): T | undefined => {
+    if (incoming === null) return undefined;
+    if (incoming !== undefined) return incoming;
+    if (current === null || current === undefined) return undefined;
+    return current;
+  };
+
+  const mergedDefaultFloor = resolveScalar(parsedDefaultFloor, existing.defaultReserveFloorPct);
+  const mergedSoftDaily = resolveScalar(parsedSoftDaily, existing.softDailyUsd);
+  const mergedHardDaily = resolveScalar(parsedHardDaily, existing.hardDailyUsd);
+  const mergedSoftMonthly = resolveScalar(parsedSoftMonthly, existing.softMonthlyUsd);
+  const mergedHardMonthly = resolveScalar(parsedHardMonthly, existing.hardMonthlyUsd);
+
+  const candidate: Record<string, unknown> = {
+    schemaVersion: 1,
+    enabled: enabled ?? existing.enabled,
+    onBudgetExceeded: onBudgetExceeded ?? existing.onBudgetExceeded,
+    updatedAt: nowIso,
+  };
+  if (mergedDefaultFloor !== undefined) candidate.defaultReserveFloorPct = mergedDefaultFloor;
+  if (Object.keys(mergedProviderFloors).length > 0) {
+    candidate.providerReserveFloors = mergedProviderFloors;
+  }
+  if (Object.keys(mergedPoolFloors).length > 0) {
+    candidate.poolReserveFloors = mergedPoolFloors;
+  }
+  if (mergedSoftDaily !== undefined) candidate.softDailyUsd = mergedSoftDaily;
+  if (mergedHardDaily !== undefined) candidate.hardDailyUsd = mergedHardDaily;
+  if (mergedSoftMonthly !== undefined) candidate.softMonthlyUsd = mergedSoftMonthly;
+  if (mergedHardMonthly !== undefined) candidate.hardMonthlyUsd = mergedHardMonthly;
+
+  return validateGuardrailsConfig(candidate);
+}
+
+/**
+ * Atomically persists guardrails configuration to `$HEADRACE_HOME/guardrails.json`
+ * (`0600`) under `withVaultLock(store.locksDir, "guardrails", ...)`.
+ * Verifies symlink safety on `homeDir` and `guardrailsPath` and calls `store.initDirs()`
+ * BEFORE acquiring any lock.
+ */
+export async function saveGuardrailsConfig(
+  store: HeadraceStore,
+  update: GuardrailsUpdateInput,
+): Promise<GuardrailsConfig> {
+  const parsed = parseGuardrailsUpdateInput(update);
+
   // Symlink & directory hygiene BEFORE acquiring any vault lock.
   assertNotSymlink(store.homeDir);
   assertNotSymlink(store.guardrailsPath);
@@ -644,122 +809,66 @@ export async function saveGuardrailsConfig(
       }
     }
 
-    let nextConfig: GuardrailsConfig;
-
-    if (mode === "reset") {
-      nextConfig = {
-        ...DEFAULT_GUARDRAILS_CONFIG,
-        updatedAt: nowIso,
-      };
-    } else if (mode === "replace") {
-      const candidate: Record<string, unknown> = {
-        schemaVersion: 1,
-        enabled: update.enabled ?? false,
-        onBudgetExceeded: update.onBudgetExceeded ?? "warn",
-        updatedAt: nowIso,
-      };
-      if (typeof parsedDefaultFloor === "number") {
-        candidate.defaultReserveFloorPct = parsedDefaultFloor;
-      }
-      if (parsedProviderFloors) {
-        candidate.providerReserveFloors = stripNullEntries(
-          parsedProviderFloors as Record<string, number | null>,
-        );
-      }
-      if (parsedPoolFloors) {
-        candidate.poolReserveFloors = stripNullEntries(parsedPoolFloors);
-      }
-      if (typeof parsedSoftDaily === "number") candidate.softDailyUsd = parsedSoftDaily;
-      if (typeof parsedHardDaily === "number") candidate.hardDailyUsd = parsedHardDaily;
-      if (typeof parsedSoftMonthly === "number") candidate.softMonthlyUsd = parsedSoftMonthly;
-      if (typeof parsedHardMonthly === "number") candidate.hardMonthlyUsd = parsedHardMonthly;
-      nextConfig = validateGuardrailsConfig(candidate);
-    } else {
-      const existing = loadGuardrailsConfig(store);
-
-      const mergedProviderFloors: Record<string, number> = {};
-      if (existing.providerReserveFloors) {
-        for (const [k, v] of Object.entries(existing.providerReserveFloors)) {
-          if (typeof v === "number" && Number.isFinite(v)) {
-            defineOwnProp(mergedProviderFloors, k, v);
-          }
-        }
-      }
-      if (parsedProviderFloors) {
-        for (const k of Object.getOwnPropertyNames(parsedProviderFloors)) {
-          const val = (parsedProviderFloors as Record<string, number | null>)[k];
-          if (val === null) {
-            delete mergedProviderFloors[k];
-          } else if (typeof val === "number") {
-            defineOwnProp(mergedProviderFloors, k, val);
-          }
-        }
-      }
-
-      const mergedPoolFloors: Record<string, number> = {};
-      if (existing.poolReserveFloors) {
-        for (const [k, v] of Object.entries(existing.poolReserveFloors)) {
-          if (typeof v === "number" && Number.isFinite(v)) {
-            defineOwnProp(mergedPoolFloors, k, v);
-          }
-        }
-      }
-      if (parsedPoolFloors) {
-        for (const k of Object.getOwnPropertyNames(parsedPoolFloors)) {
-          const val = parsedPoolFloors[k];
-          if (val === null) {
-            delete mergedPoolFloors[k];
-          } else if (typeof val === "number") {
-            defineOwnProp(mergedPoolFloors, k, val);
-          }
-        }
-      }
-
-      if (Object.keys(mergedPoolFloors).length > MAX_POOL_RESERVE_FLOOR_ENTRIES) {
-        throw new GuardrailsValidationError(
-          `Merged 'poolReserveFloors' (${Object.keys(mergedPoolFloors).length}) exceeds maximum of ${MAX_POOL_RESERVE_FLOOR_ENTRIES} entries.`,
-        );
-      }
-
-      const resolveScalar = <T>(
-        incoming: T | null | undefined,
-        current: T | null | undefined,
-      ): T | undefined => {
-        if (incoming === null) return undefined;
-        if (incoming !== undefined) return incoming;
-        if (current === null || current === undefined) return undefined;
-        return current;
-      };
-
-      const mergedDefaultFloor = resolveScalar(parsedDefaultFloor, existing.defaultReserveFloorPct);
-      const mergedSoftDaily = resolveScalar(parsedSoftDaily, existing.softDailyUsd);
-      const mergedHardDaily = resolveScalar(parsedHardDaily, existing.hardDailyUsd);
-      const mergedSoftMonthly = resolveScalar(parsedSoftMonthly, existing.softMonthlyUsd);
-      const mergedHardMonthly = resolveScalar(parsedHardMonthly, existing.hardMonthlyUsd);
-
-      const candidate: Record<string, unknown> = {
-        schemaVersion: 1,
-        enabled: update.enabled ?? existing.enabled,
-        onBudgetExceeded: update.onBudgetExceeded ?? existing.onBudgetExceeded,
-        updatedAt: nowIso,
-      };
-      if (mergedDefaultFloor !== undefined) candidate.defaultReserveFloorPct = mergedDefaultFloor;
-      if (Object.keys(mergedProviderFloors).length > 0) {
-        candidate.providerReserveFloors = mergedProviderFloors;
-      }
-      if (Object.keys(mergedPoolFloors).length > 0) {
-        candidate.poolReserveFloors = mergedPoolFloors;
-      }
-      if (mergedSoftDaily !== undefined) candidate.softDailyUsd = mergedSoftDaily;
-      if (mergedHardDaily !== undefined) candidate.hardDailyUsd = mergedHardDaily;
-      if (mergedSoftMonthly !== undefined) candidate.softMonthlyUsd = mergedSoftMonthly;
-      if (mergedHardMonthly !== undefined) candidate.hardMonthlyUsd = mergedHardMonthly;
-
-      nextConfig = validateGuardrailsConfig(candidate);
-    }
-
+    const existing =
+      parsed.mode === "merge" ? loadGuardrailsConfig(store) : DEFAULT_GUARDRAILS_CONFIG;
+    const nextConfig = applyParsedGuardrailsUpdate(existing, parsed);
     writeJsonAtomic(store.guardrailsPath, nextConfig);
     return nextConfig;
+  });
+}
+
+/**
+ * Atomically reads, computes a guarded update against live on-disk state, validates,
+ * and writes `$HEADRACE_HOME/guardrails.json` inside a single `"guardrails"` vault lock.
+ * Eliminates cross-process TOCTOU races for monotonic playbook tightening.
+ */
+export async function mutateGuardrailsConfigAtomic<T>(
+  store: HeadraceStore,
+  compute: (currentOnDisk: GuardrailsConfig) => {
+    update: GuardrailsUpdateInput;
+    result: T;
+  },
+  opts?: { nowMs?: number },
+): Promise<{ config: GuardrailsConfig; result: T }> {
+  if (
+    opts?.nowMs !== undefined &&
+    (typeof opts.nowMs !== "number" || !Number.isFinite(opts.nowMs))
+  ) {
+    throw new GuardrailsValidationError("Field 'nowMs' must be a finite number.");
+  }
+  const defaultNowMs = opts?.nowMs;
+
+  // Symlink & directory hygiene BEFORE acquiring any vault lock.
+  assertNotSymlink(store.homeDir);
+  assertNotSymlink(store.guardrailsPath);
+  store.initDirs();
+
+  return withVaultLock(store.locksDir, "guardrails", async () => {
+    assertNotSymlink(store.homeDir);
+    assertNotSymlink(store.guardrailsPath);
+
+    try {
+      const existingStat = fs.lstatSync(store.guardrailsPath);
+      if (!existingStat.isFile()) {
+        throw new Error(
+          `Refusing to overwrite non-regular guardrails file: ${store.guardrailsPath}`,
+        );
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw err;
+      }
+    }
+
+    const existing = loadGuardrailsConfig(store);
+    const { update, result } = compute(existing);
+    const parsed = parseGuardrailsUpdateInput({
+      ...update,
+      ...(update.nowMs === undefined && defaultNowMs !== undefined ? { nowMs: defaultNowMs } : {}),
+    });
+    const nextConfig = applyParsedGuardrailsUpdate(existing, parsed);
+    writeJsonAtomic(store.guardrailsPath, nextConfig);
+    return { config: nextConfig, result };
   });
 }
 

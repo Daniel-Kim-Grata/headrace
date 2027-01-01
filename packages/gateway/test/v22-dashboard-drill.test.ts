@@ -1175,4 +1175,58 @@ describe("v2.2.0 Phase 1A Gateway: dashboardDrill.ts Cockpit Drill Studio UI", (
     expect(rendered).toContain("[REDACTED]");
     expect(rendered).not.toContain(bodyFrag);
   });
+
+  it("blocks /[REDACTED_PATH] URL suffix bypasses, redacts non-HTTP credentialed URIs and ~/... paths, and handles IPv6 URLs cleanly", () => {
+    const vmHarness = createDrillVm(async () => okJson({}, 200));
+    const scrub = vmHarness.drillUi.scrubText;
+
+    // 1. Suffix bypass attempts ending with /[REDACTED_PATH] MUST still strip userinfo & secret paths.
+    const slackBypass =
+      "https://hooks.slack.com/services/T123/B456/MySecretWebhookTok/[REDACTED_PATH]";
+    expect(scrub(slackBypass)).toBe("https://hooks.slack.com/[REDACTED_PATH]");
+
+    const authLocalBypass = "https://admin:MyPassword123@localhost/internal/[REDACTED_PATH]";
+    expect(scrub(authLocalBypass)).toBe("https://localhost/[REDACTED_PATH]");
+
+    const fullBypass =
+      "https://alice:supersecret@hooks.slack.com/services/T00/B00/XXXX/[REDACTED_PATH]";
+    expect(scrub(fullBypass)).toBe("https://hooks.slack.com/[REDACTED_PATH]");
+
+    // Genuinely masked URL remains idempotent.
+    expect(scrub("https://example.com/[REDACTED_PATH]")).toBe(
+      "https://example.com/[REDACTED_PATH]",
+    );
+
+    // Bare and bracketed IPv6 URLs keep valid host brackets while masking paths.
+    expect(scrub("http://[::1]")).toBe("http://[::1]");
+    expect(scrub("[http://[::1]:7842/secret?token=abc]")).toBe(
+      "[http://[::1]:7842/[REDACTED_PATH]]",
+    );
+
+    // 2. Non-HTTP credentialed URIs (postgres, redis, mongodb, mysql, amqp, wss) are redacted.
+    expect(scrub("postgres://admin:SuperSecretPass@127.0.0.1:5432/prod")).toBe(
+      "postgres://[REDACTED]@127.0.0.1:5432/prod",
+    );
+    expect(scrub("redis://:RedisPass99@127.0.0.1:6379/0")).toBe(
+      "redis://[REDACTED]@127.0.0.1:6379/0",
+    );
+    expect(scrub("mongodb+srv://dbuser:DbSecret@cluster.internal/app")).toBe(
+      "mongodb+srv://[REDACTED]@cluster.internal/app",
+    );
+    expect(scrub("mysql://root:RootPw123@127.0.0.1:3306/main")).toBe(
+      "mysql://[REDACTED]@127.0.0.1:3306/main",
+    );
+    expect(scrub("amqps://guest:AmqpPw@broker.internal:5671/vhost")).toBe(
+      "amqps://[REDACTED]@broker.internal:5671/vhost",
+    );
+    expect(scrub("wss://streamTok@stream.internal/events")).toBe(
+      "wss://[REDACTED]@stream.internal/events",
+    );
+
+    // 3. Tilde home paths are redacted.
+    const scrubbedTilde = scrub("Failed loading ~/private-folder/secret.env for audit");
+    expect(scrubbedTilde).toBe("Failed loading <redacted-path> for audit");
+    expect(scrubbedTilde).not.toContain("private-folder");
+    expect(scrubbedTilde).not.toContain("secret.env");
+  });
 });

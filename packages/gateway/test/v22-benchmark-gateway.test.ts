@@ -1466,4 +1466,366 @@ describe("v2.2.0 Gateway Benchmark Service (/api/benchmarks)", () => {
     expect(peakActiveTasks).toBe(1);
     expect(account.activeTasks).toBe(0);
   });
+
+  it("executes live benchmarks and persists accurate calibration for redacted-ID accounts (acct_*, UUID, 32-hex, OS username) without collisions or pool-lookup poisoning", async () => {
+    const store = createTempStore();
+    const uuidId = synth(["550e8400", "-", "e29b", "-", "41d4", "-", "a716", "-", "446655440000"]);
+    const hexId = synth(["deadbeef", "cafebabe", "01234567", "89abcdef"]);
+    const pool: AccountRecord[] = [
+      makeAccount({
+        id: "acct_openai_1",
+        label: "OpenAI Org A",
+        provider: "openai",
+        models: ["gpt-5.3-codex"],
+      }),
+      makeAccount({
+        id: "acct_openai_2",
+        label: "OpenAI Org B",
+        provider: "openai",
+        models: ["gpt-5.3-codex"],
+      }),
+      makeAccount({
+        id: "alexsample-claude",
+        label: "Claude Host",
+        provider: "anthropic",
+        models: ["claude-sonnet-4-6"],
+      }),
+      makeAccount({
+        id: uuidId,
+        label: "Google UUID",
+        provider: "google",
+        models: ["gemini-2.5-pro"],
+      }),
+      makeAccount({
+        id: hexId,
+        label: "Local Hex",
+        provider: "local",
+        billingKind: "local_free",
+        adapterKind: "ollama",
+        models: ["qwen2.5-coder:32b"],
+        quota: { capturedAt: new Date(NOW_MS).toISOString(), source: "mock", windows: [] },
+      }),
+    ];
+
+    const invokedRawAccounts: string[] = [];
+    const executePrompt = vi.fn(
+      async (input: BenchmarkPromptExecutionInput): Promise<BenchmarkPromptExecutionOutput> => {
+        invokedRawAccounts.push(input.account.id);
+        return makePassingOutputForCase(input.caseSpec.id);
+      },
+    );
+
+    const service = createBenchmarkService({
+      getAccounts: () => pool,
+      store,
+      executeBenchmarkPrompt: executePrompt,
+      homeDir: FAKE_HOME,
+      nowMs: () => NOW_MS,
+    });
+    activeServices.push(service);
+    const { url } = await startBenchmarkHttpServer(service);
+
+    const res = await fetch(`${url}/api/benchmarks/run`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-headrace-admin-token": ADMIN_TOKEN,
+      },
+      body: JSON.stringify({
+        suiteId: "fast_triage_latency",
+        maxTargets: 5,
+        recordCalibration: true,
+      }),
+    });
+    expect(res.status).toBe(200);
+    const rawJson = await res.text();
+    for (const forbidden of ["acct_openai_1", "acct_openai_2", "alexsample", uuidId, hexId]) {
+      expect(rawJson).not.toContain(forbidden);
+    }
+
+    const body = JSON.parse(rawJson) as BenchmarkRunHttpResponse;
+    expect(body.plan.targets).toHaveLength(5);
+    expect(body.plan.disqualified).toHaveLength(0);
+    expect(body.scoreboard).toHaveLength(5);
+    expect(body.totalExecutions).toBe(15);
+    expect(body.overallPassRate).toBe(1);
+    expect(body.caseResults.every((r) => r.status === "completed" && r.passed)).toBe(true);
+    expect(body.calibrationRecorded).toBe(true);
+    expect(new Set(invokedRawAccounts)).toEqual(
+      new Set(["acct_openai_1", "acct_openai_2", "alexsample-claude", uuidId, hexId]),
+    );
+
+    const persisted = store.loadObservations();
+    const codexObs = persisted.find((o) => o.modelId === "gpt-5.3-codex");
+    expect(codexObs?.trials).toBe(6);
+    expect(codexObs?.successes).toBe(6);
+  });
+
+  it("short-circuits remaining cases as skipped when an account becomes quarantined, rate-limited, pool-exhausted, or removed mid-run without compounding cooldowns or poisoning calibration", async () => {
+    // 1. Mid-run auth_expired on Case 1 skips Cases 2..3 and subsequent targets sharing the account.
+    const store = createTempStore();
+    const authAccount = makeAccount({
+      id: "claude-quarantine",
+      provider: "anthropic",
+      adapterKind: "mock",
+      models: ["claude-sonnet-4-6", "claude-opus-4-6"],
+    });
+    const authBroker = new AuthBroker({ lockDir: store.locksDir });
+    const recordErrorSpy = vi.spyOn(authBroker, "recordError");
+    let adapterCalls = 0;
+
+    const failingAdapter: ProviderAdapter = {
+      name: "mock",
+      supports: () => true,
+      supportsClientTools: () => false,
+      complete: vi.fn(async () => {
+        adapterCalls += 1;
+        return {
+          ok: false as const,
+          error: {
+            code: "auth_expired" as const,
+            status: 401,
+            message: "HTTP 401 invalid_grant: refresh token expired",
+          },
+        };
+      }),
+    };
+
+    const service = createBenchmarkService({
+      getAccounts: () => [authAccount],
+      store,
+      authBroker,
+      adapters: new AdapterRegistry([failingAdapter]),
+      homeDir: FAKE_HOME,
+      nowMs: () => NOW_MS,
+    });
+    activeServices.push(service);
+    const { url } = await startBenchmarkHttpServer(service);
+
+    const res = await fetch(`${url}/api/benchmarks/run`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-headrace-admin-token": ADMIN_TOKEN,
+      },
+      body: JSON.stringify({
+        suiteId: "fast_triage_latency",
+        targets: ["claude-quarantine:claude-sonnet-4-6", "claude-quarantine:claude-opus-4-6"],
+        recordCalibration: true,
+      }),
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as BenchmarkRunHttpResponse;
+
+    // Only Case 1 on Target 1 invoked the adapter; all 5 remaining cases were skipped!
+    expect(adapterCalls).toBe(1);
+    expect(recordErrorSpy).toHaveBeenCalledTimes(1);
+    expect(authAccount.health).toBe("auth_expired");
+    expect(body.caseResults).toHaveLength(6);
+    expect(body.caseResults.filter((r) => r.status === "failed")).toHaveLength(1);
+    expect(body.caseResults.filter((r) => r.status === "skipped")).toHaveLength(5);
+    expect(
+      body.caseResults
+        .filter((r) => r.status === "skipped")
+        .every((r) => r.error?.includes("auth_expired")),
+    ).toBe(true);
+    // Calibration records at most the 1 failed attempt, NEVER 5 repeated 0-success trials!
+    const persisted = store.loadObservations();
+    expect(persisted.reduce((sum, o) => sum + o.trials, 0)).toBe(1);
+
+    // 2. Mid-run throttled_burst (HTTP 429) on Case 1 skips remaining cases & prevents cooldown compounding.
+    const burstStore = createTempStore();
+    const burstAccount = makeAccount({
+      id: "openai-burst",
+      provider: "openai",
+      adapterKind: "mock",
+      models: ["gpt-5.2"],
+    });
+    const burstBroker = new AuthBroker({ lockDir: burstStore.locksDir });
+    let burstCalls = 0;
+    const burstAdapter: ProviderAdapter = {
+      name: "mock",
+      supports: () => true,
+      supportsClientTools: () => false,
+      complete: vi.fn(async () => {
+        burstCalls += 1;
+        return {
+          ok: false as const,
+          error: {
+            code: "rate_limit" as const,
+            status: 429,
+            retryAfterSec: 120,
+            message: "HTTP 429 Too Many Requests",
+          },
+        };
+      }),
+    };
+    const burstService = createBenchmarkService({
+      getAccounts: () => [burstAccount],
+      store: burstStore,
+      authBroker: burstBroker,
+      adapters: new AdapterRegistry([burstAdapter]),
+      homeDir: FAKE_HOME,
+      nowMs: () => NOW_MS,
+    });
+    activeServices.push(burstService);
+    const { url: burstUrl } = await startBenchmarkHttpServer(burstService);
+    const burstRes = await fetch(`${burstUrl}/api/benchmarks/run`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-headrace-admin-token": ADMIN_TOKEN,
+      },
+      body: JSON.stringify({
+        suiteId: "fast_triage_latency",
+        targets: ["openai-burst:gpt-5.2"],
+      }),
+    });
+    expect(burstRes.status).toBe(200);
+    const burstBody = (await burstRes.json()) as BenchmarkRunHttpResponse;
+    expect(burstCalls).toBe(1);
+    expect(burstAccount.health).toBe("throttled_burst");
+    expect(burstBody.caseResults.filter((r) => r.status === "failed")).toHaveLength(1);
+    expect(burstBody.caseResults.filter((r) => r.status === "skipped")).toHaveLength(2);
+
+    // 3. Mid-run pool deletion skips remaining cases without recording calibration failures.
+    const removedStore = createTempStore();
+    const livePool = [makeAccount({ id: "ephemeral-acc", models: ["claude-sonnet-4-6"] })];
+    let removedCalls = 0;
+    const removedService = createBenchmarkService({
+      getAccounts: () => livePool,
+      store: removedStore,
+      homeDir: FAKE_HOME,
+      nowMs: () => NOW_MS,
+      executeBenchmarkPrompt: async (input) => {
+        removedCalls += 1;
+        // Remove the account from the live pool right after Case 1 completes.
+        livePool.length = 0;
+        return makePassingOutputForCase(input.caseSpec.id);
+      },
+    });
+    activeServices.push(removedService);
+    const { url: removedUrl } = await startBenchmarkHttpServer(removedService);
+    const removedRes = await fetch(`${removedUrl}/api/benchmarks/run`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-headrace-admin-token": ADMIN_TOKEN,
+      },
+      body: JSON.stringify({
+        suiteId: "fast_triage_latency",
+        targets: ["ephemeral-acc"],
+        recordCalibration: true,
+      }),
+    });
+    expect(removedRes.status).toBe(200);
+    const removedBody = (await removedRes.json()) as BenchmarkRunHttpResponse;
+    expect(removedCalls).toBe(1);
+    expect(removedBody.caseResults[0]?.status).toBe("completed");
+    expect(removedBody.caseResults[1]?.status).toBe("skipped");
+    expect(removedBody.caseResults[2]?.status).toBe("skipped");
+    expect(removedBody.overallPassRate).toBe(1);
+    expect(removedStore.loadObservations()[0]?.trials).toBe(1);
+    expect(removedStore.loadObservations()[0]?.successes).toBe(1);
+
+    // 4. Dual-pool isolation: exhausting pool '3p' mid-run skips remaining '3p' cases while sibling 'gemini' pool still runs.
+    const dualStore = createTempStore();
+    const dualAccount = makeAccount({
+      id: "agy-dual",
+      provider: "antigravity",
+      adapterKind: "mock",
+      models: ["claude-sonnet-4-6", "gemini-4-neon-high"],
+      quotaPools: {
+        "3p": { modelPatterns: ["claude-*"] },
+        gemini: { modelPatterns: ["gemini-*"] },
+      },
+      quota: {
+        capturedAt: new Date(NOW_MS).toISOString(),
+        source: "mock",
+        windows: [
+          {
+            kind: "burst_5h",
+            poolId: "3p",
+            remainingFraction: 0.7,
+            windowDurationMs: 5 * 3_600_000,
+            resetsAt: new Date(NOW_MS + 3_600_000).toISOString(),
+          },
+          {
+            kind: "burst_5h",
+            poolId: "gemini",
+            remainingFraction: 0.8,
+            windowDurationMs: 5 * 3_600_000,
+            resetsAt: new Date(NOW_MS + 3_600_000).toISOString(),
+          },
+        ],
+      },
+    });
+    const dualBroker = new AuthBroker({ lockDir: dualStore.locksDir });
+    const dualCallsByModel: Record<string, number> = {};
+    const dualAdapter: ProviderAdapter = {
+      name: "mock",
+      supports: () => true,
+      supportsClientTools: () => false,
+      complete: vi.fn(async (_acc, req) => {
+        dualCallsByModel[req.model] = (dualCallsByModel[req.model] ?? 0) + 1;
+        if (req.model === "claude-sonnet-4-6") {
+          return {
+            ok: false as const,
+            error: {
+              code: "rate_limit" as const,
+              status: 429,
+              message: "HTTP 429 3p pool exhausted",
+            },
+          };
+        }
+        return {
+          ok: true as const,
+          response: {
+            id: "resp_gemini",
+            model: req.model,
+            content: JSON.stringify({
+              severity: "high",
+              category: "incident",
+              immediateAction: "Keep serving on healthy gemini pool.",
+            }),
+            finishReason: "stop" as const,
+            usage: { promptTokens: 40, completionTokens: 30, totalTokens: 70 },
+          },
+        };
+      }),
+    };
+    const dualService = createBenchmarkService({
+      getAccounts: () => [dualAccount],
+      store: dualStore,
+      authBroker: dualBroker,
+      adapters: new AdapterRegistry([dualAdapter]),
+      homeDir: FAKE_HOME,
+      nowMs: () => NOW_MS,
+    });
+    activeServices.push(dualService);
+    const { url: dualUrl } = await startBenchmarkHttpServer(dualService);
+    const dualRes = await fetch(`${dualUrl}/api/benchmarks/run`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-headrace-admin-token": ADMIN_TOKEN,
+      },
+      body: JSON.stringify({
+        suiteId: "fast_triage_latency",
+        targets: ["agy-dual:claude-sonnet-4-6", "agy-dual:gemini-4-neon-high"],
+      }),
+    });
+    expect(dualRes.status).toBe(200);
+    const dualBody = (await dualRes.json()) as BenchmarkRunHttpResponse;
+    expect(dualCallsByModel["claude-sonnet-4-6"]).toBe(1);
+    expect(dualCallsByModel["gemini-4-neon-high"]).toBe(3);
+    expect(
+      dualBody.caseResults.filter(
+        (r) => r.modelId === "claude-sonnet-4-6" && r.status === "skipped",
+      ),
+    ).toHaveLength(2);
+    expect(
+      dualBody.caseResults.filter((r) => r.modelId === "gemini-4-neon-high" && r.passed),
+    ).toHaveLength(3);
+  });
 });

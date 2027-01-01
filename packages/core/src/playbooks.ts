@@ -29,7 +29,7 @@ import {
   type GuardrailsUpdateInput,
   MAX_RESERVE_FLOOR_PCT,
   loadGuardrailsConfig,
-  saveGuardrailsConfig,
+  mutateGuardrailsConfigAtomic,
 } from "./guardrails.js";
 import { redactPotentialSecrets } from "./hiveMemory.js";
 import {
@@ -43,9 +43,8 @@ import {
   createDefaultNotificationsConfig,
   loadNotificationsConfig,
   maskWebhookUrlForDisplay,
+  mutateNotificationsConfigAtomic,
   projectSafeNotificationsConfig,
-  saveNotificationsConfig,
-  upsertNotificationRule,
 } from "./notifications.js";
 import { computePoolRunwayReport } from "./runway.js";
 import type { HeadraceStore } from "./store.js";
@@ -258,7 +257,7 @@ const SAFE_KEY_DISPLAY_RE = /^[a-zA-Z0-9_.-]{1,40}$/;
 
 // Strictly linear O(N) patterns — ZERO polynomial backtracking.
 const FILE_URI_REGEX = /file:\/\/[^\s"'`<>|;:,)]+/gi;
-const HTTP_URL_REGEX = /https?:\/\/[^\s"'`<>|;,)\]}]+/gi;
+const HTTP_URL_REGEX = /https?:\/\/[^\s"'`<>|;,)}]+/gi;
 const WEBHOOK_URL_HINT_REGEX =
   /(?:hooks\.|webhook|\/services\/|\/api\/webhooks\/|\/incoming-webhook)/i;
 const SECRET_QUERY_URL_REGEX =
@@ -691,12 +690,29 @@ function stripTrailingSlashes(value: string): string {
 }
 
 /**
- * Strictly O(N) backward while-loop trailing punctuation stripper for URL tokens.
+ * Strictly O(N) backward while-loop trailing punctuation (and unmatched `]`) stripper
+ * for URL tokens, preserving IPv6 brackets `[::1]` and `[REDACTED_PATH]`.
  */
 function splitTrailingUrlPunctuation(rawUrl: string): { core: string; trailing: string } {
+  let openBrackets = 0;
+  let closeBrackets = 0;
+  for (let i = 0; i < rawUrl.length; i += 1) {
+    const c = rawUrl.charCodeAt(i);
+    if (c === 0x5b) openBrackets += 1;
+    else if (c === 0x5d) closeBrackets += 1;
+  }
+
   let end = rawUrl.length;
   while (end > 0) {
     const code = rawUrl.charCodeAt(end - 1);
+    if (code === 0x5d) {
+      if (closeBrackets > openBrackets) {
+        closeBrackets -= 1;
+        end -= 1;
+        continue;
+      }
+      break;
+    }
     // '.', ':', '!', '?'
     if (code === 0x2e || code === 0x3a || code === 0x21 || code === 0x3f) {
       end -= 1;
@@ -708,6 +724,26 @@ function splitTrailingUrlPunctuation(rawUrl: string): { core: string; trailing: 
     return { core: rawUrl, trailing: "" };
   }
   return { core: rawUrl.slice(0, end), trailing: rawUrl.slice(end) };
+}
+
+/**
+ * Strictly O(N) authority scanner detecting any `@` userinfo (both `user:pass@` and
+ * single-token `token@`) before the first `/`, `?`, or `#` delimiter.
+ */
+function urlHasAuthorityUserinfo(core: string): boolean {
+  const schemeEnd = core.indexOf("://");
+  if (schemeEnd === -1) return false;
+  const authStart = schemeEnd + 3;
+  let authEnd = core.length;
+  for (let i = authStart; i < core.length; i += 1) {
+    const ch = core.charCodeAt(i);
+    if (ch === 0x2f || ch === 0x3f || ch === 0x23) {
+      authEnd = i;
+      break;
+    }
+  }
+  const atIdx = core.indexOf("@", authStart);
+  return atIdx !== -1 && atIdx < authEnd;
 }
 
 /**
@@ -1015,6 +1051,7 @@ function scrubWithContext(raw: string, ctx: ScrubContext): string {
       return `[REDACTED_WEBHOOK_URL]${trailing}`;
     }
     if (
+      urlHasAuthorityUserinfo(core) ||
       SECRET_QUERY_URL_REGEX.test(core) ||
       SECRET_CHECK_REGEX.test(core) ||
       UUID_CHECK_REGEX.test(core) ||
@@ -2301,14 +2338,24 @@ function evaluateRemediateAuthExpiry(signals: ResolvedSignals): PlaybookEvaluati
     no_models: 4,
   };
 
+  const disabledAccountIds = new Set<string>();
+  for (const acc of signals.accounts) {
+    if (acc.health === "disabled") {
+      disabledAccountIds.add(acc.id);
+      disabledAccountIds.add(sanitizeSafeAccountId(acc.id, ctx));
+    }
+  }
+
   const authEntries = [...(authHealth?.entries ?? [])]
     .filter(
       (e) =>
-        e.status !== "healthy" ||
-        e.needsProactiveRefresh ||
-        e.effectiveHealth === "auth_expired" ||
-        e.effectiveHealth === "auth_refreshing" ||
-        e.effectiveHealth === "circuit_open",
+        e.effectiveHealth !== "disabled" &&
+        !disabledAccountIds.has(e.accountId) &&
+        (e.status !== "healthy" ||
+          e.needsProactiveRefresh ||
+          e.effectiveHealth === "auth_expired" ||
+          e.effectiveHealth === "auth_refreshing" ||
+          e.effectiveHealth === "circuit_open"),
     )
     .sort((a, b) => {
       const ra = statusOrder[a.status] ?? 5;
@@ -3110,18 +3157,19 @@ export async function applyPlaybook(
       }
     }
 
-    // Load authoritative persisted guardrails config from disk so stricter values are NEVER weakened!
-    const currentOnDisk = loadGuardrailsConfig(store);
-    const diskSignals = resolveSignals({
+    // Pre-check read-only on disk before initializing lock directories so already-satisfied
+    // conflicts return 409 with zero filesystem side effects.
+    const preOnDisk = loadGuardrailsConfig(store);
+    const preSignals = resolveSignals({
       ...validatedInput,
-      guardrailsConfig: currentOnDisk,
+      guardrailsConfig: preOnDisk,
       homeDir: effectiveHome,
       nowMs,
     });
-    const { evaluation: diskEval, plan } = evaluateMitigateBurnFastInternal(diskSignals);
+    const { evaluation: preEval, plan: prePlan } = evaluateMitigateBurnFastInternal(preSignals);
 
-    if (!diskEval.canApply || !plan || !plan.hasChanges) {
-      const reason = diskEval.conflictReason ?? "already_satisfied";
+    if (!preEval.canApply || !prePlan || !prePlan.hasChanges) {
+      const reason = preEval.conflictReason ?? "already_satisfied";
       throw new PlaybookError(409, buildConflictMessage(validId, reason), {
         code: "playbook_conflict",
         playbookId: validId,
@@ -3129,10 +3177,33 @@ export async function applyPlaybook(
       });
     }
 
-    const saved = await saveGuardrailsConfig(store, {
-      ...plan.update,
-      nowMs,
-    });
+    // Re-read authoritative disk state, re-evaluate monotonic tightening, and commit inside
+    // a single `"guardrails"` vault lock so concurrent writers can NEVER be weakened.
+    const { config: saved, result: locked } = await mutateGuardrailsConfigAtomic(
+      store,
+      (lockedOnDisk) => {
+        const { evaluation: diskEval, plan } = evaluateMitigateBurnFastInternal({
+          ...preSignals,
+          guardrailsConfig: lockedOnDisk,
+        });
+        if (!diskEval.canApply || !plan || !plan.hasChanges) {
+          const reason = diskEval.conflictReason ?? "already_satisfied";
+          throw new PlaybookError(409, buildConflictMessage(validId, reason), {
+            code: "playbook_conflict",
+            playbookId: validId,
+            conflictReason: reason,
+          });
+        }
+        return {
+          update: {
+            ...plan.update,
+            nowMs,
+          },
+          result: { diskEval, plan },
+        };
+      },
+      { nowMs },
+    );
     const afterSnapshot = buildSafeGuardrailsSnapshot(saved);
 
     return projectSafePlaybookApplyResult(
@@ -3143,11 +3214,11 @@ export async function applyPlaybook(
         title: def.title,
         applied: true,
         target: "guardrails",
-        summary: plan.plannedDiff.summary,
-        changes: plan.plannedDiff.changes,
-        before: plan.plannedDiff.before,
+        summary: locked.plan.plannedDiff.summary,
+        changes: locked.plan.plannedDiff.changes,
+        before: locked.plan.plannedDiff.before,
         after: afterSnapshot,
-        recommendedCommands: diskEval.recommendedCommands,
+        recommendedCommands: locked.diskEval.recommendedCommands,
       },
       effectiveHome,
     );
@@ -3171,34 +3242,31 @@ export async function applyPlaybook(
     }
   }
 
-  // Load authoritative persisted notifications config and IMMEDIATELY project to SafeNotificationsConfig
-  // so raw webhook URLs/secrets are NEVER read, modified, or echoed.
-  const safeCurrentOnDisk = projectSafeNotificationsConfig(
+  // Read-only pre-check (strictly projected to SafeNotificationsConfig) before touching locks.
+  const preSafeOnDisk = projectSafeNotificationsConfig(
     loadNotificationsConfig(store, effectiveHome),
     effectiveHome,
   );
-  const diskSignals = resolveSignals({
+  const preSignals = resolveSignals({
     ...validatedInput,
-    notificationsConfig: safeCurrentOnDisk,
+    notificationsConfig: preSafeOnDisk,
     homeDir: effectiveHome,
     nowMs,
   });
-  const diskEval = evaluateCloseFailoverSpof(diskSignals);
-
-  if (!diskEval.canApply || !diskEval.plannedDiff || !diskEval.plannedDiff.hasChanges) {
-    const reason = diskEval.conflictReason ?? "advisory_only";
+  const preEval = evaluateCloseFailoverSpof(preSignals);
+  if (!preEval.canApply || !preEval.plannedDiff || !preEval.plannedDiff.hasChanges) {
+    const reason = preEval.conflictReason ?? "advisory_only";
     throw new PlaybookError(409, buildConflictMessage(validId, reason), {
       code: "playbook_conflict",
       playbookId: validId,
       conflictReason: reason,
     });
   }
-
-  const plan = computeMonotonicFailoverAlertPlan(safeCurrentOnDisk);
-  if (!plan.hasChanges) {
-    const reason: PlaybookConflictReason = plan.blockedByMaxRules
+  const prePlan = computeMonotonicFailoverAlertPlan(preSafeOnDisk);
+  if (!prePlan.hasChanges) {
+    const reason: PlaybookConflictReason = prePlan.blockedByMaxRules
       ? "no_safe_mutation"
-      : (diskEval.conflictReason ?? "already_satisfied");
+      : (preEval.conflictReason ?? "already_satisfied");
     throw new PlaybookError(409, buildConflictMessage(validId, reason), {
       code: "playbook_conflict",
       playbookId: validId,
@@ -3206,53 +3274,70 @@ export async function applyPlaybook(
     });
   }
 
-  if (plan.needsRuleUpsert && plan.macosRuleInput) {
-    try {
-      await upsertNotificationRule(store, plan.macosRuleInput, {
-        nowMs,
-        homeDir: effectiveHome,
-      });
-    } catch (err) {
-      if (err instanceof NotificationsConflictError) {
-        throw new PlaybookError(409, buildConflictMessage(validId, "no_safe_mutation"), {
-          code: "playbook_conflict",
-          playbookId: validId,
-          conflictReason: "no_safe_mutation",
+  // Execute rule upsert + enabled + quietHoursUtc.bypassCritical in ONE atomic locked transaction
+  // against freshly loaded live notifications.json (preserving concurrent quietHoursUtc edits and
+  // all raw webhook URLs, and returning 409 if a concurrent writer already satisfied coverage).
+  let txResult: {
+    safeConfig: SafeNotificationsConfig;
+    result: { diskEval: PlaybookEvaluation; plan: FailoverAlertPlan };
+  };
+  try {
+    txResult = await mutateNotificationsConfigAtomic(
+      store,
+      (safeLockedOnDisk) => {
+        const diskEval = evaluateCloseFailoverSpof({
+          ...preSignals,
+          safeNotificationsConfig: safeLockedOnDisk,
+          hasNotificationSignal: true,
         });
-      }
-      throw err;
+        if (!diskEval.canApply || !diskEval.plannedDiff || !diskEval.plannedDiff.hasChanges) {
+          const reason = diskEval.conflictReason ?? "advisory_only";
+          throw new PlaybookError(409, buildConflictMessage(validId, reason), {
+            code: "playbook_conflict",
+            playbookId: validId,
+            conflictReason: reason,
+          });
+        }
+        const plan = computeMonotonicFailoverAlertPlan(safeLockedOnDisk);
+        if (!plan.hasChanges) {
+          const reason: PlaybookConflictReason = plan.blockedByMaxRules
+            ? "no_safe_mutation"
+            : (diskEval.conflictReason ?? "already_satisfied");
+          throw new PlaybookError(409, buildConflictMessage(validId, reason), {
+            code: "playbook_conflict",
+            playbookId: validId,
+            conflictReason: reason,
+          });
+        }
+        return {
+          mutation: {
+            ...(plan.needsRuleUpsert && plan.macosRuleInput
+              ? { upsertRule: plan.macosRuleInput }
+              : {}),
+            ...(plan.needsEnable ? { enabled: true } : {}),
+            ...(plan.needsQuietBypass ? { quietHoursBypassCritical: true } : {}),
+          },
+          result: { diskEval, plan },
+        };
+      },
+      { nowMs, homeDir: effectiveHome },
+    );
+  } catch (err) {
+    if (err instanceof NotificationsConflictError) {
+      throw new PlaybookError(409, buildConflictMessage(validId, "no_safe_mutation"), {
+        code: "playbook_conflict",
+        playbookId: validId,
+        conflictReason: "no_safe_mutation",
+      });
     }
+    throw err;
   }
 
-  if (plan.needsEnable || plan.needsQuietBypass) {
-    const mergePatch: Record<string, unknown> = {};
-    if (plan.needsEnable) {
-      mergePatch.enabled = true;
-    }
-    if (plan.needsQuietBypass && safeCurrentOnDisk.quietHoursUtc) {
-      mergePatch.quietHoursUtc = {
-        enabled: true,
-        startHour: safeCurrentOnDisk.quietHoursUtc.startHour,
-        endHour: safeCurrentOnDisk.quietHoursUtc.endHour,
-        bypassCritical: true,
-      };
-    }
-    await saveNotificationsConfig(store, mergePatch, {
-      mode: "merge",
-      nowMs,
-      homeDir: effectiveHome,
-    });
-  }
-
-  // Re-project freshly saved config strictly through SafeNotificationsConfig (zero webhook URLs!).
-  const safeAfterOnDisk = projectSafeNotificationsConfig(
-    loadNotificationsConfig(store, effectiveHome),
-    effectiveHome,
-  );
+  const { safeConfig: safeAfterOnDisk, result: lockedNotif } = txResult;
   const afterEval = evaluateSafeNotificationCoverage(
     safeAfterOnDisk,
-    plan.macosRuleInput?.id ??
-      (plan.plannedDiff.before as PlaybookSafeNotificationsSnapshot).managedRuleId,
+    lockedNotif.plan.macosRuleInput?.id ??
+      (lockedNotif.plan.plannedDiff.before as PlaybookSafeNotificationsSnapshot).managedRuleId,
   );
 
   return projectSafePlaybookApplyResult(
@@ -3263,11 +3348,11 @@ export async function applyPlaybook(
       title: def.title,
       applied: true,
       target: "notifications",
-      summary: plan.plannedDiff.summary,
-      changes: plan.plannedDiff.changes,
-      before: plan.plannedDiff.before,
+      summary: lockedNotif.plan.plannedDiff.summary,
+      changes: lockedNotif.plan.plannedDiff.changes,
+      before: lockedNotif.plan.plannedDiff.before,
       after: afterEval.snapshot,
-      recommendedCommands: diskEval.recommendedCommands,
+      recommendedCommands: lockedNotif.diskEval.recommendedCommands,
     },
     effectiveHome,
   );

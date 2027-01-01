@@ -229,7 +229,7 @@ const HOST_PATH_PREFIX_RE =
 // Strictly linear O(N) scrubbing regexes — zero nested/overlapping quantifiers.
 const EMAIL_REGEX = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}/g;
 const EMAIL_CHECK_REGEX = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}/;
-const HTTP_URL_REGEX = /https?:\/\/[^\s"'`<>|;,)\]}]+/gi;
+const HTTP_URL_REGEX = /https?:\/\/[^\s"'`<>|;,)}]+/gi;
 const FILE_URI_REGEX = /file:\/\/[^\s"'`<>|;,)\]}]+/gi;
 const POSIX_HOME_PATH_REGEX = /(?:\/private)?(?:\/Users|\/home)\/[^\s"'`<>|;:,)\]}!?]+/gi;
 const WINDOWS_HOME_PATH_REGEX = /[A-Za-z]:[\\/]Users[\\/][^\s"'`<>|;:,)\]}!?]+/gi;
@@ -531,11 +531,23 @@ export interface ResolveBenchmarkTargetsOptions {
   homeDir?: string;
 }
 
+export interface ResolvedBenchmarkTargetBinding {
+  targetIndex: number;
+  target: ResolvedBenchmarkTarget;
+  rawAccountId: string;
+  rawModelId: string;
+}
+
 export interface ResolveBenchmarkTargetsResult {
   targets: ResolvedBenchmarkTarget[];
   disqualified: DisqualifiedBenchmarkTarget[];
   advisories: string[];
   guardrails?: GuardrailEvaluationResult;
+}
+
+export interface PlanBenchmarkRunWithBindingsResult {
+  plan: BenchmarkPlan;
+  targetBindings: ResolvedBenchmarkTargetBinding[];
 }
 
 export interface BenchmarkPlanRequest {
@@ -944,13 +956,37 @@ function stripTrailingSlashes(value: string): string {
 }
 
 /**
- * Linear-time backward while loop splitting trailing punctuation from matched URLs/URIs (zero ReDoS).
+ * Linear-time backward while loop splitting trailing punctuation (and unmatched `]`)
+ * from matched URLs/URIs while preserving IPv6 brackets `[::1]` and `[redacted-url]` (zero ReDoS).
  */
 function splitTrailingUrlPunctuation(matched: string): { core: string; trailing: string } {
+  let openBrackets = 0;
+  let closeBrackets = 0;
+  for (let i = 0; i < matched.length; i += 1) {
+    const c = matched.charCodeAt(i);
+    if (c === 0x5b) openBrackets += 1;
+    else if (c === 0x5d) closeBrackets += 1;
+  }
+
   let end = matched.length;
   while (end > 0) {
-    const ch = matched.charAt(end - 1);
-    if (ch !== "." && ch !== ":" && ch !== "," && ch !== ";" && ch !== "!" && ch !== "?") {
+    const code = matched.charCodeAt(end - 1);
+    if (code === 0x5d) {
+      if (closeBrackets > openBrackets) {
+        closeBrackets -= 1;
+        end -= 1;
+        continue;
+      }
+      break;
+    }
+    if (
+      code !== 0x2e &&
+      code !== 0x3a &&
+      code !== 0x2c &&
+      code !== 0x3b &&
+      code !== 0x21 &&
+      code !== 0x3f
+    ) {
       break;
     }
     end -= 1;
@@ -2445,6 +2481,7 @@ function checkAccountAndModelEligibility(params: {
 function buildResolvedTarget(params: {
   requestedSpec: string;
   account: AccountRecord;
+  safeAccountId?: string;
   modelId: string;
   poolId?: string;
   priorEvalScore: number;
@@ -2463,7 +2500,8 @@ function buildResolvedTarget(params: {
     params.account.billingKind === "api_payg" || params.account.billingKind === "prepaid_credits";
   const estimatedUsd = isDirectPayg ? paygEquivalentUsd : 0;
   const estimatedAvoidedPaygUsd = isDirectPayg ? 0 : paygEquivalentUsd;
-  const safeAccountId = sanitizeSafeAccountId(params.account.id, params.ctx);
+  const safeAccountId =
+    params.safeAccountId ?? sanitizeSafeAccountId(params.account.id, params.ctx);
   const safeModelId = sanitizeSafeModelId(params.modelId, params.ctx);
 
   return {
@@ -2510,16 +2548,15 @@ function compareRankedCandidates(a: RankedCandidate, b: RankedCandidate): number
   return a.modelId.localeCompare(b.modelId);
 }
 
-/**
- * Resolves explicit or auto-selected benchmark targets against the connected account pool
- * while respecting ZDR, trust tiers, health/cooldowns, plan limits, quota headroom, guardrails,
- * Ollama `:` model tags, OpenRouter `/` model IDs, and hard caps.
- */
-export function resolveBenchmarkTargets(
+interface ResolveBenchmarkTargetsInternalResult extends ResolveBenchmarkTargetsResult {
+  bindings: ResolvedBenchmarkTargetBinding[];
+}
+
+function resolveBenchmarkTargetsInternal(
   accounts: readonly AccountRecord[],
   targets: readonly BenchmarkTargetInput[] | undefined,
   options: ResolveBenchmarkTargetsOptions,
-): ResolveBenchmarkTargetsResult {
+): ResolveBenchmarkTargetsInternalResult {
   if (!Array.isArray(accounts)) {
     throw new BenchmarkValidationError("Pool 'accounts' must be an array.");
   }
@@ -2594,10 +2631,42 @@ export function resolveBenchmarkTargets(
     ? { ...options.customModelCatalog }
     : undefined;
 
+  // Deterministic non-colliding safe account aliases for any pool account whose raw ID
+  // triggers redaction (`acct_*`, UUID, 32-hex, host username), so distinct redacted accounts
+  // never collide on `"redacted-account::model"` while keeping external projections zero-PII.
+  const usedSafeAccountIds = new Set<string>();
+  for (const acc of accounts) {
+    const cleaned = stripBenchmarkAnsiAndControlChars(acc.id).trim();
+    if (isSafeAccountIdWithContext(cleaned, ctx)) {
+      usedSafeAccountIds.add(cleaned);
+    }
+  }
+  const safeAccountIdByRaw = new Map<string, string>();
+  let redactedAccountSeq = 0;
+  const getSafeAccountId = (rawId: string): string => {
+    const existing = safeAccountIdByRaw.get(rawId);
+    if (existing) return existing;
+    const cleaned = stripBenchmarkAnsiAndControlChars(rawId).trim();
+    if (isSafeAccountIdWithContext(cleaned, ctx)) {
+      safeAccountIdByRaw.set(rawId, cleaned);
+      return cleaned;
+    }
+    let alias: string;
+    do {
+      redactedAccountSeq += 1;
+      alias =
+        redactedAccountSeq === 1 ? "redacted-account" : `redacted-account-${redactedAccountSeq}`;
+    } while (usedSafeAccountIds.has(alias));
+    usedSafeAccountIds.add(alias);
+    safeAccountIdByRaw.set(rawId, alias);
+    return alias;
+  };
+
   const resolved: ResolvedBenchmarkTarget[] = [];
+  const bindings: ResolvedBenchmarkTargetBinding[] = [];
   const disqualified: DisqualifiedBenchmarkTarget[] = [];
   const advisories: string[] = [];
-  const seenTargetKeys = new Set<string>();
+  const seenRawTargetKeys = new Set<string>();
 
   const evalCandidate = (account: AccountRecord, modelId: string): CandidateEligibility =>
     checkAccountAndModelEligibility({
@@ -2620,9 +2689,12 @@ export function resolveBenchmarkTargets(
     });
 
   const pushResolvedOrDedup = (requestedSpec: string, cand: RankedCandidate): void => {
+    const rawTargetKey = `${cand.account.id}\0${cand.modelId}`;
+    const safeAccountId = getSafeAccountId(cand.account.id);
     const target = buildResolvedTarget({
       requestedSpec,
       account: cand.account,
+      safeAccountId,
       modelId: cand.modelId,
       poolId: cand.poolId,
       priorEvalScore: cand.priorEvalScore,
@@ -2630,7 +2702,7 @@ export function resolveBenchmarkTargets(
       customModelCatalog: options.customModelCatalog,
       ctx,
     });
-    if (seenTargetKeys.has(target.targetKey)) {
+    if (seenRawTargetKeys.has(rawTargetKey)) {
       disqualified.push({
         requestedSpec: target.requestedSpec,
         accountId: target.accountId,
@@ -2643,8 +2715,15 @@ export function resolveBenchmarkTargets(
       advisories.push(`Deduplicated repeated benchmark target '${target.targetKey}'.`);
       return;
     }
-    seenTargetKeys.add(target.targetKey);
+    seenRawTargetKeys.add(rawTargetKey);
+    const targetIndex = resolved.length;
     resolved.push(target);
+    bindings.push({
+      targetIndex,
+      target,
+      rawAccountId: cand.account.id,
+      rawModelId: cand.modelId,
+    });
   };
 
   // Explicit targets mode
@@ -2757,7 +2836,7 @@ export function resolveBenchmarkTargets(
             bestFailure = {
               account: acc,
               reasonCode: "model_not_found",
-              detail: `Account '${sanitizeSafeAccountId(acc.id, ctx)}' exposes 0 available models.`,
+              detail: `Account '${getSafeAccountId(acc.id)}' exposes 0 available models.`,
             };
           }
           continue;
@@ -2793,16 +2872,15 @@ export function resolveBenchmarkTargets(
       }
 
       if (eligibleCandidates.length === 0) {
+        const failSafeAccId = bestFailure?.account
+          ? getSafeAccountId(bestFailure.account.id)
+          : undefined;
         disqualified.push({
           requestedSpec: sanitizeSafeTargetSpec(parsed.raw, ctx),
-          ...(bestFailure?.account
+          ...(bestFailure?.account && failSafeAccId
             ? {
-                accountId: sanitizeSafeAccountId(bestFailure.account.id, ctx),
-                accountLabel: sanitizeSafeLabel(
-                  bestFailure.account.label,
-                  bestFailure.account.id,
-                  ctx,
-                ),
+                accountId: failSafeAccId,
+                accountLabel: sanitizeSafeLabel(bestFailure.account.label, failSafeAccId, ctx),
                 provider: bestFailure.account.provider,
               }
             : {}),
@@ -2831,13 +2909,14 @@ export function resolveBenchmarkTargets(
     const allEligible: RankedCandidate[] = [];
     for (const acc of accounts) {
       if (acc.models.length === 0) {
+        const safeAccId = getSafeAccountId(acc.id);
         disqualified.push({
-          requestedSpec: sanitizeSafeAccountId(acc.id, ctx),
-          accountId: sanitizeSafeAccountId(acc.id, ctx),
-          accountLabel: sanitizeSafeLabel(acc.label, acc.id, ctx),
+          requestedSpec: safeAccId,
+          accountId: safeAccId,
+          accountLabel: sanitizeSafeLabel(acc.label, safeAccId, ctx),
           provider: acc.provider,
           reasonCode: "model_not_found",
-          detail: `Account '${sanitizeSafeAccountId(acc.id, ctx)}' exposes 0 available models.`,
+          detail: `Account '${safeAccId}' exposes 0 available models.`,
         });
         continue;
       }
@@ -2869,10 +2948,11 @@ export function resolveBenchmarkTargets(
         }
       }
       if (!accountHadEligible && firstAccFailure) {
+        const safeAccId = getSafeAccountId(acc.id);
         disqualified.push({
-          requestedSpec: sanitizeSafeAccountId(acc.id, ctx),
-          accountId: sanitizeSafeAccountId(acc.id, ctx),
-          accountLabel: sanitizeSafeLabel(acc.label, acc.id, ctx),
+          requestedSpec: safeAccId,
+          accountId: safeAccId,
+          accountLabel: sanitizeSafeLabel(acc.label, safeAccId, ctx),
           provider: acc.provider,
           modelId: sanitizeSafeModelId(firstAccFailure.modelId, ctx),
           reasonCode: firstAccFailure.reasonCode,
@@ -2911,8 +2991,8 @@ export function resolveBenchmarkTargets(
     // Pass 3: fill remaining slots from distinct (account, model) pairs
     for (const cand of allEligible) {
       if (resolved.length >= maxTargets) break;
-      const key = `${sanitizeSafeAccountId(cand.account.id, ctx)}::${sanitizeSafeModelId(cand.modelId, ctx)}`;
-      if (seenTargetKeys.has(key)) continue;
+      const rawKey = `${cand.account.id}\0${cand.modelId}`;
+      if (seenRawTargetKeys.has(rawKey)) continue;
       pushResolvedOrDedup(
         `${cand.account.adapterKind === "ollama" ? "ollama" : cand.account.provider}:${cand.modelId}`,
         cand,
@@ -2922,9 +3002,34 @@ export function resolveBenchmarkTargets(
 
   return {
     targets: resolved,
+    bindings,
     disqualified,
     advisories,
     ...(guardrailEvaluation ? { guardrails: guardrailEvaluation } : {}),
+  };
+}
+
+/**
+ * Resolves explicit or auto-selected benchmark targets against the connected account pool
+ * while respecting ZDR, trust tiers, health/cooldowns, plan limits, quota headroom, guardrails,
+ * Ollama `:` model tags, OpenRouter `/` model IDs, and hard caps.
+ */
+export function resolveBenchmarkTargets(
+  accounts: readonly AccountRecord[],
+  targets: readonly BenchmarkTargetInput[] | undefined,
+  options: ResolveBenchmarkTargetsOptions,
+): ResolveBenchmarkTargetsResult {
+  const {
+    targets: resolved,
+    disqualified,
+    advisories,
+    guardrails,
+  } = resolveBenchmarkTargetsInternal(accounts, targets, options);
+  return {
+    targets: resolved,
+    disqualified,
+    advisories,
+    ...(guardrails ? { guardrails } : {}),
   };
 }
 
@@ -2948,12 +3053,14 @@ function estimateSuiteTokensPerTarget(suite: BenchmarkSuiteSpec): {
 }
 
 /**
- * Pure, zero-burn read-only benchmark run planner.
- * Resolves suite, validates bounds, matches targets against pool + custom catalog,
- * estimates token/cost budgets, checks ZDR/trust/guardrails, and returns a strictly zero-PII,
- * zero-prompt `BenchmarkPlan`.
+ * Pure, zero-burn read-only benchmark run planner returning BOTH the strictly zero-PII
+ * `BenchmarkPlan` projection AND internal `targetBindings` (`rawAccountId` / `rawModelId`)
+ * for gateway execution so accounts whose IDs trigger external redaction still resolve cleanly
+ * against the live pool without leaking raw IDs externally.
  */
-export function planBenchmarkRun(options: PlanBenchmarkRunOptions): BenchmarkPlan {
+export function planBenchmarkRunWithBindings(
+  options: PlanBenchmarkRunOptions,
+): PlanBenchmarkRunWithBindingsResult {
   if (!options || typeof options !== "object" || !Array.isArray(options.accounts)) {
     throw new BenchmarkValidationError(
       "Benchmark planning requires an options object with an 'accounts' array.",
@@ -3091,7 +3198,7 @@ export function planBenchmarkRun(options: PlanBenchmarkRunOptions): BenchmarkPla
       : resolvedSuite;
   const perTargetTokens = estimateSuiteTokensPerTarget(suite);
 
-  const targetResolution = resolveBenchmarkTargets(options.accounts, rawTargets, {
+  const targetResolution = resolveBenchmarkTargetsInternal(options.accounts, rawTargets, {
     taskClass: suite.taskClass,
     maxTargets,
     trustTier,
@@ -3155,7 +3262,7 @@ export function planBenchmarkRun(options: PlanBenchmarkRunOptions): BenchmarkPla
     targetResolution.targets.reduce((sum, t) => sum + t.estimatedAvoidedPaygUsd, 0),
   );
 
-  return projectSafeBenchmarkPlan(
+  const safePlan = projectSafeBenchmarkPlan(
     {
       schemaVersion: 1,
       plannedAt: new Date(nowMs).toISOString(),
@@ -3180,6 +3287,31 @@ export function planBenchmarkRun(options: PlanBenchmarkRunOptions): BenchmarkPla
     },
     options.homeDir,
   );
+
+  const targetBindings: ResolvedBenchmarkTargetBinding[] = [];
+  for (let i = 0; i < targetResolution.bindings.length && i < safePlan.targets.length; i += 1) {
+    const rawBinding = targetResolution.bindings[i];
+    const projectedTarget = safePlan.targets[i];
+    if (!rawBinding || !projectedTarget) continue;
+    targetBindings.push({
+      targetIndex: i,
+      target: projectedTarget,
+      rawAccountId: rawBinding.rawAccountId,
+      rawModelId: rawBinding.rawModelId,
+    });
+  }
+
+  return { plan: safePlan, targetBindings };
+}
+
+/**
+ * Pure, zero-burn read-only benchmark run planner.
+ * Resolves suite, validates bounds, matches targets against pool + custom catalog,
+ * estimates token/cost budgets, checks ZDR/trust/guardrails, and returns a strictly zero-PII,
+ * zero-prompt `BenchmarkPlan`.
+ */
+export function planBenchmarkRun(options: PlanBenchmarkRunOptions): BenchmarkPlan {
+  return planBenchmarkRunWithBindings(options).plan;
 }
 
 /**

@@ -67,6 +67,7 @@ const MAX_ERROR_BODY_DISPLAY_CHARS = 240;
 const STRICT_INT_REGEX = /^\d+$/;
 const SAFE_FLAG_NAME_REGEX = /^[a-zA-Z0-9_-]{1,40}$/;
 const SAFE_SLUG_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+const SAFE_WORKSPACE_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
 
 const FORBIDDEN_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const VALID_SUBCOMMANDS = new Set(["list", "plan", "run"]);
@@ -840,6 +841,29 @@ function sanitizeGatewaySlugId(
   return trimmed;
 }
 
+function sanitizeOptionalGatewayMetaId(
+  raw: unknown,
+  pattern: RegExp,
+  activeTokens: readonly string[],
+  scrub: (text: string) => string,
+): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    trimmed !== raw ||
+    !pattern.test(trimmed) ||
+    FORBIDDEN_PROTO_KEYS.has(trimmed) ||
+    FORBIDDEN_PROTO_KEYS.has(trimmed.toLowerCase())
+  ) {
+    return undefined;
+  }
+  const tokenScrubbed = redactExactTokensDeep(trimmed, activeTokens);
+  if (tokenScrubbed !== trimmed) return undefined;
+  if (scrub(trimmed) !== trimmed) return undefined;
+  return trimmed;
+}
+
 function projectSafeGatewaySuites(
   raw: unknown,
   activeTokens: readonly string[],
@@ -1487,19 +1511,11 @@ export async function runBenchmarkCommand(params: RunBenchmarkCommandParams): Pr
           return { kind: "done", code: 0 };
         }
 
-        // `run` (`--dry-run` may return a BenchmarkRunReport OR BenchmarkPlan; live `run` requires BenchmarkRunReport)
-        const rawReport = extractGatewayBenchmarkRunReport(parsed);
-        if (rawReport) {
-          const tokenScrubbed = redactExactTokensDeep(rawReport, activeTokens);
-          const safeReport = projectSafeBenchmarkRunReportMultiHome(tokenScrubbed, scrubHomeDirs);
-          if (asJson) {
-            io.stdout(JSON.stringify(safeReport, null, 2));
-          } else {
-            io.stdout(formatBenchmarkRunText(safeReport, userHomeDir).trimEnd());
-          }
-          return { kind: "done", code: 0 };
-        }
-
+        // `run`:
+        // - For `--dry-run`, prefer `parsed.plan` (matching offline fallback and gateway
+        //   `BenchmarkRunHttpResponse.plan`) so operators see budget estimates, planned targets,
+        //   and disqualified targets instead of an empty 0-execution report; fall back to a
+        //   bare `BenchmarkRunReport` when a dry-run response omits `.plan`.
         if (dryRun) {
           const rawDryPlan = extractGatewayBenchmarkPlan(parsed);
           if (rawDryPlan) {
@@ -1512,8 +1528,93 @@ export async function runBenchmarkCommand(params: RunBenchmarkCommandParams): Pr
             }
             return { kind: "done", code: 0 };
           }
+          const rawDryReport = extractGatewayBenchmarkRunReport(parsed);
+          if (rawDryReport) {
+            const tokenScrubbed = redactExactTokensDeep(rawDryReport, activeTokens);
+            const safeReport = projectSafeBenchmarkRunReportMultiHome(tokenScrubbed, scrubHomeDirs);
+            if (asJson) {
+              io.stdout(JSON.stringify(safeReport, null, 2));
+            } else {
+              io.stdout(formatBenchmarkRunText(safeReport, userHomeDir).trimEnd());
+            }
+            return { kind: "done", code: 0 };
+          }
           io.stderr("Gateway returned an invalid benchmark dry-run payload.");
           return { kind: "done", code: 1 };
+        }
+
+        // Live `run` requires a valid `BenchmarkRunReport` and preserves scrubbed gateway
+        // run-status metadata (`runId`, `plan`, `calibrationRecorded`, `observationsRecorded`,
+        // `workspaceId`) in JSON mode and reflects calibration persistence failure in text/exit.
+        const rawReport = extractGatewayBenchmarkRunReport(parsed);
+        if (rawReport) {
+          const tokenScrubbed = redactExactTokensDeep(rawReport, activeTokens);
+          const safeReport = projectSafeBenchmarkRunReportMultiHome(tokenScrubbed, scrubHomeDirs);
+
+          const safeRunId = sanitizeOptionalGatewayMetaId(
+            parsed?.runId,
+            SAFE_SLUG_ID_REGEX,
+            activeTokens,
+            scrub,
+          );
+          const safeWorkspaceId = sanitizeOptionalGatewayMetaId(
+            parsed?.workspaceId,
+            SAFE_WORKSPACE_ID_REGEX,
+            activeTokens,
+            scrub,
+          );
+          const calibrationRecorded =
+            typeof parsed?.calibrationRecorded === "boolean"
+              ? parsed.calibrationRecorded
+              : undefined;
+          const observationsRecorded =
+            typeof parsed?.observationsRecorded === "number" &&
+            Number.isFinite(parsed.observationsRecorded) &&
+            parsed.observationsRecorded >= 0
+              ? Math.floor(parsed.observationsRecorded)
+              : undefined;
+          const safeAttachedPlan = isBenchmarkPlanPayload(parsed?.plan)
+            ? projectSafeBenchmarkPlanMultiHome(
+                redactExactTokensDeep(parsed.plan, activeTokens),
+                scrubHomeDirs,
+              )
+            : undefined;
+
+          const calibrationPersistFailed =
+            recordCalibration &&
+            calibrationRecorded === false &&
+            safeReport.calibrationObservations.length > 0;
+
+          if (asJson) {
+            const jsonPayload = {
+              ...safeReport,
+              ...(safeRunId !== undefined ? { runId: safeRunId } : {}),
+              ...(safeAttachedPlan !== undefined ? { plan: safeAttachedPlan } : {}),
+              ...(calibrationRecorded !== undefined ? { calibrationRecorded } : {}),
+              ...(observationsRecorded !== undefined ? { observationsRecorded } : {}),
+              ...(safeWorkspaceId !== undefined ? { workspaceId: safeWorkspaceId } : {}),
+            };
+            io.stdout(JSON.stringify(jsonPayload, null, 2));
+          } else {
+            let textOut = formatBenchmarkRunText(safeReport, userHomeDir).trimEnd();
+            if (calibrationRecorded === true) {
+              const count = observationsRecorded ?? safeReport.calibrationObservations.length;
+              textOut += `\nCalibration Persisted: yes (${count} observation${count === 1 ? "" : "s"})`;
+            } else if (calibrationPersistFailed) {
+              textOut += `\nCalibration Persisted: FAILED (0 recorded; ${safeReport.calibrationObservations.length} pending)`;
+            } else if (recordCalibration && calibrationRecorded === false) {
+              textOut += "\nCalibration Persisted: no (0 observations recorded)";
+            }
+            io.stdout(textOut);
+          }
+
+          if (calibrationPersistFailed) {
+            io.stderr(
+              "Gateway failed to persist calibration observations despite '--record-calibration'.",
+            );
+            return { kind: "done", code: 1 };
+          }
+          return { kind: "done", code: 0 };
         }
 
         io.stderr("Gateway returned an invalid benchmark run report payload.");

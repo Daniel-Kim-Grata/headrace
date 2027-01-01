@@ -1273,4 +1273,65 @@ describe("v2.2.0 Phase 1B Gateway: dashboardReport.ts Cockpit Report Studio UI",
     expect(preview).toContain("[REDACTED]");
     expect(preview).not.toContain(bodyFrag);
   });
+
+  it("redacts IPv6 bracketed webhook/credentialed URLs and non-HTTP credentialed URIs in linear O(N) time", async () => {
+    const ipv6Webhook =
+      "http://[::1]:7842/api/webhooks/slack-secret-123456?token=my_super_secret_val";
+    const ipv6Cred = "http://user:pass@[::1]:7842/secret?token=abc123456";
+    const wrappedIpv6 = "[http://[::1]:7842/admin?token=wrapped_secret_99]";
+    const pgUri = "postgres://admin:SuperSecretPass@127.0.0.1:5432/prod";
+    const redisUri = "redis://:RedisPass99@127.0.0.1:6379/0";
+    const mongoUri = "mongodb+srv://dbuser:DbSecret@cluster.internal/app";
+    const mysqlUri = "mysql://root:RootPw123@127.0.0.1:3306/main";
+    const amqpUri = "amqps://guest:AmqpPw@broker.internal:5671/vhost";
+    const wssUri = "wss://streamTok@stream.internal/events";
+
+    const sensitiveMd = [
+      "# Security Check",
+      `Webhook: ${ipv6Webhook}`,
+      `Cred: ${ipv6Cred}`,
+      `Wrapped: ${wrappedIpv6}`,
+      `DB: ${pgUri}`,
+      `Cache: ${redisUri}`,
+      `Mongo: ${mongoUri}`,
+      `MySQL: ${mysqlUri}`,
+      `AMQP: ${amqpUri}`,
+      `WS: ${wssUri}`,
+      `Flood: http://[::1]${"]".repeat(20_000)}`,
+    ].join("\n");
+
+    const vmHarness = createReportVm(async (input) =>
+      String(input).includes("format=markdown") ? okMarkdown(sensitiveMd) : okJson(SAMPLE_REPORT),
+    );
+    const t0 = performance.now();
+    await vmHarness.reportUi.loadReport();
+    expect(performance.now() - t0).toBeLessThan(200);
+
+    const preview = vmHarness.getEl("report-markdown-preview").textContent;
+    expect(preview).toContain("Webhook: [REDACTED_WEBHOOK_URL]");
+    expect(preview).toContain("Cred: [REDACTED_URL]");
+    expect(preview).toContain("Wrapped: [[REDACTED_URL]]");
+    expect(preview).toContain("DB: postgres://[REDACTED]@127.0.0.1:5432/prod");
+    expect(preview).toContain("Cache: redis://[REDACTED]@127.0.0.1:6379/0");
+    expect(preview).toContain("Mongo: mongodb+srv://[REDACTED]@cluster.internal/app");
+    expect(preview).toContain("MySQL: mysql://[REDACTED]@127.0.0.1:3306/main");
+    expect(preview).toContain("AMQP: amqps://[REDACTED]@broker.internal:5671/vhost");
+    expect(preview).toContain("WS: wss://[REDACTED]@stream.internal/events");
+
+    for (const secret of [
+      "slack-secret-123456",
+      "my_super_secret_val",
+      "user:pass",
+      "abc123456",
+      "wrapped_secret_99",
+      "SuperSecretPass",
+      "RedisPass99",
+      "DbSecret",
+      "RootPw123",
+      "AmqpPw",
+      "streamTok",
+    ]) {
+      expect(preview).not.toContain(secret);
+    }
+  });
 });

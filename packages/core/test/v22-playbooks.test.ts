@@ -40,6 +40,7 @@ import {
 } from "../src/playbooks.js";
 import { HeadraceStore } from "../src/store.js";
 import type { AccountRecord, GuardrailsConfig } from "../src/types.js";
+import { withVaultLock } from "../src/vaultLock.js";
 
 const NOW_MS = Date.parse("2026-12-31T12:00:00.000Z");
 const FAKE_HOME = "/Users/alexsample";
@@ -1805,5 +1806,254 @@ describe("v2.2.0 Phase 1C — Core Operational Playbooks Engine", () => {
     });
     expect(burn.playbook.findings).toHaveLength(1);
     expect(burn.playbook.findings[0]?.scope).toBe("antigravity:agy-dual:3p");
+  });
+
+  it("excludes operator-disabled accounts (health === 'disabled') from evaluateRemediateAuthExpiry", () => {
+    const disabledOnlyPool = [
+      makeAccount({
+        id: "claude-disabled",
+        label: "Disabled Claude",
+        provider: "anthropic",
+        health: "disabled",
+      }),
+      makeAccount({
+        id: "codex-healthy",
+        label: "Healthy Codex",
+        provider: "openai",
+        health: "healthy",
+      }),
+    ];
+
+    const previewDisabledOnly = previewPlaybook("remediate_auth_expiry", {
+      accounts: disabledOnlyPool,
+      nowMs: NOW_MS,
+      homeDir: FAKE_HOME,
+    });
+    expect(previewDisabledOnly.playbook.status).toBe("satisfied");
+    expect(previewDisabledOnly.playbook.severity).toBe("info");
+    expect(previewDisabledOnly.playbook.findings).toEqual([]);
+
+    const mixedPool = [
+      ...disabledOnlyPool,
+      makeAccount({
+        id: "gemini-expired",
+        label: "Expired Gemini",
+        provider: "google",
+        health: "auth_expired",
+      }),
+    ];
+    const previewMixed = previewPlaybook("remediate_auth_expiry", {
+      accounts: mixedPool,
+      nowMs: NOW_MS,
+      homeDir: FAKE_HOME,
+    });
+    expect(previewMixed.playbook.status).toBe("manual_only");
+    expect(previewMixed.playbook.findings).toHaveLength(1);
+    expect(previewMixed.playbook.findings[0]?.affectedAccountIds).toEqual(["gemini-expired"]);
+  });
+
+  it("prevents cross-process TOCTOU races in applyPlaybook('mitigate_burn_fast') and applyPlaybook('close_failover_spof')", async () => {
+    // 1. mitigate_burn_fast: concurrent raise while waiting for the guardrails vault lock MUST NOT be weakened.
+    const guardStore = makeTempStore();
+    await saveGuardrailsConfig(guardStore, {
+      mode: "replace",
+      enabled: false,
+      defaultReserveFloorPct: 10,
+      onBudgetExceeded: "warn",
+      nowMs: NOW_MS - 10_000,
+    });
+    const burning = makeBurningAccounts();
+
+    let releaseGuardLock!: () => void;
+    const guardLockHeld = new Promise<void>((resolve) => {
+      releaseGuardLock = resolve;
+    });
+    let guardLockEntered!: () => void;
+    const waitGuardLockEntered = new Promise<void>((resolve) => {
+      guardLockEntered = resolve;
+    });
+
+    const concurrentGuardWriter = withVaultLock(guardStore.locksDir, "guardrails", async () => {
+      guardLockEntered();
+      await guardLockHeld;
+      // Simulate concurrent PUT /api/guardrails raising floors while applyPlaybook waits on lock.
+      fs.writeFileSync(
+        guardStore.guardrailsPath,
+        JSON.stringify(
+          {
+            schemaVersion: 1,
+            enabled: true,
+            defaultReserveFloorPct: 40,
+            providerReserveFloors: { anthropic: 50, openai: 55 },
+            onBudgetExceeded: "warn",
+            updatedAt: new Date(NOW_MS - 500).toISOString(),
+          },
+          null,
+          2,
+        ),
+        "utf8",
+      );
+    });
+    await waitGuardLockEntered;
+
+    const burnApplyPromise = applyPlaybook(
+      "mitigate_burn_fast",
+      { accounts: burning, nowMs: NOW_MS },
+      guardStore,
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    releaseGuardLock();
+    await concurrentGuardWriter;
+
+    const guardConflict = await expectPlaybookErrorAsync(() => burnApplyPromise, 409);
+    expect(guardConflict.conflictReason).toBe("already_satisfied");
+    const afterGuardDisk = loadGuardrailsConfig(guardStore);
+    expect(afterGuardDisk.enabled).toBe(true);
+    expect(afterGuardDisk.defaultReserveFloorPct).toBe(40);
+    expect(afterGuardDisk.providerReserveFloors?.anthropic).toBe(50);
+    expect(afterGuardDisk.providerReserveFloors?.openai).toBe(55);
+
+    // 2. close_failover_spof: concurrent quietHoursUtc edit while waiting on notifications vault lock is preserved in one atomic write.
+    const notifStore = makeTempStore();
+    const webhookSecret = makeSlackWebhookUrl("toctouHook");
+    await saveNotificationsConfig(
+      notifStore,
+      {
+        enabled: false,
+        quietHoursUtc: { enabled: true, startHour: 22, endHour: 6, bypassCritical: false },
+        allowedWebhookHosts: ["hooks.slack.com"],
+        rules: [
+          {
+            id: "ops-webhook",
+            enabled: true,
+            channel: "webhook",
+            events: ["low_quota_warning"],
+            minSeverity: "warning",
+            webhookUrl: webhookSecret,
+            webhookFormat: "slack_text",
+          },
+        ],
+      },
+      { mode: "replace", nowMs: NOW_MS - 10_000 },
+    );
+
+    let releaseNotifLock!: () => void;
+    const notifLockHeld = new Promise<void>((resolve) => {
+      releaseNotifLock = resolve;
+    });
+    let notifLockEntered!: () => void;
+    const waitNotifLockEntered = new Promise<void>((resolve) => {
+      notifLockEntered = resolve;
+    });
+
+    const concurrentNotifWriter = withVaultLock(notifStore.locksDir, "notifications", async () => {
+      notifLockEntered();
+      await notifLockHeld;
+      const current = JSON.parse(fs.readFileSync(notifStore.notificationsPath, "utf8")) as Record<
+        string,
+        unknown
+      >;
+      // Operator concurrently changes quiet hours window to 23..7 before applyPlaybook enters lock.
+      current.quietHoursUtc = {
+        enabled: true,
+        startHour: 23,
+        endHour: 7,
+        bypassCritical: false,
+      };
+      fs.writeFileSync(notifStore.notificationsPath, JSON.stringify(current, null, 2), "utf8");
+    });
+    await waitNotifLockEntered;
+
+    const spofApplyPromise = applyPlaybook(
+      "close_failover_spof",
+      { accounts: makeHardenedHealthyAccounts(), nowMs: NOW_MS },
+      notifStore,
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    releaseNotifLock();
+    await concurrentNotifWriter;
+
+    const spofResult = await spofApplyPromise;
+    expect(spofResult.applied).toBe(true);
+    const persistedNotif = loadNotificationsConfig(notifStore);
+    expect(persistedNotif.enabled).toBe(true);
+    expect(persistedNotif.quietHoursUtc).toEqual({
+      enabled: true,
+      startHour: 23,
+      endHour: 7,
+      bypassCritical: true,
+    });
+    expect(persistedNotif.rules.find((r) => r.id === "ops-webhook")?.webhookUrl).toBe(
+      webhookSecret,
+    );
+    expect(persistedNotif.rules.some((r) => r.channel === "macos" && r.enabled)).toBe(true);
+
+    // 3. Concurrent double applyPlaybook('close_failover_spof') serializes cleanly: 1 succeeds, 1 throws 409.
+    const raceStore = makeTempStore();
+    const settled = await Promise.allSettled([
+      applyPlaybook(
+        "close_failover_spof",
+        { accounts: makeHardenedHealthyAccounts(), nowMs: NOW_MS },
+        raceStore,
+      ),
+      applyPlaybook(
+        "close_failover_spof",
+        { accounts: makeHardenedHealthyAccounts(), nowMs: NOW_MS + 10 },
+        raceStore,
+      ),
+    ]);
+    const fulfilled = settled.filter((s) => s.status === "fulfilled");
+    const rejected = settled.filter((s) => s.status === "rejected");
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    const rejErr = (rejected[0] as PromiseRejectedResult).reason as PlaybookError;
+    expect(rejErr).toBeInstanceOf(PlaybookError);
+    expect(rejErr.statusCode).toBe(409);
+    expect(rejErr.conflictReason).toBe("already_satisfied");
+  });
+
+  it("scrubs IPv6 bracketed webhook/credentialed URLs and single-token HTTP userinfo URLs in O(N) time", () => {
+    const ipv6Webhook =
+      "http://[::1]:7842/api/webhooks/slack-secret-123456?token=my_super_secret_val";
+    const ipv6Cred = "http://user:pass@[::1]:7842/secret?token=abc123456";
+    const wrappedIpv6 = "[http://[::1]:7842/admin?token=wrapped_secret_99]";
+    const singleTokenIp = "https://mySecretToken123@127.0.0.1:7842/admin";
+    const singleTokenLocalhost = "https://mySecretToken123@localhost";
+    const singleTokenIpv6 = "https://mySecretToken123@[::1]:7842/admin";
+
+    const sIpv6Webhook = scrubPlaybookText(ipv6Webhook, FAKE_HOME);
+    expect(sIpv6Webhook).toBe("[REDACTED_WEBHOOK_URL]");
+    expect(sIpv6Webhook).not.toContain("slack-secret-123456");
+    expect(sIpv6Webhook).not.toContain("my_super_secret_val");
+
+    const sIpv6Cred = scrubPlaybookText(ipv6Cred, FAKE_HOME);
+    expect(sIpv6Cred).toBe("http://[::1]:7842/[REDACTED_PATH]");
+    expect(sIpv6Cred).not.toContain("user:pass");
+    expect(sIpv6Cred).not.toContain("abc123456");
+
+    const sWrapped = scrubPlaybookText(wrappedIpv6, FAKE_HOME);
+    expect(sWrapped).toBe("[http://[::1]:7842/[REDACTED_PATH]]");
+    expect(sWrapped).not.toContain("wrapped_secret_99");
+
+    const sSingleIp = scrubPlaybookText(singleTokenIp, FAKE_HOME);
+    expect(sSingleIp).toBe("https://127.0.0.1:7842/[REDACTED_PATH]");
+    expect(sSingleIp).not.toContain("mySecretToken123");
+
+    const sSingleLocal = scrubPlaybookText(singleTokenLocalhost, FAKE_HOME);
+    expect(sSingleLocal).toBe("https://localhost");
+    expect(sSingleLocal).not.toContain("mySecretToken123");
+
+    const sSingleIpv6 = scrubPlaybookText(singleTokenIpv6, FAKE_HOME);
+    expect(sSingleIpv6).toBe("https://[::1]:7842/[REDACTED_PATH]");
+    expect(sSingleIpv6).not.toContain("mySecretToken123");
+
+    // Clean non-secret URL stays intact.
+    expect(scrubPlaybookText("See https://docs.example.com/guide.", FAKE_HOME)).toBe(
+      "See https://docs.example.com/guide.",
+    );
+
+    const t0 = performance.now();
+    scrubPlaybookText(`http://[::1]${"]".repeat(30_000)}`, FAKE_HOME);
+    expect(performance.now() - t0).toBeLessThan(100);
   });
 });
