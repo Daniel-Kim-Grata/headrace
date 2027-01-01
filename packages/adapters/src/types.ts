@@ -35,6 +35,8 @@ export interface ImagePart {
   /** An `https:` address, or the image itself as a `data:image/...;base64,` one. */
   url: string;
   detail?: string;
+  /** Came out of a tool, so the user did not send it with the message it is in. */
+  fromTool?: boolean;
 }
 
 export type ContentPart = { type: "text"; text: string } | ImagePart;
@@ -59,6 +61,11 @@ export interface CompletionRequest {
   model: string;
   /** Send `parts` only to an adapter whose `supportsClientTools` accepts the account. */
   messages: CompletionMessage[];
+  /**
+   * The messages may have system messages in the middle or user messages in a row, which the chat
+   * templates of many open models refuse. An adapter reshapes them for servers other than OpenAI's.
+   */
+  looseOrder?: boolean;
   temperature?: number;
   topP?: number;
   maxTokens?: number;
@@ -70,6 +77,7 @@ export interface CompletionRequest {
   tools?: ToolDefinition[];
   toolChoice?: ToolChoice;
   parallelToolCalls?: boolean;
+  /** Send this only to an adapter whose `supportsResponseFormat` accepts the account and format. */
   responseFormat?: ResponseFormat;
 }
 
@@ -127,10 +135,15 @@ export interface ProviderAdapter {
   readonly name: string;
   supports(account: AccountRecord): boolean;
   /**
-   * Whether tool definitions, response formats and images reach the model and tool calls come back.
+   * Whether tool definitions and images reach the model and tool calls come back.
    * Left out by adapters that only exchange text, such as the command line ones.
    */
   supportsClientTools?(account: AccountRecord): boolean;
+  /**
+   * Whether structured response formats (`response_format` / `text.format`) are forwarded to the
+   * model. Left out by adapters that ignore `responseFormat`.
+   */
+  supportsResponseFormat?(account: AccountRecord, format: ResponseFormat): boolean;
   complete(
     account: AccountRecord,
     request: CompletionRequest,

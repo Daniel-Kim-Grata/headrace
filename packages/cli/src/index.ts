@@ -4971,6 +4971,7 @@ export async function runCli(
       io.stdout(`Headrace gateway v${HEADRACE_VERSION} listening on ${gw.url}`);
       io.stdout(`  Dashboard:         ${gw.url}/`);
       io.stdout(`  OpenAI Gateway:    ${gw.url}/v1/chat/completions (SSE enabled)`);
+      io.stdout(`  OpenAI Responses:  ${gw.url}/v1/responses (SSE enabled)`);
       io.stdout(`  Anthropic Gateway: ${gw.url}/v1/messages (SSE + count_tokens enabled)`);
       io.stdout(`  Arena API:         ${gw.url}/api/arena`);
       io.stdout(`  Alerts API & SSE:  ${gw.url}/api/alerts (/api/alerts/events)`);

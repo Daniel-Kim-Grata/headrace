@@ -13,6 +13,7 @@ import type {
   CompletionStreamCallbacks,
   ProviderAdapter,
   QuotaProbeResult,
+  ResponseFormat,
 } from "./types.js";
 
 export interface AdapterRegistryOptions {
@@ -55,6 +56,12 @@ export class AdapterRegistry {
   supportsClientTools(account: AccountRecord): boolean {
     const adapter = this.adapters.find((a) => a.supports(account));
     return adapter?.supportsClientTools?.(account) === true;
+  }
+
+  /** False as well for an account that no adapter handles or whose adapter ignores `responseFormat`. */
+  supportsResponseFormat(account: AccountRecord, format: ResponseFormat): boolean {
+    const adapter = this.adapters.find((a) => a.supports(account));
+    return adapter?.supportsResponseFormat?.(account, format) === true;
   }
 
   async complete(

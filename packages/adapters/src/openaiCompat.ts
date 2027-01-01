@@ -131,12 +131,41 @@ function buildMessageContent(message: CompletionMessage): unknown {
   return message.toolCalls?.length ? message.content || null : message.content;
 }
 
+function joinMessages(a: CompletionMessage, b: CompletionMessage): CompletionMessage {
+  const joined = { ...a, content: [a.content, b.content].filter(Boolean).join("\n\n") };
+  if (!a.parts && !b.parts) return joined;
+  const parts = [a, b].flatMap(
+    (m) => m.parts ?? (m.content ? [{ type: "text" as const, text: m.content }] : []),
+  );
+  return { ...joined, parts };
+}
+
+/** Leaves one system message at the start, and no two user messages or plain answers in a row. */
+function toStrictOrder(messages: CompletionMessage[]): CompletionMessage[] {
+  const out: CompletionMessage[] = [];
+  for (const [index, original] of messages.entries()) {
+    const message =
+      original.role === "system" && index > 0 ? { ...original, role: "user" as const } : original;
+    const last = out.at(-1);
+    const isPlainAnswer = last?.role === "assistant" && !last.toolCalls;
+    if (last && last.role === message.role && (message.role === "user" || isPlainAnswer)) {
+      out[out.length - 1] = { ...message, ...joinMessages(last, message) };
+    } else {
+      out.push(message);
+    }
+  }
+  return out;
+}
+
 /** Builds the upstream `POST /chat/completions` body. Undefined fields are left out of the JSON. */
 function buildChatBody(request: CompletionRequest, upstreamHost: string): Record<string, unknown> {
   const { toolChoice } = request;
+  const isOpenAi = upstreamHost === "api.openai.com";
+  const messages =
+    request.looseOrder && !isOpenAi ? toStrictOrder(request.messages) : request.messages;
   return {
     model: request.model,
-    messages: request.messages.map((m) => ({
+    messages: messages.map((m) => ({
       role: m.role,
       content: buildMessageContent(m),
       tool_calls: m.toolCalls?.map((call) => ({
@@ -148,7 +177,7 @@ function buildChatBody(request: CompletionRequest, upstreamHost: string): Record
     })),
     temperature: request.temperature,
     // OpenAI's reasoning models reject `max_tokens`; most compatible servers know only that name.
-    [upstreamHost === "api.openai.com" ? "max_completion_tokens" : "max_tokens"]: request.maxTokens,
+    [isOpenAi ? "max_completion_tokens" : "max_tokens"]: request.maxTokens,
     tools: request.tools?.map((tool) => ({ type: "function", function: tool })),
     tool_choice:
       typeof toolChoice === "object"
@@ -427,6 +456,10 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
   }
 
   supportsClientTools(): boolean {
+    return true;
+  }
+
+  supportsResponseFormat(): boolean {
     return true;
   }
 

@@ -17,6 +17,7 @@ import {
   type AccountRecord,
   type AdapterKind,
   AuthBroker,
+  type AuthErrorSignal,
   type AutoSyncStatus,
   type CollectHostInfraOptions,
   type CollectLocalTelemetryOptions,
@@ -49,6 +50,7 @@ import {
   type LocalTelemetrySnapshot,
   type ModelCapability,
   type ModelFamily,
+  type ModelSpec,
   ProfileValidationError,
   type ProviderKind,
   type QuotaAlertThresholdOverrides,
@@ -105,6 +107,7 @@ import {
   isAccountUnavailable,
   isTrustTierAllowed,
   listWorkflowPacks,
+  looksLikeContextOverflow,
   lookupModelSpec,
   mergeQuotaSnapshot,
   normalizePlanGroup,
@@ -153,12 +156,14 @@ import {
   AnthropicBlockWriter,
   type ParsedCompletionBody,
   anthropicStopReason,
+  asksAboutImage,
   formatAnthropicContent,
   formatOpenAiMessage,
   formatOpenAiToolCallDelta,
   hasImages,
   parseAnthropicMessagesBody,
   parseOpenAiChatBody,
+  withoutImages,
 } from "./completionProtocols.js";
 import { type CostsService, createCostsService } from "./costsService.js";
 import { renderDashboardHtml } from "./dashboard.js";
@@ -189,6 +194,12 @@ import { type ProfilesService, createProfilesService } from "./profilesService.j
 import { type RecipesService, createRecipesService } from "./recipesService.js";
 import { type ReplayService, createReplayService } from "./replayService.js";
 import { type ReportService, createReportService } from "./reportService.js";
+import {
+  ResponsesStreamWriter,
+  type ToolNames,
+  formatResponse,
+  parseResponsesBody,
+} from "./responsesProtocol.js";
 import { type SchedulerService, createSchedulerService } from "./schedulerService.js";
 import { type SessionsService, createSessionsService } from "./sessionsService.js";
 import { type SetupService, createSetupService } from "./setupService.js";
@@ -477,6 +488,10 @@ function saysModelIsBlind(message: string): boolean {
       message,
     ) && !/\bformats?\b|decod|corrupt|too large|safety|policy/i.test(message)
   );
+}
+
+function isContextOverflow(error: AuthErrorSignal): boolean {
+  return looksLikeContextOverflow(`${error.code ?? ""} ${error.message}`.toLowerCase());
 }
 
 /** Without these counters every limit check passes, so an entry that lacks them runs one task at a time. */
@@ -3375,17 +3390,22 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
   async function executeRoutedCompletion(params: {
     req: IncomingMessage;
     res: ServerResponse;
-    protocol: "openai" | "anthropic";
+    protocol: "openai" | "anthropic" | "responses";
     body: ParsedCompletionBody;
     includeUsageInStream?: boolean;
+    /** For `responses`. */
+    toolNames?: ToolNames;
+    /** Used when the client sends no x-headrace-session-id. */
+    cacheKey?: string;
   }): Promise<void> {
     const { req, res, protocol, body, includeUsageInStream = false } = params;
-    const { messages, requestedModel, virtualPreset, virtualTaskClass, isVirtualModel, stream } =
-      body;
-    const needsVision = hasImages(messages);
+    const toolNames: ToolNames = params.toolNames ?? new Map();
+    const { requestedModel, virtualPreset, virtualTaskClass, isVirtualModel, stream } = body;
+    let { messages } = body;
+    let needsVision = hasImages(messages);
     // Tools, response formats and images all need an account that exchanges more than text.
-    const needsClientTools = Boolean(body.tools || body.responseFormat || needsVision);
-    const requiredCapabilities: ModelCapability[] = [
+    let needsClientTools = Boolean(body.tools || body.responseFormat || needsVision);
+    let requiredCapabilities: ModelCapability[] = [
       ...(body.tools ? (["tool_use"] as const) : []),
       ...(body.responseFormat ? (["structured_output"] as const) : []),
       ...(needsVision ? (["vision"] as const) : []),
@@ -3502,10 +3522,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       );
     }
 
-    const sessionId =
-      typeof req.headers["x-headrace-session-id"] === "string"
-        ? req.headers["x-headrace-session-id"].slice(0, MAX_SESSION_ID_LENGTH)
-        : body.metadataSessionId;
+    const sessionHeader = req.headers["x-headrace-session-id"];
+    const sessionId = (
+      typeof sessionHeader === "string"
+        ? sessionHeader
+        : (params.cacheKey ?? body.metadataSessionId)
+    )?.slice(0, MAX_SESSION_ID_LENGTH);
 
     const abortController = new AbortController();
     const onClientClose = () => {
@@ -3519,11 +3541,43 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     const excludedAccountPools = new Set<string>();
     const initialAccounts = activeAccountsView();
     const totalModels = initialAccounts.reduce((acc, a) => acc + Math.max(1, a.models.length), 0);
-    const maxAttempts = Math.max(1, Math.min(totalModels, 10));
+    let maxAttempts = Math.max(1, Math.min(totalModels, 10));
     let lastErrorMessage = "No eligible account available in pool.";
+    let imageRefusal: string | undefined;
+    const needZeroRetention = requireZeroDataRetention === true || trustTier === "regulated";
     /** Models that refused this request's image, by account. Nothing outlasts the request. */
     const blindModels = new Map<string, string[]>();
-    let imageRefusal: string | undefined;
+    const accountCanCarryRequest = (a: AccountRecord): boolean =>
+      adapters.supportsClientTools(a) &&
+      (!body.responseFormat || adapters.supportsResponseFormat(a, body.responseFormat));
+    /** Whether an account can serve this request's policy, capabilities, and model constraints. */
+    const accountMatchesRequest = (
+      a: AccountRecord,
+      catalog: Record<string, ModelSpec> | undefined,
+    ): boolean =>
+      a.health !== "disabled" &&
+      a.allowedTrustTiers.includes(trustTier) &&
+      (!needZeroRetention || a.zeroDataRetention) &&
+      (!profileExcludedProviders || !profileExcludedProviders.includes(a.provider)) &&
+      (!needsClientTools || accountCanCarryRequest(a)) &&
+      a.models.some((m) => {
+        if (a.unsupportedModels?.includes(m) || blindModels.get(a.id)?.includes(m)) {
+          return false;
+        }
+        const { capabilities, family } = lookupModelSpec(m, catalog);
+        if (profileExcludedFamilies?.includes(family)) {
+          return false;
+        }
+        return (
+          requiredCapabilities.every((c) => capabilities.includes(c)) &&
+          !(requireModel && requestedModel && m !== requestedModel && m !== body.rawRequestedModel)
+        );
+      });
+    /** Whether a connected eligible account has a model that can do all the request needs, busy or not. */
+    const hasCapableModel = (): boolean => {
+      const { models: catalog } = store.loadCustomModels();
+      return activeAccountsView().some((a) => accountMatchesRequest(a, catalog));
+    };
 
     if (initialAccounts.length === 0) {
       res.removeListener("close", onClientClose);
@@ -3536,44 +3590,38 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       return;
     }
 
-    if (needsClientTools && !initialAccounts.some((a) => adapters.supportsClientTools(a))) {
+    const dropImages = (): void => {
+      messages = withoutImages(messages);
+      needsVision = false;
+      needsClientTools = Boolean(body.tools || body.responseFormat);
+      requiredCapabilities = requiredCapabilities.filter((c) => c !== "vision");
+    };
+    if (needsVision && !asksAboutImage(messages) && !hasCapableModel()) dropImages();
+
+    if (needsClientTools && !initialAccounts.some(accountCanCarryRequest)) {
       res.removeListener("close", onClientClose);
       // Answering in plain text would look like success to an agent that waits for a tool call.
+      const hasClientToolsAccount = initialAccounts.some((a) => adapters.supportsClientTools(a));
       throw httpError(
         400,
-        "This request uses tools, images or a response format, and no connected account can carry them. " +
-          "Codex, Claude and Gemini logins only exchange text here. " +
-          "Add an API key or a local server with 'headrace pool add --adapter openai_compat'.",
+        body.responseFormat && hasClientToolsAccount
+          ? "This request asks for a structured response format, and no connected account supports it. " +
+              "Anthropic-compatible accounts do not forward response_format / text.format here. " +
+              "Add an OpenAI-compatible API key or a local server with 'headrace pool add --adapter openai_compat'."
+          : "This request uses tools, images or a response format, and no connected account can carry them. " +
+              "Codex, Claude and Gemini logins only exchange text here. " +
+              "Add an API key or a local server with 'headrace pool add --adapter openai_compat'.",
       );
     }
 
-    if (needsVision) {
-      const { models: catalog } = store.loadCustomModels();
-      const seesImages = initialAccounts.some(
-        (a) =>
-          adapters.supportsClientTools(a) &&
-          a.models.some((m) => {
-            const { capabilities } = lookupModelSpec(m, catalog);
-            return (
-              requiredCapabilities.every((c) => capabilities.includes(c)) &&
-              !(
-                requireModel &&
-                requestedModel &&
-                m !== requestedModel &&
-                m !== body.rawRequestedModel
-              )
-            );
-          }),
+    if (needsVision && !hasCapableModel()) {
+      res.removeListener("close", onClientClose);
+      throw httpError(
+        400,
+        "This request has an image, and no connected API key or local server has a model that is " +
+          "known to read images and fits the rest of the request. Add one that does. If yours " +
+          "does, give it the 'vision' capability in models.json (see the README).",
       );
-      if (!seesImages) {
-        res.removeListener("close", onClientClose);
-        throw httpError(
-          400,
-          "This request has an image, and no connected API key or local server has a model that is " +
-            "known to read images and fits the rest of the request. Add one that does. If yours " +
-            "does, give it the 'vision' capability in models.json (see the README).",
-        );
-      }
     }
 
     const initialStickyAccountId = sessionId ? stickySessions.get(sessionId) : undefined;
@@ -3593,7 +3641,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         const activeGuardrailsCfg = guardrailsService.getConfig();
         const sharedRouterOptions = {
           nowMs: tickNow,
-          supportsClientTools: (a: AccountRecord) => adapters.supportsClientTools(a),
+          supportsClientTools: accountCanCarryRequest,
           observations: store.loadObservations(),
           customModelCatalog: customModels.models,
           customBenchmarkPriors: customModels.benchmarkPriors,
@@ -3680,6 +3728,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
               );
 
         if (!decision.selected) {
+          if (needsVision && !hasCapableModel() && !asksAboutImage(messages)) {
+            dropImages();
+            blindModels.clear();
+            maxAttempts += 1;
+            continue;
+          }
           lastErrorMessage = decision.explanation;
           break;
         }
@@ -3741,9 +3795,11 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
                   : {}),
               };
 
-        const anthropicBlocks = new AnthropicBlockWriter((event, data) => {
+        const writeNamedEvent = (event: string, data: Record<string, unknown>) => {
           res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-        });
+        };
+        const anthropicBlocks = new AnthropicBlockWriter(writeNamedEvent);
+        const responsesStream = new ResponsesStreamWriter(writeNamedEvent, toolNames);
         const writeOpenAiDelta = (delta: Record<string, unknown>) => {
           res.write(
             `data: ${JSON.stringify({
@@ -3768,7 +3824,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             "x-content-type-options": "nosniff",
             ...attemptHeadraceHeaders,
           });
-          if (protocol === "anthropic") {
+          if (protocol === "responses") {
+            responsesStream.start(meta, streamCreatedSec);
+          } else if (protocol === "anthropic") {
             const msgId = meta.id.replace(/^chatcmpl_/, "msg_");
             res.write(
               `event: message_start\ndata: ${JSON.stringify({
@@ -3845,6 +3903,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
               const reqPayload = {
                 model: selected.modelId,
                 messages,
+                looseOrder: body.looseOrder,
                 temperature: body.temperature,
                 ...(body.topP !== undefined ? { topP: body.topP } : {}),
                 maxTokens: body.maxTokens,
@@ -3865,13 +3924,15 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
                     onDelta: (delta) => {
                       if (res.writableEnded || abortController.signal.aborted) return;
                       commitSseHeaders({ id: streamMetaId, model: streamMetaModel });
-                      if (protocol === "anthropic") anthropicBlocks.text(delta);
+                      if (protocol === "responses") responsesStream.textDelta(delta);
+                      else if (protocol === "anthropic") anthropicBlocks.text(delta);
                       else writeOpenAiDelta({ content: delta });
                     },
                     onToolCallDelta: (delta) => {
                       if (res.writableEnded || abortController.signal.aborted) return;
                       commitSseHeaders({ id: streamMetaId, model: streamMetaModel });
-                      if (protocol === "anthropic") anthropicBlocks.toolCall(delta);
+                      if (protocol === "responses") responsesStream.toolCallDelta(delta);
+                      else if (protocol === "anthropic") anthropicBlocks.toolCall(delta);
                       else writeOpenAiDelta({ tool_calls: [formatOpenAiToolCallDelta(delta)] });
                     },
                   },
@@ -3997,7 +4058,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           if (stream) {
             commitSseHeaders({ id: result.response.id, model: result.response.model });
             if (!res.writableEnded) {
-              if (protocol === "anthropic") {
+              if (protocol === "responses") {
+                responsesStream.finish(result.response);
+              } else if (protocol === "anthropic") {
                 anthropicBlocks.finish();
                 res.write(
                   `event: message_delta\ndata: ${JSON.stringify({
@@ -4049,6 +4112,17 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           }
 
           const headraceHeaders = attemptHeadraceHeaders;
+
+          if (protocol === "responses") {
+            const createdSec = Math.floor(completedNow / 1000);
+            sendJson(
+              res,
+              200,
+              formatResponse(result.response, toolNames, createdSec),
+              headraceHeaders,
+            );
+            return;
+          }
 
           if (protocol === "anthropic") {
             sendJson(
@@ -4172,12 +4246,22 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         // Once SSE headers/deltas are committed to the client, never failover or rewrite headers.
         if (sseCommitted) {
           if (!res.writableEnded) {
-            res.write(
-              `event: error\ndata: ${JSON.stringify({
+            if (protocol === "responses") {
+              const isFinal = failover.action === "compact_or_fail_fast";
+              responsesStream.fail(
+                isFinal ? result.error.message : failover.summary,
+                isContextOverflow(result.error)
+                  ? "context_length_exceeded"
+                  : isFinal
+                    ? "invalid_prompt"
+                    : "server_error",
+              );
+            } else {
+              writeNamedEvent("error", {
                 type: "error",
                 error: { type: "stream_interrupted", message: failover.summary },
-              })}\n\n`,
-            );
+              });
+            }
             res.end();
           }
           return;
@@ -4190,6 +4274,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         ) {
           // Whether a model reads images can be a guess from its name, so try the next one.
           imageRefusal = result.error.message;
+          maxAttempts += 1;
           blindModels.set(account.id, [...(blindModels.get(account.id) ?? []), selected.modelId]);
           continue;
         }
@@ -4200,6 +4285,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
             error: {
               message: result.error.message,
               type: "invalid_request_error",
+              // Codex goes by this code to shorten the conversation.
+              ...(protocol === "responses" && isContextOverflow(result.error)
+                ? { code: "context_length_exceeded" }
+                : {}),
               headrace_action: failover.action,
             },
           });
@@ -4218,7 +4307,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       res.removeListener("close", onClientClose);
     }
 
-    if (imageRefusal !== undefined && attemptedAccounts.length === 0) {
+    if (imageRefusal !== undefined && needsVision && !hasCapableModel()) {
       sendJson(res, 400, {
         type: "error",
         error: { message: imageRefusal, type: "invalid_request_error" },
@@ -4226,10 +4315,26 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       return;
     }
 
+    // Without this a client only learns that nothing was left, not why.
+    const { models: exhaustionCatalog } = store.loadCustomModels();
+    const problems = activeAccountsView().filter(
+      (a) =>
+        Boolean(a.lastHealthMessage) &&
+        a.health !== "healthy" &&
+        a.health !== "disabled" &&
+        (attemptedAccounts.includes(a.id) || accountMatchesRequest(a, exhaustionCatalog)),
+    );
+    let exhaustedMessage =
+      redactLocalPathsInTelemetryText(lastErrorMessage) || "No eligible account available in pool.";
+    for (const a of problems.slice(0, 3)) {
+      const detail = redactLocalPathsInTelemetryText(a.lastHealthMessage ?? "");
+      const label = redactLocalPathsInTelemetryText(a.label) || a.id;
+      if (detail) exhaustedMessage += ` ${label}: ${detail}`;
+    }
     sendJson(res, 503, {
       type: "error",
       error: {
-        message: `Headrace exhausted all eligible accounts (${attemptedAccounts.length} accounts excluded): ${lastErrorMessage}`,
+        message: `Headrace exhausted all eligible accounts (${attemptedAccounts.length} accounts excluded): ${exhaustedMessage}`,
         type: protocol === "anthropic" ? "overloaded_error" : "pool_exhausted",
         attempted_accounts: attemptedAccounts,
       },
@@ -7185,6 +7290,21 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
           await readJsonBody(req, MAX_COMPLETION_BODY_BYTES),
         );
         await executeRoutedCompletion({ req, res, protocol: "openai", body, includeUsageInStream });
+        return;
+      }
+
+      if (method === "POST" && url.pathname === "/v1/responses") {
+        const { toolNames, cacheKey, ...body } = parseResponsesBody(
+          await readJsonBody(req, MAX_COMPLETION_BODY_BYTES),
+        );
+        await executeRoutedCompletion({
+          req,
+          res,
+          protocol: "responses",
+          body,
+          toolNames,
+          cacheKey,
+        });
         return;
       }
 

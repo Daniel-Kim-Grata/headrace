@@ -3,8 +3,10 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import type { CompletionMessage } from "@headrace/adapters";
 import { type AccountRecord, createDemoPool } from "@headrace/core";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { asksAboutImage, moveToolImages } from "../src/completionProtocols.js";
 import { type RunningGateway, startGateway } from "../src/index.js";
 
 type Json = Record<string, unknown>;
@@ -16,23 +18,46 @@ const PNG_BLOCK = {
   source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgo=" },
 };
 
+const IMAGE = { type: "image" as const, url: PNG };
+const TOOL_SHOT = [
+  { role: "user", content: "Look" },
+  {
+    role: "assistant",
+    content: null,
+    tool_calls: [{ id: "c1", type: "function", function: { name: "shot", arguments: "{}" } }],
+  },
+  { role: "tool", tool_call_id: "c1", content: [PNG_PART] },
+];
+
 describe("images through the gateway", () => {
   let home: string;
   let upstream: http.Server;
   let gw: RunningGateway | undefined;
+  let refusesImages: boolean;
+  let failTextOnce: boolean;
   let requests: { model: string; messages: Json[] }[];
   let refusal: { status: number; message: string; model?: string } | undefined;
 
   beforeEach(async () => {
     requests = [];
     refusal = undefined;
+    refusesImages = false;
+    failTextOnce = false;
     home = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-images-"));
     upstream = http.createServer(async (req, res) => {
       let body = "";
       for await (const part of req) body += part;
       const request = JSON.parse(body);
       requests.push(request);
-      const active = !refusal?.model || refusal.model === request.model ? refusal : undefined;
+      const failsNow = failTextOnce && !body.includes("image_url");
+      if (failsNow) failTextOnce = false;
+      const active = failsNow
+        ? { status: 500, message: "down" }
+        : refusesImages && body.includes("image_url")
+          ? { status: 400, message: "This model does not support image input" }
+          : !refusal?.model || refusal.model === request.model
+            ? refusal
+            : undefined;
       res.writeHead(active?.status ?? 200, { "content-type": "application/json" });
       res.end(
         JSON.stringify(
@@ -68,11 +93,16 @@ describe("images through the gateway", () => {
     };
   }
 
-  async function ask(accounts: AccountRecord[], route: string, messages: Json[]) {
+  async function ask(
+    accounts: AccountRecord[],
+    route: string,
+    messages: Json[],
+    headers: Record<string, string> = {},
+  ) {
     gw ??= await startGateway({ port: 0, headraceHome: home, accounts });
     const res = await fetch(`${gw.url}${route}`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...headers },
       body: JSON.stringify({ max_tokens: 64, messages }),
     });
     const body = (await res.json()) as { error?: { message: string } };
@@ -219,6 +249,45 @@ describe("images through the gateway", () => {
     expect(gw?.accounts.flatMap((a) => a.unsupportedModels ?? [])).toEqual([]);
   });
 
+  it("goes on without an old image that the model turns out not to read", async () => {
+    const pool = [account("a", ["gpt-5.4"])];
+    const old = { role: "user", content: [PNG_PART] };
+    const messages = [old, { role: "user", content: "Never mind, go on" }];
+    refusesImages = true;
+    expect((await ask(pool, "/v1/chat/completions", messages)).status).toBe(200);
+    expect(requests.map((r) => JSON.stringify(r).includes("base64"))).toEqual([true, false]);
+  });
+
+  it("keeps an image from a tool while a model that may read it is only busy", async () => {
+    refusal = { status: 400, message: "This model does not support image input", model: "gpt-5.4" };
+    const busy = account("b", ["llava:7b"], { activeTasks: 1, maxConcurrency: 1 });
+    const res = await ask([account("a", ["gpt-5.4"]), busy], "/v1/chat/completions", TOOL_SHOT);
+    expect(res.status).toBe(503);
+    expect(requests).toHaveLength(1);
+  });
+
+  it("still tries the next account after leaving out an image that two refused", async () => {
+    refusesImages = true;
+    const pool = [account("a", ["gpt-5.4"]), account("b", ["llava:7b"])];
+    gw = await startGateway({ port: 0, headraceHome: home, accounts: pool });
+    failTextOnce = true;
+    expect((await ask(pool, "/v1/chat/completions", TOOL_SHOT)).status).toBe(200);
+    expect(requests).toHaveLength(4);
+  });
+
+  it("tells a tool's images from the user's own", () => {
+    const theirs = { role: "user" as const, content: "", parts: [IMAGE] };
+    const shot = { role: "tool" as const, content: "", toolCallId: "c", parts: [IMAGE] };
+    const call = { role: "assistant" as const, content: "" };
+    const text = { role: "user" as const, content: "Go on" };
+    const asks = (...messages: CompletionMessage[]) => asksAboutImage(moveToolImages(messages));
+    expect(asks(theirs, call, shot)).toBe(true);
+    expect(asks(call, shot, theirs)).toBe(true);
+    expect(asks(theirs, call, shot, text)).toBe(false);
+    expect(asks(theirs, text)).toBe(false);
+    expect(asks(text, call, shot)).toBe(false);
+  });
+
   it("does not send an image that no model would take to every account", async () => {
     refusal = { status: 400, message: "You uploaded an unsupported image. Check its format." };
     const pool = [account("a", ["qwen2.5vl:7b"]), account("b", ["llava:7b"])];
@@ -263,5 +332,85 @@ describe("images through the gateway", () => {
     const res = await ask([account("sees", ["gpt-5.4"])], route, [{ role, content: [part] }]);
     expect(res.status).toBe(400);
     expect(requests).toHaveLength(0);
+  });
+
+  it("drops old/tool images and rejects new images when only a non-ZDR/lower-trust account has vision", async () => {
+    const pool = [
+      account("public-vision", ["gpt-5.4"], {
+        allowedTrustTiers: ["public", "private"],
+        zeroDataRetention: false,
+      }),
+      account("zdr-text", ["qwen3-coder-local"], {
+        allowedTrustTiers: ["regulated", "private"],
+        zeroDataRetention: true,
+      }),
+    ];
+
+    const regToolShot = await ask(pool, "/v1/chat/completions", TOOL_SHOT, {
+      "x-headrace-trust-tier": "regulated",
+    });
+    expect(regToolShot).toMatchObject({ status: 200, account: "zdr-text" });
+    expect(JSON.stringify(requests[0]?.messages)).toContain("No connected model can read images");
+    expect(JSON.stringify(requests[0]?.messages)).not.toContain("image_url");
+
+    const zdrOldImage = await ask(
+      pool,
+      "/v1/chat/completions",
+      [
+        { role: "user", content: [PNG_PART] },
+        { role: "user", content: "Carry on with text only" },
+      ],
+      { "x-headrace-zero-retention": "true" },
+    );
+    expect(zdrOldImage).toMatchObject({ status: 200, account: "zdr-text" });
+
+    const regNewImage = await ask(
+      pool,
+      "/v1/chat/completions",
+      [{ role: "user", content: [PNG_PART] }],
+      { "x-headrace-trust-tier": "regulated" },
+    );
+    expect(regNewImage.status).toBe(400);
+    expect(requests).toHaveLength(2);
+  });
+
+  it("ignores account.unsupportedModels when checking vision capability", async () => {
+    const pool = [
+      account("mixed", ["gpt-5.4", "qwen3-coder-local"], {
+        unsupportedModels: ["gpt-5.4"],
+      }),
+    ];
+
+    const toolShot = await ask(pool, "/v1/chat/completions", TOOL_SHOT);
+    expect(toolShot).toMatchObject({ status: 200, account: "mixed" });
+    expect(JSON.stringify(requests[0]?.messages)).toContain("No connected model can read images");
+    expect(requests[0]?.model).toBe("qwen3-coder-local");
+
+    const newImage = await ask(pool, "/v1/chat/completions", [
+      { role: "user", content: [PNG_PART] },
+    ]);
+    expect(newImage.status).toBe(400);
+    expect(requests).toHaveLength(1);
+  });
+
+  it("allows dated and 1m Claude model aliases with images under x-headrace-require-model", async () => {
+    const pool = [account("claude-dated", ["claude-opus-4-6-20260205"])];
+    gw ??= await startGateway({ port: 0, headraceHome: home, accounts: pool });
+
+    const datedRes = await fetch(`${gw.url}/v1/messages`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-headrace-require-model": "true",
+      },
+      body: JSON.stringify({
+        model: "claude-opus-4-6-20260205",
+        max_tokens: 64,
+        messages: [{ role: "user", content: [PNG_BLOCK] }],
+      }),
+    });
+    expect(datedRes.status).toBe(200);
+    expect(datedRes.headers.get("x-headrace-account")).toBe("claude-dated");
+    expect(requests[0]?.model).toBe("claude-opus-4-6-20260205");
   });
 });

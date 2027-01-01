@@ -2,6 +2,12 @@
 
 All notable changes to Headrace are documented in this file.
 
+## Unreleased
+
+### Added
+- **OpenAI Responses API (`@headrace/gateway`, `@headrace/adapters`)**: `POST /v1/responses` answers the OpenAI Responses API, which Codex needs. It supports function, custom, namespaced, and client tool-search tools, images, structured output (`text.format`), virtual routing aliases, and SSE streaming. OpenAI's hosted web search and image generation are left out, and stored responses (`previous_response_id`) are not supported.
+- **Vision Fallback & Exhaustion Diagnostics (`@headrace/gateway`)**: When no eligible connected model can read images, older images and images returned by tools are replaced with a text note so one screenshot does not end a conversation (while an image in the newest user message still returns `400`). Final `503` exhaustion errors include scrubbed health messages from up to three eligible unhealthy accounts.
+
 ## [1.8.0] - 2026-12-29
 
 Unified Model Catalog Explorer & Named Routing Profiles, Headroom- & Guardrail-Aware Gateway Scheduler, and Upgraded `headrace ask` + Cross-Family `--consensus` release.

@@ -195,6 +195,37 @@ describe("Provider adapters & zero-burn quota parsers", () => {
     expect(JSON.stringify(res)).not.toContain("sk-or");
   });
 
+  it.each([
+    ["https://api.openai.com/v1", ["system", "user", "system", "user"]],
+    ["http://127.0.0.1:1/v1", ["system", "user"]],
+  ])(
+    "reshapes a loosely ordered conversation only for other servers: %s",
+    async (baseUrl, roles) => {
+      const account = createDemoPool(NOW)[4];
+      if (!account) throw new Error("Missing demo account");
+      vi.stubEnv("TEST_PROVIDER_ORDER_KEY", "sk-test-0123456789abcdef");
+      let sent: { messages: { role: string }[] } | undefined;
+      await new OpenAICompatibleAdapter({
+        fetchImpl: async (_url, init) => {
+          sent = JSON.parse(String(init?.body));
+          return new Response("{}", { status: 500 });
+        },
+      }).complete(
+        { ...account, apiKeyEnvVar: "TEST_PROVIDER_ORDER_KEY", baseUrl },
+        {
+          model: "m",
+          looseOrder: true,
+          messages: (["system", "user", "system", "user"] as const).map((role, i) => ({
+            role,
+            content: `${i}`,
+          })),
+        },
+      );
+      vi.unstubAllEnvs();
+      expect(sent?.messages.map((m) => m.role)).toEqual(roles);
+    },
+  );
+
   it("recognizes a key after an escaped newline or a color code", () => {
     const key = `sk-proj-${"a1b2".repeat(6)}`;
     expect(redactPotentialSecrets(JSON.stringify({ detail: `Incorrect key:\n${key}` }))).toBe(
@@ -249,6 +280,47 @@ describe("Provider adapters & zero-burn quota parsers", () => {
     expect(res.ok).toBe(false);
     if (!res.ok) {
       expect(res.error.httpStatus).toBe(401);
+    }
+  });
+
+  it("reports supportsResponseFormat only for adapters that forward responseFormat upstream", () => {
+    const base = createDemoPool(NOW)[4];
+    if (!base) throw new Error("Missing demo account");
+    const registry = new AdapterRegistry();
+    const openAiAcc: AccountRecord = {
+      ...base,
+      id: "oai-fmt",
+      adapterKind: "openai_compat",
+      baseUrl: "https://api.openai.com/v1",
+    };
+    const ollamaAcc: AccountRecord = {
+      ...base,
+      id: "ollama-fmt",
+      adapterKind: "ollama",
+      baseUrl: "http://127.0.0.1:11434/v1",
+    };
+    const anthAcc: AccountRecord = {
+      ...base,
+      id: "anth-fmt",
+      provider: "anthropic",
+      adapterKind: "anthropic_compat",
+      baseUrl: "https://api.anthropic.com",
+    };
+    const cliAcc: AccountRecord = {
+      ...base,
+      id: "cli-fmt",
+      adapterKind: "codex_cli",
+      baseUrl: undefined,
+    };
+
+    for (const fmt of [
+      { type: "json_object" as const },
+      { type: "json_schema" as const, json_schema: { name: "plan", schema: { type: "object" } } },
+    ]) {
+      expect(registry.supportsResponseFormat(openAiAcc, fmt)).toBe(true);
+      expect(registry.supportsResponseFormat(ollamaAcc, fmt)).toBe(true);
+      expect(registry.supportsResponseFormat(anthAcc, fmt)).toBe(false);
+      expect(registry.supportsResponseFormat(cliAcc, fmt)).toBe(false);
     }
   });
 });

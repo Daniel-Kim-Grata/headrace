@@ -191,16 +191,16 @@ npm run headrace -- open                   # Launch the Cockpit UI in your defau
   - **Cross-Model Live A/B Arena** (`6`), **Proactive Quota Alerts** (`7`), and **Telemetry History & Subscription ROI** (`8`, pure-DOM SVG sparklines, 24h burn timeline, UTC hourly burn profile, and deduplicated ROI table).
   - **Multi-Model Swarm Mission Control** to launch, dry-run, stream via SSE, and cancel `fanout`, `dag`, or `pipeline` swarms across distinct model families with live per-worker cards and synthesizer output.
   - **Reservoir Pool CRUD & Controls** (visual Add/Pause/Enable/Set Quota/Reset Health/Remove for subscription/local/demo accounts), **Live Routed SSE Chat Playground** with `X-Headrace-*` provenance badges, one-click **Connect Local Tools / SDKs / MCP (26 Tools, Stdio & HTTP)** snippets, persisted **Recent DAG Runs**, Spillover-Rescue Savings KPIs, Ledger Audit Integrity + CSV Export, Daily Spillover Trends, In-Flight Reservations, Live Host Headroom Telemetry, Routing Simulator, Auto-Composer DAG Visualizer, and interactive **Hive Blackboard & Consolidated Memory** panel.
-- Point any **OpenAI-compatible** client/SDK at **`http://127.0.0.1:7842/v1`** (or launch Codex CLI in one command via **`headrace wrap codex`** / **`eval "$(headrace env --target codex)"`**).
+- Point any **OpenAI-compatible** client/SDK at **`http://127.0.0.1:7842/v1`** (or launch Codex CLI in one command via **`headrace wrap codex`** / **`eval "$(headrace env --target codex)"`**) for `POST /v1/chat/completions`, `POST /v1/responses`, and `GET /v1/models` (`stream: true|false`, `role: "developer"`, structured text/image content arrays, `max_completion_tokens`, and virtual smart-routing model aliases `auto`, `headrace/balanced`, `headrace/drain_first`, `headrace/quality_first`, `headrace/conserve_cost`, or `headrace/<preset>/<taskClass>`).
 - Point **Claude Code** or any **Anthropic Messages API** client at **`http://127.0.0.1:7842`** (or launch Claude Code in one command via **`headrace wrap claude [args...]`** / **`eval "$(headrace env --target claude)"`**) for full `/v1/messages` + zero-burn **`POST /v1/messages/count_tokens`** parity (`thinking`, `output_config.effort`, `stop_sequences`, `top_p`, `cache_control`, empty `tool_result.content: []`, plain-text `document` blocks, hashed `metadata.user_id` sticky sessions, `request-id` & `stop_sequence` echo, dated/`[1m]` Claude model aliasing, and virtual aliases). Requests fail over automatically across **Claude Max #1 -> Claude Max #2 -> Antigravity `3p`** (or native `--adapter anthropic_compat` accounts) with **native `ClaudeCliAdapter` NDJSON streaming** (`stream-json --verbose --include-partial-messages`) and pre-first-token `429`/`401`/`529` failover, while sharing pacing, ZDR gates, Spillover Savings Ledger recording, and `X-Headrace-*` provenance headers.
 - Generate ready-to-paste local configs with **`npm run headrace -- connect`** (`mcp-stdio`, `mcp`, `env`, `openai`, `anthropic`, `claude-code`, `codex`, `cursor`), probe gateway health with **`npm run headrace -- ping`**, or send prompts directly from the shell with **`npm run headrace -- ask "<prompt>" --model headrace/drain_first --stream`**.
 - Connect any **MCP** client (Antigravity, Claude Code, Codex CLI, Cursor, Gemini CLI) using zero-secret-leak **`headrace mcp`** stdio (recommended) or Streamable HTTP **`http://127.0.0.1:7842/mcp`** (see [examples/mcp-client-config.json](examples/mcp-client-config.json) and [docs/DAILY_DRIVER.md](docs/DAILY_DRIVER.md#4-zero-secret-leak-cross-harness-mcp-setup-headrace-mcp)) to invoke all **26 tools**: `headrace_pool_status`, `headrace_routing_trajectories`, `headrace_route_task`, `headrace_compose_goal`, `headrace_usage`, `headrace_history`, `headrace_session_handoff`, `headrace_arena`, `headrace_alerts`, `headrace_session_radar`, `headrace_spillover_savings`, `headrace_savings_audit`, `headrace_host_headroom`, `headrace_local_telemetry`, `headrace_infra_health`, `headrace_swarm_start`, `headrace_swarm_status`, `headrace_memory_query`, `headrace_blackboard_post`, `headrace_blackboard_read`, `headrace_handoff_capsule`, `headrace_memory_consolidate`, `headrace_hive_claim`, `headrace_hive_release`, `headrace_hive_signal`, and `headrace_hive_poll`.
 - Query, orchestrate, or stream live zero-token updates via **`/api/sessions/handoff`**, **`/api/history`**, **`/api/arena`** + **`/api/arena/:id`**, **`/api/alerts`** + **`/api/alerts/events` (SSE)** + **`/api/alerts/evaluate`** + **`/api/alerts/:id/ack`** + **`/api/alerts/ack-all`**, **`/v1/messages/count_tokens`**, **`/api/telemetry/local`**, **`/api/telemetry/sync`**, **`/api/usage`**, **`/api/infra`**, **`/api/swarms`** + **`/api/swarms/:id/events` (SSE)** + **`/api/swarms/:id/cancel`**, **`/v1/hive/blackboard`**, **`/v1/hive/memory/query`**, **`/v1/hive/leases/*`**, **`/v1/hive/signals`**, **`/v1/hive/events` (SSE)**, **`/api/auth/health`**, **`/api/routing/trajectories`**, **`/api/routing/reservations`**, **`/api/host/headroom`**, and **`/api/savings/{audit,series,export}`**.
 - Or run the self-contained local walkthrough (`bash examples/hive-demo.sh`) inside an ephemeral `$HEADRACE_HOME`.
 
-**Tools work through accounts that use an API key or a local server** (`--adapter openai_compat`, `--adapter anthropic_compat`, or `--adapter ollama`), so a coding agent can run on the gateway. Antigravity, Codex, Claude and Gemini CLI logins only exchange text here, so requests with `tools` or `response_format` skip them. If no connected account can carry the tools, the gateway answers `400` and says why.
+**Tools work through accounts that use an API key or a local server** (`--adapter openai_compat`, `--adapter anthropic_compat`, or `--adapter ollama`), so a coding agent can run on the gateway; structured output (`response_format` / `text.format`) routes only to `openai_compat` and `ollama` accounts. Antigravity, Codex, Claude and Gemini CLI logins only exchange text here, so requests with `tools` or `response_format` skip them. If no connected account can carry the request, the gateway answers `400` and says why.
 
-**Images** in a message or a tool result go to the same accounts, on a model that can read them. That covers current GPT, Claude and Gemini models, and open models with a name such as `qwen2.5vl` or `llava`. If a model refuses the image, the gateway tries the next one. If none fits, it answers `400`. PDFs are not supported. For a model it doesn't recognize, add an entry to `$HEADRACE_HOME/models.json` (by default `~/.headrace/models.json`):
+**Images** in a message or a tool result go to the same accounts, on a model that can read them. That covers current GPT, Claude and Gemini models, and open models with a name such as `qwen2.5vl` or `llava`. If a model refuses the image, the gateway tries the next one. If none is left, it answers `400` when the image is in your newest message, and replaces older images and those from tools with a note. PDFs are not supported. For a model it doesn't recognize, add an entry to `$HEADRACE_HOME/models.json` (by default `~/.headrace/models.json`):
 
 ```json
 {
@@ -227,6 +227,22 @@ claude
 ```
 
 (When running without `--require-auth`, pass `ANTHROPIC_AUTH_TOKEN=headrace-local` or `ANTHROPIC_API_KEY=headrace-local`.)
+
+To run Codex through it, you need an account with an API key or a local server. Put this in `~/.codex/config.toml`, with the first three lines above any `[section]`:
+
+```toml
+model = "gpt-5.4" # a model of one of your connected accounts
+model_provider = "headrace"
+web_search = "disabled"
+
+[model_providers.headrace]
+name = "Headrace"
+base_url = "http://127.0.0.1:7842/v1"
+wire_api = "responses"
+# env_key = "HEADRACE_GATEWAY_TOKEN" # with --require-auth
+```
+
+OpenAI's own web search and image generation are left out, because other accounts do not have them. The reasoning effort setting has no effect. Headrace stores no responses, so a request with `previous_response_id` gets `400`. If you resume a session that OpenAI has already compacted, the model does not see the compacted part.
 
 The gateway starts with the accounts you saved and picks up any you add later. With none saved it answers `503` and says so. Pass `--demo` to get synthetic answers instead. With `--require-auth`, the dashboard asks for the token, which is in the file that the command prints.
 

@@ -20,7 +20,7 @@ flowchart TB
     subgraph Clients["Clients & Entry Points"]
         CLI["headrace CLI & macOS LaunchAgent Daemon (com.headrace.gateway)"]
         UI["Unified Model & Subscription Cockpit Dashboard (/)"]
-        Tools["OpenAI (/v1/chat/completions) & Anthropic (/v1/messages)\nSSE Streaming, Tool Calls & Vision Clients"]
+        Tools["OpenAI (/v1/chat/completions, /v1/responses) & Anthropic (/v1/messages)\nSSE Streaming, Tool Calls & Vision Clients"]
         MCP["MCP JSON-RPC 2.0 Clients (POST /mcp)\n21 Tools: Routing, Telemetry, Infra, Swarms, Compose, Radar, Savings & Hive"]
     end
 
