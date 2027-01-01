@@ -16,6 +16,7 @@ import type {
   SwarmRunRecord,
   TaskClass,
 } from "./types.js";
+import { type VaultLockOptions, withVaultLock } from "./vaultLock.js";
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
@@ -34,6 +35,168 @@ const VALID_CUSTOM_PROVIDERS = new Set([
   "custom",
 ]);
 const VALID_CUSTOM_FAMILIES = new Set(["openai", "anthropic", "google", "open_weights"]);
+
+const MAX_EMPIRICAL_OBSERVATIONS = 2_000;
+const EVAL_OBSERVATIONS_LOCK_KEY = "eval-observations";
+const VALID_OBSERVATION_TASK_CLASSES: ReadonlySet<TaskClass> = new Set<TaskClass>([
+  "architecture_planning",
+  "backend_implementation",
+  "frontend_ui_design",
+  "bug_triage_debugging",
+  "adversarial_code_review",
+  "browser_e2e_qa",
+  "mobile_qa",
+  "multimodal_creative_review",
+  "copy_and_scriptwriting",
+  "quant_math_modeling",
+  "fast_indexing_grep",
+]);
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function normalizeEmpiricalObservationInput(obs: EmpiricalObservation): EmpiricalObservation {
+  if (!obs || typeof obs !== "object" || Array.isArray(obs)) {
+    throw new Error("Invalid empirical observation: expected object.");
+  }
+  const modelId = typeof obs.modelId === "string" ? obs.modelId.trim() : "";
+  if (
+    !modelId ||
+    modelId.length > 200 ||
+    modelId === "__proto__" ||
+    modelId === "constructor" ||
+    modelId === "prototype" ||
+    hasControlChars(modelId)
+  ) {
+    throw new Error("Invalid empirical observation modelId.");
+  }
+  if (!VALID_OBSERVATION_TASK_CLASSES.has(obs.taskClass)) {
+    throw new Error(`Invalid empirical observation taskClass: '${String(obs.taskClass)}'.`);
+  }
+  if (
+    typeof obs.trials !== "number" ||
+    !Number.isFinite(obs.trials) ||
+    obs.trials <= 0 ||
+    typeof obs.successes !== "number" ||
+    !Number.isFinite(obs.successes) ||
+    obs.successes < 0 ||
+    obs.successes > obs.trials
+  ) {
+    throw new Error("Invalid empirical observation trials/successes counts.");
+  }
+  const updatedAtRaw = typeof obs.updatedAt === "string" ? obs.updatedAt.trim() : "";
+  const updatedAtMs = Date.parse(updatedAtRaw);
+  if (!updatedAtRaw || !Number.isFinite(updatedAtMs)) {
+    throw new Error("Invalid empirical observation updatedAt timestamp.");
+  }
+  const normalized: EmpiricalObservation = {
+    modelId,
+    taskClass: obs.taskClass,
+    successes: obs.successes,
+    trials: obs.trials,
+    updatedAt: new Date(updatedAtMs).toISOString(),
+  };
+  if (obs.workspaceId !== undefined) {
+    const ws = typeof obs.workspaceId === "string" ? obs.workspaceId.trim() : "";
+    if (!ws || ws.length > 128 || hasControlChars(ws)) {
+      throw new Error("Invalid empirical observation workspaceId.");
+    }
+    normalized.workspaceId = ws;
+  }
+  if (obs.avgLatencyMs !== undefined) {
+    if (
+      typeof obs.avgLatencyMs !== "number" ||
+      !Number.isFinite(obs.avgLatencyMs) ||
+      obs.avgLatencyMs <= 0
+    ) {
+      throw new Error("Invalid empirical observation avgLatencyMs.");
+    }
+    normalized.avgLatencyMs = Math.round(obs.avgLatencyMs);
+  }
+  if (obs.avgTokensPerTask !== undefined) {
+    if (
+      typeof obs.avgTokensPerTask !== "number" ||
+      !Number.isFinite(obs.avgTokensPerTask) ||
+      obs.avgTokensPerTask <= 0
+    ) {
+      throw new Error("Invalid empirical observation avgTokensPerTask.");
+    }
+    normalized.avgTokensPerTask = Math.round(obs.avgTokensPerTask);
+  }
+  return normalized;
+}
+
+function mergeObservationEntry(
+  prev: EmpiricalObservation,
+  incoming: EmpiricalObservation,
+): EmpiricalObservation {
+  const prevTrials = Number.isFinite(prev.trials) && prev.trials > 0 ? prev.trials : 0;
+  const prevSuccesses = Number.isFinite(prev.successes) && prev.successes >= 0 ? prev.successes : 0;
+  const totalTrials = prevTrials + incoming.trials;
+  const totalSuccesses = Math.min(totalTrials, prevSuccesses + incoming.successes);
+  const prevMs = Date.parse(prev.updatedAt);
+  const incMs = Date.parse(incoming.updatedAt);
+  const updatedAt = Number.isFinite(prevMs) && prevMs > incMs ? prev.updatedAt : incoming.updatedAt;
+
+  let avgLatencyMs: number | undefined;
+  if (
+    typeof prev.avgLatencyMs === "number" &&
+    Number.isFinite(prev.avgLatencyMs) &&
+    prev.avgLatencyMs > 0 &&
+    typeof incoming.avgLatencyMs === "number"
+  ) {
+    avgLatencyMs = Math.round(
+      (prev.avgLatencyMs * prevTrials + incoming.avgLatencyMs * incoming.trials) / totalTrials,
+    );
+  } else if (typeof incoming.avgLatencyMs === "number") {
+    avgLatencyMs = incoming.avgLatencyMs;
+  } else if (
+    typeof prev.avgLatencyMs === "number" &&
+    Number.isFinite(prev.avgLatencyMs) &&
+    prev.avgLatencyMs > 0
+  ) {
+    avgLatencyMs = Math.round(prev.avgLatencyMs);
+  }
+
+  let avgTokensPerTask: number | undefined;
+  if (
+    typeof prev.avgTokensPerTask === "number" &&
+    Number.isFinite(prev.avgTokensPerTask) &&
+    prev.avgTokensPerTask > 0 &&
+    typeof incoming.avgTokensPerTask === "number"
+  ) {
+    avgTokensPerTask = Math.round(
+      (prev.avgTokensPerTask * prevTrials + incoming.avgTokensPerTask * incoming.trials) /
+        totalTrials,
+    );
+  } else if (typeof incoming.avgTokensPerTask === "number") {
+    avgTokensPerTask = incoming.avgTokensPerTask;
+  } else if (
+    typeof prev.avgTokensPerTask === "number" &&
+    Number.isFinite(prev.avgTokensPerTask) &&
+    prev.avgTokensPerTask > 0
+  ) {
+    avgTokensPerTask = Math.round(prev.avgTokensPerTask);
+  }
+
+  return {
+    modelId: incoming.modelId,
+    taskClass: incoming.taskClass,
+    successes: totalSuccesses,
+    trials: totalTrials,
+    updatedAt,
+    ...(incoming.workspaceId ? { workspaceId: incoming.workspaceId } : {}),
+    ...(avgLatencyMs !== undefined ? { avgLatencyMs } : {}),
+    ...(avgTokensPerTask !== undefined ? { avgTokensPerTask } : {}),
+  };
+}
 
 function assertSafeRunId(runId: string): string {
   const trimmed = runId.trim();
@@ -330,6 +493,82 @@ export class HeadraceStore {
   saveObservations(observations: EmpiricalObservation[]): void {
     this.initDirs();
     writeJsonAtomic(this.observationsPath, observations);
+  }
+
+  /**
+   * Concurrency-safe, symlink-checked append/merge of one or more empirical
+   * calibration observations into `eval-overrides.json` under the shared
+   * `eval-observations` vault lock.
+   */
+  async appendObservation(
+    observationOrBatch: EmpiricalObservation | readonly EmpiricalObservation[],
+    options?: VaultLockOptions,
+  ): Promise<EmpiricalObservation[]> {
+    const incomingList = Array.isArray(observationOrBatch)
+      ? observationOrBatch
+      : [observationOrBatch];
+    const normalized = incomingList.map((item) => normalizeEmpiricalObservationInput(item));
+
+    // Pre-lock symlink checks (fail closed before initializing or locking)
+    assertNotSymlink(this.homeDir);
+    assertNotSymlink(this.locksDir);
+    assertNotSymlink(this.observationsPath);
+
+    if (normalized.length === 0) {
+      return this.loadObservations();
+    }
+
+    this.initDirs();
+    return withVaultLock(
+      this.locksDir,
+      EVAL_OBSERVATIONS_LOCK_KEY,
+      async () => {
+        // In-lock TOCTOU re-checks
+        assertNotSymlink(this.homeDir);
+        assertNotSymlink(this.observationsPath);
+
+        let rawExisting: unknown;
+        try {
+          rawExisting = readJsonIfExists<unknown>(this.observationsPath, []);
+        } catch (err) {
+          if (err instanceof SyntaxError) {
+            rawExisting = [];
+          } else {
+            throw err;
+          }
+        }
+        const current: EmpiricalObservation[] = Array.isArray(rawExisting)
+          ? (rawExisting as EmpiricalObservation[]).filter(
+              (item): item is EmpiricalObservation =>
+                Boolean(item) && typeof item === "object" && !Array.isArray(item),
+            )
+          : [];
+
+        const next = current.map((o) => ({ ...o }));
+        for (const inc of normalized) {
+          const matchIdx = next.findIndex(
+            (existing) =>
+              existing.modelId === inc.modelId &&
+              existing.taskClass === inc.taskClass &&
+              (existing.workspaceId ?? "") === (inc.workspaceId ?? ""),
+          );
+          const existingEntry = matchIdx >= 0 ? next[matchIdx] : undefined;
+          if (existingEntry) {
+            next[matchIdx] = mergeObservationEntry(existingEntry, inc);
+          } else {
+            next.push(inc);
+          }
+        }
+
+        const bounded =
+          next.length > MAX_EMPIRICAL_OBSERVATIONS
+            ? next.slice(next.length - MAX_EMPIRICAL_OBSERVATIONS)
+            : next;
+        writeJsonAtomic(this.observationsPath, bounded);
+        return bounded;
+      },
+      options,
+    );
   }
 
   loadAuthState(): PersistedAuthState | null {

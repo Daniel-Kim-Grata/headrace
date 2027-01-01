@@ -33,6 +33,11 @@ import {
   renderDebateStylesCss,
 } from "./dashboardDebate.js";
 import {
+  renderDrillScriptJs,
+  renderDrillSectionHtml,
+  renderDrillStylesCss,
+} from "./dashboardDrill.js";
+import {
   renderEfficiencyScriptJs,
   renderEfficiencySectionHtml,
   renderEfficiencyStylesCss,
@@ -79,6 +84,11 @@ import {
   renderReplayStylesCss,
   renderSwarmReplayTriggerHtml,
 } from "./dashboardReplay.js";
+import {
+  renderReportScriptJs,
+  renderReportSectionHtml,
+  renderReportStylesCss,
+} from "./dashboardReport.js";
 import {
   renderSchedulerScriptJs,
   renderSchedulerSectionHtml,
@@ -639,6 +649,8 @@ export function renderDashboardHtml(): string {
     ${renderWorkspacesStylesCss()}
     ${renderBatchStylesCss()}
     ${renderNotificationsStylesCss()}
+    ${renderDrillStylesCss()}
+    ${renderReportStylesCss()}
   </style>
 </head>
 <body>
@@ -1103,6 +1115,10 @@ export function renderDashboardHtml(): string {
     ${renderBatchSectionHtml()}
 
     ${renderNotificationsSectionHtml()}
+
+    ${renderDrillSectionHtml()}
+
+    ${renderReportSectionHtml()}
   </main>
   ${renderHandoffModalHtml()}
   ${renderReplayModalHtml()}
@@ -1617,6 +1633,13 @@ export function renderDashboardHtml(): string {
         ) {
           globalThis.__headraceNotificationsUi.syncAdminState();
         }
+        if (
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceDrillUi &&
+          typeof globalThis.__headraceDrillUi.syncAdminState === "function"
+        ) {
+          globalThis.__headraceDrillUi.syncAdminState();
+        }
       }
 
       function showAuthBanner(msg, showUnlock) {
@@ -1883,6 +1906,20 @@ export function renderDashboardHtml(): string {
           typeof globalThis.__headraceNotificationsUi.clearNotificationsView === "function"
         ) {
           globalThis.__headraceNotificationsUi.clearNotificationsView();
+        }
+        if (
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceDrillUi &&
+          typeof globalThis.__headraceDrillUi.clearDrillView === "function"
+        ) {
+          globalThis.__headraceDrillUi.clearDrillView();
+        }
+        if (
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceReportUi &&
+          typeof globalThis.__headraceReportUi.clearReportView === "function"
+        ) {
+          globalThis.__headraceReportUi.clearReportView();
         }
         for (const lockedId of ["infra-locked-note", "telemetry-locked-note", "usage-locked-note"]) {
           const lockedEl = document.getElementById(lockedId);
@@ -3662,6 +3699,16 @@ export function renderDashboardHtml(): string {
           typeof globalThis.__headraceNotificationsUi.loadNotifications === "function"
             ? globalThis.__headraceNotificationsUi.loadNotifications()
             : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceDrillUi &&
+          typeof globalThis.__headraceDrillUi.loadDrillScenarios === "function"
+            ? globalThis.__headraceDrillUi.loadDrillScenarios()
+            : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceReportUi &&
+          typeof globalThis.__headraceReportUi.loadReport === "function"
+            ? globalThis.__headraceReportUi.loadReport()
+            : Promise.resolve(),
           ]);
         } finally {
           if (reqSession === sessionSeq && reqSyncSeq === syncActionSeq) {
@@ -4948,6 +4995,16 @@ export function renderDashboardHtml(): string {
           typeof globalThis.__headraceNotificationsUi.loadNotifications === "function"
             ? globalThis.__headraceNotificationsUi.loadNotifications()
             : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceDrillUi &&
+          typeof globalThis.__headraceDrillUi.loadDrillScenarios === "function"
+            ? globalThis.__headraceDrillUi.loadDrillScenarios()
+            : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceReportUi &&
+          typeof globalThis.__headraceReportUi.loadReport === "function"
+            ? globalThis.__headraceReportUi.loadReport()
+            : Promise.resolve(),
           typeof globalThis !== "undefined" && globalThis.__headraceArenaUi
             ? globalThis.__headraceArenaUi.loadRecentArenas()
             : Promise.resolve(),
@@ -5085,6 +5142,16 @@ export function renderDashboardHtml(): string {
           globalThis.__headraceNotificationsUi &&
           typeof globalThis.__headraceNotificationsUi.loadNotifications === "function"
             ? globalThis.__headraceNotificationsUi.loadNotifications()
+            : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceDrillUi &&
+          typeof globalThis.__headraceDrillUi.loadDrillScenarios === "function"
+            ? globalThis.__headraceDrillUi.loadDrillScenarios()
+            : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceReportUi &&
+          typeof globalThis.__headraceReportUi.loadReport === "function"
+            ? globalThis.__headraceReportUi.loadReport()
             : Promise.resolve(),
             typeof globalThis !== "undefined" && globalThis.__headraceArenaUi
               ? globalThis.__headraceArenaUi.loadRecentArenas()
@@ -5408,6 +5475,8 @@ export function renderDashboardHtml(): string {
       ${renderWorkspacesScriptJs()}
       ${renderBatchScriptJs()}
       ${renderNotificationsScriptJs()}
+      ${renderDrillScriptJs()}
+      ${renderReportScriptJs()}
 
       renderConnectSnippet();
       loadPool()
@@ -5468,6 +5537,16 @@ export function renderDashboardHtml(): string {
           globalThis.__headraceNotificationsUi &&
           typeof globalThis.__headraceNotificationsUi.loadNotifications === "function"
             ? globalThis.__headraceNotificationsUi.loadNotifications()
+            : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceDrillUi &&
+          typeof globalThis.__headraceDrillUi.loadDrillScenarios === "function"
+            ? globalThis.__headraceDrillUi.loadDrillScenarios()
+            : Promise.resolve(),
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceReportUi &&
+          typeof globalThis.__headraceReportUi.loadReport === "function"
+            ? globalThis.__headraceReportUi.loadReport()
             : Promise.resolve(),
               typeof globalThis !== "undefined" && globalThis.__headraceArenaUi
                 ? globalThis.__headraceArenaUi.loadRecentArenas()

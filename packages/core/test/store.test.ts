@@ -85,4 +85,83 @@ describe("HeadraceStore file isolation, symlink rejection & audit resilience", (
     expect(spec.proxySocketPath).toBe(path.join(tmpDir, "run", "broker.sock"));
     expect(spec.mountVaultCredentials).toBe(false);
   });
+
+  it("appendObservation locks eval-observations, merges weighted metrics, and refuses symlinks", async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-obs-"));
+    const store = new HeadraceStore(tmpDir);
+
+    const first = await store.appendObservation({
+      modelId: "gpt-5.4",
+      taskClass: "backend_implementation",
+      successes: 3,
+      trials: 4,
+      updatedAt: "2026-12-30T10:00:00.000Z",
+      avgLatencyMs: 800,
+      avgTokensPerTask: 1000,
+    });
+    expect(first).toHaveLength(1);
+    expect(first[0].trials).toBe(4);
+    expect(first[0].successes).toBe(3);
+
+    // Concurrent locked appends merge cleanly without lost updates
+    await Promise.all([
+      store.appendObservation({
+        modelId: "gpt-5.4",
+        taskClass: "backend_implementation",
+        successes: 2,
+        trials: 2,
+        updatedAt: "2026-12-30T11:00:00.000Z",
+        avgLatencyMs: 500,
+        avgTokensPerTask: 400,
+      }),
+      store.appendObservation({
+        modelId: "claude-sonnet-4-6",
+        taskClass: "architecture_planning",
+        successes: 1,
+        trials: 1,
+        updatedAt: "2026-12-30T11:05:00.000Z",
+        avgLatencyMs: 900,
+      }),
+    ]);
+
+    const loaded = store.loadObservations();
+    expect(loaded).toHaveLength(2);
+    const gpt = loaded.find((o) => o.modelId === "gpt-5.4");
+    expect(gpt?.trials).toBe(6);
+    expect(gpt?.successes).toBe(5);
+    expect(gpt?.avgLatencyMs).toBe(700);
+    expect(gpt?.avgTokensPerTask).toBe(800);
+
+    // Rejects invalid observations and symlinked observationsPath
+    await expect(
+      store.appendObservation({
+        modelId: "__proto__",
+        taskClass: "backend_implementation",
+        successes: 1,
+        trials: 1,
+        updatedAt: "2026-12-30T12:00:00.000Z",
+      }),
+    ).rejects.toThrow(/modelId/i);
+
+    const symlinkRoot = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-obs-sym-"));
+    try {
+      const symStore = new HeadraceStore(path.join(symlinkRoot, "home"));
+      symStore.initDirs();
+      const decoy = path.join(symlinkRoot, "decoy.json");
+      fs.writeFileSync(decoy, "keep-safe");
+      fs.symlinkSync(decoy, symStore.observationsPath);
+      await expect(
+        symStore.appendObservation({
+          modelId: "gpt-5.4",
+          taskClass: "backend_implementation",
+          successes: 1,
+          trials: 1,
+          updatedAt: "2026-12-30T12:00:00.000Z",
+        }),
+      ).rejects.toThrow(/symlink/i);
+      expect(fs.readFileSync(decoy, "utf8")).toBe("keep-safe");
+    } finally {
+      fs.rmSync(symlinkRoot, { recursive: true, force: true });
+    }
+  });
 });

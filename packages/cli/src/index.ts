@@ -111,6 +111,7 @@ import { runAskCommand } from "./askCommand.js";
 import { runAuthSupervisorCommand } from "./authCommand.js";
 import { runAutopilotCommand } from "./autopilotCommand.js";
 import { runBatchCommand } from "./batchCommand.js";
+import { runBenchmarkCommand } from "./benchmarkCommand.js";
 import { runBundleCommand } from "./bundleCommand.js";
 import { runCalibrateCommand } from "./calibrateCommand.js";
 import { runCostsCommand } from "./costsCommand.js";
@@ -124,6 +125,7 @@ import { runHandoffCommand } from "./handoffCommand.js";
 import { runHistoryCommand } from "./historyCommand.js";
 import { runMcpCommand } from "./mcpStdio.js";
 import { runNotifyCommand } from "./notifyCommand.js";
+import { runPlaybooksCommand } from "./playbooksCommand.js";
 import { runModelsCommand, runProfilesCommand } from "./profilesCommand.js";
 import { runEnvCommand, runWrapCommand } from "./proxyWrapCommand.js";
 import { runRecipeCommand } from "./recipeCommand.js";
@@ -200,6 +202,7 @@ export { type CliRuntimeDeps, findExecutableOnPath, runOpenCommand } from "./v09
 export { runAlertsCommand } from "./alertsCommand.js";
 export { type RunArenaCommandParams, runArenaCommand } from "./arenaCommand.js";
 export { runBatchCommand } from "./batchCommand.js";
+export { runBenchmarkCommand } from "./benchmarkCommand.js";
 export { runBundleCommand } from "./bundleCommand.js";
 export { runCalibrateCommand } from "./calibrateCommand.js";
 export { runCostsCommand } from "./costsCommand.js";
@@ -210,6 +213,7 @@ export { runGuardrailsCommand } from "./guardrailsCommand.js";
 export { type RunHandoffCommandParams, runHandoffCommand } from "./handoffCommand.js";
 export { runHistoryCommand } from "./historyCommand.js";
 export { runNotifyCommand } from "./notifyCommand.js";
+export { runPlaybooksCommand } from "./playbooksCommand.js";
 export { runRecipeCommand } from "./recipeCommand.js";
 export { runWorkspaceCommand } from "./workspaceCommand.js";
 export { runReplayCommand } from "./replayCommand.js";
@@ -320,6 +324,7 @@ const BOOLEAN_FLAGS = new Set([
   "consensus",
   "fail-fast",
   "zdr",
+  "record-calibration",
 ]);
 
 async function readBoundedResponseText(res: Response, maxBytes: number): Promise<string> {
@@ -543,6 +548,8 @@ const VALUE_FLAGS = new Set([
   "allow-host",
   "scenario",
   "output",
+  "suite",
+  "targets",
 ]);
 
 const VALID_TASK_CLASSES = new Set<TaskClass>([
@@ -849,7 +856,12 @@ Usage:
                  [--provider <p>] [--account <id>] [--profile <id>] [--preset <p>] [--gateway <url>] [--auth-token-file <path>] [--home <dir>] [--json]
   headrace report [--days <7..90>] [--format md|markdown|json] [--output <path> | --out <path>]
                   [--gateway <url>] [--auth-token-file <path>] [--home <dir>] [--json]
-      Run proactive auth supervisor checks, opt-in quota-reset autopilot / auto-calibration, token efficiency analytics, burn-rate & tier-sizing forecasts, cross-harness workspace handoff dossiers, parallel quota-aware batch jobs, SSRF-safe notification dispatch rules, failover chaos drills, and zero-PII executive reports.
+  headrace playbooks [list | show <id> | preview <id> | apply <id>]
+                     [--gateway <url>] [--auth-token-file <path>] [--admin-token-file <path>] [--home <dir>] [--json]
+  headrace bench [list | plan | run] [--suite <id> | --file <path>] [--targets <csv>] [--dry-run] [--record-calibration]
+                 [--trust <t>] [--max-tokens <n>] [--timeout-sec <n>] [--zdr] [--gateway <url>]
+                 [--auth-token-file <path>] [--admin-token-file <path>] [--home <dir>] [--json]
+      Run proactive auth supervisor checks, opt-in quota-reset autopilot / auto-calibration, token efficiency analytics, burn-rate & tier-sizing forecasts, cross-harness workspace handoff dossiers, parallel quota-aware batch jobs, SSRF-safe notification dispatch rules, failover chaos drills, zero-PII executive reports, deterministic operational playbooks, and multi-model prompt benchmark suites.
 
   headrace wrap [options] <claude|codex> [tool-args...]
       Launch Claude Code or Codex CLI through your local Headrace failover gateway (auto-loads 0600 vault token into child process memory only, unsets ambient ANTHROPIC_API_KEY, and forwards all trailing CLI flags verbatim).
@@ -4865,6 +4877,32 @@ export async function runCli(
           return buildExecutiveDrillSummary(drillReport, ctx.homeDir);
         },
       },
+      deps,
+    });
+  }
+
+  if (cmd === "playbooks") {
+    return runPlaybooksCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
+      nowMs,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "bench" || cmd === "benchmark") {
+    return runBenchmarkCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
+      nowMs,
+      io,
+      helpers: v09Helpers,
       deps,
     });
   }

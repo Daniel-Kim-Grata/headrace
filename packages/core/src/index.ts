@@ -53,3 +53,5 @@ export * from "./batch.js";
 export * from "./notifications.js";
 export * from "./drill.js";
 export * from "./report.js";
+export * from "./playbooks.js";
+export * from "./benchmarkSuite.js";

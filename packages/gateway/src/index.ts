@@ -33,3 +33,7 @@ export * from "./dashboardBatch.js";
 export * from "./dashboardNotifications.js";
 export * from "./drillService.js";
 export * from "./reportService.js";
+export * from "./dashboardDrill.js";
+export * from "./dashboardReport.js";
+export * from "./playbooksService.js";
+export * from "./benchmarkService.js";

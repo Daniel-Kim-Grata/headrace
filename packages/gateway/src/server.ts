@@ -148,6 +148,7 @@ import { type ArenaService, createArenaService, handleArenaHttpRequest } from ".
 import { type AuthHealthService, createAuthHealthService } from "./authHealthService.js";
 import { type AutopilotService, createAutopilotService } from "./autopilotService.js";
 import { type BatchService, createBatchService } from "./batchService.js";
+import { type BenchmarkService, createBenchmarkService } from "./benchmarkService.js";
 import { type CalibrationService, createCalibrationService } from "./calibrationService.js";
 import {
   AnthropicBlockWriter,
@@ -185,6 +186,7 @@ import {
   type NotificationsService,
   createNotificationsService,
 } from "./notificationsService.js";
+import { type PlaybooksService, createPlaybooksService } from "./playbooksService.js";
 import { type ProfilesService, createProfilesService } from "./profilesService.js";
 import { type RecipesService, createRecipesService } from "./recipesService.js";
 import { type ReplayService, createReplayService } from "./replayService.js";
@@ -439,6 +441,8 @@ export interface RunningGateway {
   notificationsService: NotificationsService;
   drillService: DrillService;
   reportService: ReportService;
+  playbooksService: PlaybooksService;
+  benchmarkService: BenchmarkService;
   persistAuthStateNow(): Promise<void>;
   probePoolNow(): Promise<{
     probed: number;
@@ -3333,6 +3337,55 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       options.enableMacOsNotifications || options.alertWebhookUrl,
     ),
     getDrillSummary: (atMs) => drillService.getReadinessSummary(atMs),
+    homeDir: profilesHomeDir,
+    nowMs: nowFn,
+  });
+
+  const playbooksService = createPlaybooksService({
+    store,
+    getAccounts: activeAccountsView,
+    getTrajectories: (accs, atMs) => trajectoryTracker.forecastPool(accs, atMs),
+    getLocalTelemetry: (atMs, opts) => getCachedLocalTelemetry(atMs, opts),
+    forecastService,
+    guardrailsService,
+    drillService,
+    efficiencyService,
+    authHealthService,
+    getStickyRoutingSnapshot,
+    getHostHeadroom: (atMs) => {
+      const report = getCachedHostHeadroom(atMs);
+      return { ...report.evaluation, snapshot: report.snapshot };
+    },
+    respectPlanLimits: true,
+    homeDir: profilesHomeDir,
+    nowMs: nowFn,
+  });
+
+  const benchmarkService = createBenchmarkService({
+    getAccounts: activeAccountsView,
+    store,
+    authBroker,
+    adapters,
+    pacer,
+    quotaReservations,
+    trajectoryTracker,
+    getTrajectories: (accs, atMs) => trajectoryTracker.forecastPool(accs, atMs),
+    getObservations: () => store.loadObservations(),
+    getCustomModels: () => {
+      const cfg = store.loadCustomModels();
+      return {
+        models: cfg.models,
+        benchmarkPriors: cfg.benchmarkPriors,
+      };
+    },
+    getGuardrailsConfig: () => guardrailsService.getConfig(),
+    getCurrentSpend: (atMs) => guardrailsService.getCurrentSpend(atMs),
+    getHostHeadroom: (atMs) => {
+      const report = getCachedHostHeadroom(atMs);
+      return { ...report.evaluation, snapshot: report.snapshot };
+    },
+    onStateMutated: scheduleAuthStatePersist,
+    respectPlanLimits: true,
     homeDir: profilesHomeDir,
     nowMs: nowFn,
   });
@@ -7180,6 +7233,28 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
         return;
       }
 
+      if (
+        await playbooksService.handleHttpRequest(req, res, url, {
+          sendJson,
+          readJsonBody: readOptionalJsonBody,
+          readOptionalJsonBody,
+          assertPoolAdminAuthorized,
+        })
+      ) {
+        return;
+      }
+
+      if (
+        await benchmarkService.handleHttpRequest(req, res, url, {
+          sendJson,
+          readJsonBody: readOptionalJsonBody,
+          readOptionalJsonBody,
+          assertPoolAdminAuthorized,
+        })
+      ) {
+        return;
+      }
+
       if (method === "POST" && url.pathname === "/v1/chat/completions") {
         const { includeUsageInStream, ...body } = parseOpenAiChatBody(
           await readJsonBody(req, MAX_COMPLETION_BODY_BYTES),
@@ -7312,6 +7387,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
     notificationsService,
     drillService,
     reportService,
+    playbooksService,
+    benchmarkService,
     persistAuthStateNow,
     probePoolNow,
     autoSyncNow,
@@ -7325,6 +7402,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Runnin
       closePromise = (async () => {
         await schedulerService.close();
         await batchService.close();
+        await benchmarkService.close();
         await notificationsService.close();
         if (backgroundProbeTimer) {
           clearInterval(backgroundProbeTimer);
