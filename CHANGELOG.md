@@ -2,6 +2,45 @@
 
 All notable changes to Headrace are documented in this file.
 
+## [2.2.0] - 2026-12-31
+
+Cockpit Drill & Report Studios, Deterministic Operational Playbooks, and Multi-Model Prompt Benchmark Suite release.
+
+### Added
+- **Cockpit Failover Chaos Drill & Executive Report Studios (`@headrace/gateway`)**: Added `packages/gateway/src/dashboardDrill.ts` (`#drill-studio-section`) and `packages/gateway/src/dashboardReport.ts` (`#report-studio-section`), wired cleanly into `packages/gateway/src/dashboard.ts` with pure-DOM rendering (zero forbidden DOM APIs), read-only standard Bearer auth (`GET /api/drill/scenarios`, `POST /api/drill`, `GET /api/report?days=7..90&format=json|markdown`), deep prototype-pollution rejection, and linear `O(N)` client-side secret/path scrubbing while preserving the 26-tool MCP contract and 8-section Cockpit order.
+- **Deterministic Operational Playbooks (`@headrace/core`, `@headrace/gateway`, `@headrace/cli`)**: Added `packages/core/src/playbooks.ts`, `packages/gateway/src/playbooksService.ts`, and `packages/cli/src/playbooksCommand.ts` (`headrace playbooks [list|show <id>|preview <id>|apply <id>]`, `GET /api/playbooks`, `GET /api/playbooks/:id`, `POST /api/playbooks/:id/preview`, and pre-parse admin-gated `POST /api/playbooks/:id/apply`). Ships 6 curated zero-LLM-call playbooks (`drain_expiring_surplus`, `mitigate_burn_fast`, `remediate_auth_expiry`, `close_failover_spof`, `reclaim_rollover_waste`, `boost_cache_efficiency`) with safe config diff previews, conflict reporting (`409`), raw path-traversal rejection, and symlink-safe atomic persistence.
+- **Multi-Model Prompt Benchmark Suite & Empirical Calibration Integration (`@headrace/core`, `@headrace/gateway`, `@headrace/cli`)**: Added `packages/core/src/benchmarkSuite.ts`, `packages/gateway/src/benchmarkService.ts`, `packages/cli/src/benchmarkCommand.ts`, and concurrency-safe `HeadraceStore.appendObservation()` (`eval-observations` vault lock + symlink checks) (`headrace bench [list|plan|run] [--suite <id>|--file <path>] [--targets <csv>] [--dry-run] [--record-calibration]`, `GET /api/benchmarks`, `POST /api/benchmarks/plan`, and pre-parse admin-gated `POST /api/benchmarks/run` with `MAX_ACTIVE_BENCHMARK_RUNS = 2`). Ships 3 built-in suites (`coding_correctness`, `architecture_synthesis`, `fast_triage_latency`) and 5 deterministic assertion types (`contains`, `not_contains`, `json_object`, `min_chars`, `max_latency_ms`) with zero-regex/zero-exec validation, `QuotaReservationBook` + `RequestPacer` + dual-pool failover accounting, and opt-in `--record-calibration` updates to `eval-overrides.json`.
+
+### Fixed
+- **v2.2.0 Hardening (`@headrace/core`, `@headrace/gateway`, `@headrace/cli`)**: Hardened playbook and benchmark HTTP routes against raw and encoded path traversal while preserving pre-parse `403` admin checks on `/apply` and `/run`; added pre-lock and in-lock symlink safety checks on `HeadraceStore` pool/observations reads and writes; and tightened Cockpit Drill & Report Studio scrubbers and CLI input validation.
+
+## [2.1.0] - 2026-12-31
+
+Cockpit Batch & Notifications UI, Automated Multi-Account Failover Chaos & Readiness Drill, and Zero-PII Executive Report Synthesizer release.
+
+### Added
+- **Cockpit Batch Runner & Notification Rules Manager UI (`@headrace/gateway`)**: Added `packages/gateway/src/dashboardBatch.ts` (`#batch-launcher-section`) and `packages/gateway/src/dashboardNotifications.ts` (`#notifications-manager-section`), providing pure-DOM zero-`innerHTML` Cockpit interfaces for `/api/batch/plan`, admin-gated `/api/batch/run`, and `/api/notifications*` rule management and dry-run/live test dispatch.
+- **Automated Multi-Account Failover Chaos & Readiness Drill (`@headrace/core`, `@headrace/gateway`, `@headrace/cli`)**: Added `packages/core/src/drill.ts`, `packages/gateway/src/drillService.ts`, and `packages/cli/src/drillCommand.ts` (`headrace drill [run|scenarios]`, `GET /api/drill/scenarios`, `POST /api/drill`). Simulates `provider_outage`, `account_exhausted`, `auth_expired`, `rate_limit_storm`, `host_memory_pressure`, and `zdr_strict_fallback` with zero live pool mutations and zero upstream LLM calls, surfacing single points of failure (SPOFs) and failover readiness scores.
+- **Zero-PII Executive Report Synthesizer (`@headrace/core`, `@headrace/gateway`, `@headrace/cli`)**: Added `packages/core/src/report.ts`, `packages/gateway/src/reportService.ts`, and `packages/cli/src/reportCommand.ts` (`headrace report [--days 7..90] [--format md|markdown|json] [--out <path>]`, `GET /api/report`). Synthesizes multi-subscription usage, ROI, forecast, guardrails, efficiency, auth health, and resilience drill signals into zero-PII JSON or GFM Markdown reports with linear `O(N)` scrubbing and symlink-refusing atomic `0600` file exports.
+
+## [2.0.0] - 2026-12-30
+
+Parallel Quota-Aware Batch Runner, SSRF-Safe Notification Rules, and Cockpit Model Catalog & Workspaces Explorers release.
+
+### Added
+- **Parallel Quota-Aware Batch Runner (`@headrace/core`, `@headrace/gateway`, `@headrace/cli`)**: Added `packages/core/src/batch.ts`, `packages/gateway/src/batchService.ts`, and `packages/cli/src/batchCommand.ts` (`headrace batch [plan|run] --input <file.jsonl|file.json|-> [--concurrency 1..16] [--profile <id>] [--dry-run] [--out <file.jsonl>]`, `POST /api/batch/plan`, `POST /api/batch/run`). Enforces monotonic routing profile constraints, `QuotaReservationBook`, `RequestPacer`, guardrail budget/reserve checks, and bounded output capture (`MAX_BATCH_ITEMS = 100`).
+- **SSRF-Safe Outbound Notification Rules (`@headrace/core`, `@headrace/gateway`, `@headrace/cli`)**: Added `packages/core/src/notifications.ts`, `packages/gateway/src/notificationsService.ts`, and `packages/cli/src/notifyCommand.ts` (`headrace notify [status|rules|add|remove|enable|disable|test|history]`, `GET/PUT /api/notifications`, `POST /api/notifications/test`). Supports up to 16 scoped `macos` and `webhook` rules with HTTPS IP pinning, host allowlisting, per-rule cooldowns and rate limits, and alert/autopilot hook integration.
+- **Cockpit Model Catalog & Cross-Harness Workspaces Explorers (`@headrace/gateway`)**: Added `packages/gateway/src/dashboardCatalog.ts` (`#catalog-explorer-section`) and `packages/gateway/src/dashboardWorkspaces.ts` (`#workspaces-explorer-section`) for pure-DOM interactive browsing of `/api/models/catalog` and `/api/workspaces/*` handoff dossiers.
+
+## [1.9.0] - 2026-12-30
+
+Multi-Subscription Forecast & Tier-Sizing Advisor, Cockpit Scheduler Mission Control + `headrace watch` Ops TUI, and Cross-Harness Workspace Handoff Dossiers release.
+
+### Added
+- **Multi-Subscription Burn Forecast & Tier-Sizing Advisor (`@headrace/core`, `@headrace/gateway`, `@headrace/cli`)**: Added `packages/core/src/forecast.ts`, `packages/gateway/src/forecastService.ts`, `packages/gateway/src/dashboardForecast.ts` (`#usage-forecast-section`), and `packages/cli/src/forecastCommand.ts` (`headrace forecast [--days 7..90]`, `GET /api/forecast`) projecting multi-subscription burn, headroom, rollover waste, and tier-sizing recommendations.
+- **Cockpit Scheduler Mission Control & `headrace watch` Ops TUI (`@headrace/core`, `@headrace/gateway`, `@headrace/cli`)**: Added `packages/core/src/watchSummary.ts` and `packages/gateway/src/dashboardScheduler.ts` (`#scheduler-mission-section`), surfacing live auth health, autopilot status, scheduled tasks, and prompt-cache efficiency telemetry across the Cockpit and `headrace watch`.
+- **Cross-Harness Workspace Handoff Dossiers (`@headrace/core`, `@headrace/gateway`, `@headrace/cli`)**: Added `packages/core/src/workspaces.ts`, `packages/gateway/src/workspacesService.ts`, and `packages/cli/src/workspaceCommand.ts` (`headrace workspace [list|show <repo>|handoff <repo>]`, `GET /api/workspaces`, `GET /api/workspaces/:repo`, `GET /api/workspaces/:repo/handoff`) compiling redacted repo-scoped sessions, burn, and Hive memory handoff dossiers.
+
 ## [1.8.0] - 2026-12-29
 
 Unified Model Catalog Explorer & Named Routing Profiles, Headroom- & Guardrail-Aware Gateway Scheduler, and Upgraded `headrace ask` + Cross-Family `--consensus` release.
