@@ -1,6 +1,6 @@
 # Headrace Daily Driver Handbook
 
-An operator guide for running Headrace v1.2.0 day to day across multiple AI subscriptions, local models, one-command failover proxy launches, stalled session recovery, telemetry history & ROI analytics, live A/B evaluation, proactive quota alerts, and cross-harness MCP clients.
+An operator guide for running Headrace v1.4.0 day to day across multiple AI subscriptions, local models, interactive 5-tab terminal monitoring, empirical model auto-calibration, reusable Swarm Recipes, configurable subscription budgets, multi-round adversarial debate swarms, per-repo spend attribution, one-command failover proxy launches, stalled session recovery, telemetry history & ROI analytics, live A/B evaluation, proactive quota alerts, and cross-harness MCP clients.
 
 ---
 
@@ -36,13 +36,16 @@ headrace sync-local --apply
 |---|---|---|
 | **Launch via failover proxy** | `headrace wrap claude` / `headrace wrap codex` | Launches Claude Code or Codex CLI pointed at the local failover gateway, auto-loading your `0600` vault bearer token into child memory only, unsetting ambient `ANTHROPIC_API_KEY`, and forwarding all trailing CLI flags verbatim (or run `eval "$(headrace env)"`). |
 | **Recover stalled sessions** | `headrace handoff [--list\|--run]` | Discovers stalled Claude Code, Codex CLI, and Antigravity Brain sessions, builds `planGroup`-aware redacted failover handoff plans/capsules, or executes live continuation onto a healthy subscription (`--run --stream`). |
+| **Configure plan budgets** | `headrace costs [show\|set\|reset]` | Views and edits exact monthly subscription prices (`$0–$10,000`) per account, `planGroup`, or provider in `$HEADRACE_HOME/subscription-costs.json`, updating History & ROI calculations immediately. |
 | **Inspect history & ROI** | `headrace history [--days 7]` | Displays persisted telemetry history ring-buffer analytics: subscription ROI, net value saved, weekly utilization, realized/projected reset waste, peak UTC burn hours, and Unicode sparklines. |
-| **Monitor live** | `headrace watch` (or `headrace top`) | 6-panel ANSI terminal dashboard: subscriptions & dual-pool bars, Ollama VRAM, quota runway advisories, 6-class Best Model matrix, daemon/auto-sync/host infra health, and recent routing/swarm events (`r` refresh, `q` quit, `--no-color`). |
-| **Snapshot usage & runway** | `headrace usage` | ASCII quota bars, runway pace badges (`[SURPLUS]`, `[ON PACE]`, `[BURN FAST]`, `[EXHAUSTED]`), reset countdowns, 24h token/USD-equivalent burn, Spillover-Rescue savings, and active/stalled sessions. |
+| **Auto-calibrate routing priors** | `headrace calibrate [show\|apply\|reset]` | Aggregates real Arena, Swarm, and Spillover Ledger outcomes into empirical `p50`/`p95` latencies, win rates, and quality deltas, atomically updating `eval-overrides.json` so `routeTask()` adapts to real performance. |
+| **Run reusable Swarm Recipes** | `headrace recipe <list\|show\|save\|delete\|run>` | Runs curated multi-model templates (`pr-adversarial-review`, `architecture-debate`, `incident-root-cause`, `security-audit`, `doc-spec-synthesis`) or user-saved recipes with safe single-pass `{{var}}` substitution. |
+| **Monitor live (5-tab TUI)** | `headrace watch` (or `headrace top`) | Interactive 5-tab ANSI terminal cockpit (`1`–`5` tabs: All / Quotas+Runway / Burn+Repos / Alerts / Sessions+Infra; `s` sync, `a` ack alerts, `c` color, `?` keybar, `r` refresh, `q` quit, `--tab`, `--no-color`). |
+| **Snapshot usage & repo spend** | `headrace usage [--by-repo] [--repo <name>]` | ASCII quota bars, runway pace badges (`[SURPLUS]`, `[ON PACE]`, `[BURN FAST]`, `[EXHAUSTED]`), reset countdowns, 24h token/USD-equivalent burn, redacted per-repo spend attribution, Spillover-Rescue savings, and active/stalled sessions. |
 | **Compare models live** | `headrace arena "<prompt>"` | Cross-Model Live A/B Arena comparing 2–4 models concurrently on TTFT, wall duration, tok/s, PAYG-equivalent USD, and quota impact, with optional blind 3rd-family rubric judging (`--models`, `--accounts`, `--dry-run`, `list`, `show <id>`). |
 | **Inspect & ack alerts** | `headrace alerts` | List, evaluate (`--evaluate`), filter (`--severity`, `--all`, `--resolved`), and acknowledge (`--ack <id>`, `--ack-all`) proactive quota alerts. |
 | **Open Cockpit UI** | `headrace open` | Opens `http://127.0.0.1:7842/` (or the port configured in your LaunchAgent plist) in your browser and prints the auth token path when `--require-auth` is enabled. Use `--print-only` to print without launching a browser. |
-| **Launch a multi-model swarm** | `headrace swarm run "<goal>" --mode fanout --cross-family` | Runs parallel workers across distinct model families (plus a Synthesizer/Judge), `dag`, or `pipeline` chains with live failover and `--dry-run` preview. |
+| **Launch a multi-model swarm** | `headrace swarm run "<goal>" --mode debate --rounds 2` | Runs parallel `fanout` workers + Judge, multi-round blind-anonymized cross-family `debate` swarms (`--rounds 1..4`) with Judge consensus & dissent log, `dag`, or `pipeline` chains with live failover and `--dry-run` preview. |
 
 Useful daily flags:
 
@@ -57,7 +60,14 @@ headrace watch --gateway http://127.0.0.1:7842 --once --json
 headrace usage --hours 168 --provider antigravity
 headrace arena "Design idempotent Stripe webhook retries" --count 3 --dry-run
 headrace alerts --evaluate --severity warning
-headrace swarm run "Audit auth failover and dual-pool routing" --mode fanout --parallel 3 --cross-family --dry-run
+headrace calibrate show
+headrace recipe list
+headrace recipe run architecture-debate --goal "Design multi-region rate limiter" --dry-run
+headrace watch --tab alerts --once
+headrace costs show
+headrace costs set antigravity-host 250
+headrace usage --by-repo --hours 168
+headrace swarm run "Audit auth failover and dual-pool routing" --mode debate --rounds 2 --parallel 3 --cross-family --dry-run
 ```
 
 **Typical daily loop:**

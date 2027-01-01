@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import type { ArenaRunRecord } from "./arena.js";
 import type {
   AccountRecord,
   AuditEntry,
@@ -262,6 +263,14 @@ export class HeadraceStore {
   readonly ledgerPath: string;
   readonly runsDir: string;
   readonly swarmsDir: string;
+  readonly arenasPath: string;
+  readonly recipesPath: string;
+  readonly guardrailsPath: string;
+  readonly autopilotPath: string;
+  readonly profilesPath: string;
+  readonly schedulesPath: string;
+  readonly notificationsPath: string;
+  readonly notificationsStatePath: string;
   readonly hiveDir: string;
   readonly hiveCoordDir: string;
   readonly vaultDir: string;
@@ -277,6 +286,14 @@ export class HeadraceStore {
     this.ledgerPath = path.join(this.homeDir, "state", "spillover-ledger.ndjson");
     this.runsDir = path.join(this.homeDir, "state", "runs");
     this.swarmsDir = path.join(this.homeDir, "state", "swarms");
+    this.arenasPath = path.join(this.homeDir, "state", "arenas.json");
+    this.recipesPath = path.join(this.homeDir, "recipes.json");
+    this.guardrailsPath = path.join(this.homeDir, "guardrails.json");
+    this.autopilotPath = path.join(this.homeDir, "autopilot.json");
+    this.profilesPath = path.join(this.homeDir, "profiles.json");
+    this.schedulesPath = path.join(this.homeDir, "schedules.json");
+    this.notificationsPath = path.join(this.homeDir, "notifications.json");
+    this.notificationsStatePath = path.join(this.homeDir, "state", "notifications-state.json");
     this.hiveDir = path.join(this.homeDir, "state", "hive");
     this.hiveCoordDir = path.join(this.homeDir, "state", "hive-coord");
     this.vaultDir = path.join(this.homeDir, "vault", "accounts");
@@ -772,6 +789,61 @@ export class HeadraceStore {
 
     runs.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
     return runs.slice(0, safeLimit);
+  }
+
+  /**
+   * Lists persisted Cross-Model Arena runs from `$HEADRACE_HOME/state/arenas.json`
+   * (the canonical file written by `arenaService.ts`), newest first, bounded to 1..200.
+   * Recovers cleanly from truncated/corrupt JSON while surfacing symlink/FIFO errors.
+   */
+  listArenaRuns(limit = 50): ArenaRunRecord[] {
+    const safeLimit = Math.max(1, Math.min(Math.floor(limit), 200));
+    assertNotSymlink(this.homeDir);
+    assertNotSymlink(path.dirname(this.arenasPath));
+    let raw: unknown;
+    try {
+      raw = readJsonIfExists<unknown>(this.arenasPath, null);
+    } catch (err) {
+      if (err instanceof SyntaxError) return [];
+      throw err;
+    }
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
+    const obj = raw as { schemaVersion?: unknown; runs?: unknown };
+    if (obj.schemaVersion !== 1 || !Array.isArray(obj.runs)) return [];
+    const runs = obj.runs.filter((r): r is ArenaRunRecord =>
+      Boolean(
+        r &&
+          typeof r === "object" &&
+          !Array.isArray(r) &&
+          (r as ArenaRunRecord).schemaVersion === 1 &&
+          typeof (r as ArenaRunRecord).arenaId === "string" &&
+          Array.isArray((r as ArenaRunRecord).contestants),
+      ),
+    );
+    runs.sort(
+      (a, b) => Date.parse(b.completedAt || b.createdAt) - Date.parse(a.completedAt || a.createdAt),
+    );
+    return runs.slice(0, safeLimit);
+  }
+
+  /**
+   * Loads a single persisted Arena run by strict validated `arenaId` from `$HEADRACE_HOME/state/arenas.json`.
+   */
+  loadArenaRun(arenaId: string): ArenaRunRecord | null {
+    const trimmed = typeof arenaId === "string" ? arenaId.trim() : "";
+    if (
+      !trimmed ||
+      trimmed === "." ||
+      trimmed === ".." ||
+      trimmed === "__proto__" ||
+      trimmed === "constructor" ||
+      trimmed === "prototype" ||
+      !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$/.test(trimmed)
+    ) {
+      throw new Error(`Invalid arenaId '${arenaId}'.`);
+    }
+    const runs = this.listArenaRuns(200);
+    return runs.find((r) => r.arenaId === trimmed) ?? null;
   }
 }
 

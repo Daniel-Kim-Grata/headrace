@@ -1203,4 +1203,129 @@ describe("OpenAI Responses API", () => {
       fs.rmSync(soloHome, { recursive: true, force: true });
     }
   });
+
+  it("honors x-headrace-profile provider/family exclusions for vision fallback, new images, and 503 diagnostics", async () => {
+    const profileHome = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-responses-profile-"));
+    const base = createDemoPool().find((a) => a.id === "enterprise-zdr-1");
+    if (!base) throw new Error("missing demo account");
+    const baseUrl = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}/v1`;
+    const profileGw = await startGateway({
+      port: 0,
+      headraceHome: profileHome,
+      adminToken: "profile-admin-token",
+      accounts: [
+        {
+          ...base,
+          id: "openai-vision",
+          label: "openai-vision",
+          provider: "openai",
+          billingKind: "local_free",
+          models: ["gpt-5.4"],
+          minPacingMs: 0,
+          baseUrl,
+        },
+        {
+          ...base,
+          id: "local-text",
+          label: "local-text",
+          provider: "local",
+          billingKind: "local_free",
+          models: ["qwen3-coder-local"],
+          minPacingMs: 0,
+          baseUrl,
+        },
+      ],
+    });
+    try {
+      const saveNoOpenAi = await fetch(`${profileGw.url}/api/profiles/local-only`, {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          "x-headrace-admin-token": "profile-admin-token",
+        },
+        body: JSON.stringify({
+          preset: "balanced",
+          description: "Exclude OpenAI provider",
+          excludedProviders: ["openai"],
+        }),
+      });
+      expect(saveNoOpenAi.status).toBe(200);
+
+      const saveNoOpenAiFamily = await fetch(`${profileGw.url}/api/profiles/no-openai-family`, {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          "x-headrace-admin-token": "profile-admin-token",
+        },
+        body: JSON.stringify({
+          preset: "balanced",
+          description: "Exclude OpenAI model family",
+          excludedFamilies: ["openai"],
+        }),
+      });
+      expect(saveNoOpenAiFamily.status).toBe(200);
+
+      const oldImageInput = [
+        { type: "message", role: "user", content: [{ type: "input_image", image_url: PNG }] },
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "Noted." }] },
+        user("Continue without vision"),
+      ];
+
+      // Excluded provider has the only vision model: older image drops cleanly to local-text.
+      const providerFallback = await fetch(`${profileGw.url}/v1/responses`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-headrace-profile": "local-only" },
+        body: JSON.stringify({ model: "auto", input: oldImageInput }),
+      });
+      expect(providerFallback.status).toBe(200);
+      expect(providerFallback.headers.get("x-headrace-account")).toBe("local-text");
+      expect(providerFallback.headers.get("x-headrace-profile")).toBe("local-only");
+      expect(JSON.stringify(requests[0]?.messages)).toContain("No connected model can read images");
+
+      // Excluded family has the only vision model: older image drops cleanly to local-text.
+      const familyFallback = await fetch(`${profileGw.url}/v1/responses`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-headrace-profile": "no-openai-family" },
+        body: JSON.stringify({ model: "auto", input: oldImageInput }),
+      });
+      expect(familyFallback.status).toBe(200);
+      expect(familyFallback.headers.get("x-headrace-account")).toBe("local-text");
+
+      // New user image fails fast with 400 when only excluded provider/family supports vision.
+      for (const profileId of ["local-only", "no-openai-family"]) {
+        const rejected = await fetch(`${profileGw.url}/v1/responses`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-headrace-profile": profileId },
+          body: JSON.stringify({
+            model: "auto",
+            input: [
+              { type: "message", role: "user", content: [{ type: "input_image", image_url: PNG }] },
+            ],
+          }),
+        });
+        expect(rejected.status).toBe(400);
+      }
+      expect(requests).toHaveLength(2);
+
+      // 503 exhaustion diagnostics must not leak health messages from profile-excluded providers.
+      const excludedAccount = profileGw.accounts.find((a) => a.id === "openai-vision");
+      if (!excludedAccount) throw new Error("missing openai-vision");
+      excludedAccount.health = "auth_expired";
+      excludedAccount.lastHealthMessage = "excluded-openai-only-secret-incident";
+      answer = { status: 500, json: { error: { message: "local daemon error" } } };
+      const exhausted = await fetch(`${profileGw.url}/v1/responses`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-headrace-profile": "local-only" },
+        body: JSON.stringify({ model: "auto", input: "hi" }),
+      });
+      expect(exhausted.status).toBe(503);
+      const errText = await exhausted.text();
+      expect(errText).toContain("local-text");
+      expect(errText).not.toContain("openai-vision");
+      expect(errText).not.toContain("excluded-openai-only-secret-incident");
+    } finally {
+      await profileGw.close();
+      fs.rmSync(profileHome, { recursive: true, force: true });
+    }
+  });
 });

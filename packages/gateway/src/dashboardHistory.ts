@@ -1,3 +1,5 @@
+import { renderCostsEditorHtml } from "./dashboardCosts.js";
+
 /**
  * Safe HTML, CSS, and pure-DOM inline JS fragments for the Cockpit Dashboard
  * Telemetry History & Subscription ROI Analytics card.
@@ -155,6 +157,7 @@ export function renderHistoryCardHtml(): string {
           <div class="history-kpi-sub" id="history-kpi-waste-sub">realized + projected</div>
         </div>
       </div>
+      ${renderCostsEditorHtml()}
       <div class="history-spark-grid" id="history-sparklines"></div>
       <div class="history-charts-row">
         <div class="history-chart-box">

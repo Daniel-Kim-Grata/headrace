@@ -623,8 +623,8 @@ describe("v0.9.0 Gateway Telemetry, Dual-Pool CRUD, Usage, Infra, Multi-Model Sw
       expect(t3.status).toBe(200);
       expect(telCalls).toBe(2);
 
-      // Expires after 10s
-      clockMs += 11_000;
+      // Expires after 30s
+      clockMs += 31_000;
       expect((await fetch(`${gw.url}/api/telemetry/local`)).status).toBe(200);
       expect(telCalls).toBe(3);
 

@@ -1,4 +1,9 @@
 import { computeEvalScore, lookupModelSpec } from "./benchmarks.js";
+import {
+  computePoolTightestRemainingFraction,
+  evaluateGuardrails,
+  resolveAccountReserveFloor,
+} from "./guardrails.js";
 import { normalizePlanGroup } from "./poolOps.js";
 import type { QuotaReservationBook } from "./quotaReservation.js";
 import {
@@ -16,6 +21,9 @@ import type {
   CandidateEvaluation,
   DisqualifiedCandidate,
   EmpiricalObservation,
+  GuardrailCurrentSpend,
+  GuardrailEvaluationResult,
+  GuardrailsConfig,
   ModelSpec,
   PoolSpilloverSummary,
   ProviderKind,
@@ -26,6 +34,7 @@ import type {
   RoutingWeights,
   TaskClass,
   TaskWeight,
+  TrafficClass,
   WindowTrajectoryForecast,
   WindowUrgencyMetric,
 } from "./types.js";
@@ -95,6 +104,12 @@ export interface RouterOptions {
   supportsClientTools?: (account: AccountRecord) => boolean;
   /** Minimum headroom fraction before session stickiness yields. */
   stickyBurstFloor?: number;
+  /** Optional autonomous quota & spend guardrails configuration. */
+  guardrails?: GuardrailsConfig;
+  /** Optional traffic class override (defaults to request.trafficClass ?? "interactive"). */
+  trafficClass?: TrafficClass;
+  /** Optional pre-computed daily/monthly spend snapshot for guardrail budget checks. */
+  currentSpend?: GuardrailCurrentSpend;
 }
 
 const MIN_TIME_FRACTION = 0.05;
@@ -682,12 +697,34 @@ export function routeTask(
   const requiredCaps = request.requiredCapabilities ?? [];
   const excludedAccounts = new Set(request.excludeAccountIds ?? []);
   const excludedFamilies = new Set(request.excludeFamilies ?? []);
+  const excludedProviders = new Set(request.excludedProviders ?? []);
+  const preferredProviders = new Set(request.preferredProviders ?? []);
   const trustTier = request.trustTier ?? "private";
   const needZeroRetention = request.requireZeroDataRetention === true || trustTier === "regulated";
 
   const disqualified: DisqualifiedCandidate[] = [];
   const candidates: CandidateEvaluation[] = [];
   const planLimited = findPlanLimitedProviders(pool, nowMs, options.respectPlanLimits);
+
+  const activeGuardrails = options.guardrails?.enabled === true ? options.guardrails : undefined;
+  const effectiveTrafficClass: TrafficClass =
+    options.trafficClass ?? request.trafficClass ?? "interactive";
+  const guardrailEvaluation: GuardrailEvaluationResult | undefined = activeGuardrails
+    ? evaluateGuardrails({
+        accounts: pool,
+        config: activeGuardrails,
+        trafficClass: effectiveTrafficClass,
+        currentSpend: options.currentSpend,
+        nowMs,
+        quotaReservations: options.quotaReservations,
+      })
+    : undefined;
+  const hardBudgetBlockingPolicy: "downgrade_local" | "block_non_free" | null =
+    guardrailEvaluation?.hardBudgetExceeded &&
+    (guardrailEvaluation.policy === "downgrade_local" ||
+      guardrailEvaluation.policy === "block_non_free")
+      ? guardrailEvaluation.policy
+      : null;
 
   for (const account of pool) {
     if (excludedAccounts.has(account.id)) {
@@ -696,6 +733,16 @@ export function routeTask(
         accountLabel: account.label,
         reasonCode: "account_excluded",
         detail: "Excluded by caller (already attempted or explicitly skipped).",
+      });
+      continue;
+    }
+
+    if (excludedProviders.has(account.provider)) {
+      disqualified.push({
+        accountId: account.id,
+        accountLabel: account.label,
+        reasonCode: "provider_excluded",
+        detail: `Provider '${account.provider}' excluded by routing profile/policy.`,
       });
       continue;
     }
@@ -720,6 +767,16 @@ export function routeTask(
         detail: account.cooldownUntil
           ? `Account is ${healthState} until ${account.cooldownUntil}.`
           : `Account is ${healthState}.`,
+      });
+      continue;
+    }
+
+    if (hardBudgetBlockingPolicy && account.billingKind !== "local_free") {
+      disqualified.push({
+        accountId: account.id,
+        accountLabel: account.label,
+        reasonCode: "guardrail_budget_blocked",
+        detail: `Hard spend guardrail breached under policy '${hardBudgetBlockingPolicy}'; non-free '${account.billingKind}' account blocked.`,
       });
       continue;
     }
@@ -794,6 +851,34 @@ export function routeTask(
           detail: `Quota floor breached (remaining ${(legacyHeadroom.burstRemaining * 100).toFixed(1)}%${resNote}).`,
         });
         continue;
+      }
+      if (
+        activeGuardrails &&
+        effectiveTrafficClass !== "interactive" &&
+        account.billingKind !== "local_free"
+      ) {
+        const resolvedFloor = resolveAccountReserveFloor(activeGuardrails, account, undefined);
+        if (resolvedFloor && resolvedFloor.floorPct > 0) {
+          const tightest = computePoolTightestRemainingFraction(
+            account,
+            undefined,
+            nowMs,
+            options.quotaReservations,
+            false,
+          );
+          if (tightest !== null) {
+            const remPct = Math.round(tightest * 10_000) / 100;
+            if (remPct <= resolvedFloor.floorPct) {
+              disqualified.push({
+                accountId: account.id,
+                accountLabel: account.label,
+                reasonCode: "guardrail_reserve_floor",
+                detail: `Interactive reserve floor active for '${effectiveTrafficClass}' traffic (remaining ${remPct.toFixed(1)}% <= ${resolvedFloor.floorPct}% ${resolvedFloor.source} floor).`,
+              });
+              continue;
+            }
+          }
+        }
       }
       legacySpillover = computeAccountSpilloverUrgency(
         account,
@@ -907,6 +992,35 @@ export function routeTask(
           });
           continue;
         }
+        if (
+          activeGuardrails &&
+          effectiveTrafficClass !== "interactive" &&
+          account.billingKind !== "local_free"
+        ) {
+          const resolvedFloor = resolveAccountReserveFloor(activeGuardrails, account, modelPoolId);
+          if (resolvedFloor && resolvedFloor.floorPct > 0) {
+            const tightest = computePoolTightestRemainingFraction(
+              account,
+              modelPoolId,
+              nowMs,
+              options.quotaReservations,
+              modelPoolId === undefined,
+            );
+            if (tightest !== null) {
+              const remPct = Math.round(tightest * 10_000) / 100;
+              if (remPct <= resolvedFloor.floorPct) {
+                disqualified.push({
+                  accountId: account.id,
+                  accountLabel: account.label,
+                  modelId,
+                  reasonCode: "guardrail_reserve_floor",
+                  detail: `Interactive reserve floor active${modelPoolId ? ` on '${modelPoolId}' pool` : ""} for '${effectiveTrafficClass}' traffic (remaining ${remPct.toFixed(1)}% <= ${resolvedFloor.floorPct}% ${resolvedFloor.source} floor).`,
+                });
+                continue;
+              }
+            }
+          }
+        }
       } else {
         headroom = legacyHeadroom as ReturnType<typeof computeBurstHeadroomScore>;
         spillover = legacySpillover as ReturnType<typeof computeAccountSpilloverUrgency>;
@@ -971,6 +1085,7 @@ export function routeTask(
       const cacheAffinity = isSticky ? 1 : isPreferredAccount ? 0.65 : 0;
       const modelPreferenceBonus =
         request.preferredModel && request.preferredModel === modelId ? 0.05 : 0;
+      const providerPreferenceBonus = preferredProviders.has(account.provider) ? 0.08 : 0;
       const marginalCostPenalty = computeMarginalCostPenalty(account, spec);
 
       const totalScore = round4(
@@ -980,7 +1095,8 @@ export function routeTask(
           weights.affinity * cacheAffinity +
           weights.health * baseHealth -
           weights.cost * marginalCostPenalty +
-          modelPreferenceBonus,
+          modelPreferenceBonus +
+          providerPreferenceBonus,
       );
 
       const reasons: string[] = [];
@@ -1013,8 +1129,14 @@ export function routeTask(
       if (isSticky) {
         reasons.push("warm prompt-cache affinity");
       }
+      if (providerPreferenceBonus > 0) {
+        reasons.push(`preferred provider '${account.provider}'`);
+      }
       if (account.billingKind === "api_payg") {
         reasons.push(`PAYG fallback (~$${spec.paygBlendedCostPer1M}/1M)`);
+      }
+      if (hardBudgetBlockingPolicy === "downgrade_local" && account.billingKind === "local_free") {
+        reasons.push("guardrail budget auto-downgrade to local_free");
       }
 
       candidates.push({
@@ -1060,7 +1182,7 @@ export function routeTask(
 
   if (aboveFloor.length > 0) {
     selected = aboveFloor[0] ?? null;
-  } else if (candidates.length > 0) {
+  } else if (candidates.length > 0 && hardBudgetBlockingPolicy !== "block_non_free") {
     selected = candidates[0] ?? null;
     usedQualityFloorFallback = true;
   }
@@ -1086,7 +1208,12 @@ export function routeTask(
         }),
       ),
     ];
-    explanation = `No eligible account found for ${request.taskClass} (${disqualified.length} disqualified).${limits.join("")}`;
+    const guardrailNote = hardBudgetBlockingPolicy
+      ? ` Spend guardrail policy '${hardBudgetBlockingPolicy}' blocked non-free accounts${candidates.length > 0 ? " and no local_free model met the quality floor" : ""}.`
+      : guardrailEvaluation && guardrailEvaluation.protectedPools.length > 0
+        ? ` Interactive reserve floors protected ${guardrailEvaluation.protectedPools.length} pool(s) for '${effectiveTrafficClass}' traffic.`
+        : "";
+    explanation = `No eligible account found for ${request.taskClass} (${disqualified.length} disqualified).${limits.join("")}${guardrailNote}`;
   } else {
     const runnerUp = ordered[1];
     const runnerNote = runnerUp
@@ -1107,6 +1234,7 @@ export function routeTask(
     disqualified,
     usedQualityFloorFallback,
     explanation,
+    ...(guardrailEvaluation ? { guardrails: guardrailEvaluation } : {}),
   };
 }
 

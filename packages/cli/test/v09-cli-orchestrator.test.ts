@@ -26,6 +26,7 @@ import {
   getDaemonStatus,
   parseArgs,
   readDaemonPlistConfig,
+  resolveStableNodeExecPath,
   runCli,
 } from "../src/index.js";
 
@@ -1477,7 +1478,7 @@ describe("v0.9.0 CLI: daemon LaunchAgent lifecycle (isolated --plist-dir, never 
 
       const plistXml = fs.readFileSync(plistPath, "utf8");
       expect(plistXml).toContain(`<string>${LAUNCH_AGENT_LABEL}</string>`);
-      expect(plistXml).toContain(`<string>${path.resolve(process.execPath)}</string>`);
+      expect(plistXml).toContain(`<string>${path.resolve(resolveStableNodeExecPath())}</string>`);
       expect(plistXml).toContain("dist/bin.js");
       expect(plistXml).toContain(
         "/Users/danielkim/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",

@@ -8,8 +8,10 @@ import {
   QuotaTrajectoryTracker,
   type SafeAlertsPayload,
   assertSafeAlertId,
+  computeCurrentSpendFromStore,
   computePoolRunwayReport,
   formatAlertsTable,
+  loadGuardrailsConfig,
   normalizeAlertSeverityFilter,
   redactPotentialSecrets,
   resolveAlertThresholds,
@@ -493,10 +495,17 @@ export async function runAlertsCommand(
         nowMs,
       });
 
+      const guardrails = loadGuardrailsConfig(store);
+      const currentSpend = guardrails.enabled
+        ? computeCurrentSpendFromStore(store, nowMs)
+        : undefined;
+
       const evalRes = engine.evaluate(runway, {
         nowMs,
         thresholds: resolvedThresholds,
         accounts: pool,
+        guardrails,
+        ...(currentSpend ? { currentSpend } : {}),
         persist: true,
       });
 

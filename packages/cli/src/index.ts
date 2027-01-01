@@ -53,6 +53,7 @@ import {
   assertSafeWorkspaceId,
   auditStoreLedger,
   buildClientConnectSnippets,
+  buildExecutiveDrillSummary,
   buildHandoffCapsule,
   buildSpilloverLedgerEntry,
   buildSpilloverTimeSeries,
@@ -66,14 +67,17 @@ import {
   ensureGatewayTokenFile,
   formatSpilloverLedgerCsvRow,
   isAccountUnavailable,
+  listRoutingProfiles,
   listVaultSecrets,
   listWorkflowPacks,
   mergeQuotaSnapshot,
   parseVirtualModelAlias,
   removeAccountQuotaWindow,
   resolveHeadraceHome,
+  resolveRoutingProfile,
   resolveWorkspaceId,
   routeTask,
+  runResilienceDrill,
   saveVaultSecret,
   scanStalledSessions,
   summarizePoolSpillover,
@@ -103,11 +107,31 @@ import {
 } from "@headrace/sandboxes";
 import { runAlertsCommand } from "./alertsCommand.js";
 import { runArenaCommand } from "./arenaCommand.js";
+import { runAskCommand } from "./askCommand.js";
+import { runAuthSupervisorCommand } from "./authCommand.js";
+import { runAutopilotCommand } from "./autopilotCommand.js";
+import { runBatchCommand } from "./batchCommand.js";
+import { runBundleCommand } from "./bundleCommand.js";
+import { runCalibrateCommand } from "./calibrateCommand.js";
+import { runCostsCommand } from "./costsCommand.js";
 import { DEFAULT_DAEMON_AUTOSYNC_INTERVAL_MS, readGatewayTokenFile } from "./daemon.js";
+import { runDoctorCommand } from "./doctorCommand.js";
+import { collectOfflineHeadroom, runDrillCommand } from "./drillCommand.js";
+import { runEfficiencyCommand } from "./efficiencyCommand.js";
+import { runForecastCommand } from "./forecastCommand.js";
+import { runGuardrailsCommand } from "./guardrailsCommand.js";
 import { runHandoffCommand } from "./handoffCommand.js";
 import { runHistoryCommand } from "./historyCommand.js";
 import { runMcpCommand } from "./mcpStdio.js";
+import { runNotifyCommand } from "./notifyCommand.js";
+import { runModelsCommand, runProfilesCommand } from "./profilesCommand.js";
 import { runEnvCommand, runWrapCommand } from "./proxyWrapCommand.js";
+import { runRecipeCommand } from "./recipeCommand.js";
+import { runReplayCommand } from "./replayCommand.js";
+import { runReportCommand } from "./reportCommand.js";
+import { runScheduleCommand } from "./scheduleCommand.js";
+import { runSessionsCommand } from "./sessionsCommand.js";
+import { runSetupCommand } from "./setupCommand.js";
 import {
   type CliRuntimeDeps,
   collectDoctorExtras,
@@ -119,6 +143,7 @@ import {
   runUsageCommand,
 } from "./v09Commands.js";
 import { runWatchCommand } from "./watchCommand.js";
+import { runWorkspaceCommand } from "./workspaceCommand.js";
 
 export {
   DEFAULT_DAEMON_AUTOSYNC_INTERVAL_MS,
@@ -151,6 +176,7 @@ export {
   resolveDaemonLogPath,
   resolveDefaultLaunchPath,
   resolvePlistPath,
+  resolveStableNodeExecPath,
   restartDaemon,
   startDaemon,
   stopDaemon,
@@ -173,8 +199,36 @@ export {
 export { type CliRuntimeDeps, findExecutableOnPath, runOpenCommand } from "./v09Commands.js";
 export { runAlertsCommand } from "./alertsCommand.js";
 export { type RunArenaCommandParams, runArenaCommand } from "./arenaCommand.js";
+export { runBatchCommand } from "./batchCommand.js";
+export { runBundleCommand } from "./bundleCommand.js";
+export { runCalibrateCommand } from "./calibrateCommand.js";
+export { runCostsCommand } from "./costsCommand.js";
+export { runDoctorCommand } from "./doctorCommand.js";
+export { runDrillCommand } from "./drillCommand.js";
+export { runForecastCommand } from "./forecastCommand.js";
+export { runGuardrailsCommand } from "./guardrailsCommand.js";
 export { type RunHandoffCommandParams, runHandoffCommand } from "./handoffCommand.js";
 export { runHistoryCommand } from "./historyCommand.js";
+export { runNotifyCommand } from "./notifyCommand.js";
+export { runRecipeCommand } from "./recipeCommand.js";
+export { runWorkspaceCommand } from "./workspaceCommand.js";
+export { runReplayCommand } from "./replayCommand.js";
+export { runReportCommand } from "./reportCommand.js";
+export { runSessionsCommand } from "./sessionsCommand.js";
+export { runSetupCommand } from "./setupCommand.js";
+export {
+  WATCH_VIEW_TABS,
+  type WatchKeyAction,
+  type WatchTuiState,
+  type WatchViewTab,
+  type WatchViewTabSpec,
+  createInitialWatchTuiState,
+  parseWatchKeyEvents,
+  parseWatchTabFlag,
+  reduceWatchKeyEvent,
+  renderWatchInlineKeybar,
+  renderWatchTabBar,
+} from "./watchTui.js";
 export {
   type ParsedWrapArgv,
   type ProxySpawnFn,
@@ -254,6 +308,18 @@ const BOOLEAN_FLAGS = new Set([
   "unset",
   "no-health-check",
   "list",
+  "latest",
+  "enable",
+  "disable",
+  "include-claude-profiles",
+  "fix",
+  "by-repo",
+  "refresh",
+  "available",
+  "allow-live",
+  "consensus",
+  "fail-fast",
+  "zdr",
 ]);
 
 async function readBoundedResponseText(res: Response, maxBytes: number): Promise<string> {
@@ -408,6 +474,14 @@ const VALUE_FLAGS = new Set([
   "model",
   "gateway",
   "url",
+  "rounds",
+  "repo",
+  "tab",
+  "min-samples",
+  "file",
+  "vars",
+  "description",
+  "name",
   "billing",
   "ollama-url",
   "watch",
@@ -430,6 +504,45 @@ const VALUE_FLAGS = new Set([
   "target",
   "account",
   "tool",
+  "reserve-floor",
+  "provider-floor",
+  "pool-floor",
+  "soft-daily",
+  "hard-daily",
+  "soft-monthly",
+  "hard-monthly",
+  "on-exceeded",
+  "traffic-class",
+  "type",
+  "format",
+  "harnesses",
+  "bin",
+  "status",
+  "auto-calibrate",
+  "reset-alerts",
+  "cooldown-hours",
+  "max-drift",
+  "providers",
+  "exclude-providers",
+  "exclude-families",
+  "every",
+  "daily-utc",
+  "recipe",
+  "profile",
+  "system",
+  "max-tokens",
+  "input",
+  "concurrency",
+  "traffic",
+  "timeout",
+  "channel",
+  "events",
+  "min-severity",
+  "cooldown",
+  "webhook-url",
+  "allow-host",
+  "scenario",
+  "output",
 ]);
 
 const VALID_TASK_CLASSES = new Set<TaskClass>([
@@ -680,13 +793,63 @@ Usage:
   headrace sync-local [--apply] [--dry-run] [--watch <sec>] [--ollama-url <url>] [--home <dir>] [--json]
       Discover local subscriptions (Antigravity dual-pool, Claude Max, Codex, Gemini CLI, Ollama) and optionally sync into pool.json.
 
-  headrace usage [--provider <p>] [--hours <n>] [--ollama-url <url>] [--home <dir>] [--json]
-      Show live ASCII quota bars, quota runway forecasts & pace badges, reset countdowns, token & USD burn, spillover savings ledger, and active sessions radar.
+  headrace usage [--by-repo] [--repo <name>] [--provider <p>] [--hours <n>] [--ollama-url <url>] [--home <dir>] [--json]
+      Show live ASCII quota bars, quota runway forecasts & pace badges, reset countdowns, token & USD burn, per-repo spend attribution, spillover savings ledger, and active sessions radar.
 
-  headrace watch [--interval <sec>] [--once] [--no-color] [--gateway <url>] [--auth-token-file <path>]
+  headrace costs [show | set <accountId|planGroup|provider> <usd> [--scope account|plan-group|provider] | reset [<target>] [--scope ...]]
+                 [--gateway <url>] [--auth-token-file <path>] [--admin-token-file <path>] [--home <dir>] [--json]
+      View and configure monthly subscription cost overrides ($0-$10,000) used across ROI analytics and the Cockpit History panel.
+
+  headrace watch [--tab all|quotas|burn|alerts|sessions] [--interval <sec>] [--once] [--no-color]
+                 [--gateway <url>] [--auth-token-file <path>] [--admin-token-file <path>]
                  [--preset <p>] [--hours <n>] [--home <dir>] [--json]
   headrace top   (alias for watch)
-      Interactive 6-panel live terminal dashboard showing subscriptions, dual-pool quotas, runway advisories, best model matrix, host infra, and recent events.
+      Interactive 5-tab live terminal cockpit (keys: 1-5 tabs, r refresh, s sync, a ack alerts, c color, ? keybar, q quit).
+
+  headrace calibrate [show | apply [--mode merge|replace] [--dry-run] | reset]
+                     [--min-samples <1..100>] [--days <1..365>] [--model <id>] [--class <tc>]
+                     [--gateway <url>] [--auth-token-file <path>] [--admin-token-file <path>] [--home <dir>] [--json]
+      Aggregate real Arena, Swarm, and Spillover Ledger outcomes into empirical model calibration scores and apply them to routing priors.
+
+  headrace recipe <list | show <id> | save <id> | delete <id> | run <id>>
+                  [--goal "<text>"] [--workspace <ws>] [--vars '<json-or-k=v>'] [--file <jsonPath>]
+                  [--name <n>] [--mode <m>] [--preset <p>] [--rounds <1..4>] [--parallel <1..8>]
+                  [--dry-run] [--gateway <url>] [--auth-token-file <path>] [--admin-token-file <path>] [--home <dir>] [--json]
+      List, inspect, save, delete, and run built-in or user-saved multi-model Swarm Recipes.
+
+  headrace guardrails [show|set|reset|check] [--reserve-floor <0..95>] [--hard-daily <usd>] [--on-exceeded <policy>]
+  headrace replay [<id>|--latest] [--type swarm|arena] [--format text|md|json] [--out <file>]
+  headrace setup [--dry-run|--apply] [--harnesses all|antigravity,claude,codex,cursor,gemini] [--allow-live-swarms]
+  headrace sessions [list|show <id>] [--status all|active|stalled] [--repo <name>] [--tool claude|codex|antigravity|gemini]
+  headrace bundle [--format md|json] [--out <file>] [--gateway <url>]
+  headrace doctor [--fix] [--dry-run] [--allow-live-swarms] [--json]
+
+  headrace auth [status|guide|verify] [--account <id>] [--refresh] [--gateway <url>] [--home <dir>] [--json]
+  headrace autopilot [status|set|run|reset] [--auto-calibrate on|off] [--reset-alerts on|off]
+                     [--min-samples <1..1000>] [--cooldown-hours <1..720>] [--max-drift <1..50>]
+                     [--dry-run] [--gateway <url>] [--home <dir>] [--json]
+  headrace efficiency [--hours <1..720>] [--refresh] [--gateway <url>] [--home <dir>] [--json]
+  headrace models [list|show <modelId>] [--class <tc>] [--provider <p>] [--available] [--gateway <url>] [--json]
+  headrace profiles [list|show <id>|save <id>|delete <id>] [--preset <p>] [--trust <tier>] [--zero-retention]
+                    [--providers <csv>] [--exclude-providers <csv>] [--exclude-families <csv>] [--gateway <url>] [--json]
+  headrace schedule [list|show <id>|create <id>|enable <id>|disable <id>|delete <id>|run <id>]
+                    [--kind alerts_evaluate|autopilot_tick|diagnostic_snapshot|recipe_dry_run|recipe_live]
+                    [--every <15..10080> | --daily-utc <HH:MM>] [--recipe <id>] [--allow-live] [--dry-run] [--gateway <url>] [--json]
+  headrace ask "<prompt>" [--profile <id>] [--preset <p>] [--model <id>] [--class <tc>] [--system <text>]
+               [--max-tokens <n>] [--dry-run] [--stream] [--consensus [--parallel <2..4>] [--cross-family]] [--gateway <url>] [--json]
+  headrace forecast [--days <7..90>] [--gateway <url>] [--auth-token-file <path>] [--home <dir>] [--json]
+  headrace workspace [list | show <repo> | handoff <repo>] [--hours <1..720>] [--limit <1..100>] [--format markdown|json]
+                     [--gateway <url>] [--auth-token-file <path>] [--home <dir>] [--json]
+  headrace batch [plan | run] --input <file.jsonl|file.json|-> [--concurrency <1..16>] [--profile <id>] [--dry-run] [--out <file.jsonl>]
+                 [--gateway <url>] [--auth-token-file <path>] [--admin-token-file <path>] [--home <dir>] [--json]
+  headrace notify [status | rules | add | remove | enable | disable | test | history] [--id <id>] [--channel macos|webhook]
+                  [--events <csv>] [--min-severity info|warning|critical] [--webhook-url <url>] [--allow-host <host>] [--dry-run]
+                  [--gateway <url>] [--auth-token-file <path>] [--admin-token-file <path>] [--home <dir>] [--json]
+  headrace drill [run | scenarios] [--scenario all|provider_outage|account_exhausted|auth_expired|rate_limit_storm|host_memory_pressure|zdr_strict_fallback]
+                 [--provider <p>] [--account <id>] [--profile <id>] [--preset <p>] [--gateway <url>] [--auth-token-file <path>] [--home <dir>] [--json]
+  headrace report [--days <7..90>] [--format md|markdown|json] [--output <path> | --out <path>]
+                  [--gateway <url>] [--auth-token-file <path>] [--home <dir>] [--json]
+      Run proactive auth supervisor checks, opt-in quota-reset autopilot / auto-calibration, token efficiency analytics, burn-rate & tier-sizing forecasts, cross-harness workspace handoff dossiers, parallel quota-aware batch jobs, SSRF-safe notification dispatch rules, failover chaos drills, and zero-PII executive reports.
 
   headrace wrap [options] <claude|codex> [tool-args...]
       Launch Claude Code or Codex CLI through your local Headrace failover gateway (auto-loads 0600 vault token into child process memory only, unsets ambient ANTHROPIC_API_KEY, and forwards all trailing CLI flags verbatim).
@@ -707,13 +870,13 @@ Usage:
   headrace open [--gateway <url>] [--print-only] [--home <dir>]
       Open the local Headrace Cockpit in your browser (or print the resolved URL and auth requirement with --print-only).
 
-  headrace swarm run "<goal>" [--mode dag|fanout|pipeline] [--pack <id>] [--preset <p>] [--parallel <1..8>]
+  headrace swarm run "<goal>" [--mode dag|fanout|pipeline|debate] [--rounds <1..4>] [--pack <id>] [--preset <p>] [--parallel <1..8>]
                               [--models <csv>] [--cross-family] [--dry-run] [--gateway <url>]
                               [--auth-token-file <path>] [--admin-token-file <path>] [--home <dir>] [--json]
   headrace swarm list [--gateway <url>] [--auth-token-file <path>] [--home <dir>] [--json]
   headrace swarm show <id> [--gateway <url>] [--auth-token-file <path>] [--home <dir>] [--json]
   headrace swarm cancel <id> [--gateway <url>] [--auth-token-file <path>] [--admin-token-file <path>] [--home <dir>] [--json]
-      Launch, stream, inspect, and cancel multi-model DAG, cross-family fanout, or pipeline swarms.
+      Launch, stream, inspect, and cancel multi-model DAG, cross-family fanout, pipeline, or multi-round adversarial debate swarms.
 
   headrace infra [--home <dir>] [--json]
       Display host infrastructure matrix across AI CLIs, agswitch, work-radar, agent-sync, LaunchAgent, and RAM/disk/swap headroom.
@@ -755,8 +918,9 @@ Usage:
   headrace auth reset <accountId> [--home <dir>] [--json]
       Put an account back in rotation after you fix its API key or configuration.
 
-  headrace auth status [accountId] [--home <dir>] [--json]
-      Run zero-burn auth/quota status checks across CLI accounts.
+  headrace auth [status|guide|verify] [accountId] [--account <id>] [--refresh]
+                [--gateway <url>] [--auth-token-file <path>] [--admin-token-file <path>] [--home <dir>] [--json]
+      Run proactive auth supervisor status checks, recovery guides, or zero-burn credential verification across accounts.
 
   headrace auth health [--home <dir>] [--json]
       Inspect persistent AuthBroker FSM health, circuit breakers, and proactive token refresh state.
@@ -908,6 +1072,17 @@ export async function runCli(
 
   const homeOverride = typeof flags.home === "string" ? flags.home : undefined;
   const store = new HeadraceStore(homeOverride);
+  const v09Helpers = {
+    validProviders: VALID_PROVIDERS,
+    validPresets: VALID_PRESETS,
+    validTrustTiers: VALID_TRUST_TIERS,
+    parseStrictIntFlag,
+    validateEnumFlag,
+    readGatewayTokenFile,
+    withSigintAbort,
+    loadHydratedPoolContext,
+    resolveCliWorkspace,
+  };
   if (cmd === "pool") {
     const sub = positionals[1] ?? "status";
     if (sub === "demo") {
@@ -1975,561 +2150,17 @@ export async function runCli(
   }
 
   if (cmd === "ask") {
-    const prompt = positionals.slice(1).join(" ").trim();
-    if (!prompt) {
-      io.stderr('Please provide a prompt: headrace ask "<prompt>" [--preset drain_first]');
-      return 1;
-    }
-
-    const explicitClass = flags.class !== undefined;
-    const explicitPreset = flags.preset !== undefined;
-    const taskClassRes = validateEnumFlag(
-      flags.class,
-      VALID_TASK_CLASSES,
-      "class",
-      "backend_implementation",
-    );
-    if (!taskClassRes.ok) {
-      io.stderr(taskClassRes.error);
-      return 1;
-    }
-    const presetRes = validateEnumFlag(flags.preset, VALID_PRESETS, "preset", "balanced");
-    if (!presetRes.ok) {
-      io.stderr(presetRes.error);
-      return 1;
-    }
-    const weightRes = validateEnumFlag(flags.weight, VALID_WEIGHTS, "weight", "medium");
-    if (!weightRes.ok) {
-      io.stderr(weightRes.error);
-      return 1;
-    }
-    const trustRes = validateEnumFlag(flags.trust, VALID_TRUST_TIERS, "trust", "private");
-    if (!trustRes.ok) {
-      io.stderr(trustRes.error);
-      return 1;
-    }
-
-    let parsedModel: ReturnType<typeof parseVirtualModelAlias>;
-    try {
-      parsedModel = parseVirtualModelAlias(
-        typeof flags.model === "string" ? flags.model : undefined,
-      );
-    } catch (err) {
-      io.stderr(err instanceof Error ? err.message : "Invalid '--model'.");
-      return 1;
-    }
-
-    const effectiveTaskClass = explicitClass
-      ? taskClassRes.value
-      : (parsedModel.taskClass ?? taskClassRes.value);
-    const effectivePreset = explicitPreset
-      ? presetRes.value
-      : (parsedModel.preset ?? presetRes.value);
-    const requireZeroDataRetention = flags["zero-retention"] === true;
-    const stream = flags.stream === true;
-
-    let compiledPrompt = prompt;
-    let hiveContextRecordIds: string[] = [];
-    if (flags["with-hive"] === true) {
-      let wsId: string;
-      try {
-        wsId = resolveCliWorkspace(flags);
-      } catch (err) {
-        io.stderr(err instanceof Error ? err.message : String(err));
-        return 1;
-      }
-      const hiveStore = new HiveMemoryStore(store);
-      const allowZdrRecords = requireZeroDataRetention || trustRes.value === "regulated";
-      const hits = hiveStore.query({
-        workspaceId: wsId,
-        query: prompt,
-        maxTrustTier: trustRes.value,
-        allowZeroDataRetention: allowZdrRecords,
-        includeQuarantined: false,
-        limit: 8,
-      });
-      if (hits.length > 0) {
-        const packet = compileStageContext({
-          goal: prompt,
-          stage: {
-            id: "ask",
-            title: "Direct CLI Prompt",
-            description: prompt,
-            taskClass: effectiveTaskClass,
-          },
-          trustTier: trustRes.value,
-          accountZeroDataRetention: allowZdrRecords,
-          dependencies: [],
-          hiveHits: hits,
-        });
-        compiledPrompt = packet.prompt;
-        hiveContextRecordIds = packet.includedRecordIds;
-      }
-    }
-
-    // Gateway dispatch mode (`--gateway <url>`)
-    if (typeof flags.gateway === "string") {
-      let gwUrl: string;
-      try {
-        const parsedUrl = validateUpstreamBaseUrl(flags.gateway.trim());
-        gwUrl = `${parsedUrl.origin}${parsedUrl.pathname.replace(/\/+$/, "")}`;
-      } catch (err) {
-        io.stderr(err instanceof Error ? err.message : "Invalid '--gateway' URL.");
-        return 1;
-      }
-      let bearerToken: string | undefined;
-      if (typeof flags["auth-token-file"] === "string") {
-        try {
-          bearerToken = readGatewayTokenFile(flags["auth-token-file"]);
-        } catch (err) {
-          io.stderr(err instanceof Error ? err.message : String(err));
-          return 1;
-        }
-      } else if (process.env.HEADRACE_GATEWAY_TOKEN?.trim()) {
-        bearerToken = process.env.HEADRACE_GATEWAY_TOKEN.trim();
-      }
-      if (bearerToken && !/^[\x21-\x7e]+$/.test(bearerToken)) {
-        io.stderr("Gateway auth token contains invalid header characters.");
-        return 1;
-      }
-      const scrubBearer = (text: string): string =>
-        bearerToken ? text.split(bearerToken).join("[REDACTED]") : text;
-
-      const modelToSend =
-        typeof flags.model === "string" && flags.model.trim()
-          ? flags.model.trim()
-          : `headrace/${effectivePreset}`;
-      const explicitTaskClassHeader = explicitClass ? taskClassRes.value : parsedModel.taskClass;
-
-      try {
-        const gwResult = await withSigintAbort(async (signal) => {
-          const res = await fetch(`${gwUrl}/v1/chat/completions`, {
-            method: "POST",
-            headers: {
-              "content-type": "application/json",
-              ...(explicitTaskClassHeader
-                ? { "x-headrace-task-class": explicitTaskClassHeader }
-                : {}),
-              "x-headrace-preset": effectivePreset,
-              "x-headrace-weight": weightRes.value,
-              "x-headrace-trust-tier": trustRes.value,
-              "x-headrace-zero-retention": String(requireZeroDataRetention),
-              ...(bearerToken ? { authorization: `Bearer ${bearerToken}` } : {}),
-            },
-            body: JSON.stringify({
-              model: modelToSend,
-              stream,
-              messages: [{ role: "user", content: compiledPrompt }],
-            }),
-            redirect: "error",
-            signal,
-          });
-
-          const accountId = res.headers.get("x-headrace-account") ?? undefined;
-          const modelId = res.headers.get("x-headrace-model") ?? undefined;
-          const responseTaskClass = res.headers.get("x-headrace-task-class") ?? effectiveTaskClass;
-          const score = res.headers.get("x-headrace-score") ?? undefined;
-          const spilloverUrgency = res.headers.get("x-headrace-spillover-urgency") ?? undefined;
-
-          if (!res.ok) {
-            const errText = scrubBearer(
-              (await readBoundedResponseText(res, 16 * 1024).catch(() => "")).slice(0, 500),
-            );
-            return { ok: false as const, error: `Gateway error (HTTP ${res.status}): ${errText}` };
-          }
-
-          let content = "";
-          let streamedToStdout = false;
-          const writeStreamChunk = io.stdoutRaw;
-          if (stream && res.body) {
-            const reader = res.body.getReader();
-            const decoder = new TextDecoder();
-            let buf = "";
-            let totalBytes = 0;
-            let currentEvent = "";
-            let streamError: string | undefined;
-            let lastChunkEndedWithNewline = false;
-            const MAX_GW_STREAM_BYTES = 8 * 1024 * 1024;
-            const handleLine = (rawLine: string) => {
-              const line = rawLine.trim();
-              if (!line) {
-                currentEvent = "";
-                return;
-              }
-              if (line.startsWith("event:")) {
-                currentEvent = line.slice(6).trim();
-                return;
-              }
-              if (!line.startsWith("data:")) return;
-              const payload = line.slice(5).trim();
-              if (!payload || payload === "[DONE]") return;
-              try {
-                const chunk = JSON.parse(payload) as {
-                  type?: unknown;
-                  error?: { message?: unknown } | string;
-                  choices?: Array<{ delta?: { content?: unknown } }>;
-                };
-                if (currentEvent === "error" || chunk.type === "error" || chunk.error) {
-                  const errMsg =
-                    typeof chunk.error === "string"
-                      ? chunk.error
-                      : chunk.error && typeof chunk.error.message === "string"
-                        ? chunk.error.message
-                        : payload;
-                  streamError = scrubBearer(String(errMsg || "Gateway stream interrupted."));
-                  return;
-                }
-                const delta = chunk.choices?.[0]?.delta?.content;
-                if (typeof delta === "string" && delta) {
-                  content += delta;
-                  if (!asJson && writeStreamChunk) {
-                    streamedToStdout = true;
-                    lastChunkEndedWithNewline = delta.endsWith("\n");
-                    writeStreamChunk(delta);
-                  }
-                }
-              } catch {
-                if (currentEvent === "error") {
-                  streamError = scrubBearer(payload);
-                }
-              }
-            };
-            try {
-              while (true) {
-                if (signal.aborted) {
-                  await reader.cancel().catch(() => {});
-                  return { ok: false as const, error: "Aborted by caller." };
-                }
-                const { value, done } = await reader.read();
-                if (done) break;
-                if (value) {
-                  totalBytes += value.byteLength;
-                  if (totalBytes > MAX_GW_STREAM_BYTES) {
-                    await reader.cancel().catch(() => {});
-                    throw new Error("Gateway stream exceeded 8 MiB limit.");
-                  }
-                  buf += decoder.decode(value, { stream: true });
-                  const lines = buf.split("\n");
-                  buf = lines.pop() ?? "";
-                  for (const line of lines) handleLine(line);
-                }
-              }
-              buf += decoder.decode();
-              if (buf.trim()) handleLine(buf);
-            } catch (err) {
-              if (signal.aborted) {
-                await reader.cancel().catch(() => {});
-                return { ok: false as const, error: "Aborted by caller." };
-              }
-              throw err;
-            } finally {
-              reader.releaseLock();
-              if (streamedToStdout && !lastChunkEndedWithNewline && writeStreamChunk) {
-                writeStreamChunk("\n");
-              }
-            }
-            if (streamError) {
-              return { ok: false as const, error: `Gateway stream error: ${streamError}` };
-            }
-          } else {
-            const rawText = await readBoundedResponseText(res, 8 * 1024 * 1024);
-            const json = JSON.parse(rawText) as {
-              choices?: Array<{ message?: { content?: string } }>;
-            };
-            content = json.choices?.[0]?.message?.content ?? "";
-          }
-
-          return {
-            ok: true as const,
-            accountId,
-            modelId,
-            responseTaskClass,
-            score,
-            spilloverUrgency,
-            content,
-            streamedToStdout,
-          };
-        }, io.signal);
-
-        if (!gwResult.ok) {
-          io.stderr(gwResult.error);
-          return 1;
-        }
-
-        if (asJson) {
-          io.stdout(
-            JSON.stringify(
-              {
-                viaGateway: gwUrl,
-                streamed: stream,
-                accountId: gwResult.accountId,
-                modelId: gwResult.modelId,
-                preset: effectivePreset,
-                taskClass: gwResult.responseTaskClass,
-                score: gwResult.score,
-                spilloverUrgency: gwResult.spilloverUrgency,
-                hiveContextRecordIds,
-                content: gwResult.content,
-              },
-              null,
-              2,
-            ),
-          );
-        } else {
-          if (!gwResult.streamedToStdout) {
-            io.stdout(gwResult.content);
-          }
-          io.stdout(
-            `[headrace gateway: ${gwResult.accountId ?? "?"}/${gwResult.modelId ?? "?"} · preset=${effectivePreset} · class=${gwResult.responseTaskClass}${gwResult.score ? ` · score=${gwResult.score}` : ""}${gwResult.spilloverUrgency ? ` · spillover=${gwResult.spilloverUrgency}` : ""}]`,
-          );
-        }
-        return 0;
-      } catch (err) {
-        io.stderr(scrubBearer(err instanceof Error ? err.message : String(err)));
-        return 1;
-      }
-    }
-
-    // Direct local pool dispatch mode
-    const { pool, authBroker, trajectoryTracker, customModels } = loadHydratedPoolContext(
+    return runAskCommand({
+      positionals: positionals.slice(1),
+      flags,
       store,
+      homeOverride,
       nowMs,
-    );
-    const adapters = new AdapterRegistry(undefined, { headraceHome: homeOverride });
-    const pacer = new RequestPacer();
-    const quotaReservations = new QuotaReservationBook();
-    const attemptedAccounts: string[] = [];
-    const maxAttempts = Math.max(1, Math.min(pool.length + 2, 10));
-    let lastError = "No eligible account available in pool.";
-
-    try {
-      const outcome = await withSigintAbort(async (signal) => {
-        for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-          const tickNow = Date.now();
-          authBroker.reconcileClock(pool, tickNow);
-          const decision = routeTask(
-            pool,
-            {
-              promptSummary: prompt.slice(0, 120),
-              taskClass: effectiveTaskClass,
-              preset: effectivePreset,
-              weight: weightRes.value,
-              trustTier: trustRes.value,
-              requireZeroDataRetention,
-              preferredModel: parsedModel.concreteModel,
-              excludeAccountIds: attemptedAccounts,
-            },
-            {
-              nowMs: tickNow,
-              observations: store.loadObservations(),
-              customModelCatalog: customModels.models,
-              customBenchmarkPriors: customModels.benchmarkPriors,
-              trajectories: trajectoryTracker.forecastPool(pool, tickNow),
-              providerHealthMultipliers: authBroker.getProviderHealthMultipliers(tickNow),
-              quotaReservations,
-            },
-          );
-          if (!decision.selected) {
-            lastError = decision.explanation;
-            return null;
-          }
-          const selected = decision.selected;
-          const account = pool.find((a) => a.id === selected.accountId);
-          if (!account) return null;
-
-          account.activeTasks += 1;
-          const reservation =
-            account.quota.windows.length > 0
-              ? quotaReservations.reserveForTaskWeight(
-                  account.id,
-                  weightRes.value,
-                  300_000,
-                  tickNow,
-                )
-              : null;
-          let result: Awaited<ReturnType<AdapterRegistry["complete"]>> | null = null;
-          let emittedStdoutDelta = false;
-          let lastStdoutEndedWithNewline = false;
-          const writeStreamChunk = io.stdoutRaw;
-          try {
-            await pacer.waitForSlot(account, signal);
-            if (isAccountUnavailable(account, pool, Date.now())) {
-              attemptedAccounts.push(account.id);
-              continue;
-            }
-            if (stream) {
-              result = await adapters.completeStream(
-                account,
-                {
-                  model: selected.modelId,
-                  messages: [{ role: "user", content: compiledPrompt }],
-                },
-                {
-                  onDelta: (chunk) => {
-                    if (!asJson && writeStreamChunk && chunk) {
-                      emittedStdoutDelta = true;
-                      lastStdoutEndedWithNewline = chunk.endsWith("\n");
-                      writeStreamChunk(chunk);
-                    }
-                  },
-                },
-                signal,
-              );
-            } else {
-              result = await adapters.complete(
-                account,
-                {
-                  model: selected.modelId,
-                  messages: [{ role: "user", content: compiledPrompt }],
-                },
-                signal,
-              );
-            }
-          } catch (err) {
-            if (signal.aborted) {
-              lastError = "Aborted by caller.";
-              return null;
-            }
-            const errMsg = err instanceof Error ? err.message : String(err);
-            const isUnsupportedAdapter = errMsg.includes("No provider adapter available");
-            result = {
-              ok: false,
-              error: {
-                accountId: account.id,
-                provider: account.provider,
-                modelId: selected.modelId,
-                ...(isUnsupportedAdapter ? { localCode: "account_misconfigured" as const } : {}),
-                message: errMsg,
-              },
-            };
-          } finally {
-            if (reservation) quotaReservations.release(reservation.id);
-            account.activeTasks = Math.max(0, account.activeTasks - 1);
-            if (emittedStdoutDelta && !lastStdoutEndedWithNewline && writeStreamChunk) {
-              writeStreamChunk("\n");
-            }
-          }
-
-          const completedNow = Date.now();
-          if (result?.ok) {
-            authBroker.recordSuccess(account, completedNow);
-            if (result.response.updatedQuota) {
-              account.quota = mergeQuotaSnapshot(account.quota, result.response.updatedQuota);
-              trajectoryTracker.recordSnapshot(
-                account.id,
-                result.response.updatedQuota,
-                completedNow,
-              );
-            }
-            const ledgerEntry = buildSpilloverLedgerEntry({
-              account,
-              modelId: selected.modelId,
-              taskClass: effectiveTaskClass,
-              promptTokens: result.response.usage.promptTokens,
-              completionTokens: result.response.usage.completionTokens,
-              nowMs: completedNow,
-            });
-            try {
-              store.appendLedgerEntry(ledgerEntry);
-              store.appendAudit({
-                timestamp: new Date(completedNow).toISOString(),
-                kind: "route",
-                summary: `CLI ask routed to ${account.id}/${selected.modelId} (attempt ${attempt})`,
-                payload: {
-                  accountId: account.id,
-                  modelId: selected.modelId,
-                  taskClass: effectiveTaskClass,
-                  preset: effectivePreset,
-                  score: selected.breakdown.totalScore,
-                },
-              });
-            } catch {
-              // Telemetry failure should not mask a successful response.
-            }
-            return {
-              account,
-              selected,
-              decision,
-              response: result.response,
-              attempts: attempt,
-              ledgerEntry,
-              streamedToStdout: emittedStdoutDelta,
-            };
-          }
-
-          if (result && !result.ok) {
-            if (result.error.aborted || signal.aborted) {
-              lastError = "Aborted by caller.";
-              return null;
-            }
-            const failover = authBroker.recordError(
-              account,
-              { ...result.error, modelId: result.error.modelId ?? selected.modelId },
-              completedNow,
-            );
-            lastError = failover.summary;
-            if (emittedStdoutDelta) {
-              // Never silently concatenate a failover response after partial stdout chunks were printed.
-              return null;
-            }
-            if (failover.action === "compact_or_fail_fast") {
-              return null;
-            }
-            if (failover.action !== "reroute_capable_model") {
-              attemptedAccounts.push(account.id);
-            }
-          }
-        }
-        return null;
-      }, io.signal);
-
-      if (!outcome) {
-        io.stderr(`Headrace ask failed: ${lastError}`);
-        return 1;
-      }
-
-      if (asJson) {
-        io.stdout(
-          JSON.stringify(
-            {
-              accountId: outcome.account.id,
-              accountLabel: outcome.account.label,
-              provider: outcome.account.provider,
-              modelId: outcome.selected.modelId,
-              preset: effectivePreset,
-              taskClass: effectiveTaskClass,
-              attempts: outcome.attempts,
-              streamed: stream,
-              score: outcome.selected.breakdown,
-              usage: outcome.response.usage,
-              rescuedSpillover: outcome.ledgerEntry.rescuedSpillover,
-              estimatedAvoidedPaygUsd: outcome.ledgerEntry.estimatedAvoidedPaygUsd,
-              hiveContextRecordIds,
-              content: outcome.response.content,
-            },
-            null,
-            2,
-          ),
-        );
-      } else {
-        if (!outcome.streamedToStdout) {
-          io.stdout(outcome.response.content);
-        }
-        io.stdout(
-          `[headrace: ${outcome.account.id}/${outcome.selected.modelId} · preset=${effectivePreset} · class=${effectiveTaskClass} · score=${outcome.selected.breakdown.totalScore.toFixed(3)} · spillover=${outcome.selected.breakdown.spilloverUrgency.toFixed(2)} · attempts=${outcome.attempts}]`,
-        );
-      }
-      return 0;
-    } catch (err) {
-      io.stderr(err instanceof Error ? err.message : String(err));
-      return 1;
-    } finally {
-      try {
-        await authBroker.saveToStore(store, pool, trajectoryTracker, Date.now());
-      } catch {
-        // Best-effort auth-state persistence.
-      }
-    }
+      io,
+      helpers: v09Helpers,
+      deps,
+      resolveProfile: (id) => resolveRoutingProfile(store, id),
+    });
   }
 
   if (cmd === "route") {
@@ -2793,6 +2424,18 @@ export async function runCli(
 
   if (cmd === "auth") {
     const sub = positionals[1] ?? "status";
+    if (sub === "status" || sub === "guide" || sub === "verify") {
+      return runAuthSupervisorCommand({
+        positionals: positionals.slice(1),
+        flags,
+        store,
+        homeOverride,
+        nowMs,
+        io,
+        helpers: v09Helpers,
+        deps,
+      });
+    }
     const pool = loadOrCreatePool(store, nowMs);
 
     if (sub === "login") {
@@ -2915,41 +2558,6 @@ export async function runCli(
         io.stderr(err instanceof Error ? err.message : String(err));
         return 1;
       }
-    }
-
-    if (sub === "status") {
-      const filterId = positionals[2];
-      const targets = filterId ? pool.filter((a) => a.id === filterId) : pool;
-      if (filterId && targets.length === 0) {
-        io.stderr(`Account '${filterId}' not found in pool.`);
-        return 1;
-      }
-      const adapters = new AdapterRegistry(undefined, { headraceHome: homeOverride });
-      const results: Array<{ accountId: string; adapter: string; ok: boolean; detail: string }> =
-        [];
-      for (const acc of targets) {
-        let adapterName: string = acc.adapterKind ?? "openai_compat";
-        try {
-          adapterName = adapters.resolve(acc).name;
-        } catch {
-          // Keep default name
-        }
-        const probe = await adapters.probeQuota(acc);
-        results.push({
-          accountId: acc.id,
-          adapter: adapterName,
-          ok: probe.ok,
-          detail: probe.ok ? `${probe.quota.windows.length} quota windows` : probe.error,
-        });
-      }
-      if (asJson) {
-        io.stdout(JSON.stringify(results, null, 2));
-        return 0;
-      }
-      for (const r of results) {
-        io.stdout(`${r.ok ? "✓" : "·"} ${r.accountId.padEnd(20)} (${r.adapter}) — ${r.detail}`);
-      }
-      return 0;
     }
 
     if (sub === "reset") {
@@ -3153,7 +2761,7 @@ export async function runCli(
     }
 
     io.stderr(
-      `Unknown auth subcommand '${sub}'. Use login, reset, status, health, init-token, set-secret, list-secrets, or delete-secret.`,
+      `Unknown auth subcommand '${sub}'. Use login, reset, status, guide, verify, health, init-token, set-secret, list-secrets, or delete-secret.`,
     );
     return 1;
   }
@@ -4839,18 +4447,6 @@ export async function runCli(
     }
   }
 
-  const v09Helpers = {
-    validProviders: VALID_PROVIDERS,
-    validPresets: VALID_PRESETS,
-    validTrustTiers: VALID_TRUST_TIERS,
-    parseStrictIntFlag,
-    validateEnumFlag,
-    readGatewayTokenFile,
-    withSigintAbort,
-    loadHydratedPoolContext,
-    resolveCliWorkspace,
-  };
-
   if (cmd === "arena") {
     return runArenaCommand({
       positionals: positionals.slice(1),
@@ -4883,6 +4479,101 @@ export async function runCli(
     return runHistoryCommand({
       flags,
       store,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "costs") {
+    return runCostsCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "calibrate") {
+    return runCalibrateCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "recipe") {
+    return runRecipeCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "guardrails") {
+    return runGuardrailsCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "replay") {
+    return runReplayCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "setup") {
+    return runSetupCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "sessions") {
+    return runSessionsCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "bundle") {
+    return runBundleCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
       io,
       helpers: v09Helpers,
       deps,
@@ -4996,76 +4687,186 @@ export async function runCli(
   }
 
   if (cmd === "doctor") {
-    const plistDir = typeof flags["plist-dir"] === "string" ? flags["plist-dir"] : undefined;
-    const ollamaUrl = typeof flags["ollama-url"] === "string" ? flags["ollama-url"] : undefined;
-    const extras = await collectDoctorExtras({
+    return runDoctorCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
       homeOverride,
-      plistDir,
-      ollamaUrl,
+      nowMs,
+      io,
+      helpers: v09Helpers,
       deps,
     });
-    const caps = extras.caps;
-    const headroom = probeHostHeadroom(store.homeDir, nowMs);
-    if (asJson) {
-      io.stdout(
-        JSON.stringify(
-          {
-            ...caps,
+  }
+
+  if (cmd === "autopilot") {
+    return runAutopilotCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
+      nowMs,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "efficiency") {
+    return runEfficiencyCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
+      nowMs,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "models") {
+    return runModelsCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
+      nowMs,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "profiles") {
+    return runProfilesCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
+      nowMs,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "schedule" || cmd === "schedules") {
+    return runScheduleCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
+      nowMs,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "forecast") {
+    return runForecastCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
+      nowMs,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "workspace" || cmd === "workspaces") {
+    return runWorkspaceCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
+      nowMs,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "batch") {
+    return runBatchCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
+      nowMs,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "notify" || cmd === "notifications") {
+    return runNotifyCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
+      nowMs,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "drill") {
+    return runDrillCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
+      nowMs,
+      io,
+      helpers: v09Helpers,
+      deps,
+    });
+  }
+
+  if (cmd === "report") {
+    return runReportCommand({
+      positionals: positionals.slice(1),
+      flags,
+      store,
+      homeOverride,
+      nowMs,
+      io,
+      helpers: {
+        ...v09Helpers,
+        runOfflineDrillSummary: (ctx) => {
+          let profiles: ReturnType<typeof listRoutingProfiles> | undefined;
+          try {
+            profiles = listRoutingProfiles(ctx.store, ctx.homeDir);
+          } catch {
+            profiles = undefined;
+          }
+          const headroom = collectOfflineHeadroom(ctx.nowMs, deps);
+          const drillReport = runResilienceDrill({
+            accounts: ctx.accounts,
+            request: { scenario: "all" },
+            trajectories: ctx.trajectories,
+            observations: ctx.observations,
+            customModelCatalog: ctx.customModelCatalog,
+            customBenchmarkPriors: ctx.customBenchmarkPriors,
+            guardrailsConfig: ctx.guardrailsConfig,
+            currentSpend: ctx.currentSpend,
+            notificationsConfig: ctx.notificationsConfig,
             headroom,
-            ollama: extras.ollama,
-            globalBinary: extras.globalBinary,
-            launchAgent: extras.launchAgent,
-          },
-          null,
-          2,
-        ),
-      );
-      return 0;
-    }
-    io.stdout(`Headrace Host Doctor (${caps.platform}/${caps.arch}, Node ${caps.nodeVersion})`);
-    io.stdout(`Supported Sandbox Tiers: ${caps.supportedTiers.join(", ")}`);
-    const swapNote =
-      headroom.swapTotalMb !== undefined && headroom.swapUsedPercent !== undefined
-        ? `, swap ${headroom.swapUsedMb}/${headroom.swapTotalMb} MiB (${headroom.swapUsedPercent}%)`
-        : "";
-    const diskNote =
-      headroom.freeDiskGb !== undefined ? `, free disk ${headroom.freeDiskGb} GiB` : "";
-    io.stdout(
-      `Host Headroom: ${headroom.memoryFreePercent}% mem free (${headroom.freeMemMb}/${headroom.totalMemMb} MiB)${swapNote}${diskNote}, 1m load ${headroom.loadAvg1m}/${headroom.cpuCount} CPUs`,
-    );
-    io.stdout("Runtimes:");
-    for (const [k, v] of Object.entries(caps.runtimes)) {
-      io.stdout(`  ${v ? "✓" : "·"} ${k}`);
-    }
-    io.stdout("Provider CLIs:");
-    for (const [k, v] of Object.entries(caps.clis)) {
-      io.stdout(`  ${v ? "✓" : "·"} ${k}`);
-    }
-    io.stdout(
-      `Ollama Daemon: ${
-        extras.ollama.reachable
-          ? `✓ ONLINE at ${extras.ollama.baseUrl} (${extras.ollama.installedModels} model(s), ${extras.ollama.loadedModels} in VRAM)`
-          : `· OFFLINE at ${extras.ollama.baseUrl}${extras.ollama.error ? ` (${extras.ollama.error})` : ""}`
-      }`,
-    );
-    io.stdout(
-      `Global CLI:    ${
-        extras.globalBinary.found
-          ? `✓ headrace on PATH (${extras.globalBinary.path})`
-          : "· headrace not found on PATH"
-      }`,
-    );
-    const la = extras.launchAgent;
-    io.stdout(
-      `LaunchAgent:   ${
-        la.running
-          ? `✓ ${la.label} running${la.pid ? ` (PID ${la.pid})` : ""}${la.healthReachable ? ", gateway healthy" : ", gateway unreachable"}`
-          : la.plistInstalled
-            ? `· ${la.label} installed (${la.loaded ? "loaded, not running" : "not loaded"})`
-            : `· ${la.label} not installed`
-      }`,
-    );
-    return 0;
+            profiles,
+            nowMs: ctx.nowMs,
+            homeDir: ctx.homeDir,
+          });
+          return buildExecutiveDrillSummary(drillReport, ctx.homeDir);
+        },
+      },
+      deps,
+    });
   }
 
   if (cmd === "serve") {
@@ -5176,6 +4977,8 @@ export async function runCli(
       io.stdout(`  Alerts API & SSE:  ${gw.url}/api/alerts (/api/alerts/events)`);
       io.stdout(`  Handoff API:       ${gw.url}/api/sessions/handoff`);
       io.stdout(`  History & ROI API: ${gw.url}/api/history`);
+      io.stdout(`  Calibration API:   ${gw.url}/api/calibration`);
+      io.stdout(`  Swarm Recipes API: ${gw.url}/api/recipes`);
       io.stdout(`  MCP JSON-RPC:      ${gw.url}/mcp (26 tools)`);
       io.stdout(`  Hive Memory API:   ${gw.url}/v1/hive/blackboard`);
       io.stdout(`  Hive Events SSE:   ${gw.url}/v1/hive/events`);

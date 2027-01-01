@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { redactPotentialSecrets } from "./hiveMemory.js";
 import { redactLocalPathsInTelemetryText, scrubSensitiveTelemetryText } from "./liveTelemetry.js";
-import { normalizePlanGroup } from "./poolOps.js";
+import { assertSafeAccountId, normalizePlanGroup } from "./poolOps.js";
 import { filterWindowsForPool, normalizePoolId, resolveModelQuotaPool } from "./quotaWindow.js";
 import { type HeadraceStore, assertNotSymlink, readJsonIfExists } from "./store.js";
 import type {
@@ -36,7 +37,8 @@ export const SPARKLINE_BARS = "▁▂▃▄▅▆▇█";
 const RESET_ADVANCE_THRESHOLD_MS = 30 * MINUTE_MS;
 const RESET_REMAINING_JUMP_POINTS = 20;
 const MAX_DELTA_GAP_HOURS = 6;
-const MAX_OVERRIDE_USD = 100_000;
+const MAX_OVERRIDE_USD = 10_000;
+const MAX_OVERRIDE_ENTRIES = 128;
 
 export const DEFAULT_SUBSCRIPTION_MONTHLY_COSTS_USD: Readonly<Record<string, number>> =
   Object.freeze({
@@ -1158,24 +1160,54 @@ export function readTelemetryHistoryPoints(
   return { points: filtered, totalStoredPoints };
 }
 
-function sanitizeCostNumberMap(raw: unknown): Record<string, number> | undefined {
+function defineCleanCostProp(target: Record<string, number>, key: string, value: number): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+function sanitizeCostNumberMap(
+  raw: unknown,
+  validateKey: (key: string) => boolean,
+  remainingBudget: { count: number },
+): Record<string, number> | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
-  const out: Record<string, number> = Object.create(null);
+  const out: Record<string, number> = {};
   let count = 0;
   for (const key of Object.keys(raw as Record<string, unknown>)) {
-    if (!key || UNSAFE_KEYS.has(key)) continue;
+    if (remainingBudget.count <= 0) break;
+    if (!key || key !== key.trim()) continue;
+    if (UNSAFE_KEYS.has(key) || UNSAFE_KEYS.has(key.toLowerCase())) continue;
+    if (!validateKey(key)) continue;
     const val = (raw as Record<string, unknown>)[key];
     if (typeof val === "number" && Number.isFinite(val) && val >= 0 && val <= MAX_OVERRIDE_USD) {
-      out[key] = round2(val);
+      const rounded = round2(val);
+      defineCleanCostProp(out, key, Object.is(rounded, -0) ? 0 : rounded);
       count += 1;
+      remainingBudget.count -= 1;
     }
   }
   return count > 0 ? out : undefined;
 }
 
+function isSafeLoadedAccountKey(key: string): boolean {
+  try {
+    return assertSafeAccountId(key) === key && redactPotentialSecrets(key) === key;
+  } catch {
+    return false;
+  }
+}
+
+function isSafeLoadedPlanGroupKey(key: string): boolean {
+  return normalizePlanGroup(key) === key && redactPotentialSecrets(key) === key;
+}
+
 /**
  * Loads optional user subscription cost overrides from `$HEADRACE_HOME/subscription-costs.json`.
- * Safely ignores malformed entries and prototype-pollution keys.
+ * Safely ignores malformed entries, out-of-range values (> $10,000 or < $0), and prototype-pollution keys.
  */
 export function loadSubscriptionCostOverrides(
   store: HeadraceStore,
@@ -1195,22 +1227,22 @@ export function loadSubscriptionCostOverrides(
     return {};
   }
   const obj = raw as Record<string, unknown>;
-  const byAccountId = sanitizeCostNumberMap(obj.byAccountId);
-  const byPlanGroup = sanitizeCostNumberMap(obj.byPlanGroup);
-  let byProvider: Partial<Record<ProviderKind, number>> | undefined;
-  if (obj.byProvider && typeof obj.byProvider === "object" && !Array.isArray(obj.byProvider)) {
-    const provMap: Partial<Record<ProviderKind, number>> = Object.create(null);
-    let count = 0;
-    for (const key of Object.keys(obj.byProvider as Record<string, unknown>)) {
-      if (!VALID_PROVIDERS.has(key as ProviderKind)) continue;
-      const val = (obj.byProvider as Record<string, unknown>)[key];
-      if (typeof val === "number" && Number.isFinite(val) && val >= 0 && val <= MAX_OVERRIDE_USD) {
-        provMap[key as ProviderKind] = round2(val);
-        count += 1;
-      }
-    }
-    if (count > 0) byProvider = provMap;
-  }
+  const remainingBudget = { count: MAX_OVERRIDE_ENTRIES };
+  const byAccountId = sanitizeCostNumberMap(
+    obj.byAccountId,
+    isSafeLoadedAccountKey,
+    remainingBudget,
+  );
+  const byPlanGroup = sanitizeCostNumberMap(
+    obj.byPlanGroup,
+    isSafeLoadedPlanGroupKey,
+    remainingBudget,
+  );
+  const byProvider = sanitizeCostNumberMap(
+    obj.byProvider,
+    (key) => VALID_PROVIDERS.has(key as ProviderKind),
+    remainingBudget,
+  ) as Partial<Record<ProviderKind, number>> | undefined;
 
   return {
     ...(obj.schemaVersion === 1 ? { schemaVersion: 1 as const } : {}),
@@ -1224,12 +1256,97 @@ function lookupOwnCost(
   map: Record<string, number> | undefined,
   key: string | undefined,
 ): number | undefined {
-  if (!map || !key || UNSAFE_KEYS.has(key)) return undefined;
+  if (!map || !key || UNSAFE_KEYS.has(key) || UNSAFE_KEYS.has(key.toLowerCase())) return undefined;
   if (Object.hasOwn(map, key)) {
     const v = map[key];
-    if (typeof v === "number" && Number.isFinite(v) && v >= 0) return round2(v);
+    if (typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= MAX_OVERRIDE_USD) {
+      const rounded = round2(v);
+      return Object.is(rounded, -0) ? 0 : rounded;
+    }
   }
   return undefined;
+}
+
+function lookupOwnPlanGroupCost(
+  map: Record<string, number> | undefined,
+  planGroup: string | undefined,
+): number | undefined {
+  if (!map || !planGroup) return undefined;
+  const direct = lookupOwnCost(map, planGroup);
+  if (direct !== undefined) return direct;
+  const normalized = normalizePlanGroup(planGroup);
+  if (!normalized) return undefined;
+  if (normalized !== planGroup) {
+    const normDirect = lookupOwnCost(map, normalized);
+    if (normDirect !== undefined) return normDirect;
+  }
+  const lower = normalized.toLowerCase();
+  for (const k of Object.keys(map)) {
+    if (UNSAFE_KEYS.has(k) || UNSAFE_KEYS.has(k.toLowerCase())) continue;
+    if (k.toLowerCase() === lower) {
+      return lookupOwnCost(map, k);
+    }
+  }
+  return undefined;
+}
+
+export type SubscriptionCostMatchedScope = "account" | "planGroup" | "provider" | "none";
+
+function overrideScopeRank(scope: SubscriptionCostMatchedScope | undefined): number {
+  switch (scope) {
+    case "account":
+      return 0;
+    case "planGroup":
+      return 1;
+    case "provider":
+      return 2;
+    default:
+      return 3;
+  }
+}
+
+function resolveSubscriptionMonthlyCostWithScope(
+  account: Pick<
+    TelemetryHistoryPoolPoint,
+    "accountId" | "provider" | "planName" | "planGroup" | "billingKind"
+  >,
+  overrides?: SubscriptionCostOverrideConfig,
+): {
+  monthlyUsd: number;
+  costSource: "configured" | "inferred" | "local_free" | "api_payg";
+  matchedScope: SubscriptionCostMatchedScope;
+} {
+  const byAccount = lookupOwnCost(overrides?.byAccountId, account.accountId);
+  if (byAccount !== undefined) {
+    return { monthlyUsd: byAccount, costSource: "configured", matchedScope: "account" };
+  }
+
+  const byPlanGroup = lookupOwnPlanGroupCost(overrides?.byPlanGroup, account.planGroup);
+  if (byPlanGroup !== undefined) {
+    return { monthlyUsd: byPlanGroup, costSource: "configured", matchedScope: "planGroup" };
+  }
+
+  if (account.billingKind === "local_free" || account.provider === "local") {
+    return {
+      monthlyUsd: DEFAULT_SUBSCRIPTION_MONTHLY_COSTS_USD.local_free ?? 0,
+      costSource: "local_free",
+      matchedScope: "none",
+    };
+  }
+  if (account.billingKind === "api_payg") {
+    return { monthlyUsd: 0, costSource: "api_payg", matchedScope: "none" };
+  }
+
+  const byProvider = lookupOwnCost(
+    overrides?.byProvider as Record<string, number> | undefined,
+    account.provider,
+  );
+  if (byProvider !== undefined) {
+    return { monthlyUsd: byProvider, costSource: "configured", matchedScope: "provider" };
+  }
+
+  const inferred = resolveInferredSubscriptionMonthlyCostUsd(account);
+  return { ...inferred, matchedScope: "none" };
 }
 
 /**
@@ -1243,34 +1360,13 @@ export function resolveSubscriptionMonthlyCostUsd(
   >,
   overrides?: SubscriptionCostOverrideConfig,
 ): { monthlyUsd: number; costSource: "configured" | "inferred" | "local_free" | "api_payg" } {
-  const byAccount = lookupOwnCost(overrides?.byAccountId, account.accountId);
-  if (byAccount !== undefined) {
-    return { monthlyUsd: byAccount, costSource: "configured" };
-  }
+  const { monthlyUsd, costSource } = resolveSubscriptionMonthlyCostWithScope(account, overrides);
+  return { monthlyUsd, costSource };
+}
 
-  const byPlanGroup = lookupOwnCost(overrides?.byPlanGroup, account.planGroup);
-  if (byPlanGroup !== undefined) {
-    return { monthlyUsd: byPlanGroup, costSource: "configured" };
-  }
-
-  if (account.billingKind === "local_free" || account.provider === "local") {
-    return {
-      monthlyUsd: DEFAULT_SUBSCRIPTION_MONTHLY_COSTS_USD.local_free ?? 0,
-      costSource: "local_free",
-    };
-  }
-  if (account.billingKind === "api_payg") {
-    return { monthlyUsd: 0, costSource: "api_payg" };
-  }
-
-  const byProvider = lookupOwnCost(
-    overrides?.byProvider as Record<string, number> | undefined,
-    account.provider,
-  );
-  if (byProvider !== undefined) {
-    return { monthlyUsd: byProvider, costSource: "configured" };
-  }
-
+function resolveInferredSubscriptionMonthlyCostUsd(
+  account: Pick<TelemetryHistoryPoolPoint, "provider" | "planName">,
+): { monthlyUsd: number; costSource: "inferred" } {
   const plan = (account.planName ?? "").toLowerCase().trim();
 
   switch (account.provider) {
@@ -1630,6 +1726,7 @@ export function computeSubscriptionRoiAnalytics(
     resolvedCost: {
       monthlyUsd: number;
       costSource: "configured" | "inferred" | "local_free" | "api_payg";
+      matchedScope?: SubscriptionCostMatchedScope;
     };
     planGroupScope?: string;
     peakBurnByUtcDay: Map<string, number>;
@@ -1649,7 +1746,7 @@ export function computeSubscriptionRoiAnalytics(
     const latestSample = samples[samples.length - 1];
     if (!latestSample) continue;
     const latest = latestSample.pool;
-    const resolvedCost = resolveSubscriptionMonthlyCostUsd(latest, options?.costOverrides);
+    const resolvedCost = resolveSubscriptionMonthlyCostWithScope(latest, options?.costOverrides);
     const normalizedGroup = normalizePlanGroup(latest.planGroup)?.toLowerCase();
     const planGroupScope =
       normalizedGroup !== undefined ? `${latest.provider}:${normalizedGroup}` : undefined;
@@ -1770,6 +1867,10 @@ export function computeSubscriptionRoiAnalytics(
       const aCfg = a.resolvedCost.costSource === "configured" ? 0 : 1;
       const bCfg = b.resolvedCost.costSource === "configured" ? 0 : 1;
       if (aCfg !== bCfg) return aCfg - bCfg;
+      const scopeDiff =
+        overrideScopeRank(a.resolvedCost.matchedScope) -
+        overrideScopeRank(b.resolvedCost.matchedScope);
+      if (scopeDiff !== 0) return scopeDiff;
       if (b.estimatedApiValueRaw !== a.estimatedApiValueRaw) {
         return b.estimatedApiValueRaw - a.estimatedApiValueRaw;
       }

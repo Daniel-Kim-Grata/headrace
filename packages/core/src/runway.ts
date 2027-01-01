@@ -7,6 +7,7 @@ import {
   quotaWindowKey,
   resolveModelQuotaPool,
 } from "./quotaWindow.js";
+import { mergeRepoUsageBreakdowns, sanitizeSafeRepoName } from "./repoAttribution.js";
 import {
   type PlanLimitScopeKey,
   effectiveHealthState,
@@ -30,6 +31,7 @@ import type {
   QuotaWindow,
   QuotaWindowKind,
   QuotaWindowRunway,
+  RepoUsageBreakdown,
   RunwayPaceStatus,
   SpilloverLedgerSummary,
   StalledSessionRecord,
@@ -131,6 +133,7 @@ export interface UsageReportPayload {
   };
   byProvider: UsageProviderBucket[];
   byModel: LocalUsageBreakdown[];
+  byRepo: RepoUsageBreakdown[];
   spilloverSavings: SpilloverLedgerSummary;
   liveQuotas: UsageReportLiveQuota[];
   activeSessions: ActiveSessionRecord[];
@@ -146,6 +149,7 @@ export interface BuildUsageReportPayloadParams {
   runway: PoolRunwayReport;
   windowHours: number;
   providerFilter?: ProviderKind;
+  repoFilter?: string;
 }
 
 function clamp01(value: number): number {
@@ -1177,6 +1181,29 @@ export function buildUsageReportPayload(params: BuildUsageReportPayloadParams): 
   const totalLocalTokens =
     inputTokens + outputTokens + thinkingTokens + cacheReadTokens + cacheCreationTokens;
 
+  const hasPerProviderRepoData = safeTelemetry.providers.some(
+    (p) => Array.isArray(p.usageByRepo) && p.usageByRepo.length > 0,
+  );
+  const sourceRepoRows: RepoUsageBreakdown[] =
+    providerFilter && hasPerProviderRepoData
+      ? filteredProviders.flatMap((p) => p.usageByRepo ?? [])
+      : safeTelemetry.usageByRepo && safeTelemetry.usageByRepo.length > 0
+        ? safeTelemetry.usageByRepo
+        : hasPerProviderRepoData
+          ? filteredProviders.flatMap((p) => p.usageByRepo ?? [])
+          : [];
+
+  const byRepo = mergeRepoUsageBreakdowns(sourceRepoRows, {
+    activeSessions: filteredActiveSessions,
+    stalledSessions: filteredStalledSessions,
+    ...(providerFilter ? { providerFilter } : {}),
+    ...(params.repoFilter ? { repoFilter: params.repoFilter } : {}),
+    windowHours,
+  }).map((row) => ({
+    ...row,
+    repo: sanitizeSafeRepoName(row.repo),
+  }));
+
   return {
     capturedAt: safeTelemetry.capturedAt,
     windowHours,
@@ -1199,6 +1226,7 @@ export function buildUsageReportPayload(params: BuildUsageReportPayloadParams): 
     },
     byProvider,
     byModel: filteredUsageByModel,
+    byRepo,
     spilloverSavings: filteredSavings,
     liveQuotas: filteredProviders.map((p) => ({
       accountId: p.accountId,

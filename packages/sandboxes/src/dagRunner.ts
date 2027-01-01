@@ -13,6 +13,8 @@ import {
   type ConsolidationReport,
   type EmpiricalObservation,
   type FailoverAction,
+  type GuardrailCurrentSpend,
+  type GuardrailsConfig,
   type HandoffCapsule,
   type HeadraceStore,
   HiveCoordinationStore,
@@ -28,18 +30,24 @@ import {
   type QuotaWindow,
   type QuotaWindowKind,
   RequestPacer,
+  type RouterOptions,
   type TaskWeight,
+  type TrafficClass,
   VaultLockTimeoutError,
   assertSafeWorkspaceId,
   buildHandoffCapsule,
   buildSpilloverLedgerEntry,
   compileStageContext,
   computeBurstHeadroomScore,
+  computeCurrentSpendFromStore,
+  computePoolTightestRemainingFraction,
   computeTopologicalDepths,
   consolidateHiveMemory,
+  evaluateGuardrails,
   hasPoolScopedQuota,
   isAccountUnavailable,
   isIsolatedFromAdversarialReview,
+  loadGuardrailsConfig,
   lookupModelSpec,
   mergeQuotaSnapshot,
   normalizePoolId,
@@ -48,6 +56,7 @@ import {
   recordEmpiricalOutcome,
   redactPotentialSecrets,
   replanRemainingNodes,
+  resolveAccountReserveFloor,
   resolveModelQuotaPool,
   resolveWorkspaceId,
   withVaultLock,
@@ -360,6 +369,16 @@ export interface ExecuteDagOptions {
   respectPlanLimits?: boolean;
   /** Optional model ID allowlist applied during dynamic replanning. */
   allowedModels?: readonly string[];
+  /** Optional static autonomous guardrails configuration applied during DAG execution and replanning. */
+  guardrails?: GuardrailsConfig;
+  /** Optional live guardrails configuration getter evaluated dynamically before dispatch and replanning. */
+  getGuardrailsConfig?: () => GuardrailsConfig | undefined;
+  /** Optional static UTC spend snapshot for guardrail budget checks. */
+  currentSpend?: GuardrailCurrentSpend;
+  /** Optional live UTC spend getter (invoked only when guardrails are enabled). */
+  getCurrentSpend?: (nowMs?: number) => GuardrailCurrentSpend | undefined;
+  /** Traffic class for guardrail reserve-floor checks (defaults to `"swarm"` when guardrails are active). */
+  trafficClass?: TrafficClass;
   nowMs?: () => number;
   signal?: AbortSignal;
   /** Original creation time to keep when resuming a persisted run. */
@@ -449,6 +468,88 @@ export async function executeComposedPlan(
   // Track coordination signal cursors per (stageRole, allowZdr) so role-directed, ZDR-only,
   // or budget-clipped signals are never silently dropped for subsequent stages.
   const coordCursorByScope = new Map<string, number>();
+
+  const resolveDagGuardrailRouterOptions = (
+    atMs: number,
+  ): Pick<RouterOptions, "guardrails" | "currentSpend" | "trafficClass"> => {
+    const guardrails =
+      options.getGuardrailsConfig?.() ??
+      options.guardrails ??
+      (options.store && typeof options.store.guardrailsPath === "string"
+        ? loadGuardrailsConfig(options.store)
+        : undefined);
+    if (!guardrails) {
+      return options.trafficClass ? { trafficClass: options.trafficClass } : {};
+    }
+    const trafficClass: TrafficClass = options.trafficClass ?? "swarm";
+    const currentSpend = guardrails.enabled
+      ? (options.getCurrentSpend?.(atMs) ??
+        options.currentSpend ??
+        (options.store && typeof options.store.iterateLedgerEntries === "function"
+          ? computeCurrentSpendFromStore(options.store, atMs)
+          : undefined))
+      : undefined;
+    return {
+      guardrails,
+      trafficClass,
+      ...(currentSpend ? { currentSpend } : {}),
+    };
+  };
+
+  const isStageBlockedByGuardrails = (
+    account: AccountRecord,
+    poolId: string | undefined,
+    belowQualityFloor: boolean,
+    allAccounts: readonly AccountRecord[],
+    routerOpts: Pick<RouterOptions, "guardrails" | "currentSpend" | "trafficClass">,
+    atMs: number,
+    includeReservations = true,
+  ): boolean => {
+    const cfg = routerOpts.guardrails;
+    if (!cfg || !cfg.enabled) return false;
+    const trafficClass: TrafficClass = routerOpts.trafficClass ?? "swarm";
+    const reservations = includeReservations ? quotaReservations : undefined;
+    const evaluation = evaluateGuardrails({
+      accounts: allAccounts,
+      config: cfg,
+      trafficClass,
+      currentSpend: routerOpts.currentSpend,
+      nowMs: atMs,
+      quotaReservations: reservations,
+    });
+    if (evaluation.hardBudgetExceeded) {
+      if (evaluation.policy === "downgrade_local" && account.billingKind !== "local_free") {
+        return true;
+      }
+      if (
+        evaluation.policy === "block_non_free" &&
+        (account.billingKind !== "local_free" || belowQualityFloor)
+      ) {
+        return true;
+      }
+    }
+    if (trafficClass !== "interactive" && account.billingKind !== "local_free") {
+      const effectivePoolId = hasPoolScopedQuota(account) ? poolId : undefined;
+      const resolvedFloor = resolveAccountReserveFloor(cfg, account, effectivePoolId);
+      if (resolvedFloor && resolvedFloor.floorPct > 0) {
+        const strictUnscoped = hasPoolScopedQuota(account) && effectivePoolId === undefined;
+        const tightest = computePoolTightestRemainingFraction(
+          account,
+          effectivePoolId,
+          atMs,
+          reservations,
+          strictUnscoped,
+        );
+        if (tightest !== null) {
+          const remPct = Math.round(tightest * 10_000) / 100;
+          if (remPct <= resolvedFloor.floorPct) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
 
   let currentPlan = initialPlan;
   let observations = [...(options.observations ?? options.store?.loadObservations() ?? [])];
@@ -560,6 +661,7 @@ export async function executeComposedPlan(
           observations,
           providerHealthMultipliers: authBroker.getProviderHealthMultipliers(params.atMs),
           quotaReservations,
+          ...resolveDagGuardrailRouterOptions(params.atMs),
         },
         nowMs: params.atMs,
       });
@@ -725,6 +827,7 @@ export async function executeComposedPlan(
         const tickNow = nowFn();
         const liveAccounts = getLiveAccounts();
         authBroker.reconcileClock(liveAccounts, tickNow);
+        const guardrailRouterOpts = resolveDagGuardrailRouterOptions(tickNow);
 
         let liveNode = currentPlan.nodes.find((n) => n.id === nodeId);
         let selected = liveNode?.routing.selected ?? null;
@@ -754,6 +857,17 @@ export async function executeComposedPlan(
           ? (requireZdr && !account.zeroDataRetention) ||
             !account.allowedTrustTiers.includes(effectiveTrustTier)
           : false;
+        const guardrailViolated =
+          account && selected
+            ? isStageBlockedByGuardrails(
+                account,
+                selectedPoolId,
+                selected.belowQualityFloor === true,
+                liveAccounts,
+                guardrailRouterOpts,
+                tickNow,
+              )
+            : false;
 
         const needsFreshPlan =
           !selected ||
@@ -763,6 +877,7 @@ export async function executeComposedPlan(
           !account.models.includes(selected.modelId) ||
           account.unsupportedModels?.includes(selected.modelId) === true ||
           policyViolated ||
+          guardrailViolated ||
           quotaExhausted ||
           isAccountUnavailable(account, liveAccounts, tickNow, {
             modelId: selected.modelId,
@@ -791,6 +906,7 @@ export async function executeComposedPlan(
               quotaReservations,
               respectPlanLimits: options.respectPlanLimits,
               ...(options.allowedModels ? { allowedModels: options.allowedModels } : {}),
+              ...guardrailRouterOpts,
               excludeAccountIdsByStage: { [nodeId]: excludedAccountIds },
             },
           );
@@ -808,7 +924,8 @@ export async function executeComposedPlan(
             (liveNode?.routing.disqualified.some(
               (d) =>
                 d.reasonCode === "concurrency_full" ||
-                (d.reasonCode === "burst_exhausted" &&
+                ((d.reasonCode === "burst_exhausted" ||
+                  d.reasonCode === "guardrail_reserve_floor") &&
                   quotaReservations.activeCount(d.accountId, tickNow) > 0),
             ) ??
               false);
@@ -1044,19 +1161,33 @@ export async function executeComposedPlan(
 
           if (!abortedDuringPacing && !cancelledByWaveAbort && !pacingFailed && !waveAborted) {
             const wakeNow = nowFn();
+            const wakeLiveAccounts = getLiveAccounts();
+            const wakeGuardrailRouterOpts = resolveDagGuardrailRouterOptions(wakeNow);
+            const wakeGuardrailBlocked = isStageBlockedByGuardrails(
+              account,
+              dispatchPoolId,
+              selected.belowQualityFloor === true,
+              wakeLiveAccounts,
+              wakeGuardrailRouterOpts,
+              wakeNow,
+              false,
+            );
             if (
               !isAccountActive(account) ||
-              isAccountUnavailable(account, getLiveAccounts(), wakeNow, {
+              wakeGuardrailBlocked ||
+              isAccountUnavailable(account, wakeLiveAccounts, wakeNow, {
                 modelId: selected.modelId,
                 poolId: dispatchPoolId,
                 respectPlanLimits: options.respectPlanLimits,
               })
             ) {
               skippedAfterWake = true;
-              if (!isAccountActive(account) || !dispatchPoolId) {
+              if (!wakeGuardrailBlocked && (!isAccountActive(account) || !dispatchPoolId)) {
                 excludedAccountIds.push(account.id);
               }
-              lastError = `Account '${account.id}' became unavailable while waiting for pacing slot.`;
+              lastError = wakeGuardrailBlocked
+                ? `Account '${account.id}' became blocked by guardrails while waiting for pacing slot.`
+                : `Account '${account.id}' became unavailable while waiting for pacing slot.`;
             } else {
               dispatchAttempts += 1;
               hookCtx.attempt = dispatchAttempts;
@@ -1429,6 +1560,7 @@ export async function executeComposedPlan(
               ? { ...currentPlan, requireZeroDataRetention: true }
               : currentPlan;
           const replanPool = getLiveAccounts();
+          const errorGuardrailRouterOpts = resolveDagGuardrailRouterOptions(completedNow);
           currentPlan = replanRemainingNodes(
             planForErrorReplan,
             buildPreserveIdsForReplan(nodeId),
@@ -1444,6 +1576,7 @@ export async function executeComposedPlan(
               quotaReservations,
               respectPlanLimits: options.respectPlanLimits,
               ...(options.allowedModels ? { allowedModels: options.allowedModels } : {}),
+              ...errorGuardrailRouterOpts,
               excludeAccountIdsByStage: { [nodeId]: excludedAccountIds },
             },
           );

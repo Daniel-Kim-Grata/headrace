@@ -9,6 +9,8 @@
  * - Every `addEventListener`, `scrollIntoView`, and `focus` call is safely guarded
  */
 
+import { renderArenaReplayTriggerHtml } from "./dashboardReplay.js";
+
 export function renderArenaQuickTabHtml(): string {
   return `<button class="secondary small" id="qa-tab-arena">Arena</button>`;
 }
@@ -35,6 +37,7 @@ export function renderArenaCardHtml(): string {
         <h2 style="margin:0;">Cross-Model Live A/B Arena &amp; Quality-vs-Quota Comparator</h2>
         <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
           <span class="badge family" id="arena-status-pill">idle</span>
+          ${renderArenaReplayTriggerHtml()}
           <button class="secondary small" id="arena-refresh-btn">Recent Runs</button>
         </div>
       </div>
@@ -177,6 +180,13 @@ export function renderArenaScriptJs(): string {
       }
 
       function clearArenaView() {
+        if (
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceReplayUi &&
+          typeof globalThis.__headraceReplayUi.setActiveArena === "function"
+        ) {
+          globalThis.__headraceReplayUi.setActiveArena("");
+        }
         arenaRunSeq += 1;
         arenaListSeq += 1;
         if (activeArenaRunAbort) {
@@ -221,6 +231,15 @@ export function renderArenaScriptJs(): string {
 
       function renderArenaResult(record) {
         if (!record || typeof record !== "object") return;
+        if (
+          typeof globalThis !== "undefined" &&
+          globalThis.__headraceReplayUi &&
+          typeof globalThis.__headraceReplayUi.setActiveArena === "function"
+        ) {
+          globalThis.__headraceReplayUi.setActiveArena(
+            !record.dryRun && record.arenaId ? String(record.arenaId) : "",
+          );
+        }
         const statusCls =
           record.status === "completed"
             ? "healthy"

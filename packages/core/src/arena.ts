@@ -18,6 +18,7 @@ import type {
   AccountRecord,
   CandidateEvaluation,
   DisqualifiedCandidate,
+  GuardrailEvaluationResult,
   ModelFamily,
   ProviderKind,
   QuotaSnapshot,
@@ -44,6 +45,39 @@ const RESCUE_PACE_THRESHOLD = 1.25;
 const EMAIL_REGEX = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi;
 const OPAQUE_ID_REGEX = /\b(?:acct|org|user|sub|cus|proj|workspace)_[A-Za-z0-9_-]{6,}\b/g;
 const UUID_REGEX = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+const FILE_URI_REGEX = /file:\/\/(?:[^\s"'`<>|;:,)]|:(?![\s"'`<>|;,)]|$))+/gi;
+const POSIX_HOME_PATH_REGEX = /(?:\/private)?(?:\/Users|\/home)\/[^/\s"'`<>|;:,)]+/g;
+const WINDOWS_HOME_PATH_REGEX = /[A-Za-z]:[\\/]Users[\\/][^\\/\s"'`<>|;:,)]+/gi;
+const HEADRACE_TOKEN_REGEX = /\bhr(?:gw)?_[A-Za-z0-9_-]{6,}\b/gi;
+const LONG_HEX_TOKEN_REGEX = /\b[0-9a-f]{32,}\b/gi;
+
+const ESC = String.fromCharCode(0x1b);
+const BEL = String.fromCharCode(0x07);
+const ST_8BIT = String.fromCharCode(0x9c);
+const OSC_8BIT = String.fromCharCode(0x9d);
+const CSI_8BIT = String.fromCharCode(0x9b);
+const ST_START_8BIT = `${String.fromCharCode(0x90)}${String.fromCharCode(0x98)}${String.fromCharCode(0x9e)}${String.fromCharCode(0x9f)}`;
+
+// Full 7-bit + 8-bit C1 ANSI sequence strippers (OSC, DCS/SOS/PM/APC, CSI, 2-byte Fe ESC).
+const ANSI_7BIT_OSC_REGEX = new RegExp(
+  `${ESC}\\][^${BEL}${ESC}${ST_8BIT}]*(?:${BEL}|${ST_8BIT}|${ESC}\\\\)`,
+  "g",
+);
+const ANSI_8BIT_OSC_REGEX = new RegExp(
+  `${OSC_8BIT}[^${BEL}${ST_8BIT}${ESC}]*(?:${BEL}|${ST_8BIT}|${ESC}\\\\)`,
+  "g",
+);
+const ANSI_7BIT_ST_REGEX = new RegExp(
+  `${ESC}[PX^_][^${ESC}${ST_8BIT}]*(?:${ESC}\\\\|${ST_8BIT})`,
+  "g",
+);
+const ANSI_8BIT_ST_REGEX = new RegExp(
+  `[${ST_START_8BIT}][^${ST_8BIT}${ESC}]*(?:${ST_8BIT}|${ESC}\\\\)`,
+  "g",
+);
+const ANSI_7BIT_CSI_REGEX = new RegExp(`${ESC}\\[[0-?]*[ -/]*[@-~]`, "g");
+const ANSI_8BIT_CSI_REGEX = new RegExp(`${CSI_8BIT}[0-?]*[ -/]*[@-~]`, "g");
+const ANSI_7BIT_ESC_REGEX = new RegExp(`${ESC}[@-Z\\\\-_]`, "g");
 
 const WINDOW_PRIORITY: readonly QuotaWindowKind[] = [
   "burst_5h",
@@ -207,6 +241,7 @@ export interface ArenaRunRecord {
   plan: ArenaContestantPlan[];
   contestants: ArenaContestantResult[];
   judge?: ArenaJudgeResult;
+  guardrails?: GuardrailEvaluationResult;
   winners: ArenaSummaryWinners;
   advisories: string[];
   totalDurationMs: number;
@@ -255,6 +290,7 @@ export interface SelectedArenaJudge {
 export interface FormatArenaTableOptions {
   full?: boolean;
   maxSnippetChars?: number;
+  homeDir?: string;
 }
 
 function round2(n: number): number {
@@ -274,9 +310,55 @@ function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function stripAnsiSequences(raw: string): string {
+  return raw
+    .replace(ANSI_7BIT_OSC_REGEX, "")
+    .replace(ANSI_8BIT_OSC_REGEX, "")
+    .replace(ANSI_7BIT_ST_REGEX, "")
+    .replace(ANSI_8BIT_ST_REGEX, "")
+    .replace(ANSI_7BIT_CSI_REGEX, "")
+    .replace(ANSI_8BIT_CSI_REGEX, "")
+    .replace(ANSI_7BIT_ESC_REGEX, "");
+}
+
+function stripArenaControlChars(raw: string): string {
+  if (typeof raw !== "string" || !raw) return "";
+  const withoutAnsi = stripAnsiSequences(raw);
+  let out = "";
+  for (let i = 0; i < withoutAnsi.length; i += 1) {
+    const code = withoutAnsi.charCodeAt(i);
+    if (code === 0x09 || code === 0x0a || code === 0x0d) {
+      out += " ";
+    } else if (code >= 0x20 && code !== 0x7f && (code < 0x80 || code > 0x9f)) {
+      out += withoutAnsi[i];
+    }
+  }
+  return out;
+}
+
+function stripArenaControlCharsPreservingNewlines(raw: string): string {
+  if (typeof raw !== "string" || !raw) return "";
+  const withoutAnsi = stripAnsiSequences(raw).replace(/\r\n/g, "\n");
+  let out = "";
+  for (let i = 0; i < withoutAnsi.length; i += 1) {
+    const code = withoutAnsi.charCodeAt(i);
+    if (code === 0x0a) {
+      out += "\n";
+    } else if (code === 0x09) {
+      out += " ";
+    } else if (code >= 0x20 && code !== 0x7f && (code < 0x80 || code > 0x9f)) {
+      out += withoutAnsi[i];
+    }
+  }
+  return out;
+}
+
 function redactTextPreservingNewlines(raw: string, homeDir = os.homedir()): string {
   if (typeof raw !== "string" || !raw) return "";
-  let text = raw;
+  let text = stripArenaControlCharsPreservingNewlines(raw).replace(
+    FILE_URI_REGEX,
+    "[redacted-path]",
+  );
   const resolvedHome = path.resolve(homeDir);
   if (resolvedHome && resolvedHome !== "/" && resolvedHome.length > 1) {
     text = text.replace(new RegExp(escapeRegex(resolvedHome), "g"), "~");
@@ -284,13 +366,33 @@ function redactTextPreservingNewlines(raw: string, homeDir = os.homedir()): stri
   if (homeDir && homeDir !== resolvedHome && homeDir !== "/" && homeDir.length > 1) {
     text = text.replace(new RegExp(escapeRegex(homeDir), "g"), "~");
   }
-  text = text
-    .replace(/(?:\/Users|\/home)\/[^/\s"'`<>|;:,)]+/g, "~")
-    .replace(/[A-Za-z]:\\Users\\[^\\\s"'`<>|;:,)]+/g, "~");
+  text = text.replace(POSIX_HOME_PATH_REGEX, "~").replace(WINDOWS_HOME_PATH_REGEX, "~");
   return redactPotentialSecrets(text)
+    .replace(HEADRACE_TOKEN_REGEX, "[REDACTED]")
+    .replace(LONG_HEX_TOKEN_REGEX, "[REDACTED]")
     .replace(EMAIL_REGEX, "[redacted-email]")
     .replace(OPAQUE_ID_REGEX, "[redacted-id]")
     .replace(UUID_REGEX, "[redacted-uuid]");
+}
+
+function scrubArenaSingleLine(raw: string, homeDir = os.homedir()): string {
+  if (typeof raw !== "string" || !raw) return "";
+  const noCtl = stripArenaControlChars(raw)
+    .replace(FILE_URI_REGEX, "[redacted-path]")
+    .replace(POSIX_HOME_PATH_REGEX, "~")
+    .replace(WINDOWS_HOME_PATH_REGEX, "~");
+  return redactLocalPathsInTelemetryText(noCtl, homeDir)
+    .replace(HEADRACE_TOKEN_REGEX, "[REDACTED]")
+    .replace(LONG_HEX_TOKEN_REGEX, "[REDACTED]")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function scrubArenaAccountLabel(accountLabel: string, accountId: string, homeDir: string): string {
+  const cleanLabel = scrubArenaSingleLine(accountLabel, homeDir);
+  if (cleanLabel) return cleanLabel;
+  const cleanId = scrubArenaSingleLine(accountId, homeDir);
+  return cleanId || "account";
 }
 
 /**
@@ -447,6 +549,9 @@ export function selectArenaContestants(
 
   const baseRouterOptions: RouterOptions = {
     ...opts.routerOptions,
+    ...(opts.routerOptions?.guardrails?.enabled === true
+      ? { trafficClass: opts.routerOptions?.trafficClass ?? "arena" }
+      : {}),
     nowMs,
   };
   const callerExcludedAccounts = new Set(opts.excludeAccountIds ?? []);
@@ -812,7 +917,13 @@ export function selectArenaJudge(
   const trustTier: TrustTier = opts.trustTier ?? "private";
   const requireZeroDataRetention =
     opts.requireZeroDataRetention === true || trustTier === "regulated";
-  const routerOptions: RouterOptions = { ...opts.routerOptions, nowMs };
+  const routerOptions: RouterOptions = {
+    ...opts.routerOptions,
+    ...(opts.routerOptions?.guardrails?.enabled === true
+      ? { trafficClass: opts.routerOptions?.trafficClass ?? "arena" }
+      : {}),
+    nowMs,
+  };
   const accountById = new Map(accounts.map((a) => [a.id, a]));
   const contestantFamilies = new Set<ModelFamily>(contestants.map((c) => c.family));
 
@@ -1298,9 +1409,7 @@ export function parseArenaJudgeResponse(
         : (rawOverall ?? 5);
     const overallScore = rawOverall ?? avgSub;
     const rationale =
-      typeof rec.rationale === "string"
-        ? redactLocalPathsInTelemetryText(rec.rationale).slice(0, 400)
-        : "";
+      typeof rec.rationale === "string" ? scrubArenaSingleLine(rec.rationale).slice(0, 400) : "";
 
     seenLabels.add(rawLabel);
     scores.push({
@@ -1347,7 +1456,7 @@ export function parseArenaJudgeResponse(
   const winnerEntry = validWinner ? blindMap[validWinner] : undefined;
   const rawSummary =
     typeof obj.verdictSummary === "string"
-      ? redactLocalPathsInTelemetryText(obj.verdictSummary).slice(0, 600)
+      ? scrubArenaSingleLine(obj.verdictSummary).slice(0, 600)
       : "";
   const verdictSummary =
     rawSummary ||
@@ -1513,16 +1622,54 @@ function scrubWinnerBadge(
   homeDir: string,
 ): ArenaWinnerBadge | undefined {
   if (!badge) return undefined;
+  const safeAccountId = scrubArenaSingleLine(badge.accountId, homeDir) || "account";
   return {
     ...badge,
-    accountLabel: redactLocalPathsInTelemetryText(badge.accountLabel, homeDir) || badge.accountId,
-    metric: redactLocalPathsInTelemetryText(badge.metric, homeDir),
+    accountId: safeAccountId,
+    accountLabel: scrubArenaAccountLabel(badge.accountLabel, safeAccountId, homeDir),
+    metric: scrubArenaSingleLine(badge.metric, homeDir),
+  };
+}
+
+function projectSafeGuardrailEvaluation(
+  guardrails: GuardrailEvaluationResult,
+  homeDir: string,
+): GuardrailEvaluationResult {
+  return {
+    evaluatedAt: guardrails.evaluatedAt,
+    enabled: guardrails.enabled,
+    trafficClass: guardrails.trafficClass,
+    policy: guardrails.policy,
+    currentSpend: {
+      dailyUsd: guardrails.currentSpend.dailyUsd,
+      monthlyUsd: guardrails.currentSpend.monthlyUsd,
+    },
+    breaches: guardrails.breaches.map((b) => ({
+      ...b,
+      message: scrubArenaSingleLine(b.message, homeDir),
+    })),
+    protectedPools: guardrails.protectedPools.map((p) => {
+      const safePoolId = normalizePoolId(p.poolId);
+      const safeAccountId = scrubArenaSingleLine(p.accountId, homeDir) || "account";
+      return {
+        accountId: safeAccountId,
+        accountLabel: scrubArenaAccountLabel(p.accountLabel, safeAccountId, homeDir),
+        provider: p.provider,
+        ...(safePoolId ? { poolId: safePoolId } : {}),
+        remainingPercent: p.remainingPercent,
+        reserveFloorPct: p.reserveFloorPct,
+        source: p.source,
+      };
+    }),
+    hardBudgetExceeded: guardrails.hardBudgetExceeded,
+    action: guardrails.action,
+    recommendedActions: guardrails.recommendedActions.map((a) => scrubArenaSingleLine(a, homeDir)),
   };
 }
 
 /**
- * Scrubs all PII (emails, UUIDs, opaque IDs), potential API keys/tokens, and absolute host
- * filesystem paths from an `ArenaRunRecord`, enforcing the 64 KiB per-contestant output cap.
+ * Scrubs all PII (emails, UUIDs, opaque IDs), potential API keys/tokens, ANSI/C1 control sequences,
+ * and absolute host filesystem paths from an `ArenaRunRecord`, enforcing the 64 KiB per-contestant output cap.
  */
 export function projectSafeArenaRecord(
   record: ArenaRunRecord,
@@ -1533,11 +1680,15 @@ export function projectSafeArenaRecord(
     ARENA_MAX_PROMPT_CHARS,
   );
 
-  const safePlan: ArenaContestantPlan[] = record.plan.map((p) => ({
-    ...p,
-    accountLabel: redactLocalPathsInTelemetryText(p.accountLabel, homeDir) || p.accountId,
-    selectionReason: redactLocalPathsInTelemetryText(p.selectionReason, homeDir),
-  }));
+  const safePlan: ArenaContestantPlan[] = record.plan.map((p) => {
+    const safeAccountId = scrubArenaSingleLine(p.accountId, homeDir) || "account";
+    return {
+      ...p,
+      accountId: safeAccountId,
+      accountLabel: scrubArenaAccountLabel(p.accountLabel, safeAccountId, homeDir),
+      selectionReason: scrubArenaSingleLine(p.selectionReason, homeDir),
+    };
+  });
 
   const safeContestants: ArenaContestantResult[] = record.contestants.map((c) => {
     let safeOutput: string | undefined;
@@ -1548,13 +1699,15 @@ export function projectSafeArenaRecord(
       safeOutput = bounded.text;
       if (bounded.truncated) truncated = true;
     }
+    const safeAccountId = scrubArenaSingleLine(c.accountId, homeDir) || "account";
     return {
       ...c,
-      accountLabel: redactLocalPathsInTelemetryText(c.accountLabel, homeDir) || c.accountId,
+      accountId: safeAccountId,
+      accountLabel: scrubArenaAccountLabel(c.accountLabel, safeAccountId, homeDir),
       ...(safeOutput !== undefined ? { output: safeOutput } : {}),
       ...(truncated ? { outputTruncated: true } : {}),
       ...(c.error !== undefined
-        ? { error: redactLocalPathsInTelemetryText(c.error, homeDir).slice(0, 600) }
+        ? { error: scrubArenaSingleLine(c.error, homeDir).slice(0, 600) }
         : {}),
       quotaImpact: { ...c.quotaImpact },
       usage: { ...c.usage },
@@ -1563,29 +1716,47 @@ export function projectSafeArenaRecord(
 
   let safeJudge: ArenaJudgeResult | undefined;
   if (record.judge) {
+    const safeJudgeAccountId =
+      record.judge.judgeAccountId !== undefined
+        ? scrubArenaSingleLine(record.judge.judgeAccountId, homeDir) || "account"
+        : undefined;
     safeJudge = {
       ...record.judge,
-      ...(record.judge.judgeAccountLabel
+      ...(safeJudgeAccountId !== undefined ? { judgeAccountId: safeJudgeAccountId } : {}),
+      ...(record.judge.judgeAccountLabel !== undefined
         ? {
-            judgeAccountLabel:
-              redactLocalPathsInTelemetryText(record.judge.judgeAccountLabel, homeDir) ||
-              record.judge.judgeAccountId,
+            judgeAccountLabel: scrubArenaAccountLabel(
+              record.judge.judgeAccountLabel,
+              safeJudgeAccountId ?? "",
+              homeDir,
+            ),
           }
         : {}),
-      blindOrder: record.judge.blindOrder.map((b) => ({ ...b })),
+      blindOrder: record.judge.blindOrder.map((b) => ({
+        ...b,
+        accountId: scrubArenaSingleLine(b.accountId, homeDir) || "account",
+      })),
       scores: record.judge.scores.map((s) => ({
         ...s,
-        rationale: redactLocalPathsInTelemetryText(s.rationale, homeDir).slice(0, 400),
+        accountId: scrubArenaSingleLine(s.accountId, homeDir) || "account",
+        rationale: scrubArenaSingleLine(s.rationale, homeDir).slice(0, 400),
       })),
-      verdictSummary: redactLocalPathsInTelemetryText(record.judge.verdictSummary, homeDir).slice(
-        0,
-        600,
-      ),
+      ...(record.judge.winnerAccountId !== undefined
+        ? {
+            winnerAccountId:
+              scrubArenaSingleLine(record.judge.winnerAccountId, homeDir) || "account",
+          }
+        : {}),
+      verdictSummary: scrubArenaSingleLine(record.judge.verdictSummary, homeDir).slice(0, 600),
       ...(record.judge.error
-        ? { error: redactLocalPathsInTelemetryText(record.judge.error, homeDir).slice(0, 600) }
+        ? { error: scrubArenaSingleLine(record.judge.error, homeDir).slice(0, 600) }
         : {}),
     };
   }
+
+  const safeGuardrails = record.guardrails
+    ? projectSafeGuardrailEvaluation(record.guardrails, homeDir)
+    : undefined;
 
   const fastest = scrubWinnerBadge(record.winners.fastest, homeDir);
   const quality = scrubWinnerBadge(
@@ -1599,16 +1770,18 @@ export function projectSafeArenaRecord(
 
   return {
     ...record,
+    arenaId: stripArenaControlChars(record.arenaId).trim(),
     prompt: safePrompt,
     plan: safePlan,
     contestants: safeContestants,
     ...(safeJudge ? { judge: safeJudge } : {}),
+    ...(safeGuardrails ? { guardrails: safeGuardrails } : {}),
     winners: {
       ...(fastest ? { fastest } : {}),
       ...(quality ? { highestQuality: quality, bestQuality: quality } : {}),
       ...(value ? { bestValue: value, bestQuotaValue: value } : {}),
     },
-    advisories: record.advisories.map((a) => redactLocalPathsInTelemetryText(a, homeDir)),
+    advisories: record.advisories.map((a) => scrubArenaSingleLine(a, homeDir)),
   };
 }
 
@@ -1671,13 +1844,14 @@ function renderAsciiGrid(headers: readonly string[], rows: readonly (readonly st
  * winner badges, blind judge verdict, quota-impact metrics, and response previews.
  */
 export function formatArenaComparisonTable(
-  record: ArenaRunRecord,
+  rawRecord: ArenaRunRecord,
   opts: FormatArenaTableOptions = {},
 ): string {
+  const record = projectSafeArenaRecord(rawRecord, opts.homeDir);
   const lines: string[] = [];
   const modeTag = record.dryRun ? " [DRY RUN]" : "";
   lines.push(
-    `Headrace Arena ${record.arenaId} [${record.status.toUpperCase()}]${modeTag} | class=${record.taskClass} | preset=${record.preset} | wall=${formatMsShort(record.totalDurationMs)}`,
+    `Headrace Arena ${stripArenaControlChars(record.arenaId)} [${stripArenaControlChars(record.status.toUpperCase())}]${modeTag} | class=${stripArenaControlChars(record.taskClass)} | preset=${stripArenaControlChars(record.preset)} | wall=${formatMsShort(record.totalDurationMs)}`,
   );
 
   const scoreBySlot = new Map<number, ArenaJudgeScore>();
@@ -1704,23 +1878,30 @@ export function formatArenaComparisonTable(
 
   const rows = record.contestants.map((c) => {
     const score = scoreBySlot.get(c.slotIndex);
-    const labelStr = truncateCell(`${c.accountId} / ${c.modelId}`, 38);
+    const labelStr = truncateCell(
+      `${stripArenaControlChars(c.accountId)} / ${stripArenaControlChars(c.modelId)}`,
+      38,
+    );
     const tokSec = c.tokensPerSec !== null ? c.tokensPerSec.toFixed(1) : "-";
     const tokensStr = c.usage.totalTokens > 0 ? String(c.usage.totalTokens) : "-";
     const baseRow = [
       String(c.slotIndex + 1),
       labelStr,
-      c.family,
-      c.status,
+      stripArenaControlChars(c.family),
+      stripArenaControlChars(c.status),
       formatMsShort(c.ttftMs),
       formatMsShort(c.durationMs),
       tokSec,
       tokensStr,
       formatUsdShort(c.estimatedApiEquivalentUsd),
-      truncateCell(formatQuotaImpactShort(c.quotaImpact), 30),
+      truncateCell(stripArenaControlChars(formatQuotaImpactShort(c.quotaImpact)), 30),
     ];
     if (hasJudgeScores) {
-      baseRow.push(score ? `${score.overallScore.toFixed(1)}/10 (${score.label})` : "-");
+      baseRow.push(
+        score
+          ? `${score.overallScore.toFixed(1)}/10 (${stripArenaControlChars(score.label)})`
+          : "-",
+      );
     }
     return baseRow;
   });
@@ -1730,16 +1911,20 @@ export function formatArenaComparisonTable(
   const winnerParts: string[] = [];
   if (record.winners.fastest) {
     winnerParts.push(
-      `Fastest: ${record.winners.fastest.modelId} (${record.winners.fastest.metric})`,
+      `Fastest: ${stripArenaControlChars(record.winners.fastest.modelId)} (${stripArenaControlChars(record.winners.fastest.metric)})`,
     );
   }
   const qualityW = record.winners.highestQuality ?? record.winners.bestQuality;
   if (qualityW) {
-    winnerParts.push(`Highest Quality: ${qualityW.modelId} (${qualityW.metric})`);
+    winnerParts.push(
+      `Highest Quality: ${stripArenaControlChars(qualityW.modelId)} (${stripArenaControlChars(qualityW.metric)})`,
+    );
   }
   const valueW = record.winners.bestValue ?? record.winners.bestQuotaValue;
   if (valueW) {
-    winnerParts.push(`Best Value: ${valueW.modelId} (${valueW.metric})`);
+    winnerParts.push(
+      `Best Value: ${stripArenaControlChars(valueW.modelId)} (${stripArenaControlChars(valueW.metric)})`,
+    );
   }
   if (winnerParts.length > 0) {
     lines.push(`Winners: ${winnerParts.join(" | ")}`);
@@ -1752,14 +1937,16 @@ export function formatArenaComparisonTable(
   if (record.judge) {
     const familyBadge = record.judge.judgeCrossFamily ? "3rd-family blind" : "blind";
     const judgeId = record.judge.judgeModelId
-      ? `${record.judge.judgeModelId} (${record.judge.judgeFamily ?? "unknown"}, ${familyBadge})`
-      : record.judge.status;
-    lines.push(`Judge [${record.judge.status}] ${judgeId}: ${record.judge.verdictSummary}`);
+      ? `${stripArenaControlChars(record.judge.judgeModelId)} (${stripArenaControlChars(record.judge.judgeFamily ?? "unknown")}, ${familyBadge})`
+      : stripArenaControlChars(record.judge.status);
+    lines.push(
+      `Judge [${stripArenaControlChars(record.judge.status)}] ${judgeId}: ${stripArenaControlChars(record.judge.verdictSummary)}`,
+    );
   }
 
   if (record.advisories.length > 0) {
     for (const adv of record.advisories) {
-      lines.push(`Advisory: ${adv}`);
+      lines.push(`Advisory: ${stripArenaControlChars(adv)}`);
     }
   }
 
@@ -1767,9 +1954,11 @@ export function formatArenaComparisonTable(
   for (const c of record.contestants) {
     if (c.status === "dry_run") continue;
     lines.push("");
-    lines.push(`--- [${c.slotIndex + 1}] ${c.accountId} / ${c.modelId} (${c.status}) ---`);
+    lines.push(
+      `--- [${c.slotIndex + 1}] ${stripArenaControlChars(c.accountId)} / ${stripArenaControlChars(c.modelId)} (${stripArenaControlChars(c.status)}) ---`,
+    );
     if (c.status === "completed") {
-      const body = c.output ?? "";
+      const body = stripArenaControlCharsPreservingNewlines(c.output ?? "");
       if (opts.full) {
         lines.push(body);
       } else {
@@ -1777,7 +1966,7 @@ export function formatArenaComparisonTable(
         lines.push(truncateCell(single, maxSnippet));
       }
     } else if (c.error) {
-      lines.push(`Error: ${c.error}`);
+      lines.push(`Error: ${stripArenaControlChars(c.error)}`);
     }
   }
 

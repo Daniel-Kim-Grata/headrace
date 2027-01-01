@@ -201,6 +201,12 @@ export interface RoutingRequest {
   excludeAccountIds?: string[];
   trustTier?: TrustTier;
   requireZeroDataRetention?: boolean;
+  /** Optional traffic class used by autonomous quota/spend guardrails (defaults to "interactive"). */
+  trafficClass?: TrafficClass;
+  /** Optional provider preference list (adds +0.08 score boost). */
+  preferredProviders?: ProviderKind[];
+  /** Optional provider exclusion list (disqualifies with 'provider_excluded'). */
+  excludedProviders?: ProviderKind[];
 }
 
 export type WindowTrajectoryState =
@@ -344,6 +350,7 @@ export interface DisqualifiedCandidate {
     | "health_unavailable"
     | "concurrency_full"
     | "account_excluded"
+    | "provider_excluded"
     | "family_excluded"
     | "model_unsupported"
     | "missing_capability"
@@ -352,7 +359,9 @@ export interface DisqualifiedCandidate {
     | "trust_tier_denied"
     | "zero_retention_required"
     | "plan_limit_reached"
-    | "burst_exhausted";
+    | "burst_exhausted"
+    | "guardrail_reserve_floor"
+    | "guardrail_budget_blocked";
   detail: string;
 }
 
@@ -365,6 +374,7 @@ export interface RoutingDecision {
   disqualified: DisqualifiedCandidate[];
   usedQualityFloorFallback: boolean;
   explanation: string;
+  guardrails?: GuardrailEvaluationResult;
 }
 
 export interface PoolSpilloverSummary {
@@ -632,9 +642,189 @@ export interface RadarReport {
 
 export interface AuditEntry {
   timestamp: string;
-  kind: "route" | "failover" | "compose" | "auth_transition" | "replan";
+  kind:
+    | "route"
+    | "failover"
+    | "compose"
+    | "auth_transition"
+    | "replan"
+    | "calibrate"
+    | "autopilot"
+    | "scheduler";
   summary: string;
   payload: Record<string, unknown>;
+}
+
+export interface StickySwitchHotspot {
+  /** Safe provider:model slug (zero PII, zero raw session IDs or host paths). */
+  key: string;
+  switches: number;
+  hits: number;
+  lastReason: "failover_or_floor" | "account_removed" | "reassigned";
+}
+
+export interface StickyRoutingWindowStats {
+  trackedSessions: number;
+  evaluatedRequests: number;
+  stickyHits: number;
+  stickySwitches: number;
+  newSessions: number;
+  hitRate: number | null;
+  switchHotspots: StickySwitchHotspot[];
+}
+
+export type RoutingProfileSource = "builtin" | "user";
+
+export interface RoutingProfile {
+  schemaVersion: 1;
+  id: string;
+  source: RoutingProfileSource;
+  description?: string;
+  preset: RoutingPreset;
+  taskClass?: TaskClass;
+  weight?: TaskWeight;
+  trustTier?: TrustTier;
+  requireZeroDataRetention?: boolean;
+  preferredProviders?: ProviderKind[];
+  excludedProviders?: ProviderKind[];
+  excludedFamilies?: ModelFamily[];
+  trafficClass?: TrafficClass;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface RoutingProfileSaveInput {
+  id: string;
+  description?: string;
+  preset: RoutingPreset;
+  taskClass?: TaskClass;
+  weight?: TaskWeight;
+  trustTier?: TrustTier;
+  requireZeroDataRetention?: boolean;
+  preferredProviders?: ProviderKind[];
+  excludedProviders?: ProviderKind[];
+  excludedFamilies?: ModelFamily[];
+  trafficClass?: TrafficClass;
+}
+
+export interface ModelCatalogAccountAvailability {
+  accountId: string;
+  accountLabel: string;
+  provider: ProviderKind;
+  billingKind: AccountBillingKind;
+  poolId?: string;
+  available: boolean;
+  reason?: string;
+  remainingPercent: number | null;
+  hoursUntilReset: number | null;
+  paceStatus?: "surplus_expiring" | "on_pace" | "burning_fast" | "exhausted" | "unknown";
+}
+
+export interface ModelCatalogEntry {
+  modelId: string;
+  family: ModelFamily;
+  providers: ProviderKind[];
+  contextWindow: number;
+  capabilities: ModelCapability[];
+  paygBlendedCostPer1M: number;
+  available: boolean;
+  availableAccountCount: number;
+  totalAccountCount: number;
+  bestRemainingPercent: number | null;
+  empiricalTrials: number;
+  rankScore: number;
+  scores: Record<TaskClass, number>;
+  accounts: ModelCatalogAccountAvailability[];
+}
+
+export interface ModelCatalogMatrix {
+  schemaVersion: 1;
+  capturedAt: string;
+  filter: {
+    taskClass?: TaskClass;
+    provider?: ProviderKind;
+    availableOnly: boolean;
+  };
+  summary: {
+    totalModels: number;
+    availableModels: number;
+    providers: ProviderKind[];
+  };
+  entries: ModelCatalogEntry[];
+}
+
+export type ScheduledTaskKind =
+  | "alerts_evaluate"
+  | "autopilot_tick"
+  | "diagnostic_snapshot"
+  | "recipe_dry_run"
+  | "recipe_live";
+
+export type ScheduleRunStatus = "ok" | "skipped_headroom" | "skipped_guardrail" | "error";
+
+export interface ScheduleRunEntry {
+  runAt: string;
+  status: ScheduleRunStatus;
+  durationMs: number;
+  summary: string;
+  skipReason?: string;
+  error?: string;
+}
+
+export interface ScheduledTaskRecord {
+  schemaVersion: 1;
+  id: string;
+  kind: ScheduledTaskKind;
+  enabled: boolean;
+  description?: string;
+  intervalMinutes?: number;
+  utcHour?: number;
+  utcMinute?: number;
+  recipeId?: string;
+  goal?: string;
+  allowLiveExecution?: boolean;
+  createdAt: string;
+  updatedAt: string;
+  lastRunAt: string | null;
+  lastStatus: ScheduleRunStatus | null;
+  lastSkipReason?: string | null;
+  nextRunAt: string | null;
+  runCount: number;
+  recentRuns: ScheduleRunEntry[];
+}
+
+export interface ScheduleAdmissionResult {
+  admitted: boolean;
+  status?: "skipped_headroom" | "skipped_guardrail";
+  reason?: string;
+}
+
+export interface AskUsageSummary {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+}
+
+export interface AskConsensusParticipant {
+  workerId: string;
+  provider?: ProviderKind;
+  modelId?: string;
+  accountId?: string;
+  status: string;
+  durationMs?: number;
+  tokens?: number;
+  excerpt: string;
+}
+
+export interface AskConsensusSummary {
+  swarmId: string;
+  status: string;
+  consensusText: string;
+  synthesizerModelId?: string;
+  synthesizerAccountId?: string;
+  participants: AskConsensusParticipant[];
+  totalTokens: number;
+  durationMs?: number;
 }
 
 export interface SpilloverLedgerEntry {
@@ -722,7 +912,7 @@ export interface PersistedDagRun {
   ownerSinceMs?: number;
 }
 
-export type SwarmTopology = "dag" | "fanout" | "pipeline";
+export type SwarmTopology = "dag" | "fanout" | "pipeline" | "debate";
 
 export type SwarmAgentRole =
   | "architect"
@@ -750,12 +940,18 @@ export interface SwarmWorkerSpec {
   crossFamilyReviewOf?: string;
   timeoutSec?: number;
   maxTurns?: number;
+  /** Optional 1-indexed debate round number when `topology === "debate"`. */
+  round?: number;
+  /** Optional 1-indexed debater seat identifier when `topology === "debate"`. */
+  debaterSlot?: number;
 }
 
 export interface SwarmSpec {
   swarmId?: string;
   goal: string;
   topology: SwarmTopology;
+  /** Optional number of debate rounds (1..4) when `topology === "debate"`. */
+  debateRounds?: number;
   workspacePath?: string;
   workspaceId?: string;
   preset?: RoutingPreset;
@@ -784,6 +980,10 @@ export interface SwarmWorkerResult {
   role: SwarmAgentRole;
   title: string;
   status: SwarmWorkerStatus;
+  /** Optional 1-indexed debate round number when `topology === "debate"`. */
+  round?: number;
+  /** Optional 1-indexed debater seat identifier when `topology === "debate"`. */
+  debaterSlot?: number;
   accountId?: string;
   accountLabel?: string;
   provider?: ProviderKind;
@@ -886,6 +1086,34 @@ export interface LocalUsageBreakdown {
   windowHours?: number;
 }
 
+export interface RepoUsageProviderShare {
+  provider: ProviderKind;
+  turns: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  topModels?: string[];
+}
+
+export interface RepoUsageBreakdown {
+  /** Safe redacted repository/workspace basename (zero host paths or PII). */
+  repo: string;
+  inputTokens: number;
+  outputTokens: number;
+  thinkingTokens?: number;
+  cacheReadTokens?: number;
+  cacheCreationTokens?: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  turns: number;
+  sessions: number;
+  activeSessions: number;
+  stalledSessions: number;
+  providers: ProviderKind[];
+  topModels: string[];
+  byProvider: RepoUsageProviderShare[];
+  windowHours?: number;
+}
+
 export interface OllamaModelInfo {
   name: string;
   model?: string;
@@ -921,6 +1149,7 @@ export interface LocalProviderTelemetry {
   windows: QuotaWindow[];
   activeSessions: ActiveSessionRecord[];
   usage: LocalUsageBreakdown[];
+  usageByRepo?: RepoUsageBreakdown[];
   configDir?: string;
   useHostHome?: boolean;
   advisories: string[];
@@ -932,6 +1161,7 @@ export interface LocalTelemetrySnapshot {
   activeSessions: ActiveSessionRecord[];
   stalledSessions: StalledSessionRecord[];
   usageByModel: LocalUsageBreakdown[];
+  usageByRepo?: RepoUsageBreakdown[];
   totalEstimatedCostUsd: number;
   ollamaModels: OllamaModelInfo[];
   ollamaLoadedModels: OllamaLoadedModelInfo[];
@@ -1046,6 +1276,61 @@ export interface PoolRunwayReport {
     exhaustedCount: number;
     topAction: string | null;
   };
+}
+
+export type TrafficClass = "interactive" | "background" | "swarm" | "arena";
+
+export type GuardrailBreachPolicy = "warn" | "downgrade_local" | "block_non_free";
+
+export interface GuardrailsConfig {
+  schemaVersion: 1;
+  enabled: boolean;
+  defaultReserveFloorPct?: number;
+  providerReserveFloors?: Partial<Record<ProviderKind, number>>;
+  poolReserveFloors?: Record<string, number>;
+  softDailyUsd?: number | null;
+  hardDailyUsd?: number | null;
+  softMonthlyUsd?: number | null;
+  hardMonthlyUsd?: number | null;
+  onBudgetExceeded: GuardrailBreachPolicy;
+  updatedAt?: string;
+}
+
+export interface GuardrailCurrentSpend {
+  dailyUsd?: number;
+  monthlyUsd?: number;
+}
+
+export interface GuardrailBreach {
+  kind: "soft_daily_usd" | "hard_daily_usd" | "soft_monthly_usd" | "hard_monthly_usd";
+  severity: "soft" | "hard";
+  currentUsd: number;
+  limitUsd: number;
+  policy: GuardrailBreachPolicy;
+  message: string;
+}
+
+export interface GuardrailProtectedPool {
+  accountId: string;
+  accountLabel: string;
+  provider: ProviderKind;
+  poolId?: string;
+  remainingPercent: number;
+  reserveFloorPct: number;
+  source: "pool" | "provider" | "default";
+}
+
+export interface GuardrailEvaluationResult {
+  evaluatedAt: string;
+  enabled: boolean;
+  trafficClass: TrafficClass;
+  policy: GuardrailBreachPolicy;
+  currentSpend: { dailyUsd: number; monthlyUsd: number };
+  breaches: GuardrailBreach[];
+  protectedPools: GuardrailProtectedPool[];
+  hardBudgetExceeded: boolean;
+  action: "allow" | "warn" | "downgrade_local" | "block_non_free";
+  recommendedActions: string[];
 }
 
 export * from "./hiveTypes.js";

@@ -21,6 +21,9 @@ import {
   type ArenaRunRecord,
   type AuthBroker,
   type CustomModelCatalogConfig,
+  type GuardrailCurrentSpend,
+  type GuardrailEvaluationResult,
+  type GuardrailsConfig,
   type HeadraceStore,
   type QuotaReservationBook,
   type QuotaReservationHandle,
@@ -37,6 +40,9 @@ import {
   buildSpilloverLedgerEntry,
   computeArenaCostEstimate,
   computeArenaQuotaImpact,
+  computeCurrentSpendFromStore,
+  evaluateGuardrails,
+  loadGuardrailsConfig,
   mergeQuotaSnapshot,
   parseArenaAccountSpec,
   parseArenaJudgeResponse,
@@ -70,6 +76,57 @@ const FORBIDDEN_HOST_PATH_FIELDS = [
   "home",
   "headraceHome",
 ] as const;
+
+const ALLOWED_ARENA_LIST_QUERY_KEYS: ReadonlySet<string> = new Set(["limit"]);
+const EMPTY_ARENA_QUERY_KEYS: ReadonlySet<string> = new Set();
+
+const FORBIDDEN_ARENA_QUERY_KEYS = new Set([
+  "cwd",
+  "home",
+  "path",
+  "homedir",
+  "workspacepath",
+  "repodir",
+  "configdir",
+  "outpath",
+  "headracehome",
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+
+const FILE_URI_REGEX = /file:\/\/(?:[^\s"'`<>|;:,)]|:(?![\s"'`<>|;,)]|$))+/gi;
+const POSIX_HOME_PATH_REGEX = /(?:\/private)?(?:\/Users|\/home)\/[^/\s"'`<>|;:,)]+/g;
+const WINDOWS_HOME_PATH_REGEX = /[A-Za-z]:[\\/]Users[\\/][^\\/\s"'`<>|;:,)]+/gi;
+const HEADRACE_TOKEN_REGEX = /\bhr(?:gw)?_[A-Za-z0-9_-]{6,}\b/gi;
+const LONG_HEX_TOKEN_REGEX = /\b[0-9a-f]{32,}\b/gi;
+
+const ESC = String.fromCharCode(0x1b);
+const BEL = String.fromCharCode(0x07);
+const ST_8BIT = String.fromCharCode(0x9c);
+const OSC_8BIT = String.fromCharCode(0x9d);
+const CSI_8BIT = String.fromCharCode(0x9b);
+const ST_START_8BIT = `${String.fromCharCode(0x90)}${String.fromCharCode(0x98)}${String.fromCharCode(0x9e)}${String.fromCharCode(0x9f)}`;
+
+const ANSI_7BIT_OSC_REGEX = new RegExp(
+  `${ESC}\\][^${BEL}${ESC}${ST_8BIT}]*(?:${BEL}|${ST_8BIT}|${ESC}\\\\)`,
+  "g",
+);
+const ANSI_8BIT_OSC_REGEX = new RegExp(
+  `${OSC_8BIT}[^${BEL}${ST_8BIT}${ESC}]*(?:${BEL}|${ST_8BIT}|${ESC}\\\\)`,
+  "g",
+);
+const ANSI_7BIT_ST_REGEX = new RegExp(
+  `${ESC}[PX^_][^${ESC}${ST_8BIT}]*(?:${ESC}\\\\|${ST_8BIT})`,
+  "g",
+);
+const ANSI_8BIT_ST_REGEX = new RegExp(
+  `[${ST_START_8BIT}][^${ST_8BIT}${ESC}]*(?:${ST_8BIT}|${ESC}\\\\)`,
+  "g",
+);
+const ANSI_7BIT_CSI_REGEX = new RegExp(`${ESC}\\[[0-?]*[ -/]*[@-~]`, "g");
+const ANSI_8BIT_CSI_REGEX = new RegExp(`${CSI_8BIT}[0-?]*[ -/]*[@-~]`, "g");
+const ANSI_7BIT_ESC_REGEX = new RegExp(`${ESC}[@-Z\\\\-_]`, "g");
 
 const VALID_TASK_CLASSES = new Set<TaskClass>([
   "architecture_planning",
@@ -130,6 +187,8 @@ export interface ArenaServiceDeps {
   quotaReservations: QuotaReservationBook;
   trajectoryTracker?: QuotaTrajectoryTracker;
   customModels?: CustomModelCatalogConfig;
+  getGuardrailsConfig?: () => GuardrailsConfig;
+  getCurrentSpend?: (nowMs?: number) => GuardrailCurrentSpend;
   nowMs?: () => number;
   maxPersistedRuns?: number;
   onStateMutated?: () => void;
@@ -169,6 +228,8 @@ export interface HandleArenaMcpContext {
   quotaReservations?: QuotaReservationBook;
   trajectoryTracker?: QuotaTrajectoryTracker;
   customModels?: CustomModelCatalogConfig;
+  getGuardrailsConfig?: () => GuardrailsConfig;
+  getCurrentSpend?: (nowMs?: number) => GuardrailCurrentSpend;
   nowMs?: number;
   assertAuthorizedLive?: () => void;
 }
@@ -246,7 +307,12 @@ function cloneQuotaSnapshot(snapshot: QuotaSnapshot): QuotaSnapshot {
   };
 }
 
-function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
+function sendJson(
+  res: ServerResponse,
+  statusCode: number,
+  body: unknown,
+  extraHeaders?: Record<string, string>,
+): void {
   if (res.headersSent || res.writableEnded || res.destroyed) return;
   const payload = JSON.stringify(body);
   res.writeHead(statusCode, {
@@ -254,8 +320,100 @@ function sendJson(res: ServerResponse, statusCode: number, body: unknown): void 
     "content-length": Buffer.byteLength(payload),
     "cache-control": "no-store",
     "x-content-type-options": "nosniff",
+    ...extraHeaders,
   });
   res.end(payload);
+}
+
+function stripArenaServiceControlChars(raw: string): string {
+  if (typeof raw !== "string" || !raw) return "";
+  const withoutAnsi = raw
+    .replace(ANSI_7BIT_OSC_REGEX, "")
+    .replace(ANSI_8BIT_OSC_REGEX, "")
+    .replace(ANSI_7BIT_ST_REGEX, "")
+    .replace(ANSI_8BIT_ST_REGEX, "")
+    .replace(ANSI_7BIT_CSI_REGEX, "")
+    .replace(ANSI_8BIT_CSI_REGEX, "")
+    .replace(ANSI_7BIT_ESC_REGEX, "");
+  let out = "";
+  for (let i = 0; i < withoutAnsi.length; i += 1) {
+    const code = withoutAnsi.charCodeAt(i);
+    if (code === 0x09 || code === 0x0a || code === 0x0d) {
+      out += " ";
+    } else if (code >= 0x20 && code !== 0x7f && (code < 0x80 || code > 0x9f)) {
+      out += withoutAnsi[i];
+    }
+  }
+  return out;
+}
+
+function scrubArenaServiceText(raw: string, homeDir?: string): string {
+  if (typeof raw !== "string" || !raw) return "";
+  const noCtl = stripArenaServiceControlChars(raw)
+    .replace(FILE_URI_REGEX, "[redacted-path]")
+    .replace(POSIX_HOME_PATH_REGEX, "~")
+    .replace(WINDOWS_HOME_PATH_REGEX, "~");
+  return redactLocalPathsInTelemetryText(noCtl, homeDir)
+    .replace(HEADRACE_TOKEN_REGEX, "[REDACTED]")
+    .replace(LONG_HEX_TOKEN_REGEX, "[REDACTED]")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function sanitizeArenaQueryKeyForError(raw: string): string {
+  return scrubArenaServiceText(raw).slice(0, 48) || "(invalid)";
+}
+
+function assertSafeArenaQueryParams(url: URL, allowedKeys: ReadonlySet<string>): void {
+  const rawQuery = url.search.startsWith("?") ? url.search.slice(1) : url.search;
+  if (rawQuery.length > 0) {
+    for (const segment of rawQuery.split("&")) {
+      if (!segment) {
+        if (allowedKeys.size === 0) {
+          throw httpError(400, "Query parameters are not allowed on this endpoint.");
+        }
+        throw httpError(400, "Malformed empty query parameter segment.");
+      }
+      const eqIdx = segment.indexOf("=");
+      const rawKey = eqIdx >= 0 ? segment.slice(0, eqIdx) : segment;
+      const rawVal = eqIdx >= 0 ? segment.slice(eqIdx + 1) : undefined;
+      try {
+        decodeURIComponent(rawKey.replace(/\+/g, " "));
+        if (rawVal !== undefined) {
+          decodeURIComponent(rawVal.replace(/\+/g, " "));
+        }
+      } catch {
+        throw httpError(400, "Malformed percent-encoding in query parameter.");
+      }
+    }
+  }
+
+  const seenExact = new Set<string>();
+  const seenLower = new Set<string>();
+  for (const key of url.searchParams.keys()) {
+    const lower = key.trim().toLowerCase();
+    const safeKey = sanitizeArenaQueryKeyForError(key);
+    if (FORBIDDEN_ARENA_QUERY_KEYS.has(lower)) {
+      throw httpError(400, `Forbidden query parameter '${safeKey}'.`);
+    }
+    if (seenExact.has(key) || url.searchParams.getAll(key).length > 1) {
+      throw httpError(400, `Duplicate query parameter '${safeKey}' is not allowed.`);
+    }
+    if (seenLower.has(lower)) {
+      throw httpError(400, `Duplicate query parameter '${safeKey}' (case variant) is not allowed.`);
+    }
+    seenExact.add(key);
+    seenLower.add(lower);
+    if (!allowedKeys.has(key)) {
+      if (allowedKeys.size === 0) {
+        throw httpError(400, `Query parameter '${safeKey}' is not allowed on this endpoint.`);
+      }
+      throw httpError(
+        400,
+        `Unknown query parameter '${safeKey}'. Allowed parameters: ${[...allowedKeys].join(", ")}.`,
+      );
+    }
+  }
 }
 
 async function readBoundedJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
@@ -825,7 +983,10 @@ export function createArenaService(deps: ArenaServiceDeps): ArenaService {
         status: timedOut ? "timed_out" : "failed",
         error: timedOut
           ? `Contestant timed out after ${Math.round(timeoutMs / 1000)}s.`
-          : redactLocalPathsInTelemetryText(res.error.message || "Upstream completion failed."),
+          : scrubArenaServiceText(
+              res.error.message || "Upstream completion failed.",
+              deps.store.homeDir,
+            ),
         startedAt,
         completedAt,
         durationMs,
@@ -869,7 +1030,7 @@ export function createArenaService(deps: ArenaServiceDeps): ArenaService {
           ? `Contestant timed out after ${Math.round(timeoutMs / 1000)}s.`
           : isAborted
             ? "Arena run aborted."
-            : redactLocalPathsInTelemetryText(rawMsg),
+            : scrubArenaServiceText(rawMsg, deps.store.homeDir),
         startedAt,
         completedAt,
         durationMs,
@@ -922,6 +1083,39 @@ export function createArenaService(deps: ArenaServiceDeps): ArenaService {
     deps.authBroker.reconcileClock(deps.accounts, runStartMs);
     const customModels = deps.customModels ?? deps.store.loadCustomModels();
     const trajectories = deps.trajectoryTracker?.forecastPool(deps.accounts, runStartMs);
+    const resolveArenaGuardrails = (atMs: number) => {
+      const guardrails = deps.getGuardrailsConfig
+        ? deps.getGuardrailsConfig()
+        : loadGuardrailsConfig(deps.store);
+      const currentSpend = guardrails.enabled
+        ? deps.getCurrentSpend
+          ? deps.getCurrentSpend(atMs)
+          : computeCurrentSpendFromStore(deps.store, atMs)
+        : undefined;
+      return {
+        guardrails,
+        trafficClass: "arena" as const,
+        ...(currentSpend ? { currentSpend } : {}),
+      };
+    };
+    const evaluateGuardrailsSnapshot = (
+      resolved: ReturnType<typeof resolveArenaGuardrails>,
+      atMs: number,
+    ): GuardrailEvaluationResult | undefined => {
+      if (!resolved.guardrails.enabled) return undefined;
+      return evaluateGuardrails({
+        accounts: deps.accounts,
+        config: resolved.guardrails,
+        trafficClass: "arena",
+        currentSpend: resolved.currentSpend,
+        nowMs: atMs,
+        quotaReservations: deps.quotaReservations,
+      });
+    };
+
+    const initialGuardrails = resolveArenaGuardrails(runStartMs);
+    let guardrailsSnapshot = evaluateGuardrailsSnapshot(initialGuardrails, runStartMs);
+
     const routerOptions = {
       nowMs: runStartMs,
       observations: deps.store.loadObservations(),
@@ -930,6 +1124,7 @@ export function createArenaService(deps: ArenaServiceDeps): ArenaService {
       trajectories,
       providerHealthMultipliers: deps.authBroker.getProviderHealthMultipliers(runStartMs),
       quotaReservations: deps.quotaReservations,
+      ...initialGuardrails,
     };
 
     const selection = selectArenaContestants(deps.accounts, {
@@ -1050,13 +1245,14 @@ export function createArenaService(deps: ArenaServiceDeps): ArenaService {
         plan: selection.contestants,
         contestants: dryContestants,
         ...(dryJudge ? { judge: dryJudge } : {}),
+        ...(guardrailsSnapshot ? { guardrails: guardrailsSnapshot } : {}),
         winners: {},
         advisories,
         totalDurationMs: 0,
         totalEstimatedApiEquivalentUsd: 0,
         totalEstimatedAvoidedPaygUsd: 0,
       };
-      return projectSafeArenaRecord(record);
+      return projectSafeArenaRecord(record, deps.store.homeDir);
     }
 
     // Live execution gate
@@ -1187,7 +1383,7 @@ export function createArenaService(deps: ArenaServiceDeps): ArenaService {
           ...(plan.poolId ? { poolId: plan.poolId } : {}),
           billingKind: plan.billingKind,
           status: "failed",
-          error: redactLocalPathsInTelemetryText(errMsg),
+          error: scrubArenaServiceText(errMsg, deps.store.homeDir),
           startedAt: nowIso,
           completedAt: nowIso,
           durationMs: 0,
@@ -1215,6 +1411,7 @@ export function createArenaService(deps: ArenaServiceDeps): ArenaService {
 
       // Optional blind 3rd-family rubric judge when >= 2 contestants succeeded
       let judgeResult: ArenaJudgeResult | undefined;
+      let refreshedPostContestants = false;
       if (judgeEnabled) {
         if (closed || options?.signal?.aborted) {
           judgeResult = {
@@ -1238,6 +1435,10 @@ export function createArenaService(deps: ArenaServiceDeps): ArenaService {
           const judgeNowMs = nowFn();
           deps.authBroker.reconcileClock(deps.accounts, judgeNowMs);
           const judgeTrajectories = deps.trajectoryTracker?.forecastPool(deps.accounts, judgeNowMs);
+          // Re-compute fresh spend after live contestants ran so contestant spend crossing a hard cap immediately gates the blind judge.
+          const judgeGuardrails = resolveArenaGuardrails(judgeNowMs);
+          guardrailsSnapshot = evaluateGuardrailsSnapshot(judgeGuardrails, judgeNowMs);
+          refreshedPostContestants = true;
           const selectedJudge = selectArenaJudge(deps.accounts, completedContestants, {
             judgeModel: input.judgeModel,
             trustTier,
@@ -1247,20 +1448,31 @@ export function createArenaService(deps: ArenaServiceDeps): ArenaService {
               nowMs: judgeNowMs,
               trajectories: judgeTrajectories,
               providerHealthMultipliers: deps.authBroker.getProviderHealthMultipliers(judgeNowMs),
+              ...judgeGuardrails,
             },
             nowMs: judgeNowMs,
           });
 
           if (!selectedJudge) {
+            const budgetBlockedPolicy =
+              guardrailsSnapshot?.hardBudgetExceeded === true &&
+              (guardrailsSnapshot.policy === "block_non_free" ||
+                guardrailsSnapshot.policy === "downgrade_local")
+                ? guardrailsSnapshot.policy
+                : null;
             advisories.push(
-              "No eligible judge account available; skipped blind rubric evaluation.",
+              budgetBlockedPolicy
+                ? `Blind judge skipped: hard spend guardrail cap (${budgetBlockedPolicy}) reached during arena execution.`
+                : "No eligible judge account available; skipped blind rubric evaluation.",
             );
             judgeResult = {
               status: "skipped",
               judgeCrossFamily: false,
               blindOrder: [],
               scores: [],
-              verdictSummary: "No eligible judge account available.",
+              verdictSummary: budgetBlockedPolicy
+                ? `Blind judge skipped: hard spend guardrail cap (${budgetBlockedPolicy}) reached.`
+                : "No eligible judge account available.",
             };
           } else {
             const builtPrompt = buildArenaJudgePrompt(
@@ -1348,6 +1560,10 @@ export function createArenaService(deps: ArenaServiceDeps): ArenaService {
 
       const winners = summarizeArenaWinners(contestants, judgeResult);
       const completedMs = nowFn();
+      if (!refreshedPostContestants && completedContestants.length > 0) {
+        const postGuardrails = resolveArenaGuardrails(completedMs);
+        guardrailsSnapshot = evaluateGuardrailsSnapshot(postGuardrails, completedMs);
+      }
       const wallDelta = completedMs - runStartMs;
       const perfDelta = performance.now() - runStartPerf;
       const totalDurationMs = Math.max(0, Math.round(wallDelta > 0 ? wallDelta : perfDelta));
@@ -1383,6 +1599,7 @@ export function createArenaService(deps: ArenaServiceDeps): ArenaService {
         plan: selection.contestants,
         contestants,
         ...(judgeResult ? { judge: judgeResult } : {}),
+        ...(guardrailsSnapshot ? { guardrails: guardrailsSnapshot } : {}),
         winners,
         advisories,
         totalDurationMs,
@@ -1390,7 +1607,7 @@ export function createArenaService(deps: ArenaServiceDeps): ArenaService {
         totalEstimatedAvoidedPaygUsd,
       };
 
-      const safeRecord = projectSafeArenaRecord(rawRecord);
+      const safeRecord = projectSafeArenaRecord(rawRecord, deps.store.homeDir);
       if (!closed && !options?.signal?.aborted) {
         await persistRun(safeRecord, completedMs);
       }
@@ -1403,14 +1620,14 @@ export function createArenaService(deps: ArenaServiceDeps): ArenaService {
   const listArenas = (limit = 20): ArenaRunRecord[] => {
     const safeLimit = Math.max(1, Math.min(Math.floor(limit), MAX_PERSISTED_ARENAS));
     const runs = readPersistedArenas(arenasPath, deps.store.homeDir);
-    return runs.slice(0, safeLimit).map((r) => projectSafeArenaRecord(r));
+    return runs.slice(0, safeLimit).map((r) => projectSafeArenaRecord(r, deps.store.homeDir));
   };
 
   const getArena = (arenaId: string): ArenaRunRecord | null => {
     const safeId = assertSafeArenaId(arenaId);
     const runs = readPersistedArenas(arenasPath, deps.store.homeDir);
     const found = runs.find((r) => r.arenaId === safeId);
-    return found ? projectSafeArenaRecord(found) : null;
+    return found ? projectSafeArenaRecord(found, deps.store.homeDir) : null;
   };
 
   const close = (): void => {
@@ -1457,6 +1674,7 @@ export async function handleArenaHttpRequest(
 
   try {
     if (isRoot && method === "GET") {
+      assertSafeArenaQueryParams(url, ALLOWED_ARENA_LIST_QUERY_KEYS);
       const rawLimit = url.searchParams.get("limit");
       let limit = 20;
       if (rawLimit !== null) {
@@ -1479,6 +1697,7 @@ export async function handleArenaHttpRequest(
     }
 
     if (isRoot && method === "POST") {
+      assertSafeArenaQueryParams(url, EMPTY_ARENA_QUERY_KEYS);
       const readBody = options.readJsonBody ?? readBoundedJsonBody;
       const body = await readBody(req);
       const input = validateArenaRequestPayload(body, { rejectHostPaths: true });
@@ -1505,6 +1724,7 @@ export async function handleArenaHttpRequest(
     }
 
     if (idMatch && method === "GET") {
+      assertSafeArenaQueryParams(url, EMPTY_ARENA_QUERY_KEYS);
       let decoded: string;
       try {
         decoded = decodeURIComponent(idMatch[1] ?? "");
@@ -1526,7 +1746,13 @@ export async function handleArenaHttpRequest(
       return true;
     }
 
-    sendJson(res, 405, { error: `Method '${method}' not allowed on '${pathname}'.` });
+    const allowed = isRoot ? "GET, POST" : "GET";
+    sendJson(
+      res,
+      405,
+      { error: `Method '${method}' not allowed on '${pathname}'.` },
+      { allow: allowed },
+    );
     return true;
   } catch (err) {
     const statusCode =
@@ -1534,7 +1760,8 @@ export async function handleArenaHttpRequest(
         ? err.statusCode
         : 500;
     const rawMsg = err instanceof Error ? err.message : String(err);
-    const message = redactLocalPathsInTelemetryText(rawMsg) || "Arena request failed.";
+    const homeDir = service.arenasPath ? path.dirname(path.dirname(service.arenasPath)) : undefined;
+    const message = scrubArenaServiceText(rawMsg, homeDir) || "Arena request failed.";
     sendJson(res, statusCode, { error: message });
     return true;
   }
@@ -1588,6 +1815,8 @@ export async function handleArenaMcpCall(
       } as unknown as QuotaReservationBook),
     trajectoryTracker: ctx.trajectoryTracker,
     customModels: ctx.customModels,
+    ...(ctx.getGuardrailsConfig ? { getGuardrailsConfig: ctx.getGuardrailsConfig } : {}),
+    ...(ctx.getCurrentSpend ? { getCurrentSpend: ctx.getCurrentSpend } : {}),
     nowMs: () => nowMs,
   });
   return dryService.runArena({ ...input, dryRun: true });

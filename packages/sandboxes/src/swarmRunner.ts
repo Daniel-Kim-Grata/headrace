@@ -13,6 +13,8 @@ import {
   type ComposedPlan,
   type EffortLevel,
   type EmpiricalObservation,
+  type GuardrailCurrentSpend,
+  type GuardrailsConfig,
   type HandoffCapsule,
   type HeadraceStore,
   HiveCoordinationStore,
@@ -37,6 +39,7 @@ import {
   type SwarmWorkerSpec,
   type TaskClass,
   type TaskWeight,
+  type TrafficClass,
   type TrustTier,
   type WorkflowPackId,
   assertSafeWorkspaceId,
@@ -46,17 +49,22 @@ import {
   compactTextToCharBudget,
   composeGoal,
   computeBurstHeadroomScore,
+  computeCurrentSpendFromStore,
+  computePoolTightestRemainingFraction,
   computeTopologicalDepths,
+  evaluateGuardrails,
   filterWindowsForPool,
   getQuotaWindowDurationMs,
   hasPoolScopedQuota,
   inventoryPoolCapabilities,
   isAccountUnavailable,
+  loadGuardrailsConfig,
   lookupModelSpec,
   mergeQuotaSnapshot,
   normalizePoolId,
   recordEmpiricalOutcome,
   redactPotentialSecrets,
+  resolveAccountReserveFloor,
   resolveModelQuotaPool,
   resolveWorkspaceId,
   routeTask,
@@ -70,10 +78,23 @@ import {
   executeComposedPlan,
   recordFailoverWithDualPoolAwareness,
 } from "./dagRunner.js";
+import {
+  type DebatePeerDraft,
+  anonymizeDebaterLabel,
+  buildDebateCritiquePrompt,
+  buildDebateJudgePrompt,
+  buildDebateWorkers,
+  normalizeDebateRounds,
+} from "./debateSwarm.js";
 
 const SAFE_SWARM_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const VALID_TOPOLOGIES: ReadonlySet<SwarmTopology> = new Set(["dag", "fanout", "pipeline"]);
+const VALID_TOPOLOGIES: ReadonlySet<SwarmTopology> = new Set([
+  "dag",
+  "fanout",
+  "pipeline",
+  "debate",
+]);
 const MAX_PERSISTED_EVENTS = 500;
 const MAX_PERSISTED_OUTPUT_EVENTS_PER_WORKER = 8;
 const MAX_EVENT_MESSAGE_CHARS = 320;
@@ -177,6 +198,8 @@ export interface ExecuteSwarmOptions {
   crossFamily?: boolean;
   /** For `fanout`: run the Synthesizer/Judge stage after parallel workers complete (default: true). */
   runSynthesizer?: boolean;
+  /** For `debate`: number of rounds (1..4, default 2). */
+  debateRounds?: number;
   /** Optional explicit judge/synthesizer model ID. */
   judgeModel?: string;
   /** Optional explicit judge/synthesizer account ID. */
@@ -207,12 +230,24 @@ export interface ExecuteSwarmOptions {
   consolidateOnComplete?: boolean | "local" | "spillover" | "auto";
   /** Optional human approval digests for DAG runs with approval gates. */
   approvedDigests?: ReadonlySet<string>;
+  /** Optional static autonomous guardrails configuration applied to every swarm routing call. */
+  guardrails?: GuardrailsConfig;
+  /** Optional live guardrails configuration getter (evaluated dynamically on each route). */
+  getGuardrailsConfig?: () => GuardrailsConfig;
+  /** Optional static UTC spend snapshot for guardrail budget checks. */
+  currentSpend?: GuardrailCurrentSpend;
+  /** Optional live UTC spend getter (invoked only when guardrails are enabled). */
+  getCurrentSpend?: (nowMs?: number) => GuardrailCurrentSpend;
+  /** Traffic class for guardrail reserve-floor checks (defaults to `"swarm"` when guardrails are active). */
+  trafficClass?: TrafficClass;
 }
 
 export interface SwarmPlannedWorker {
   workerId: string;
   role: SwarmAgentRole;
   title: string;
+  round?: number;
+  debaterSlot?: number;
   taskClass: TaskClass;
   weight: TaskWeight;
   accountId?: string;
@@ -231,6 +266,7 @@ export interface SwarmPlannedWorker {
 export interface SwarmDryRunPlan {
   topology: SwarmTopology;
   preset: RoutingPreset;
+  debateRounds?: number;
   workers: SwarmPlannedWorker[];
   synthesizer?: SwarmPlannedWorker;
   totalEstimatedCostUsd: number;
@@ -444,6 +480,96 @@ function buildFilteredPoolView(
   return out;
 }
 
+function resolveSwarmGuardrailRouterOptions(
+  options: Pick<
+    ExecuteSwarmOptions,
+    | "guardrails"
+    | "getGuardrailsConfig"
+    | "currentSpend"
+    | "getCurrentSpend"
+    | "trafficClass"
+    | "store"
+  >,
+  atMs: number,
+): Pick<RouterOptions, "guardrails" | "currentSpend" | "trafficClass"> {
+  const guardrails = options.getGuardrailsConfig
+    ? options.getGuardrailsConfig()
+    : (options.guardrails ??
+      (options.store && typeof options.store.guardrailsPath === "string"
+        ? loadGuardrailsConfig(options.store)
+        : undefined));
+  if (!guardrails) {
+    return options.trafficClass ? { trafficClass: options.trafficClass } : {};
+  }
+  const trafficClass: TrafficClass = options.trafficClass ?? "swarm";
+  const currentSpend = guardrails.enabled
+    ? options.getCurrentSpend
+      ? options.getCurrentSpend(atMs)
+      : (options.currentSpend ??
+        (options.store && typeof options.store.iterateLedgerEntries === "function"
+          ? computeCurrentSpendFromStore(options.store, atMs)
+          : undefined))
+    : undefined;
+  return {
+    guardrails,
+    trafficClass,
+    ...(currentSpend ? { currentSpend } : {}),
+  };
+}
+
+function isAccountPoolAllowedByGuardrails(
+  account: AccountRecord,
+  poolId: string | undefined,
+  allAccounts: readonly AccountRecord[],
+  routerOpts: RouterOptions,
+  atMs: number,
+  belowQualityFloor?: boolean,
+): boolean {
+  const cfg = routerOpts.guardrails;
+  if (!cfg || !cfg.enabled) return true;
+  const trafficClass: TrafficClass = routerOpts.trafficClass ?? "swarm";
+  const evaluation = evaluateGuardrails({
+    accounts: allAccounts,
+    config: cfg,
+    trafficClass,
+    currentSpend: routerOpts.currentSpend,
+    nowMs: atMs,
+    quotaReservations: routerOpts.quotaReservations,
+  });
+  if (evaluation.hardBudgetExceeded) {
+    if (evaluation.policy === "downgrade_local" && account.billingKind !== "local_free") {
+      return false;
+    }
+    if (
+      evaluation.policy === "block_non_free" &&
+      (account.billingKind !== "local_free" || belowQualityFloor === true)
+    ) {
+      return false;
+    }
+  }
+  if (trafficClass !== "interactive" && account.billingKind !== "local_free") {
+    const effectivePoolId = hasPoolScopedQuota(account) ? poolId : undefined;
+    const resolvedFloor = resolveAccountReserveFloor(cfg, account, effectivePoolId);
+    if (resolvedFloor && resolvedFloor.floorPct > 0) {
+      const strictUnscoped = hasPoolScopedQuota(account) && effectivePoolId === undefined;
+      const tightest = computePoolTightestRemainingFraction(
+        account,
+        effectivePoolId,
+        atMs,
+        routerOpts.quotaReservations,
+        strictUnscoped,
+      );
+      if (tightest !== null) {
+        const remPct = Math.round(tightest * 10_000) / 100;
+        if (remPct <= resolvedFloor.floorPct) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
 function routeWithPreferences(params: {
   accounts: readonly AccountRecord[];
   worker: SwarmWorkerSpec;
@@ -507,6 +633,7 @@ function routeWithPreferences(params: {
           opts.exclAccounts && opts.exclAccounts.length > 0 ? opts.exclAccounts : undefined,
         trustTier,
         requireZeroDataRetention,
+        ...(routerOptions.trafficClass ? { trafficClass: routerOptions.trafficClass } : {}),
       },
       routerOptions,
     );
@@ -877,13 +1004,21 @@ export function buildSwarmSpec(
   options: Pick<
     ExecuteSwarmOptions,
     | "accounts"
+    | "store"
     | "fanoutCount"
+    | "debateRounds"
+    | "runSynthesizer"
     | "tasks"
     | "stages"
     | "packId"
     | "nowMs"
     | "respectPlanLimits"
     | "allowedModels"
+    | "guardrails"
+    | "getGuardrailsConfig"
+    | "currentSpend"
+    | "getCurrentSpend"
+    | "trafficClass"
   >,
 ): { spec: SwarmSpec; composedPlan?: ComposedPlan } {
   const goal = typeof input.goal === "string" ? input.goal.trim() : "";
@@ -892,21 +1027,31 @@ export function buildSwarmSpec(
   }
   if (!VALID_TOPOLOGIES.has(input.topology)) {
     throw new Error(
-      `Invalid swarm topology '${String(input.topology)}': expected 'dag', 'fanout', or 'pipeline'.`,
+      `Invalid swarm topology '${String(input.topology)}': expected 'dag', 'fanout', 'pipeline', or 'debate'.`,
     );
+  }
+  if (
+    input.topology !== "debate" &&
+    (options.debateRounds !== undefined || input.debateRounds !== undefined)
+  ) {
+    throw new Error("Option 'debateRounds' is only supported when topology is 'debate'.");
   }
   const swarmId = input.swarmId
     ? assertSafeSwarmId(input.swarmId)
     : `swarm-${randomUUID().slice(0, 10)}`;
   const preset: RoutingPreset = input.preset ?? "balanced";
+  const atMs = options.nowMs?.() ?? Date.now();
   const routerOptions: RouterOptions = {
-    nowMs: options.nowMs?.() ?? Date.now(),
+    nowMs: atMs,
     respectPlanLimits: options.respectPlanLimits,
     ...(options.allowedModels ? { allowedModels: options.allowedModels } : {}),
+    ...resolveSwarmGuardrailRouterOptions(options, atMs),
   };
 
   let workers: SwarmWorkerSpec[];
   let composedPlan: ComposedPlan | undefined;
+  let debateRounds: number | undefined;
+  let synthesizer = input.synthesizer;
 
   if (input.topology === "dag") {
     if (input.workers && input.workers.length > 0) {
@@ -942,6 +1087,87 @@ export function buildSwarmSpec(
     } else {
       workers = buildDefaultPipelineWorkers(goal);
     }
+  } else if (input.topology === "debate") {
+    debateRounds = normalizeDebateRounds(options.debateRounds ?? input.debateRounds);
+    const hasPreMaterializedDebateWorkers =
+      Array.isArray(input.workers) &&
+      input.workers.length > 0 &&
+      (input.workers.some((w) => typeof w.round === "number" && w.round > 1) ||
+        input.workers.every(
+          (w) =>
+            typeof w.round === "number" &&
+            typeof w.debaterSlot === "number" &&
+            /^debate-r\d+-d\d+$/.test(w.id),
+        ));
+
+    if (hasPreMaterializedDebateWorkers && input.workers) {
+      workers = input.workers.map((w) => ({
+        ...w,
+        taskClass: taskClassForWorker(w),
+        weight: weightForWorker(w),
+      }));
+    } else if (input.workers && input.workers.length > 0) {
+      const debaterCount = Math.max(1, Math.min(8, input.workers.length));
+      workers = buildDebateWorkers({
+        goal,
+        debaterCount,
+        rounds: debateRounds,
+        baseWorkers: input.workers,
+      });
+    } else if (options.tasks && options.tasks.length > 0) {
+      const taskBaseWorkers: SwarmWorkerSpec[] = options.tasks
+        .slice(0, 8)
+        .map((taskPrompt, idx) => ({
+          id: `debater-${idx + 1}`,
+          role: "researcher" as const,
+          title: `Debater ${idx + 1}`,
+          prompt: taskPrompt,
+          taskClass: "architecture_planning" as const,
+          weight: "medium" as const,
+          readOnly: true,
+        }));
+      workers = buildDebateWorkers({
+        goal,
+        debaterCount: taskBaseWorkers.length,
+        rounds: debateRounds,
+        baseWorkers: taskBaseWorkers,
+      });
+    } else {
+      if (
+        options.fanoutCount !== undefined &&
+        (!Number.isInteger(options.fanoutCount) ||
+          options.fanoutCount < 1 ||
+          options.fanoutCount > 16)
+      ) {
+        throw new Error("Invalid ExecuteSwarmOptions.fanoutCount: must be an integer in [1, 16].");
+      }
+      const debaterCount = Math.max(
+        1,
+        Math.min(
+          8,
+          options.fanoutCount ??
+            Math.max(1, Math.min(3, countDistinctFanoutCapacity(options.accounts, routerOptions))),
+        ),
+      );
+      workers = buildDebateWorkers({
+        goal,
+        debaterCount,
+        rounds: debateRounds,
+      });
+    }
+
+    if (options.runSynthesizer !== false && !synthesizer) {
+      synthesizer = {
+        id: "synthesizer",
+        role: "synthesizer",
+        title: "Adversarial Debate Judge",
+        prompt:
+          "Synthesize the multi-round blind adversarial debate into a battle-tested consensus answer, catalog all blind spots and edge cases caught across rounds, record any unresolved dissent, and provide the complete provenance & round matrix.",
+        taskClass: "architecture_planning",
+        weight: "medium",
+        readOnly: true,
+      };
+    }
   } else {
     // fanout
     if (input.workers && input.workers.length > 0) {
@@ -972,6 +1198,8 @@ export function buildSwarmSpec(
     swarmId,
     goal,
     preset,
+    ...(debateRounds !== undefined ? { debateRounds } : {}),
+    ...(synthesizer ? { synthesizer } : {}),
     workers,
   };
   return { spec, composedPlan };
@@ -1004,6 +1232,7 @@ function planFanoutWaveAssignments(params: {
     excludeFamilies?: ModelFamily[];
     excludeAccountIds?: string[];
     excludedAccountModels?: ReadonlySet<string>;
+    requireModelOverride?: boolean;
   }): RoutingDecision => {
     const decision = routeWithPreferences({
       accounts: simPool,
@@ -1015,6 +1244,7 @@ function planFanoutWaveAssignments(params: {
       excludeFamilies: opts.excludeFamilies,
       excludeAccountIds: opts.excludeAccountIds,
       excludedAccountModels: opts.excludedAccountModels,
+      requireModelOverride: opts.requireModelOverride,
       routerOptions: params.routerOptions,
     });
     if (decision.selected) return decision;
@@ -1031,6 +1261,7 @@ function planFanoutWaveAssignments(params: {
       excludeFamilies: opts.excludeFamilies,
       excludeAccountIds: opts.excludeAccountIds,
       excludedAccountModels: opts.excludedAccountModels,
+      requireModelOverride: opts.requireModelOverride,
       routerOptions: params.routerOptions,
     });
   };
@@ -1043,7 +1274,10 @@ function planFanoutWaveAssignments(params: {
     let decision: RoutingDecision | null = null;
 
     if (hasExplicitPin) {
-      decision = routePreferringFreeSlots({ worker });
+      decision = routePreferringFreeSlots({
+        worker,
+        requireModelOverride: Boolean(worker.preferredModel),
+      });
     } else if (params.crossFamily) {
       // 1. Prioritize an unused model family (anthropic / openai / google / open_weights).
       if (usedFamilies.size > 0) {
@@ -1121,6 +1355,81 @@ function planFanoutWaveAssignments(params: {
   }
 
   return { assignments, simPool };
+}
+
+function routeDebateSeatCandidate(params: {
+  accounts: readonly AccountRecord[];
+  worker: SwarmWorkerSpec;
+  seat?: { accountId: string; modelId: string };
+  goal: string;
+  preset: RoutingPreset;
+  trustTier?: TrustTier;
+  requireZeroDataRetention?: boolean;
+  routerOptions: RouterOptions;
+  allowZeroActiveFallback?: boolean;
+}): RoutingDecision {
+  if (params.seat) {
+    const seatAccount = params.accounts.find((a) => a.id === params.seat?.accountId);
+    if (seatAccount) {
+      const otherAccountIds = params.accounts
+        .filter((a) => a.id !== seatAccount.id)
+        .map((a) => a.id);
+      const trySeat = (poolView: readonly AccountRecord[]) =>
+        routeWithPreferences({
+          accounts: poolView,
+          worker: { ...params.worker, preferredProvider: undefined },
+          goal: params.goal,
+          preset: params.preset,
+          trustTier: params.trustTier,
+          requireZeroDataRetention: params.requireZeroDataRetention,
+          excludeAccountIds: otherAccountIds,
+          preferredAccountIdOverride: params.seat?.accountId,
+          preferredModelOverride: params.seat?.modelId,
+          requireModelOverride: true,
+          routerOptions: params.routerOptions,
+        });
+      const seatDecision = trySeat(params.accounts);
+      if (seatDecision.selected) {
+        return seatDecision;
+      }
+      if (params.allowZeroActiveFallback && seatAccount.activeTasks > 0) {
+        const zeroSeatPool = params.accounts.map((a) =>
+          a.id === seatAccount.id ? { ...a, activeTasks: 0 } : a,
+        );
+        const zeroSeatDecision = trySeat(zeroSeatPool);
+        if (zeroSeatDecision.selected) {
+          return zeroSeatDecision;
+        }
+      }
+    }
+  }
+
+  const fallback = routeWithPreferences({
+    accounts: params.accounts,
+    worker: { ...params.worker, preferredProvider: undefined },
+    goal: params.goal,
+    preset: params.preset,
+    trustTier: params.trustTier,
+    requireZeroDataRetention: params.requireZeroDataRetention,
+    preferredAccountIdOverride: params.seat?.accountId,
+    preferredModelOverride: params.seat?.modelId,
+    routerOptions: params.routerOptions,
+  });
+  if (fallback.selected || !params.allowZeroActiveFallback) {
+    return fallback;
+  }
+  const zeroPool = params.accounts.map((a) => ({ ...a, activeTasks: 0 }));
+  return routeWithPreferences({
+    accounts: zeroPool,
+    worker: { ...params.worker, preferredProvider: undefined },
+    goal: params.goal,
+    preset: params.preset,
+    trustTier: params.trustTier,
+    requireZeroDataRetention: params.requireZeroDataRetention,
+    preferredAccountIdOverride: params.seat?.accountId,
+    preferredModelOverride: params.seat?.modelId,
+    routerOptions: params.routerOptions,
+  });
 }
 
 function buildSynthesizerWorkerSpec(
@@ -1364,13 +1673,21 @@ export async function executeSwarm(
 
   const { spec, composedPlan: initialComposedPlan } = buildSwarmSpec(specInput, {
     accounts: getLiveAccounts(),
+    store: options.store,
     fanoutCount: options.fanoutCount,
+    debateRounds: options.debateRounds,
+    runSynthesizer: options.runSynthesizer,
     tasks: options.tasks,
     stages: options.stages,
     packId: options.packId,
     nowMs: nowFn,
     respectPlanLimits: options.respectPlanLimits,
     allowedModels: options.allowedModels,
+    guardrails: options.guardrails,
+    getGuardrailsConfig: options.getGuardrailsConfig,
+    currentSpend: options.currentSpend,
+    getCurrentSpend: options.getCurrentSpend,
+    trafficClass: options.trafficClass,
   });
 
   const swarmId = spec.swarmId as string;
@@ -1410,6 +1727,8 @@ export async function executeSwarm(
       workerId: worker.id,
       role: worker.role,
       title: worker.title,
+      ...(worker.round !== undefined ? { round: worker.round } : {}),
+      ...(worker.debaterSlot !== undefined ? { debaterSlot: worker.debaterSlot } : {}),
       status: "pending",
       attempts: 0,
     });
@@ -1447,6 +1766,8 @@ export async function executeSwarm(
             workerId: w.id,
             role: w.role,
             title: w.title,
+            ...(w.round !== undefined ? { round: w.round } : {}),
+            ...(w.debaterSlot !== undefined ? { debaterSlot: w.debaterSlot } : {}),
             status: "pending",
             attempts: 0,
           };
@@ -1535,6 +1856,7 @@ export async function executeSwarm(
     quotaReservations,
     respectPlanLimits: options.respectPlanLimits,
     ...(options.allowedModels ? { allowedModels: options.allowedModels } : {}),
+    ...resolveSwarmGuardrailRouterOptions(options, atMs),
   });
 
   // ---------------------------------------------------------------------------
@@ -1552,6 +1874,7 @@ export async function executeSwarm(
       providerHealthMultipliers: authBroker.getProviderHealthMultipliers(startMs),
       respectPlanLimits: options.respectPlanLimits,
       ...(options.allowedModels ? { allowedModels: options.allowedModels } : {}),
+      ...resolveSwarmGuardrailRouterOptions(options, startMs),
     };
 
     runStatus = "running";
@@ -1592,6 +1915,8 @@ export async function executeSwarm(
         workerId: worker.id,
         role: worker.role,
         title: worker.title,
+        ...(worker.round !== undefined ? { round: worker.round } : {}),
+        ...(worker.debaterSlot !== undefined ? { debaterSlot: worker.debaterSlot } : {}),
         taskClass: taskClassForWorker(worker),
         weight,
         ...(sel
@@ -1622,6 +1947,8 @@ export async function executeSwarm(
           : `[dry-run] Unassigned ${worker.id}: ${decision.explanation}`,
         data: {
           dryRun: true,
+          ...(worker.round !== undefined ? { round: worker.round } : {}),
+          ...(worker.debaterSlot !== undefined ? { debaterSlot: worker.debaterSlot } : {}),
           family: sel?.family,
           poolId: sel?.poolId,
           estimatedCostUsd: costs.estimatedCostUsd,
@@ -1735,6 +2062,172 @@ export async function executeSwarm(
           usage: { estimatedCostUsd: plannedSynthesizer.estimatedCostUsd },
         };
       }
+    } else if (spec.topology === "debate") {
+      const totalRounds = spec.debateRounds ?? normalizeDebateRounds(options.debateRounds);
+      const r1Workers = spec.workers.filter((w) => (w.round ?? 1) === 1);
+      emitEvent({
+        kind: "wave_started",
+        message: `[dry-run] Debate Round 1/${totalRounds}: independent drafts (${r1Workers.length} debaters)`,
+        data: {
+          dryRun: true,
+          topology: "debate",
+          wave: 0,
+          round: 1,
+          totalRounds,
+          phase: "independent_draft",
+          workerIds: r1Workers.map((w) => w.id),
+        },
+      });
+
+      const { assignments: r1Assignments, simPool } = planFanoutWaveAssignments({
+        workers: r1Workers,
+        goal: spec.goal,
+        preset,
+        trustTier: effectiveTrustTier,
+        requireZeroDataRetention: effectiveRequireZdr,
+        crossFamily: options.crossFamily !== false,
+        accounts: options.accounts,
+        routerOptions: dryRouterOpts,
+      });
+
+      const stickySeats = new Map<number, { accountId: string; modelId: string }>();
+      const usedAccounts = new Set<string>();
+
+      for (const worker of r1Workers) {
+        const decision = r1Assignments.get(worker.id)?.decision;
+        if (!decision) continue;
+        const planned = recordPlanned(worker, decision);
+        plannedWorkers.push(planned);
+        if (planned.accountId && planned.modelId) {
+          usedAccounts.add(planned.accountId);
+          if (worker.debaterSlot !== undefined) {
+            stickySeats.set(worker.debaterSlot, {
+              accountId: planned.accountId,
+              modelId: planned.modelId,
+            });
+          }
+        }
+        resultsByWorkerId.set(worker.id, {
+          workerId: worker.id,
+          role: worker.role,
+          title: worker.title,
+          ...(worker.round !== undefined ? { round: worker.round } : {}),
+          ...(worker.debaterSlot !== undefined ? { debaterSlot: worker.debaterSlot } : {}),
+          status: "skipped",
+          accountId: planned.accountId,
+          accountLabel: planned.accountLabel,
+          provider: planned.provider,
+          modelId: planned.modelId,
+          family: planned.family,
+          attempts: 0,
+          output: `[dry-run] Planned via ${planned.modelId ?? "unassigned"}`,
+          usage: { estimatedCostUsd: planned.estimatedCostUsd },
+        });
+      }
+
+      for (let round = 2; round <= totalRounds; round += 1) {
+        const roundWorkers = spec.workers.filter((w) => w.round === round);
+        emitEvent({
+          kind: "wave_started",
+          message: `[dry-run] Debate Round ${round}/${totalRounds}: critiques & rebuttals (${roundWorkers.length} debaters)`,
+          data: {
+            dryRun: true,
+            topology: "debate",
+            wave: round - 1,
+            round,
+            totalRounds,
+            phase: "critique_rebuttal",
+            workerIds: roundWorkers.map((w) => w.id),
+          },
+        });
+
+        for (const worker of roundWorkers) {
+          const seat =
+            worker.debaterSlot !== undefined ? stickySeats.get(worker.debaterSlot) : undefined;
+          const decision = routeDebateSeatCandidate({
+            accounts: simPool,
+            worker,
+            seat,
+            goal: spec.goal,
+            preset,
+            trustTier: effectiveTrustTier,
+            requireZeroDataRetention: effectiveRequireZdr,
+            routerOptions: dryRouterOpts,
+            allowZeroActiveFallback: true,
+          });
+          if (decision.selected) {
+            usedAccounts.add(decision.selected.accountId);
+            const simAcc = simPool.find((a) => a.id === decision.selected?.accountId);
+            if (simAcc && simAcc.activeTasks < simAcc.maxConcurrency) {
+              simAcc.activeTasks += 1;
+            }
+            applySimulatedPoolDrain(
+              simPool,
+              decision.selected.accountId,
+              weightForWorker(worker),
+              startMs,
+              decision.selected.modelId,
+            );
+            if (worker.debaterSlot !== undefined) {
+              stickySeats.set(worker.debaterSlot, {
+                accountId: decision.selected.accountId,
+                modelId: decision.selected.modelId,
+              });
+            }
+          }
+          const planned = recordPlanned(worker, decision);
+          plannedWorkers.push(planned);
+          resultsByWorkerId.set(worker.id, {
+            workerId: worker.id,
+            role: worker.role,
+            title: worker.title,
+            ...(worker.round !== undefined ? { round: worker.round } : {}),
+            ...(worker.debaterSlot !== undefined ? { debaterSlot: worker.debaterSlot } : {}),
+            status: "skipped",
+            accountId: planned.accountId,
+            accountLabel: planned.accountLabel,
+            provider: planned.provider,
+            modelId: planned.modelId,
+            family: planned.family,
+            attempts: 0,
+            output: `[dry-run] Planned via ${planned.modelId ?? "unassigned"}`,
+            usage: { estimatedCostUsd: planned.estimatedCostUsd },
+          });
+        }
+
+        for (const a of simPool) {
+          a.activeTasks = 0;
+        }
+      }
+
+      if (options.runSynthesizer !== false) {
+        const synthWorker = buildSynthesizerWorkerSpec(spec, options);
+        const synthDecision = routeSynthesizerCandidate({
+          accounts: simPool,
+          synthWorker,
+          goal: spec.goal,
+          trustTier: effectiveTrustTier,
+          requireZeroDataRetention: effectiveRequireZdr,
+          usedAccountIds: usedAccounts,
+          failedAccountIds: new Set(),
+          routerOptions: dryRouterOpts,
+        });
+        plannedSynthesizer = recordPlanned(synthWorker, synthDecision);
+        synthesisResult = {
+          workerId: synthWorker.id,
+          role: synthWorker.role,
+          title: synthWorker.title,
+          status: "skipped",
+          accountId: plannedSynthesizer.accountId,
+          accountLabel: plannedSynthesizer.accountLabel,
+          provider: plannedSynthesizer.provider,
+          modelId: plannedSynthesizer.modelId,
+          family: plannedSynthesizer.family,
+          attempts: 0,
+          output: `[dry-run] Judge planned via ${plannedSynthesizer.modelId ?? "unassigned"}`,
+          usage: { estimatedCostUsd: plannedSynthesizer.estimatedCostUsd },
+        };
+      }
     } else {
       // pipeline dry-run
       const simPool = cloneAccountsForSimulation(options.accounts);
@@ -1825,6 +2318,7 @@ export async function executeSwarm(
       dryRunPlan: {
         topology: spec.topology,
         preset,
+        ...(spec.debateRounds !== undefined ? { debateRounds: spec.debateRounds } : {}),
         workers: plannedWorkers,
         ...(plannedSynthesizer ? { synthesizer: plannedSynthesizer } : {}),
         totalEstimatedCostUsd: totalCost,
@@ -2027,6 +2521,8 @@ export async function executeSwarm(
             workerId: worker.id,
             role: worker.role,
             title: worker.title,
+            ...(worker.round !== undefined ? { round: worker.round } : {}),
+            ...(worker.debaterSlot !== undefined ? { debaterSlot: worker.debaterSlot } : {}),
             attempts: 0,
           }),
           status: "cancelled",
@@ -2208,6 +2704,8 @@ export async function executeSwarm(
         workerId: worker.id,
         role: worker.role,
         title: worker.title,
+        ...(worker.round !== undefined ? { round: worker.round } : {}),
+        ...(worker.debaterSlot !== undefined ? { debaterSlot: worker.debaterSlot } : {}),
         status: "pending",
         attempts: 0,
       };
@@ -2281,7 +2779,15 @@ export async function executeSwarm(
             modelId: initialCandidate.modelId,
             poolId: initPoolId,
             respectPlanLimits: options.respectPlanLimits,
-          });
+          }) &&
+          isAccountPoolAllowedByGuardrails(
+            initAcc,
+            initPoolId,
+            liveAccounts,
+            routerOpts,
+            tickNow,
+            initialCandidate.belowQualityFloor === true,
+          );
         const initHasSlot = Boolean(initAcc && initAcc.activeTasks < initAcc.maxConcurrency);
         if (initEligible && initHasSlot) {
           selected = initialCandidate;
@@ -2370,7 +2876,7 @@ export async function executeSwarm(
           (routingDecision?.disqualified.some(
             (d) =>
               d.reasonCode === "concurrency_full" ||
-              (d.reasonCode === "burst_exhausted" &&
+              ((d.reasonCode === "burst_exhausted" || d.reasonCode === "guardrail_reserve_floor") &&
                 quotaReservations.activeCount(d.accountId, tickNow) > 0),
           ) ??
             false);
@@ -2401,6 +2907,8 @@ export async function executeSwarm(
           provider: account.provider,
           family,
           ...(poolId ? { poolId } : {}),
+          ...(worker.round !== undefined ? { round: worker.round } : {}),
+          ...(worker.debaterSlot !== undefined ? { debaterSlot: worker.debaterSlot } : {}),
           attempt: attempts + 1,
           ...(relaxedCrossFamily ? { relaxedCrossFamily: true } : {}),
         },
@@ -2465,9 +2973,18 @@ export async function executeSwarm(
 
         if (!pacingAborted && !skippedAfterWake && !isCancelled()) {
           const wakeNow = nowFn();
+          const wakeLiveAccounts = getLiveAccounts();
+          const wakeGuardrailOk = isAccountPoolAllowedByGuardrails(
+            account,
+            poolId,
+            wakeLiveAccounts,
+            { ...buildRouterOptions(wakeNow), quotaReservations: undefined },
+            wakeNow,
+            selected.belowQualityFloor === true,
+          );
           if (
             !isAccountActive(account) ||
-            isAccountUnavailable(account, getLiveAccounts(), wakeNow, {
+            isAccountUnavailable(account, wakeLiveAccounts, wakeNow, {
               modelId: selected.modelId,
               poolId,
               respectPlanLimits: options.respectPlanLimits,
@@ -2480,6 +2997,9 @@ export async function executeSwarm(
               excludedAccountPools.add(`${account.id}:${poolId}`);
             }
             lastError = `Account '${account.id}' became unavailable while waiting for pacing slot.`;
+          } else if (!wakeGuardrailOk) {
+            skippedAfterWake = true;
+            lastError = `Account '${account.id}' became blocked by guardrails while waiting for pacing slot.`;
           } else {
             leaseHandle = await claimWorkerLease(worker, family);
             if (isCancelled()) {
@@ -2504,7 +3024,12 @@ export async function executeSwarm(
                 accountId: account.id,
                 modelId: selected.modelId,
                 message: `Started ${worker.id} (${worker.role}) on ${account.label} (${selected.modelId})`,
-                data: { attempt: attempts, ...(poolId ? { poolId } : {}) },
+                data: {
+                  attempt: attempts,
+                  ...(poolId ? { poolId } : {}),
+                  ...(worker.round !== undefined ? { round: worker.round } : {}),
+                  ...(worker.debaterSlot !== undefined ? { debaterSlot: worker.debaterSlot } : {}),
+                },
               });
               persistRecord();
 
@@ -2720,6 +3245,8 @@ export async function executeSwarm(
             provider: account.provider,
             family,
             ...(poolId ? { poolId } : {}),
+            ...(worker.round !== undefined ? { round: worker.round } : {}),
+            ...(worker.debaterSlot !== undefined ? { debaterSlot: worker.debaterSlot } : {}),
             attempts,
             durationMs,
             totalTokens: usage.totalTokens,
@@ -3050,6 +3577,13 @@ export async function executeSwarm(
         consolidateOnComplete: options.consolidateOnComplete,
         respectPlanLimits: options.respectPlanLimits,
         ...(options.allowedModels ? { allowedModels: options.allowedModels } : {}),
+        ...(options.guardrails ? { guardrails: options.guardrails } : {}),
+        ...(options.getGuardrailsConfig
+          ? { getGuardrailsConfig: options.getGuardrailsConfig }
+          : {}),
+        ...(options.currentSpend ? { currentSpend: options.currentSpend } : {}),
+        ...(options.getCurrentSpend ? { getCurrentSpend: options.getCurrentSpend } : {}),
+        trafficClass: options.trafficClass ?? "swarm",
         nowMs: nowFn,
         signal: swarmAbort.signal,
         verifyStage: options.verifyWorker
@@ -3353,6 +3887,466 @@ export async function executeSwarm(
         data: {
           completedWorkers: completedWorkers.length,
           totalWorkers: workerResults.length,
+          families: distinctFamilies,
+          synthesizerModelId: synthesisResult?.modelId,
+        },
+      });
+      persistRecord();
+      return {
+        record: snapshotRecord(),
+        dryRun: false,
+        updatedObservations: observations,
+      };
+    }
+
+    // =========================================================================
+    // TOPOLOGY 4: DEBATE (Multi-Round Blind Adversarial Debate + Final Judge)
+    // =========================================================================
+    if (spec.topology === "debate") {
+      const totalRounds = spec.debateRounds ?? normalizeDebateRounds(options.debateRounds);
+      const stickySeats = new Map<
+        number,
+        { accountId: string; modelId: string; family: ModelFamily }
+      >();
+      const resultsByRound = new Map<number, SwarmWorkerResult[]>();
+
+      const markRemainingDebateWorkersSkipped = (
+        fromRound: number,
+        reason: string,
+        onlySlot?: number,
+      ): void => {
+        for (const w of spec.workers) {
+          const rNum = w.round ?? 1;
+          if (rNum < fromRound) continue;
+          if (onlySlot !== undefined && w.debaterSlot !== onlySlot) continue;
+          const existing = resultsByWorkerId.get(w.id);
+          if (!existing || existing.status === "pending") {
+            resultsByWorkerId.set(w.id, {
+              workerId: w.id,
+              role: w.role,
+              title: w.title,
+              ...(w.round !== undefined ? { round: w.round } : {}),
+              ...(w.debaterSlot !== undefined ? { debaterSlot: w.debaterSlot } : {}),
+              status: "skipped",
+              attempts: 0,
+              error: reason,
+            });
+          }
+        }
+      };
+
+      let roundsCompleted = 0;
+
+      for (let round = 1; round <= totalRounds; round += 1) {
+        if (isCancelled()) {
+          return await finalizeCancelled(`Debate swarm cancelled before Round ${round}.`);
+        }
+
+        const roundWorkers = spec.workers.filter((w) => (w.round ?? 1) === round);
+
+        if (round === 1) {
+          const { assignments } = planFanoutWaveAssignments({
+            workers: roundWorkers,
+            goal: spec.goal,
+            preset,
+            trustTier: effectiveTrustTier,
+            requireZeroDataRetention: effectiveRequireZdr,
+            crossFamily: options.crossFamily !== false,
+            accounts: getLiveAccounts(),
+            routerOptions: buildRouterOptions(nowFn()),
+          });
+
+          emitEvent({
+            kind: "wave_started",
+            message: `Debate Round 1/${totalRounds} started: independent drafts (${roundWorkers.length} debaters, maxParallel=${maxParallel})`,
+            data: {
+              topology: "debate",
+              wave: 0,
+              round: 1,
+              totalRounds,
+              phase: "independent_draft",
+              workerIds: roundWorkers.map((w) => w.id),
+              crossFamily: options.crossFamily !== false,
+            },
+          });
+          persistRecord();
+
+          let cursor = 0;
+          let firstLaneError: unknown = null;
+          const concurrency = Math.min(maxParallel, roundWorkers.length);
+          const plannedFamiliesByIdx = roundWorkers.map(
+            (w) => assignments.get(w.id)?.decision.selected?.family,
+          );
+          const runRound1Lane = async (): Promise<void> => {
+            try {
+              while (!isCancelled() && firstLaneError === null) {
+                const idx = cursor;
+                if (idx >= roundWorkers.length) break;
+                cursor += 1;
+                const worker = roundWorkers[idx];
+                if (!worker) break;
+                const initialCandidate = assignments.get(worker.id)?.decision.selected ?? null;
+                const excludeFamiliesForWorker: ModelFamily[] = [];
+                if (options.crossFamily !== false && initialCandidate) {
+                  for (let j = 0; j < idx; j += 1) {
+                    const priorFam = plannedFamiliesByIdx[j];
+                    if (
+                      priorFam &&
+                      priorFam !== initialCandidate.family &&
+                      !excludeFamiliesForWorker.includes(priorFam)
+                    ) {
+                      excludeFamiliesForWorker.push(priorFam);
+                    }
+                  }
+                }
+                await executeSingleWorker({
+                  worker,
+                  prompt: worker.prompt,
+                  initialCandidate,
+                  ...(excludeFamiliesForWorker.length > 0
+                    ? { excludeFamilies: excludeFamiliesForWorker, allowRelaxExcludeFamilies: true }
+                    : {}),
+                });
+              }
+            } catch (err) {
+              if (firstLaneError === null) {
+                firstLaneError = err;
+              }
+              if (!swarmAbort.signal.aborted) {
+                swarmAbort.abort(err);
+              }
+            }
+          };
+
+          await Promise.allSettled(Array.from({ length: concurrency }, () => runRound1Lane()));
+
+          if (firstLaneError !== null) {
+            runStatus = "failed";
+            completedAt = new Date(nowFn()).toISOString();
+            runError = sanitizeEventText(
+              firstLaneError instanceof Error ? firstLaneError.message : String(firstLaneError),
+            );
+            emitEvent({
+              kind: "swarm_failed",
+              message: `Debate swarm '${swarmId}' failed unexpectedly in Round 1: ${runError}`,
+            });
+            persistRecord();
+            throw firstLaneError;
+          }
+
+          if (isCancelled()) {
+            return await finalizeCancelled("Debate swarm cancelled during Round 1.");
+          }
+
+          const r1Results = roundWorkers
+            .map((w) => resultsByWorkerId.get(w.id))
+            .filter((r): r is SwarmWorkerResult => Boolean(r));
+          resultsByRound.set(1, r1Results);
+
+          const r1Completed = r1Results.filter((r) => r.status === "completed");
+          for (const res of r1Completed) {
+            if (res.debaterSlot !== undefined && res.accountId && res.modelId && res.family) {
+              stickySeats.set(res.debaterSlot, {
+                accountId: res.accountId,
+                modelId: res.modelId,
+                family: res.family,
+              });
+            }
+          }
+
+          if (r1Completed.length === 0) {
+            if (totalRounds > 1) {
+              markRemainingDebateWorkersSkipped(2, "Skipped because 0 debaters completed Round 1.");
+            }
+            runStatus = "failed";
+            completedAt = new Date(nowFn()).toISOString();
+            runError = sanitizeEventText(
+              r1Results.find((r) => r.error)?.error ?? "All Round 1 debaters failed.",
+            );
+            emitEvent({
+              kind: "swarm_failed",
+              message: `Debate swarm '${swarmId}' failed: 0/${r1Results.length} Round 1 debaters completed.`,
+            });
+            persistRecord();
+            return {
+              record: snapshotRecord(),
+              dryRun: false,
+              updatedObservations: observations,
+            };
+          }
+
+          roundsCompleted = 1;
+          continue;
+        }
+
+        // Round r >= 2: Critique & Rebuttal with strict blind peer anonymization
+        const priorResults = resultsByRound.get(round - 1) ?? [];
+        const priorCompleted = priorResults.filter(
+          (r) => r.status === "completed" && typeof r.output === "string",
+        );
+
+        if (priorCompleted.length < 2) {
+          markRemainingDebateWorkersSkipped(
+            round,
+            "Fewer than 2 debaters survived prior round; proceeding directly to Judge.",
+          );
+          persistRecord();
+          break;
+        }
+
+        const priorCompletedBySlot = new Map<number, SwarmWorkerResult>();
+        for (const r of priorCompleted) {
+          if (r.debaterSlot !== undefined) {
+            priorCompletedBySlot.set(r.debaterSlot, r);
+          }
+        }
+
+        const activeRoundTasks: Array<{
+          worker: SwarmWorkerSpec;
+          prompt: string;
+          initialCandidate: CandidateEvaluation | null;
+        }> = [];
+        const liveAccountsAtWave = getLiveAccounts();
+        const waveRouterOpts = buildRouterOptions(nowFn());
+
+        for (const worker of roundWorkers) {
+          const slot = worker.debaterSlot ?? 0;
+          const selfPrior = priorCompletedBySlot.get(slot);
+          if (!selfPrior) {
+            markRemainingDebateWorkersSkipped(
+              round,
+              `Skipped because ${slot >= 1 ? anonymizeDebaterLabel(slot) : worker.id} did not complete Round ${round - 1}.`,
+              worker.debaterSlot,
+            );
+            continue;
+          }
+
+          const peerDrafts: DebatePeerDraft[] = priorCompleted
+            .filter((p) => p.debaterSlot !== slot)
+            .map((p, idx) => {
+              const peerSlot = p.debaterSlot ?? idx + 1;
+              return {
+                slot: peerSlot,
+                anonymousLabel: anonymizeDebaterLabel(peerSlot),
+                family: p.family,
+                output: p.output ?? "",
+              };
+            });
+
+          const critiquePrompt = buildDebateCritiquePrompt({
+            goal: spec.goal,
+            round,
+            totalRounds,
+            selfSlot: slot,
+            selfPriorDraft: selfPrior.output ?? "",
+            peerDrafts,
+            selfFamily: selfPrior.family ?? stickySeats.get(slot)?.family,
+          });
+
+          const seat = stickySeats.get(slot);
+          const pinnedWorker: SwarmWorkerSpec = {
+            ...worker,
+            ...(seat
+              ? {
+                  preferredAccountId: seat.accountId,
+                  preferredModel: seat.modelId,
+                  preferredProvider: undefined,
+                }
+              : {}),
+          };
+
+          const seatDecision = routeDebateSeatCandidate({
+            accounts: liveAccountsAtWave,
+            worker: pinnedWorker,
+            seat,
+            goal: spec.goal,
+            preset,
+            trustTier: effectiveTrustTier,
+            requireZeroDataRetention: effectiveRequireZdr,
+            routerOptions: waveRouterOpts,
+            allowZeroActiveFallback: true,
+          });
+
+          activeRoundTasks.push({
+            worker: pinnedWorker,
+            prompt: critiquePrompt,
+            initialCandidate: seatDecision.selected,
+          });
+        }
+
+        if (activeRoundTasks.length === 0) {
+          markRemainingDebateWorkersSkipped(
+            round,
+            "Fewer than 2 debaters survived prior round; proceeding directly to Judge.",
+          );
+          persistRecord();
+          break;
+        }
+
+        emitEvent({
+          kind: "wave_started",
+          message: `Debate Round ${round}/${totalRounds} started: critiques & rebuttals (${activeRoundTasks.length} surviving debaters)`,
+          data: {
+            topology: "debate",
+            wave: round - 1,
+            round,
+            totalRounds,
+            phase: "critique_rebuttal",
+            workerIds: activeRoundTasks.map((t) => t.worker.id),
+          },
+        });
+        persistRecord();
+
+        let cursor = 0;
+        let firstLaneError: unknown = null;
+        const concurrency = Math.min(maxParallel, activeRoundTasks.length);
+        const runCritiqueLane = async (): Promise<void> => {
+          try {
+            while (!isCancelled() && firstLaneError === null) {
+              const idx = cursor;
+              if (idx >= activeRoundTasks.length) break;
+              cursor += 1;
+              const task = activeRoundTasks[idx];
+              if (!task) break;
+              await executeSingleWorker({
+                worker: task.worker,
+                prompt: task.prompt,
+                initialCandidate: task.initialCandidate,
+              });
+            }
+          } catch (err) {
+            if (firstLaneError === null) {
+              firstLaneError = err;
+            }
+            if (!swarmAbort.signal.aborted) {
+              swarmAbort.abort(err);
+            }
+          }
+        };
+
+        await Promise.allSettled(Array.from({ length: concurrency }, () => runCritiqueLane()));
+
+        if (firstLaneError !== null) {
+          runStatus = "failed";
+          completedAt = new Date(nowFn()).toISOString();
+          runError = sanitizeEventText(
+            firstLaneError instanceof Error ? firstLaneError.message : String(firstLaneError),
+          );
+          emitEvent({
+            kind: "swarm_failed",
+            message: `Debate swarm '${swarmId}' failed unexpectedly in Round ${round}: ${runError}`,
+          });
+          persistRecord();
+          throw firstLaneError;
+        }
+
+        if (isCancelled()) {
+          return await finalizeCancelled(`Debate swarm cancelled during Round ${round}.`);
+        }
+
+        const roundResults = roundWorkers
+          .map((w) => resultsByWorkerId.get(w.id))
+          .filter((r): r is SwarmWorkerResult => Boolean(r));
+        resultsByRound.set(round, roundResults);
+
+        const roundCompleted = roundResults.filter((r) => r.status === "completed");
+        if (roundCompleted.length > 0) {
+          roundsCompleted = round;
+        }
+        for (const res of roundCompleted) {
+          if (res.debaterSlot !== undefined && res.accountId && res.modelId && res.family) {
+            stickySeats.set(res.debaterSlot, {
+              accountId: res.accountId,
+              modelId: res.modelId,
+              family: res.family,
+            });
+          }
+        }
+      }
+
+      if (isCancelled()) {
+        return await finalizeCancelled("Debate swarm cancelled before Judge stage.");
+      }
+
+      const allWorkerResults = spec.workers
+        .map((w) => resultsByWorkerId.get(w.id))
+        .filter((r): r is SwarmWorkerResult => Boolean(r));
+      const completedWorkers = allWorkerResults.filter((r) => r.status === "completed");
+
+      if (options.runSynthesizer !== false) {
+        const synthWorker = buildSynthesizerWorkerSpec(spec, options);
+        const judgePrompt = buildDebateJudgePrompt({
+          goal: spec.goal,
+          totalRounds,
+          instruction: synthWorker.prompt,
+          allWorkerResults,
+        });
+        const usedAccountIds = new Set(
+          completedWorkers.map((r) => r.accountId).filter((id): id is string => Boolean(id)),
+        );
+        const failedAccountIds = new Set(
+          allWorkerResults
+            .filter((r) => r.status === "failed")
+            .map((r) => r.accountId)
+            .filter((id): id is string => Boolean(id)),
+        );
+
+        const judgeRes = await executeSingleWorker({
+          worker: synthWorker,
+          prompt: judgePrompt,
+          isSynthesizer: true,
+          usedAccountIdsForSynth: usedAccountIds,
+          failedAccountIdsForSynth: failedAccountIds,
+        });
+
+        if (isCancelled()) {
+          return await finalizeCancelled("Debate swarm cancelled during Judge stage.");
+        }
+
+        if (judgeRes.status !== "completed") {
+          runStatus = "failed";
+          completedAt = new Date(nowFn()).toISOString();
+          runError = sanitizeEventText(judgeRes.error ?? "Debate Judge stage failed.");
+          emitEvent({
+            kind: "swarm_failed",
+            message: `Debate swarm '${swarmId}' failed in Judge stage: ${runError}`,
+          });
+          persistRecord();
+          return {
+            record: snapshotRecord(),
+            dryRun: false,
+            updatedObservations: observations,
+          };
+        }
+
+        runSummary = judgeRes.output;
+      } else {
+        const latestResults = resultsByRound.get(roundsCompleted) ?? completedWorkers;
+        const latestCompleted = latestResults.filter((r) => r.status === "completed");
+        runSummary = (latestCompleted.length > 0 ? latestCompleted : completedWorkers)
+          .map(
+            (r) =>
+              `[R${r.round ?? 1} ${r.debaterSlot ? anonymizeDebaterLabel(r.debaterSlot) : r.workerId} / ${r.modelId ?? "unknown"}]: ${r.output ?? ""}`,
+          )
+          .join("\n\n");
+      }
+
+      runStatus = "completed";
+      completedAt = new Date(nowFn()).toISOString();
+      const distinctFamilies = [
+        ...new Set(
+          completedWorkers.map((r) => r.family).filter((f): f is ModelFamily => Boolean(f)),
+        ),
+      ];
+      emitEvent({
+        kind: "swarm_completed",
+        message: `Debate swarm '${swarmId}' completed (${roundsCompleted}/${totalRounds} rounds, ${completedWorkers.length}/${allWorkerResults.length} worker runs across ${distinctFamilies.length} family/families${synthesisResult ? ` + judge ${synthesisResult.modelId ?? ""}` : ""})`,
+        data: {
+          topology: "debate",
+          debateRounds: totalRounds,
+          roundsCompleted,
+          completedWorkers: completedWorkers.length,
+          totalWorkers: allWorkerResults.length,
           families: distinctFamilies,
           synthesizerModelId: synthesisResult?.modelId,
         },
