@@ -1552,7 +1552,7 @@ describe("v2.2.0 Phase 3 CLI: headrace bench (packages/cli/src/benchmarkCommand.
       { label: "max-tokens too low", positionals: ["plan"], flags: { "max-tokens": "4" } },
       { label: "max-tokens non-int", positionals: ["plan"], flags: { "max-tokens": "128.5" } },
       { label: "timeout-sec zero", positionals: ["run"], flags: { "timeout-sec": "0" } },
-      { label: "timeout-sec > 600", positionals: ["run"], flags: { "timeout-sec": "601" } },
+      { label: "timeout-sec > 120", positionals: ["run"], flags: { "timeout-sec": "121" } },
       {
         label: "invalid gateway scheme",
         positionals: ["list"],
@@ -1584,5 +1584,27 @@ describe("v2.2.0 Phase 3 CLI: headrace bench (packages/cli/src/benchmarkCommand.
       expect(errText).not.toContain("bobdev");
       expect(hasDisallowedAnsiOrControl(errText)).toBe(false);
     }
+  });
+
+  it("refuses symlinked --home directory in offline plan mode (fail-closed)", async () => {
+    const tmpRoot = makeTempDir();
+    const realHome = path.join(tmpRoot, "real-home");
+    fs.mkdirSync(realHome, { recursive: true, mode: 0o700 });
+    const symlinkHome = path.join(tmpRoot, "sym-home");
+    fs.symlinkSync(realHome, symlinkHome);
+
+    const store = new HeadraceStore(symlinkHome);
+    const cap = makeCapturingIo();
+    const code = await runBenchmarkCommand({
+      positionals: ["plan"],
+      flags: { home: symlinkHome, suite: "fast_triage_latency" },
+      store,
+      homeOverride: symlinkHome,
+      nowMs: NOW_MS,
+      io: cap.io,
+      deps: { nowMs: () => NOW_MS, watchEnv: { HOME: tmpRoot } },
+    });
+    expect(code).toBe(1);
+    expect(cap.err.join("\n")).toContain("symlinked");
   });
 });

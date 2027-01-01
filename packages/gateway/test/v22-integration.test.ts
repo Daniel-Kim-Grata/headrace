@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
@@ -13,6 +14,27 @@ import { afterEach, describe, expect, it } from "vitest";
 import { HEADRACE_MCP_TOOLS, renderDashboardHtml, startGateway } from "../src/index.js";
 
 const tempDirs: string[] = [];
+
+function sendRawHttpRequest(
+  port: number,
+  method: string,
+  rawPath: string,
+  headers: Record<string, string>,
+  body?: string,
+): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: "127.0.0.1", port, method, path: rawPath, headers }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk: Buffer) => chunks.push(chunk));
+      res.on("end", () =>
+        resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }),
+      );
+    });
+    req.on("error", reject);
+    if (body !== undefined) req.write(body);
+    req.end();
+  });
+}
 
 function makeTempHome(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "headrace-v22-int-"));
@@ -97,10 +119,18 @@ function makeNoopAdapters(): AdapterRegistry {
     supportsClientTools: () => true,
     async complete(_account, req) {
       return {
-        model: req.model,
-        content: '{"status":"ok","steps":["one","two"]}',
-        usage: { inputTokens: 12, outputTokens: 18, totalTokens: 30 },
-        latencyMs: 5,
+        ok: true as const,
+        response: {
+          id: `resp-${name}`,
+          model: req.model,
+          content: JSON.stringify({
+            severity: "high",
+            category: "incident_triage",
+            immediateAction: "Fail over to healthy backup account and inspect error logs.",
+          }),
+          finishReason: "stop" as const,
+          usage: { promptTokens: 40, completionTokens: 28, totalTokens: 68 },
+        },
       };
     },
   });
@@ -235,6 +265,24 @@ describe("Headrace v2.2.0 end-to-end gateway integration & invariants", () => {
       expect(pb404.status).toBe(404);
       expect(await pb404.text()).not.toContain(synSecret);
 
+      // Internal path-traversal apply variants enforce pre-parse 403 without admin & 400 with admin
+      const pbTrav403 = await sendRawHttpRequest(
+        gw.port,
+        "POST",
+        "/api/playbooks/mitigate_burn_fast/%2e%2e/apply",
+        { ...authHeaders, "Content-Type": "application/json" },
+        "{}",
+      );
+      expect(pbTrav403.status).toBe(403);
+      const pbTrav400 = await sendRawHttpRequest(
+        gw.port,
+        "POST",
+        "/api/playbooks/mitigate_burn_fast/%2e%2e/apply",
+        adminHeaders,
+        "{}",
+      );
+      expect(pbTrav400.status).toBe(400);
+
       // 2. Multi-Model Prompt Benchmark Suite HTTP routes
       const benchListRes = await fetch(`${gw.url}/api/benchmarks`, { headers: authHeaders });
       expect(benchListRes.status).toBe(200);
@@ -253,9 +301,32 @@ describe("Headrace v2.2.0 end-to-end gateway integration & invariants", () => {
       const benchPlanRes = await fetch(`${gw.url}/api/benchmarks/plan`, {
         method: "POST",
         headers: { ...authHeaders, "Content-Type": "application/json" },
-        body: JSON.stringify({ suiteId: "fast_triage_latency" }),
+        body: JSON.stringify({ suiteId: "fast_triage_latency", maxTokens: 192 }),
       });
       expect(benchPlanRes.status).toBe(200);
+      const benchPlan = (await benchPlanRes.json()) as {
+        suite: { defaultMaxTokens: number; cases: Array<{ maxTokens: number }> };
+      };
+      expect(benchPlan.suite.defaultMaxTokens).toBe(192);
+      expect(benchPlan.suite.cases.every((c) => c.maxTokens === 192)).toBe(true);
+
+      // Benchmark path-traversal variants enforce pre-parse 403 without admin & 400 with admin
+      const benchTrav403 = await sendRawHttpRequest(
+        gw.port,
+        "POST",
+        "/api/benchmarks/%2e%2e/run",
+        { ...authHeaders, "Content-Type": "application/json" },
+        JSON.stringify({ suiteId: "fast_triage_latency", dryRun: true }),
+      );
+      expect(benchTrav403.status).toBe(403);
+      const benchTrav400 = await sendRawHttpRequest(
+        gw.port,
+        "POST",
+        "/api/benchmarks/foo/%2e%2e/run",
+        adminHeaders,
+        JSON.stringify({ suiteId: "fast_triage_latency", dryRun: true }),
+      );
+      expect(benchTrav400.status).toBe(400);
 
       // Live/dry run requires pre-parse admin auth (403 without admin token)
       const benchRun403 = await fetch(`${gw.url}/api/benchmarks/run`, {
@@ -299,7 +370,13 @@ describe("Headrace v2.2.0 end-to-end gateway integration & invariants", () => {
       const benchLive = (await benchLiveRes.json()) as {
         calibrationRecorded: boolean;
         observationsRecorded: number;
+        totalExecutions: number;
+        overallPassRate: number;
+        caseResults: Array<{ status: string; passed: boolean }>;
       };
+      expect(benchLive.totalExecutions).toBe(3);
+      expect(benchLive.overallPassRate).toBe(1);
+      expect(benchLive.caseResults.every((c) => c.status === "completed" && c.passed)).toBe(true);
       expect(benchLive.calibrationRecorded).toBe(true);
       expect(benchLive.observationsRecorded).toBeGreaterThan(0);
       expect(fs.existsSync(path.join(home, "eval-overrides.json"))).toBe(true);

@@ -1234,4 +1234,43 @@ describe("v2.2.0 Phase 1B Gateway: dashboardReport.ts Cockpit Report Studio UI",
     expect(md401Vm.authExpiredCalls).toHaveLength(1);
     expect(md401Vm.getEl("report-status-badge").textContent).toBe("locked");
   });
+
+  it("scrubs before truncating non-JSON errors/Markdown, redacts unclosed PEM bodies in O(N), and preserves error status on failed on-demand Markdown", async () => {
+    const pemHeader = `${"-----"}BEGIN PRIVATE KEY${"-----"}`;
+    const bodyFrag = ["MIIEvQIBADAN", "BgkqhkiG9w0B", "AQEFAASCBKcw"].join("");
+    const splitEmail = `${"x".repeat(235)}alice@corp.example.com`;
+    const errVm = createReportVm(async (input) => {
+      if (String(input).includes("format=markdown")) {
+        return {
+          ok: false,
+          status: 500,
+          text: async () => splitEmail,
+          json: async () => {
+            throw new SyntaxError("not json");
+          },
+        };
+      }
+      return okJson(SAMPLE_REPORT);
+    });
+    await errVm.reportUi.loadReport();
+    const errBanner = errVm.getEl("report-action-out").textContent;
+    expect(errBanner).not.toContain("alice@");
+    expect(errBanner).not.toContain("corp.example.com");
+
+    // Clicking Copy Markdown when on-demand fetch fails keeps the error status instead of claiming no report exists
+    await errVm.reportUi.copyMarkdown();
+    expect(errVm.getEl("report-action-out").textContent).not.toContain("Generate a report first");
+
+    // Unclosed PEM & repeated BEGIN markers scrub in linear O(N) without leaking base64 key body
+    const advMd = `# Report\n${pemHeader.repeat(5000)}\nKey: ${pemHeader}\n${bodyFrag}`;
+    const pemVm = createReportVm(async (input) =>
+      String(input).includes("format=markdown") ? okMarkdown(advMd) : okJson(SAMPLE_REPORT),
+    );
+    const t0 = performance.now();
+    await pemVm.reportUi.loadReport();
+    expect(performance.now() - t0).toBeLessThan(500);
+    const preview = pemVm.getEl("report-markdown-preview").textContent;
+    expect(preview).toContain("[REDACTED]");
+    expect(preview).not.toContain(bodyFrag);
+  });
 });

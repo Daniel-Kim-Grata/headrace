@@ -1296,9 +1296,9 @@ describe("v2.2.0 Gateway Benchmark Service (/api/benchmarks)", () => {
     const trajectoryTracker = new QuotaTrajectoryTracker();
 
     const mockAdapter: ProviderAdapter = {
-      kind: "mock",
+      name: "mock",
       supports: () => true,
-      supportsStreaming: false,
+      supportsClientTools: () => false,
       complete: vi.fn(async (_account, req) => ({
         ok: true as const,
         response: {
@@ -1407,5 +1407,63 @@ describe("v2.2.0 Gateway Benchmark Service (/api/benchmarks)", () => {
       body: JSON.stringify({ suiteId: "fast_triage_latency" }),
     });
     expect(afterClose.status).toBe(503);
+  });
+
+  it("enforces account.maxConcurrency=1 across multiple targets sharing the same account", async () => {
+    const store = createTempStore();
+    const account = makeAccount({
+      id: "codex-serial",
+      provider: "openai",
+      adapterKind: "codex_cli",
+      models: ["gpt-6.3-astra", "gpt-6.1-sol"],
+      maxConcurrency: 1,
+    });
+    let concurrentOnAccount = 0;
+    let peakConcurrentOnAccount = 0;
+    let peakActiveTasks = 0;
+
+    const service = createBenchmarkService({
+      getAccounts: () => [account],
+      store,
+      caseConcurrency: 4,
+      homeDir: FAKE_HOME,
+      nowMs: () => NOW_MS,
+      executeBenchmarkPrompt: async () => {
+        concurrentOnAccount += 1;
+        peakConcurrentOnAccount = Math.max(peakConcurrentOnAccount, concurrentOnAccount);
+        peakActiveTasks = Math.max(peakActiveTasks, account.activeTasks);
+        await new Promise((r) => setTimeout(r, 15));
+        concurrentOnAccount -= 1;
+        return {
+          text: JSON.stringify({
+            severity: "high",
+            category: "incident",
+            immediateAction: "Fail over cleanly.",
+          }),
+          promptTokens: 30,
+          completionTokens: 20,
+          totalTokens: 50,
+          latencyMs: 15,
+        };
+      },
+    });
+    activeServices.push(service);
+    const { url } = await startBenchmarkHttpServer(service);
+
+    const res = await fetch(`${url}/api/benchmarks/run`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-headrace-admin-token": ADMIN_TOKEN,
+      },
+      body: JSON.stringify({
+        suiteId: "fast_triage_latency",
+        targets: ["codex-serial:gpt-6.3-astra", "codex-serial:gpt-6.1-sol"],
+      }),
+    });
+    expect(res.status).toBe(200);
+    expect(peakConcurrentOnAccount).toBe(1);
+    expect(peakActiveTasks).toBe(1);
+    expect(account.activeTasks).toBe(0);
   });
 });

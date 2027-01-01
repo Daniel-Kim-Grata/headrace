@@ -794,8 +794,8 @@ function adaptDrillReadinessSummaryToReport(
       missingCriticalEvents: isCovered ? [] : [...CRITICAL_FAILOVER_EVENTS],
       hasProactiveWarningCoverage: isCovered,
       coveragePct,
-      readinessPoints: isCovered ? 15 : 0,
-      maxReadinessPoints: 15,
+      readinessPoints: isCovered ? 8 : 0,
+      maxReadinessPoints: 8,
     },
     recommendedCommands: Array.isArray(summary.recommendedCommands)
       ? [...summary.recommendedCommands]
@@ -1014,7 +1014,13 @@ export function createPlaybooksService(deps: PlaybooksServiceDeps): PlaybooksSer
       if (deps.getDrillReport) {
         drill = await deps.getDrillReport(atMs);
       } else if (deps.drillService) {
-        drill = deps.drillService.runDrill({ scenario: "all" }, atMs);
+        drill = deps.drillService.runDrill(
+          {
+            scenario: "all",
+            ...(respectPlanLimits !== undefined ? { respectPlanLimits } : {}),
+          },
+          atMs,
+        );
       } else if (deps.getDrillReadinessSummary) {
         const summary = await deps.getDrillReadinessSummary(atMs);
         if (summary) {
@@ -1213,8 +1219,12 @@ export function createPlaybooksService(deps: PlaybooksServiceDeps): PlaybooksSer
       const rawStatus = (err as { statusCode?: unknown })?.statusCode;
       const status =
         typeof rawStatus === "number" && rawStatus >= 400 && rawStatus < 600 ? rawStatus : 400;
-      const msg =
-        status < 500
+      const isSyntaxErr =
+        err instanceof SyntaxError ||
+        (err instanceof Error && /json/i.test(err.message) && status === 400);
+      const msg = isSyntaxErr
+        ? "Invalid JSON body."
+        : status < 500
           ? safeScrubError(err, homeDir, "Invalid JSON body.")
           : "Internal server error.";
       helpers.sendJson(res, status, { error: msg }, SAFE_HEADERS);
@@ -1298,15 +1308,14 @@ export function createPlaybooksService(deps: PlaybooksServiceDeps): PlaybooksSer
 
     const isBaseRoute = pathname === PLAYBOOKS_BASE_PATH;
     const isSubpath = pathname.startsWith(PLAYBOOKS_PREFIX);
+    const rawPath = extractRawPathname(req.url);
+    const rawTargetsPlaybooks =
+      rawPath !== null && (rawPath === PLAYBOOKS_BASE_PATH || rawPath.startsWith(PLAYBOOKS_PREFIX));
+    const hasTraversal = hasRawPathTraversal(req.url);
 
     if (!isBaseRoute && !isSubpath) {
       // Catch WHATWG URL dot-segment collapse (e.g. `/api/playbooks/%2e%2e/preview` -> `/api/preview`)
-      const rawPath = extractRawPathname(req.url);
-      if (
-        rawPath !== null &&
-        (rawPath === PLAYBOOKS_BASE_PATH || rawPath.startsWith(PLAYBOOKS_PREFIX)) &&
-        hasRawPathTraversal(req.url)
-      ) {
+      if (rawTargetsPlaybooks && hasTraversal) {
         const rawMethod = (req.method ?? "GET").toUpperCase();
         if (rawMethod === "POST" && rawPath.endsWith("/apply")) {
           if (!requirePoolAdminAuthorized(req, res, helpers)) {
@@ -1320,6 +1329,19 @@ export function createPlaybooksService(deps: PlaybooksServiceDeps): PlaybooksSer
     }
 
     const method = (req.method ?? "GET").toUpperCase();
+
+    // Catch internal raw path traversal BEFORE segment parsing (e.g. `/api/playbooks/mitigate_burn_fast/../apply`
+    // or `/api/playbooks/a/b/../c/apply`), preserving pre-parse admin auth (403) on any `/apply` variant.
+    if (hasTraversal) {
+      const targetsApply = pathname.endsWith("/apply") || Boolean(rawPath?.endsWith("/apply"));
+      if (method === "POST" && targetsApply) {
+        if (!requirePoolAdminAuthorized(req, res, helpers)) {
+          return true;
+        }
+      }
+      helpers.sendJson(res, 400, { error: "Invalid playbook path." }, SAFE_HEADERS);
+      return true;
+    }
 
     // 1. GET /api/playbooks (read-only live overview)
     if (isBaseRoute) {

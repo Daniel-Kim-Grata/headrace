@@ -18,6 +18,8 @@ import {
   BenchmarkValidationError,
   type BuiltinBenchmarkSuiteId,
   CANONICAL_TASK_CLASSES,
+  BENCHMARK_TIMEOUT_SEC_MAX as CORE_BENCHMARK_TIMEOUT_SEC_MAX,
+  BENCHMARK_TIMEOUT_SEC_MIN as CORE_BENCHMARK_TIMEOUT_SEC_MIN,
   DEFAULT_BENCHMARK_MAX_TOKENS,
   type GuardrailCurrentSpend,
   type GuardrailsConfig,
@@ -28,6 +30,7 @@ import {
   QuotaTrajectoryTracker,
   type TaskClass,
   type TrustTier,
+  assertNotSymlink,
   computeCurrentSpendFromStore,
   formatBenchmarkListText,
   formatBenchmarkPlanText,
@@ -48,16 +51,17 @@ import { isLoopbackUrl, resolveLocalGatewayBridgeTarget } from "./mcpStdio.js";
 import type { CliCommandHelpers, CliRuntimeDeps } from "./v09Commands.js";
 
 export const MAX_BENCHMARK_FILE_BYTES = 256 * 1024;
-export const BENCHMARK_TIMEOUT_SEC_MIN = 1;
-export const BENCHMARK_TIMEOUT_SEC_MAX = 600;
+export const BENCHMARK_TIMEOUT_SEC_MIN = CORE_BENCHMARK_TIMEOUT_SEC_MIN;
+export const BENCHMARK_TIMEOUT_SEC_MAX = CORE_BENCHMARK_TIMEOUT_SEC_MAX;
 
 const MAX_GATEWAY_BENCHMARK_RESPONSE_BYTES = 8 * 1024 * 1024;
 const MAX_JSON_INSPECT_NODES = 10_000;
 const GATEWAY_LIST_TIMEOUT_MS = 10_000;
 const GATEWAY_PLAN_TIMEOUT_MS = 15_000;
-const GATEWAY_RUN_DEFAULT_TIMEOUT_SEC = 120;
+const GATEWAY_RUN_DEFAULT_TIMEOUT_SEC = 30;
+const GATEWAY_RUN_MIN_CLIENT_TIMEOUT_MS = 180_000;
 const GATEWAY_RUN_TIMEOUT_BUFFER_MS = 30_000;
-const GATEWAY_RUN_MAX_TIMEOUT_MS = 600_000;
+const GATEWAY_RUN_MAX_TIMEOUT_MS = 15 * 60_000;
 const MAX_ERROR_BODY_DISPLAY_CHARS = 240;
 
 const STRICT_INT_REGEX = /^\d+$/;
@@ -115,7 +119,7 @@ const BENCHMARK_USAGE = [
   "                      [--auth-token-file <path>] [--admin-token-file <path>] [--plist-dir <dir>] [--home <dir>]",
   "  headrace bench run [--suite <id> | --file <path>] [--targets <csv>] [--dry-run]",
   "                     [--record-calibration] [--trust public|private|regulated] [--zdr]",
-  "                     [--max-tokens <16..32768>] [--timeout-sec <1..600>] [--json] [--gateway <url>]",
+  "                     [--max-tokens <16..32768>] [--timeout-sec <1..120>] [--json] [--gateway <url>]",
   "                     [--auth-token-file <path>] [--admin-token-file <path>] [--plist-dir <dir>] [--home <dir>]",
 ].join("\n");
 
@@ -147,12 +151,6 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
-}
-
-function round4(value: number): number {
-  if (!Number.isFinite(value)) return 0;
-  const rounded = Math.round(value * 10_000) / 10_000;
-  return Object.is(rounded, -0) ? 0 : rounded;
 }
 
 /**
@@ -253,6 +251,7 @@ function redactExactTokensDeep<T>(value: T, tokens: readonly string[], depth = 0
   if (isPlainObject(value)) {
     const copy: Record<string, unknown> = {};
     for (const key of Object.keys(value)) {
+      if (FORBIDDEN_PROTO_KEYS.has(key)) continue;
       copy[key] = redactExactTokensDeep(value[key], tokens, depth + 1);
     }
     return copy as T;
@@ -1023,57 +1022,6 @@ function projectSafeBenchmarkRunReportMultiHome(
   return safe;
 }
 
-function applyMaxTokensOverrideToPlan(
-  plan: BenchmarkPlan,
-  maxTokens: number,
-  homeDirs: Array<string | undefined>,
-): BenchmarkPlan {
-  const caseCount = plan.suite.cases.length;
-  const targetCount = plan.targets.length;
-  const perTargetPromptTokens =
-    targetCount > 0 ? Math.round(plan.estimatedPromptTokens / targetCount) : 0;
-  const perTargetCompletionTokens = caseCount * maxTokens;
-  const perTargetTotalTokens = perTargetPromptTokens + perTargetCompletionTokens;
-
-  const updatedTargets = plan.targets.map((t) => {
-    const paygEquiv = round4((perTargetTotalTokens / 1_000_000) * t.paygBlendedCostPer1M);
-    const isDirectPayg = t.billingKind === "api_payg" || t.billingKind === "prepaid_credits";
-    return {
-      ...t,
-      estimatedTokens: perTargetTotalTokens,
-      estimatedUsd: isDirectPayg ? paygEquiv : 0,
-      estimatedAvoidedPaygUsd: isDirectPayg ? 0 : paygEquiv,
-    };
-  });
-
-  const estimatedCompletionTokens = targetCount * perTargetCompletionTokens;
-  const estimatedTotalTokens = plan.estimatedPromptTokens + estimatedCompletionTokens;
-  const estimatedUsd = round4(updatedTargets.reduce((sum, t) => sum + t.estimatedUsd, 0));
-  const estimatedAvoidedPaygUsd = round4(
-    updatedTargets.reduce((sum, t) => sum + t.estimatedAvoidedPaygUsd, 0),
-  );
-
-  return projectSafeBenchmarkPlanMultiHome(
-    {
-      ...plan,
-      suite: {
-        ...plan.suite,
-        defaultMaxTokens: maxTokens,
-        cases: plan.suite.cases.map((c) => ({
-          ...c,
-          maxTokens,
-        })),
-      },
-      targets: updatedTargets,
-      estimatedCompletionTokens,
-      estimatedTotalTokens,
-      estimatedUsd,
-      estimatedAvoidedPaygUsd,
-    },
-    homeDirs,
-  );
-}
-
 /**
  * Strictly read-only offline pool hydration loading `store.loadPool()` DIRECTLY
  * (NEVER calling `helpers.loadHydratedPoolContext` or `loadOrCreatePool`), ensuring
@@ -1159,12 +1107,20 @@ function hydrateOfflinePoolDirect(store: HeadraceStore, nowMs: number) {
  */
 export async function runBenchmarkCommand(params: RunBenchmarkCommandParams): Promise<number> {
   const { positionals, flags, store, io, helpers, deps } = params;
+  const env = deps?.watchEnv ?? deps?.mcpEnv ?? deps?.wrapEnv;
+  if (params.homeOverride !== undefined && hasAnyControlChar(params.homeOverride)) {
+    io.stderr("Flag '--home' value must not contain control characters.");
+    return 1;
+  }
   const homeOverride =
     params.homeOverride ??
-    (typeof flags.home === "string" && flags.home.trim() ? flags.home.trim() : undefined);
+    (typeof flags.home === "string" && !hasAnyControlChar(flags.home) && flags.home.trim()
+      ? flags.home.trim()
+      : undefined);
   const userHomeDir = resolveUserHomeDir(deps, helpers, homeOverride);
   const scrubHomeDirs = [store.homeDir, homeOverride, userHomeDir];
-  const scrubLocal = makeScrubber([], scrubHomeDirs);
+  const envTokens = [env?.HEADRACE_GATEWAY_TOKEN?.trim(), env?.HEADRACE_ADMIN_TOKEN?.trim()];
+  const scrubLocal = makeScrubber(envTokens, scrubHomeDirs);
 
   if (flags.help === true) {
     io.stdout(BENCHMARK_USAGE);
@@ -1366,7 +1322,6 @@ export async function runBenchmarkCommand(params: RunBenchmarkCommandParams): Pr
     ? toWireCustomSuite(customSuiteSpec, maxTokens)
     : undefined;
 
-  const env = deps?.watchEnv ?? deps?.mcpEnv ?? deps?.wrapEnv;
   const explicitGatewayConfig =
     rawGatewayUrl !== undefined ||
     authTokenFile !== undefined ||
@@ -1461,6 +1416,16 @@ export async function runBenchmarkCommand(params: RunBenchmarkCommandParams): Pr
             recordCalibration,
           };
 
+    const effectiveRunTimeoutSec = timeoutSec ?? GATEWAY_RUN_DEFAULT_TIMEOUT_SEC;
+    const estimatedCaseCount =
+      customSuiteSpec?.cases.length ??
+      (effectiveSuiteId ? getBuiltinBenchmarkSuite(effectiveSuiteId)?.cases.length : undefined) ??
+      3;
+    const estimatedTargetCount = parsedTargets?.length ?? 4;
+    const estimatedCasesPerWorker = Math.max(
+      estimatedCaseCount,
+      Math.ceil((estimatedCaseCount * estimatedTargetCount) / 2),
+    );
     const requestTimeoutMs = isList
       ? GATEWAY_LIST_TIMEOUT_MS
       : isPlan
@@ -1468,8 +1433,8 @@ export async function runBenchmarkCommand(params: RunBenchmarkCommandParams): Pr
         : Math.min(
             GATEWAY_RUN_MAX_TIMEOUT_MS,
             Math.max(
-              GATEWAY_RUN_TIMEOUT_BUFFER_MS,
-              (timeoutSec ?? GATEWAY_RUN_DEFAULT_TIMEOUT_SEC) * 1000 +
+              GATEWAY_RUN_MIN_CLIENT_TIMEOUT_MS,
+              effectiveRunTimeoutSec * estimatedCasesPerWorker * 1000 +
                 GATEWAY_RUN_TIMEOUT_BUFFER_MS,
             ),
           );
@@ -1608,6 +1573,16 @@ export async function runBenchmarkCommand(params: RunBenchmarkCommandParams): Pr
     return 0;
   }
 
+  try {
+    if (homeOverride) {
+      assertNotSymlink(homeOverride);
+    }
+    assertNotSymlink(store.homeDir);
+  } catch {
+    io.stderr("Refusing to operate on symlinked '--home' directory.");
+    return 1;
+  }
+
   const nowMs = deps?.nowMs ? deps.nowMs() : (params.nowMs ?? Date.now());
 
   try {
@@ -1619,11 +1594,12 @@ export async function runBenchmarkCommand(params: RunBenchmarkCommandParams): Pr
       ...(parsedTargets ? { targets: parsedTargets } : {}),
       ...(trustTier ? { trustTier } : {}),
       ...(requireZeroDataRetention ? { requireZeroDataRetention: true } : {}),
+      ...(maxTokens !== undefined ? { maxTokens } : {}),
       dryRun: true,
       ...(recordCalibration ? { recordCalibration: true } : {}),
     };
 
-    let plan = planBenchmarkRun({
+    const rawPlan = planBenchmarkRun({
       accounts,
       request: planRequest,
       customModelCatalog: customModels.models,
@@ -1636,11 +1612,7 @@ export async function runBenchmarkCommand(params: RunBenchmarkCommandParams): Pr
       homeDir: userHomeDir,
     });
 
-    if (maxTokens !== undefined && !wireCustomSuite) {
-      plan = applyMaxTokensOverrideToPlan(plan, maxTokens, scrubHomeDirs);
-    } else {
-      plan = projectSafeBenchmarkPlanMultiHome(plan, scrubHomeDirs);
-    }
+    const plan = projectSafeBenchmarkPlanMultiHome(rawPlan, scrubHomeDirs);
 
     if (asJson) {
       io.stdout(JSON.stringify(plan, null, 2));

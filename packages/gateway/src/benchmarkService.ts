@@ -104,6 +104,7 @@ const PLAN_PASSTHROUGH_KEYS: readonly (keyof BenchmarkPlanRequest)[] = [
   "customSuite",
   "targets",
   "maxTargets",
+  "maxTokens",
   "trustTier",
   "requireZeroDataRetention",
   "weight",
@@ -115,7 +116,6 @@ const PLAN_PASSTHROUGH_KEYS: readonly (keyof BenchmarkPlanRequest)[] = [
 
 const ALLOWED_HTTP_REQUEST_KEYS = new Set<string>([
   ...PLAN_PASSTHROUGH_KEYS,
-  "maxTokens",
   "timeoutSec",
   "workspaceId",
 ]);
@@ -299,6 +299,42 @@ function formatSafeKeyForError(rawKey: string, homeDir: string): string {
     return "supplied";
   }
   return `'${rawKey}'`;
+}
+
+function extractRawPathname(rawReqUrl: string | undefined): string | null {
+  if (typeof rawReqUrl !== "string" || !rawReqUrl) return null;
+  const qIdx = rawReqUrl.indexOf("?");
+  const hIdx = rawReqUrl.indexOf("#");
+  let end = rawReqUrl.length;
+  if (qIdx >= 0 && qIdx < end) end = qIdx;
+  if (hIdx >= 0 && hIdx < end) end = hIdx;
+  let rawPath = rawReqUrl.slice(0, end);
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(rawPath)) {
+    const schemeEnd = rawPath.indexOf("://");
+    const slashAfterHost = rawPath.indexOf("/", schemeEnd + 3);
+    rawPath = slashAfterHost >= 0 ? rawPath.slice(slashAfterHost) : "/";
+  }
+  return rawPath;
+}
+
+/**
+ * Detects raw dot-segment traversal (`..`, `.`), encoded slashes (`%2f`, `%5c`),
+ * or backslashes in raw `req.url` BEFORE Node `new URL()` collapses them.
+ */
+function hasRawPathTraversal(rawReqUrl: string | undefined): boolean {
+  const rawPath = extractRawPathname(rawReqUrl);
+  if (!rawPath) return false;
+  if (hasControlChar(rawPath) || rawPath.includes("\\")) return true;
+  const lower = rawPath.toLowerCase();
+  if (lower.includes("%2f") || lower.includes("%5c")) return true;
+  for (const seg of rawPath.split("/")) {
+    if (seg === "." || seg === "..") return true;
+    const segLower = seg.toLowerCase();
+    if (segLower === "%2e" || segLower === "%2e%2e" || segLower === ".%2e" || segLower === "%2e.") {
+      return true;
+    }
+  }
+  return false;
 }
 
 function decodeStrictQueryComponent(raw: string): { ok: true; value: string } | { ok: false } {
@@ -884,8 +920,12 @@ export function createBenchmarkService(deps: BenchmarkServiceDeps): BenchmarkSer
         typeof (err as { statusCode?: unknown })?.statusCode === "number"
           ? (err as { statusCode: number }).statusCode
           : 400;
-      const msg =
-        status < 500
+      const isSyntaxErr =
+        err instanceof SyntaxError ||
+        (err instanceof Error && /json/i.test(err.message) && status === 400);
+      const msg = isSyntaxErr
+        ? "Invalid JSON body."
+        : status < 500
           ? safeScrubError(err, homeDir, "Invalid JSON body.")
           : "Internal server error.";
       helpers.sendJson(res, status, { error: msg }, SAFE_HEADERS);
@@ -1148,40 +1188,6 @@ export function createBenchmarkService(deps: BenchmarkServiceDeps): BenchmarkSer
 
         const effectiveMaxTokens =
           validated.maxTokens ?? caseSpec.maxTokens ?? validated.suite.defaultMaxTokens;
-        const caseStartMs = nowFn();
-        const caseStartPerf = performance.now();
-
-        // Acquire account concurrency slot and quota reservation(s) synchronously before awaiting.
-        account.activeTasks += 1;
-        const reservations: QuotaReservationHandle[] = [];
-        if (deps.quotaReservations) {
-          reservations.push(
-            deps.quotaReservations.reserveForTaskWeight(
-              account.id,
-              safePlan.weight,
-              timeoutMs + 5_000,
-              caseStartMs,
-              target.poolId,
-            ),
-          );
-          const pg = normalizePlanGroup(account.planGroup);
-          if (pg) {
-            const siblings = accountsByPlanGroup.get(pg) ?? [];
-            for (const sibling of siblings) {
-              if (sibling.id === account.id) continue;
-              const siblingPool = hasPoolScopedQuota(sibling) ? target.poolId : undefined;
-              reservations.push(
-                deps.quotaReservations.reserveForTaskWeight(
-                  sibling.id,
-                  safePlan.weight,
-                  timeoutMs + 5_000,
-                  caseStartMs,
-                  siblingPool,
-                ),
-              );
-            }
-          }
-        }
 
         const caseController = new AbortController();
         let timedOut = false;
@@ -1203,7 +1209,77 @@ export function createBenchmarkService(deps: BenchmarkServiceDeps): BenchmarkSer
         }, timeoutMs);
         caseTimer.unref?.();
 
+        let slotAcquired = false;
+        let caseStartMs = nowFn();
+        let caseStartPerf = performance.now();
+        const reservations: QuotaReservationHandle[] = [];
+
         try {
+          // Enforce account.maxConcurrency across concurrent benchmark runs and live gateway traffic.
+          const maxAccountConc = Math.max(1, Math.floor(account.maxConcurrency || 1));
+          while (account.activeTasks >= maxAccountConc) {
+            if (closed || caseController.signal.aborted) {
+              throw new Error(
+                timedOut
+                  ? `Benchmark case timed out after ${timeoutSec}s.`
+                  : "Benchmark run cancelled.",
+              );
+            }
+            await new Promise<void>((resolve) => {
+              const onSlotAbort = () => {
+                clearTimeout(waitTimer);
+                resolve();
+              };
+              const waitTimer = setTimeout(() => {
+                caseController.signal.removeEventListener("abort", onSlotAbort);
+                resolve();
+              }, 10);
+              waitTimer.unref?.();
+              caseController.signal.addEventListener("abort", onSlotAbort, { once: true });
+            });
+          }
+          if (closed || caseController.signal.aborted) {
+            throw new Error(
+              timedOut
+                ? `Benchmark case timed out after ${timeoutSec}s.`
+                : "Benchmark run cancelled.",
+            );
+          }
+
+          // Acquire account concurrency slot and quota reservation(s) synchronously before awaiting.
+          account.activeTasks += 1;
+          slotAcquired = true;
+          caseStartMs = nowFn();
+          caseStartPerf = performance.now();
+
+          if (deps.quotaReservations) {
+            reservations.push(
+              deps.quotaReservations.reserveForTaskWeight(
+                account.id,
+                safePlan.weight,
+                timeoutMs + 5_000,
+                caseStartMs,
+                target.poolId,
+              ),
+            );
+            const pg = normalizePlanGroup(account.planGroup);
+            if (pg) {
+              const siblings = accountsByPlanGroup.get(pg) ?? [];
+              for (const sibling of siblings) {
+                if (sibling.id === account.id) continue;
+                const siblingPool = hasPoolScopedQuota(sibling) ? target.poolId : undefined;
+                reservations.push(
+                  deps.quotaReservations.reserveForTaskWeight(
+                    sibling.id,
+                    safePlan.weight,
+                    timeoutMs + 5_000,
+                    caseStartMs,
+                    siblingPool,
+                  ),
+                );
+              }
+            }
+          }
           const invokePrompt = async (): Promise<BenchmarkPromptExecutionOutput> => {
             if (deps.executeBenchmarkPrompt) {
               return deps.executeBenchmarkPrompt({
@@ -1424,27 +1500,49 @@ export function createBenchmarkService(deps: BenchmarkServiceDeps): BenchmarkSer
           for (const resHandle of reservations) {
             deps.quotaReservations?.release(resHandle.id);
           }
-          account.activeTasks = Math.max(0, account.activeTasks - 1);
+          if (slotAcquired) {
+            account.activeTasks = Math.max(0, account.activeTasks - 1);
+          }
         }
       };
 
       runPromise = (async () => {
-        // Execute targets concurrently up to runCaseConcurrency; each target runs its cases sequentially
-        // so individual accounts are not thundering-herded past maxConcurrency.
-        let nextTargetIdx = 0;
-        const workerCount = Math.max(1, Math.min(targets.length, runCaseConcurrency));
+        // Group targets by accountId so a single run never schedules two targets on the same
+        // account concurrently (preserving maxConcurrency=1 accounts like codex_cli).
+        const accountGroups: Array<Array<{ target: ResolvedBenchmarkTarget; targetIdx: number }>> =
+          [];
+        const groupByAccountId = new Map<
+          string,
+          Array<{ target: ResolvedBenchmarkTarget; targetIdx: number }>
+        >();
+        for (let targetIdx = 0; targetIdx < targets.length; targetIdx += 1) {
+          const target = targets[targetIdx];
+          if (!target) continue;
+          let group = groupByAccountId.get(target.accountId);
+          if (!group) {
+            group = [];
+            groupByAccountId.set(target.accountId, group);
+            accountGroups.push(group);
+          }
+          group.push({ target, targetIdx });
+        }
+
+        let nextGroupIdx = 0;
+        const workerCount = Math.max(1, Math.min(accountGroups.length, runCaseConcurrency));
 
         const targetWorker = async (): Promise<void> => {
           while (true) {
-            const targetIdx = nextTargetIdx;
-            nextTargetIdx += 1;
-            if (targetIdx >= targets.length) return;
-            const target = targets[targetIdx];
-            if (!target) return;
-            for (let caseIdx = 0; caseIdx < cases.length; caseIdx += 1) {
-              const caseSpec = cases[caseIdx];
-              if (!caseSpec) continue;
-              await runOneCase(target, caseSpec, targetIdx * cases.length + caseIdx);
+            const groupIdx = nextGroupIdx;
+            nextGroupIdx += 1;
+            if (groupIdx >= accountGroups.length) return;
+            const group = accountGroups[groupIdx];
+            if (!group) return;
+            for (const { target, targetIdx } of group) {
+              for (let caseIdx = 0; caseIdx < cases.length; caseIdx += 1) {
+                const caseSpec = cases[caseIdx];
+                if (!caseSpec) continue;
+                await runOneCase(target, caseSpec, targetIdx * cases.length + caseIdx);
+              }
             }
           }
         };
@@ -1554,14 +1652,86 @@ export function createBenchmarkService(deps: BenchmarkServiceDeps): BenchmarkSer
       url: URL,
       helpers: BenchmarkHttpHelpers,
     ): Promise<boolean> {
+      const requireRunAdminAuthorized = async (): Promise<boolean> => {
+        const authFn = helpers.assertPoolAdminAuthorized ?? helpers.assertAdminAuthorized;
+        if (!authFn) {
+          helpers.sendJson(
+            res,
+            403,
+            { error: "Admin authorization is required to run benchmarks." },
+            SAFE_HEADERS,
+          );
+          return false;
+        }
+        try {
+          const authOutcome: unknown = await authFn(req, res);
+          if (authOutcome === false) {
+            if (!res.headersSent && !res.writableEnded) {
+              helpers.sendJson(
+                res,
+                403,
+                { error: "Admin authorization is required to run benchmarks." },
+                SAFE_HEADERS,
+              );
+            }
+            return false;
+          }
+          if (res.headersSent || res.writableEnded) {
+            return false;
+          }
+          return true;
+        } catch (err) {
+          const status =
+            typeof (err as { statusCode?: unknown })?.statusCode === "number"
+              ? (err as { statusCode: number }).statusCode
+              : 403;
+          const msg =
+            status < 500
+              ? safeScrubError(err, homeDir, "Admin authorization required.")
+              : "Internal server error.";
+          if (!res.headersSent && !res.writableEnded) {
+            helpers.sendJson(res, status, { error: msg }, SAFE_HEADERS);
+          }
+          return false;
+        }
+      };
+
       const pathname = url.pathname;
       const isBaseRoute = pathname === BENCHMARKS_BASE_PATH;
       const isPlanRoute = pathname === BENCHMARKS_PLAN_PATH;
       const isRunRoute = pathname === BENCHMARKS_RUN_PATH;
       const isBenchmarkSubpath = pathname.startsWith(`${BENCHMARKS_BASE_PATH}/`);
+      const rawPath = extractRawPathname(req.url);
+      const rawTargetsBenchmarks =
+        rawPath !== null &&
+        (rawPath === BENCHMARKS_BASE_PATH || rawPath.startsWith(`${BENCHMARKS_BASE_PATH}/`));
+      const hasTraversal = hasRawPathTraversal(req.url);
+      const method = (req.method ?? "GET").toUpperCase();
 
       if (!isBaseRoute && !isBenchmarkSubpath) {
+        if (rawTargetsBenchmarks && hasTraversal) {
+          if (method === "POST" && rawPath.endsWith("/run")) {
+            if (!(await requireRunAdminAuthorized())) {
+              return true;
+            }
+          }
+          helpers.sendJson(res, 400, { error: "Invalid benchmark path." }, SAFE_HEADERS);
+          return true;
+        }
         return false;
+      }
+
+      if (hasTraversal) {
+        if (
+          method === "POST" &&
+          (isRunRoute || pathname.endsWith("/run") || Boolean(rawPath?.endsWith("/run")))
+        ) {
+          if (!(await requireRunAdminAuthorized())) {
+            return true;
+          }
+        }
+        helpers.sendJson(res, 400, { error: "Invalid benchmark path." }, SAFE_HEADERS);
+        return true;
       }
 
       // Intercept ALL unknown subpaths under /api/benchmarks/* with static scrubbed 404.
@@ -1569,8 +1739,6 @@ export function createBenchmarkService(deps: BenchmarkServiceDeps): BenchmarkSer
         helpers.sendJson(res, 404, { error: "Benchmark endpoint not found." }, SAFE_HEADERS);
         return true;
       }
-
-      const method = (req.method ?? "GET").toUpperCase();
 
       // 1. GET /api/benchmarks
       if (isBaseRoute) {
@@ -1613,44 +1781,7 @@ export function createBenchmarkService(deps: BenchmarkServiceDeps): BenchmarkSer
       // MUST run BEFORE reading body, checking Content-Length/Content-Type, query params,
       // concurrency caps, host headroom, or touching pool/store state.
       if (isRunRoute) {
-        const authFn = helpers.assertPoolAdminAuthorized ?? helpers.assertAdminAuthorized;
-        if (!authFn) {
-          helpers.sendJson(
-            res,
-            403,
-            { error: "Admin authorization is required to run benchmarks." },
-            SAFE_HEADERS,
-          );
-          return true;
-        }
-        try {
-          const authOutcome: unknown = await authFn(req, res);
-          if (authOutcome === false) {
-            if (!res.headersSent && !res.writableEnded) {
-              helpers.sendJson(
-                res,
-                403,
-                { error: "Admin authorization is required to run benchmarks." },
-                SAFE_HEADERS,
-              );
-            }
-            return true;
-          }
-          if (res.headersSent || res.writableEnded) {
-            return true;
-          }
-        } catch (err) {
-          const status =
-            typeof (err as { statusCode?: unknown })?.statusCode === "number"
-              ? (err as { statusCode: number }).statusCode
-              : 403;
-          const msg =
-            status < 500
-              ? safeScrubError(err, homeDir, "Admin authorization required.")
-              : "Internal server error.";
-          if (!res.headersSent && !res.writableEnded) {
-            helpers.sendJson(res, status, { error: msg }, SAFE_HEADERS);
-          }
+        if (!(await requireRunAdminAuthorized())) {
           return true;
         }
       }

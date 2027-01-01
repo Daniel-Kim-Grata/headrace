@@ -24,6 +24,7 @@ import {
   type SubscriptionCostOverrideConfig,
   type TelemetryHistoryPoint,
   applyPlaybook,
+  assertNotSymlink,
   assertValidPlaybookId,
   collectLocalTelemetry,
   evaluatePlaybooks,
@@ -1122,6 +1123,16 @@ export async function runPlaybooksCommand(params: RunPlaybooksCommandParams): Pr
   // =========================================================================
   // OFFLINE LOCAL EXECUTION
   // =========================================================================
+  try {
+    if (homeOverride) {
+      assertNotSymlink(homeOverride);
+    }
+    assertNotSymlink(store.homeDir);
+  } catch {
+    io.stderr("Refusing to operate on symlinked '--home' directory.");
+    return 1;
+  }
+
   const nowMs = deps?.nowMs ? deps.nowMs() : (params.nowMs ?? Date.now());
 
   try {

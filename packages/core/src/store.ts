@@ -78,7 +78,7 @@ function normalizeEmpiricalObservationInput(obs: EmpiricalObservation): Empirica
     throw new Error("Invalid empirical observation modelId.");
   }
   if (!VALID_OBSERVATION_TASK_CLASSES.has(obs.taskClass)) {
-    throw new Error(`Invalid empirical observation taskClass: '${String(obs.taskClass)}'.`);
+    throw new Error("Invalid empirical observation taskClass.");
   }
   if (
     typeof obs.trials !== "number" ||
@@ -105,7 +105,14 @@ function normalizeEmpiricalObservationInput(obs: EmpiricalObservation): Empirica
   };
   if (obs.workspaceId !== undefined) {
     const ws = typeof obs.workspaceId === "string" ? obs.workspaceId.trim() : "";
-    if (!ws || ws.length > 128 || hasControlChars(ws)) {
+    if (
+      !ws ||
+      ws.length > 128 ||
+      ws === "__proto__" ||
+      ws === "constructor" ||
+      ws === "prototype" ||
+      hasControlChars(ws)
+    ) {
       throw new Error("Invalid empirical observation workspaceId.");
     }
     normalized.workspaceId = ws;
@@ -118,7 +125,7 @@ function normalizeEmpiricalObservationInput(obs: EmpiricalObservation): Empirica
     ) {
       throw new Error("Invalid empirical observation avgLatencyMs.");
     }
-    normalized.avgLatencyMs = Math.round(obs.avgLatencyMs);
+    normalized.avgLatencyMs = Math.max(1, Math.round(obs.avgLatencyMs));
   }
   if (obs.avgTokensPerTask !== undefined) {
     if (
@@ -128,7 +135,7 @@ function normalizeEmpiricalObservationInput(obs: EmpiricalObservation): Empirica
     ) {
       throw new Error("Invalid empirical observation avgTokensPerTask.");
     }
-    normalized.avgTokensPerTask = Math.round(obs.avgTokensPerTask);
+    normalized.avgTokensPerTask = Math.max(1, Math.round(obs.avgTokensPerTask));
   }
   return normalized;
 }
@@ -478,6 +485,7 @@ export class HeadraceStore {
   }
 
   loadPool(): AccountRecord[] {
+    assertNotSymlink(this.homeDir);
     return readJsonIfExists<AccountRecord[]>(this.poolPath, []);
   }
 
@@ -487,6 +495,7 @@ export class HeadraceStore {
   }
 
   loadObservations(): EmpiricalObservation[] {
+    assertNotSymlink(this.homeDir);
     return readJsonIfExists<EmpiricalObservation[]>(this.observationsPath, []);
   }
 

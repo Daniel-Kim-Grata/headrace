@@ -1147,4 +1147,32 @@ describe("v2.2.0 Phase 1A Gateway: dashboardDrill.ts Cockpit Drill Studio UI", (
     expect(harness.authExpiredCalls).toHaveLength(1);
     expect(harness.getEl("drill-status-badge").textContent).toBe("locked");
   });
+
+  it("redacts truncated unclosed PEM key bodies and handles repeated BEGIN headers in linear O(N) time", async () => {
+    const pemHeader = `${"-----"}BEGIN RSA PRIVATE KEY${"-----"}`;
+    const bodyFrag = ["MIIEvQIBADAN", "BgkqhkiG9w0B", "AQEFAASCBKcw"].join("");
+    const truncatedPem = `Leak: ${pemHeader}\n${bodyFrag}`;
+    const adversarialRepeat = pemHeader.repeat(5000);
+    const pemReport = {
+      ...runResilienceDrill({
+        accounts: makeHardenedPool(),
+        request: { scenario: "all" },
+        nowMs: NOW_MS,
+        homeDir: FAKE_HOME,
+      }),
+      advisories: [truncatedPem, adversarialRepeat],
+    };
+    const vmHarness = createDrillVm(async (input) => {
+      if (String(input) === "/api/drill/scenarios") {
+        return okJson({ schemaVersion: 1, scenarios: [] });
+      }
+      return okJson(pemReport);
+    });
+    const startMs = performance.now();
+    await vmHarness.drillUi.runDrill();
+    expect(performance.now() - startMs).toBeLessThan(500);
+    const rendered = collectText(vmHarness.getEl("drill-insights-grid"));
+    expect(rendered).toContain("[REDACTED]");
+    expect(rendered).not.toContain(bodyFrag);
+  });
 });

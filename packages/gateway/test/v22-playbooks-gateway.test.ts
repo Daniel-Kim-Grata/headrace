@@ -1323,4 +1323,28 @@ describe("v2.2.0 Phase 3 — Gateway Playbooks Service", () => {
       conflictReason: "manual_only",
     });
   });
+
+  it("forwards respectPlanLimits into wired drillService.runDrill on preview", async () => {
+    const store = makeTempStore();
+    const runDrill = vi.fn(() => undefined as never);
+    const svc = createPlaybooksService({
+      store,
+      getAccounts: () => makeFastBurnPool(),
+      drillService: {
+        runDrill,
+        getReadinessSummary: vi.fn(),
+      },
+      respectPlanLimits: true,
+      homeDir: FAKE_HOME,
+      nowMs: () => NOW_MS,
+    });
+    const srv = await startPlaybooksHttpServer(svc);
+    const res = await fetch(`${srv.url}/api/playbooks/close_failover_spof/preview`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ respectPlanLimits: false }),
+    });
+    expect(res.status).toBe(200);
+    expect(runDrill).toHaveBeenCalledWith({ scenario: "all", respectPlanLimits: false }, NOW_MS);
+  });
 });

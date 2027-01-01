@@ -1468,4 +1468,26 @@ describe("v2.2.0 Phase 3 CLI: headrace playbooks (packages/cli/src/playbooksComm
       expect(hasDisallowedAnsiOrControl(errText)).toBe(false);
     }
   });
+
+  it("refuses symlinked --home directory in offline mode (fail-closed)", async () => {
+    const tmpRoot = makeTempDir();
+    const realHome = path.join(tmpRoot, "real-home");
+    fs.mkdirSync(realHome, { recursive: true, mode: 0o700 });
+    const symlinkHome = path.join(tmpRoot, "sym-home");
+    fs.symlinkSync(realHome, symlinkHome);
+
+    const store = new HeadraceStore(symlinkHome);
+    const cap = makeCapturingIo();
+    const code = await runPlaybooksCommand({
+      positionals: ["list"],
+      flags: { home: symlinkHome },
+      store,
+      homeOverride: symlinkHome,
+      nowMs: NOW_MS,
+      io: cap.io,
+      deps: { nowMs: () => NOW_MS, watchEnv: { HOME: tmpRoot } },
+    });
+    expect(code).toBe(1);
+    expect(cap.err.join("\n")).toContain("symlinked");
+  });
 });

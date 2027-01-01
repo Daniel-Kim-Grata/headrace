@@ -706,38 +706,75 @@ export function renderDrillScriptJs(): string {
         return drillTrimTrailingChars(out, (c) => c === 0x20);
       }
 
+      function drillIsPemLabelChar(code) {
+        return (
+          (code >= 0x41 && code <= 0x5a) ||
+          (code >= 0x30 && code <= 0x39) ||
+          code === 0x20
+        );
+      }
+
+      function drillIsValidPemLabel(label) {
+        if (label.length === 0 || label.length > 40) return false;
+        for (let i = 0; i < label.length; i += 1) {
+          if (!drillIsPemLabelChar(label.charCodeAt(i))) return false;
+        }
+        return true;
+      }
+
       function drillStripPemBlocks(text) {
         const beginMark = "-----" + "BEGIN ";
         const endMark = "-----" + "END ";
         const tailMark = "-----";
-        if (text.indexOf(beginMark) === -1 && text.indexOf(endMark) === -1) return text;
-        let out = "";
+        if (text.indexOf(beginMark) === -1) return text;
+        const parts = [];
         let cursor = 0;
+        let endSearchCursor = 0;
         while (cursor < text.length) {
           const bIdx = text.indexOf(beginMark, cursor);
           if (bIdx === -1) {
-            out += text.slice(cursor);
+            parts.push(text.slice(cursor));
             break;
           }
-          out += text.slice(cursor, bIdx);
-          const hClose = text.indexOf(tailMark, bIdx + beginMark.length);
-          if (hClose === -1) {
-            out += "[REDACTED]";
-            break;
+          const labelStart = bIdx + beginMark.length;
+          const headerWindow = text.slice(
+            labelStart,
+            Math.min(text.length, labelStart + 40 + tailMark.length),
+          );
+          const relClose = headerWindow.indexOf(tailMark);
+          if (relClose < 0 || !drillIsValidPemLabel(headerWindow.slice(0, relClose))) {
+            parts.push(text.slice(cursor, labelStart));
+            cursor = labelStart;
+            continue;
           }
-          const eIdx = text.indexOf(endMark, hClose + tailMark.length);
-          if (eIdx !== -1) {
-            const eClose = text.indexOf(tailMark, eIdx + endMark.length);
-            if (eClose !== -1) {
-              out += "[REDACTED]";
-              cursor = eClose + tailMark.length;
-              continue;
+          parts.push(text.slice(cursor, bIdx), "[REDACTED]");
+          const bodyStart = labelStart + relClose + tailMark.length;
+          endSearchCursor = Math.max(endSearchCursor, bodyStart);
+
+          let closedAt = -1;
+          while (endSearchCursor < text.length) {
+            const eIdx = text.indexOf(endMark, endSearchCursor);
+            if (eIdx === -1) {
+              endSearchCursor = text.length;
+              break;
             }
+            const endLabelStart = eIdx + endMark.length;
+            const endWindow = text.slice(
+              endLabelStart,
+              Math.min(text.length, endLabelStart + 40 + tailMark.length),
+            );
+            const relEndClose = endWindow.indexOf(tailMark);
+            if (relEndClose >= 0 && drillIsValidPemLabel(endWindow.slice(0, relEndClose))) {
+              closedAt = endLabelStart + relEndClose + tailMark.length;
+              endSearchCursor = closedAt;
+              break;
+            }
+            endSearchCursor = endLabelStart;
           }
-          out += "[REDACTED]";
-          cursor = hClose + tailMark.length;
+
+          cursor = closedAt >= 0 ? closedAt : text.length;
         }
-        return out;
+        return parts.join("");
       }
 
       function drillMaskHttpUrl(matched) {

@@ -54,6 +54,9 @@ export const BENCHMARK_ASSERTION_TYPES = [
   "max_latency_ms",
 ] as const;
 
+export const BENCHMARK_TIMEOUT_SEC_MIN = 1;
+export const BENCHMARK_TIMEOUT_SEC_MAX = 120;
+
 export type BenchmarkAssertionType = (typeof BENCHMARK_ASSERTION_TYPES)[number];
 
 export const MAX_BENCHMARK_CASES = 25;
@@ -184,6 +187,7 @@ const ALLOWED_PLAN_REQUEST_KEYS = new Set([
   "customSuite",
   "targets",
   "maxTargets",
+  "maxTokens",
   "trustTier",
   "requireZeroDataRetention",
   "weight",
@@ -539,6 +543,7 @@ export interface BenchmarkPlanRequest {
   customSuite?: unknown;
   targets?: BenchmarkTargetInput[];
   maxTargets?: number;
+  maxTokens?: number;
   trustTier?: TrustTier;
   requireZeroDataRetention?: boolean;
   weight?: TaskWeight;
@@ -3041,6 +3046,21 @@ export function planBenchmarkRun(options: PlanBenchmarkRunOptions): BenchmarkPla
     maxTargets = rawReq.maxTargets;
   }
 
+  let maxTokensOverride: number | undefined;
+  if (rawReq.maxTokens !== undefined) {
+    if (
+      typeof rawReq.maxTokens !== "number" ||
+      !Number.isInteger(rawReq.maxTokens) ||
+      rawReq.maxTokens < BENCHMARK_MAX_TOKENS_MIN ||
+      rawReq.maxTokens > BENCHMARK_MAX_TOKENS_MAX
+    ) {
+      throw new BenchmarkValidationError(
+        `Field 'maxTokens' must be an integer between ${BENCHMARK_MAX_TOKENS_MIN} and ${BENCHMARK_MAX_TOKENS_MAX}.`,
+      );
+    }
+    maxTokensOverride = rawReq.maxTokens;
+  }
+
   let rawTargets: BenchmarkTargetInput[] | undefined;
   if (rawReq.targets !== undefined) {
     if (!Array.isArray(rawReq.targets)) {
@@ -3054,10 +3074,21 @@ export function planBenchmarkRun(options: PlanBenchmarkRunOptions): BenchmarkPla
     rawTargets = rawReq.targets as BenchmarkTargetInput[];
   }
 
-  const suite = resolveBenchmarkSuite(
+  const resolvedSuite = resolveBenchmarkSuite(
     { suiteId: rawReq.suiteId, customSuite: rawReq.customSuite },
     options.homeDir,
   );
+  const suite: BenchmarkSuiteSpec =
+    maxTokensOverride !== undefined
+      ? {
+          ...resolvedSuite,
+          defaultMaxTokens: maxTokensOverride,
+          cases: resolvedSuite.cases.map((c) => ({
+            ...c,
+            maxTokens: maxTokensOverride,
+          })),
+        }
+      : resolvedSuite;
   const perTargetTokens = estimateSuiteTokensPerTarget(suite);
 
   const targetResolution = resolveBenchmarkTargets(options.accounts, rawTargets, {

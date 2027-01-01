@@ -482,38 +482,75 @@ export function renderReportScriptJs(): string {
         return authority.indexOf("@") !== -1;
       }
 
+      function reportIsPemLabelChar(code) {
+        return (
+          (code >= 0x41 && code <= 0x5a) ||
+          (code >= 0x30 && code <= 0x39) ||
+          code === 0x20
+        );
+      }
+
+      function reportIsValidPemLabel(label) {
+        if (label.length === 0 || label.length > 40) return false;
+        for (let i = 0; i < label.length; i += 1) {
+          if (!reportIsPemLabelChar(label.charCodeAt(i))) return false;
+        }
+        return true;
+      }
+
       function reportStripPemBlocks(text) {
         const beginMark = "-----" + "BEGIN ";
         const endMark = "-----" + "END ";
         const tailMark = "-----";
-        if (text.indexOf(beginMark) === -1 && text.indexOf(endMark) === -1) return text;
-        let out = "";
+        if (text.indexOf(beginMark) === -1) return text;
+        const parts = [];
         let cursor = 0;
+        let endSearchCursor = 0;
         while (cursor < text.length) {
           const bIdx = text.indexOf(beginMark, cursor);
           if (bIdx === -1) {
-            out += text.slice(cursor);
+            parts.push(text.slice(cursor));
             break;
           }
-          out += text.slice(cursor, bIdx);
-          const hClose = text.indexOf(tailMark, bIdx + beginMark.length);
-          if (hClose === -1) {
-            out += "[REDACTED]";
-            break;
+          const labelStart = bIdx + beginMark.length;
+          const headerWindow = text.slice(
+            labelStart,
+            Math.min(text.length, labelStart + 40 + tailMark.length),
+          );
+          const relClose = headerWindow.indexOf(tailMark);
+          if (relClose < 0 || !reportIsValidPemLabel(headerWindow.slice(0, relClose))) {
+            parts.push(text.slice(cursor, labelStart));
+            cursor = labelStart;
+            continue;
           }
-          const eIdx = text.indexOf(endMark, hClose + tailMark.length);
-          if (eIdx !== -1) {
-            const eClose = text.indexOf(tailMark, eIdx + endMark.length);
-            if (eClose !== -1) {
-              out += "[REDACTED]";
-              cursor = eClose + tailMark.length;
-              continue;
+          parts.push(text.slice(cursor, bIdx), "[REDACTED]");
+          const bodyStart = labelStart + relClose + tailMark.length;
+          endSearchCursor = Math.max(endSearchCursor, bodyStart);
+
+          let closedAt = -1;
+          while (endSearchCursor < text.length) {
+            const eIdx = text.indexOf(endMark, endSearchCursor);
+            if (eIdx === -1) {
+              endSearchCursor = text.length;
+              break;
             }
+            const endLabelStart = eIdx + endMark.length;
+            const endWindow = text.slice(
+              endLabelStart,
+              Math.min(text.length, endLabelStart + 40 + tailMark.length),
+            );
+            const relEndClose = endWindow.indexOf(tailMark);
+            if (relEndClose >= 0 && reportIsValidPemLabel(endWindow.slice(0, relEndClose))) {
+              closedAt = endLabelStart + relEndClose + tailMark.length;
+              endSearchCursor = closedAt;
+              break;
+            }
+            endSearchCursor = endLabelStart;
           }
-          out += "[REDACTED]";
-          cursor = hClose + tailMark.length;
+
+          cursor = closedAt >= 0 ? closedAt : text.length;
         }
-        return out;
+        return parts.join("");
       }
 
       function reportScrubString(raw, preserveNewlines) {
@@ -700,11 +737,11 @@ export function renderReportScriptJs(): string {
 
       function reportScrubMarkdown(raw) {
         if (typeof raw !== "string" || !raw) return "";
-        const bounded =
-          raw.length > REPORT_MAX_MARKDOWN_CHARS
-            ? raw.slice(0, REPORT_MAX_MARKDOWN_CHARS) + "\\n\\n...[truncated]"
-            : raw;
-        return reportScrubString(bounded, true);
+        const scrubbed = reportScrubString(raw, true);
+        if (scrubbed.length > REPORT_MAX_MARKDOWN_CHARS) {
+          return scrubbed.slice(0, REPORT_MAX_MARKDOWN_CHARS) + "\\n\\n...[truncated]";
+        }
+        return scrubbed;
       }
 
       function reportSanitizeCommandHint(raw) {
@@ -1359,7 +1396,7 @@ export function renderReportScriptJs(): string {
                   errMsg = parsed.error;
                 }
               } catch {
-                errMsg = rawText.slice(0, 240);
+                errMsg = reportScrubText(rawText).slice(0, 240);
               }
             }
             return { ok: false, status: res.status, text: "", error: errMsg };
@@ -1602,7 +1639,9 @@ export function renderReportScriptJs(): string {
         const markdown = await ensureMarkdownLoaded();
         if (!isCurrentExport()) return false;
         if (!markdown) {
-          reportSetActionStatus("Generate a report first before copying Markdown.", "warn");
+          if (!latestReport) {
+            reportSetActionStatus("Generate a report first before copying Markdown.", "warn");
+          }
           return false;
         }
 
@@ -1746,7 +1785,9 @@ export function renderReportScriptJs(): string {
         const markdown = await ensureMarkdownLoaded();
         if (!isCurrentExport()) return false;
         if (!markdown) {
-          reportSetActionStatus("Generate a report first before downloading Markdown.", "warn");
+          if (!latestReport) {
+            reportSetActionStatus("Generate a report first before downloading Markdown.", "warn");
+          }
           return false;
         }
 
